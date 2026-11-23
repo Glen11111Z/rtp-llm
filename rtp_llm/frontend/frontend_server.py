@@ -1251,9 +1251,31 @@ class FrontendServer(object):
             CURRENT_TRACE_STATE.set(previous_trace_state)
             self._global_controller.decrement()
 
+    def _report_batch_chunk(self, begin_time_ms: int, prompt_count: int):
+        kmonitor.report(
+            GaugeMetrics.BATCH_INFER_E2E_RT_METRIC,
+            current_time_ms() - begin_time_ms,
+        )
+        kmonitor.report(
+            GaugeMetrics.BATCH_INFER_PROMPT_COUNT_METRIC, prompt_count
+        )
+        kmonitor.report(
+            AccMetrics.BATCH_INFER_QPS_METRIC,
+            1,
+            {"rank_id": self.rank_id, "server_id": self.server_id},
+        )
+
+    def _report_batch_chunk_error(self):
+        kmonitor.report(
+            AccMetrics.BATCH_INFER_ERROR_QPS_METRIC,
+            1,
+            {"rank_id": self.rank_id, "server_id": self.server_id},
+        )
+
     async def batch_infer(self, req: dict, raw_request: Request):
         from rtp_llm.frontend.frontend_worker import BatchPipelineResponse
 
+        begin_time = current_time_ms()
         prompts = req.get("prompt_batch", [])
         sequence = self._global_controller.increment(max(1, len(prompts)))
         request_id = self._request_id_for_slot(sequence)
@@ -1272,7 +1294,9 @@ class FrontendServer(object):
                 frontend_metric_tags=metric_tags,
                 frontend_metric_observer=metric_observer,
             )
-            return ORJSONResponse(content=result.model_dump(exclude_none=True))
+            response = ORJSONResponse(content=result.model_dump(exclude_none=True))
+            self._report_batch_chunk(begin_time, len(prompts))
+            return response
 
         previous_trace_state = CURRENT_TRACE_STATE.get()
         trace_state = None
@@ -1296,6 +1320,7 @@ class FrontendServer(object):
                 )
             return await self._call_batch_with_report(req, raw_request, generate_call)
         except BaseException as error:
+            self._report_batch_chunk_error()
             if trace_state is not None:
                 _record_http_status(trace_state, 500)
                 trace_state.finish(
