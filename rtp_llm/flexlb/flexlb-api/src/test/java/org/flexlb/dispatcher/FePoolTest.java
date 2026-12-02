@@ -33,6 +33,21 @@ import static org.mockito.Mockito.when;
 
 @Timeout(10)
 class FePoolTest {
+    @Test
+    void adaptiveSnapshotNeverUsesAllDeadFallbackAndRejoinGetsNewIdentity() {
+        create(WebClient.builder().exchangeFunction(request -> Mono.just(
+                ClientResponse.create(HttpStatus.SERVICE_UNAVAILABLE).build())).build(), 0);
+        pool.update(List.of(WorkerHost.of("a", 80)));
+        long original = pool.healthyCandidates().getFirst().generation();
+        pool.probeOnce().block();
+        pool.probeOnce().block();
+        assertEquals("http://a:80", pool.next());
+        assertTrue(pool.healthyCandidates().isEmpty());
+        pool.update(List.of());
+        pool.update(List.of(WorkerHost.of("a", 80)));
+        assertTrue(pool.healthyCandidates().getFirst().generation() > original);
+    }
+
     private final ServiceDiscovery discovery = mock(ServiceDiscovery.class);
     private final DispatchConfig cfg = new DispatchConfig();
     private final AtomicLong clock = new AtomicLong();

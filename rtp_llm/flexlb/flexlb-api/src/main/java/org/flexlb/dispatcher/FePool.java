@@ -18,8 +18,9 @@ import javax.annotation.PostConstruct;
 import javax.annotation.PreDestroy;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -45,6 +46,8 @@ public class FePool {
     private final long graceNanos;
     private final AtomicReference<List<String>> urls = new AtomicReference<>(List.of());
     private final ConcurrentHashMap<String, AtomicInteger> failures = new ConcurrentHashMap<>();
+    private final Map<String, Long> generations = new HashMap<>();
+    private long nextGeneration;
     private final AtomicLong cursor = new AtomicLong();
     private final AtomicBoolean allDeadReported = new AtomicBoolean();
     private final AtomicBoolean probing = new AtomicBoolean();
@@ -98,12 +101,13 @@ public class FePool {
         }
     }
 
-    void update(List<WorkerHost> hosts) {
+    synchronized void update(List<WorkerHost> hosts) {
         try {
             List<String> next = hosts.stream().map(host -> "http://" + host.getIpPort()).distinct().toList();
             if (!next.isEmpty()) {
                 lastNonEmpty = clock.getAsLong();
                 List<String> previous = urls.getAndSet(next);
+                publishGenerations(next);
                 if (!previous.equals(next)) {
                     Logger.warn("FE pool updated: serviceId={}, size={} (was {})",
                             cfg.getFePoolServiceId(), next.size(), previous.size());
@@ -112,6 +116,7 @@ public class FePool {
                 List<String> previous = urls.get();
                 if (!previous.isEmpty() && clock.getAsLong() - lastNonEmpty >= graceNanos) {
                     if (urls.compareAndSet(previous, List.of())) {
+                        publishGenerations(List.of());
                         Logger.warn("FE discovery remained empty beyond grace; dropping {} hosts", previous.size());
                     }
                 } else if (!previous.isEmpty() && emptyWarn.tryAcquire()) {
@@ -120,6 +125,35 @@ public class FePool {
             }
         } catch (RuntimeException error) {
             Logger.warn("Invalid FE discovery update; retaining previous snapshot: {}", error.toString());
+        }
+    }
+
+    private void publishGenerations(List<String> next) {
+        generations.keySet().retainAll(next);
+        failures.keySet().retainAll(next);
+        next.forEach(url -> generations.computeIfAbsent(url, key -> ++nextGeneration));
+    }
+
+    /** Strict health snapshot; unlike legacy round robin this never falls back to known-dead FEs. */
+    public synchronized List<DispatchLoadTracker.Key> healthyCandidates() {
+        return urls.get().stream().filter(this::isAlive).sorted()
+                .map(url -> new DispatchLoadTracker.Key("fe", url, generations.get(url))).toList();
+    }
+
+    private synchronized long generation(String url) {
+        return generations.getOrDefault(url, -1L);
+    }
+
+    private synchronized void probeResult(String url, long generation, boolean healthy) {
+        if (generations.getOrDefault(url, -1L) != generation || generation < 0) {
+            return; // A late probe cannot change health for a replacement membership.
+        }
+        AtomicInteger counter = failures.computeIfAbsent(url, key -> new AtomicInteger());
+        int previous = healthy ? counter.getAndSet(0) : counter.getAndIncrement();
+        if (healthy && previous >= 2) {
+            Logger.warn("FE recovered: url={}, previousFailures={}", url, previous);
+        } else if (!healthy && previous == 1) {
+            Logger.warn("FE marked dead: url={}", url);
         }
     }
 
@@ -142,24 +176,18 @@ public class FePool {
 
     Mono<Void> probeOnce() {
         List<String> snapshot = urls.get();
-        failures.keySet().retainAll(Set.copyOf(snapshot)); // Collection duplicates are coalesced, not rejected.
         metrics.reportFePool(snapshot.size(), (int) snapshot.stream().filter(this::isAlive).count());
-        return Flux.fromIterable(snapshot).flatMap(url -> probeClient.get().uri(url + cfg.getProbePath())
-                .retrieve().onStatus(status -> !status.is2xxSuccessful(), ClientResponse::createException)
-                .toBodilessEntity().timeout(Duration.ofMillis(500))
-                .doOnSuccess(response -> {
-                    int previous = failures.computeIfAbsent(url, key -> new AtomicInteger()).getAndSet(0);
-                    if (previous >= 2) {
-                        Logger.warn("FE recovered: url={}, previousFailures={}", url, previous);
-                    }
-                })
-                .onErrorResume(error -> {
-                    int count = failures.computeIfAbsent(url, key -> new AtomicInteger()).incrementAndGet();
-                    if (count == 2) {
-                        Logger.warn("FE marked dead: url={}, err={}", url, error.getClass().getSimpleName());
-                    }
-                    return Mono.empty();
-                })).then();
+        return Flux.fromIterable(snapshot).flatMap(url -> {
+            long generation = generation(url);
+            return probeClient.get().uri(url + cfg.getProbePath())
+                    .retrieve().onStatus(status -> !status.is2xxSuccessful(), ClientResponse::createException)
+                    .toBodilessEntity().timeout(Duration.ofMillis(500))
+                    .doOnSuccess(response -> probeResult(url, generation, true))
+                    .onErrorResume(error -> {
+                        probeResult(url, generation, false);
+                        return Mono.empty();
+                    });
+        }).then();
     }
 
     public String next() {

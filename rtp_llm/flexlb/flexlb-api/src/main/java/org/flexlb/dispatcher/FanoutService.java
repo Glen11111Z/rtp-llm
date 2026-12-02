@@ -44,15 +44,23 @@ public class FanoutService {
                                                      BatchEndpointSpec spec,
                                                      HttpHeaders inboundHeaders,
                                                      String rawQuery) {
-        String arrayField = spec.getRequestArrayField();
-        List<ChunkPlan> plans = new ArrayList<>(chunkBodies.size());
+        List<ChunkLayout> layouts = new ArrayList<>(chunkBodies.size());
         int start = 0;
         for (int i = 0; i < chunkBodies.size(); i++) {
-            JSONObject body = chunkBodies.get(i);
-            int chunkSize = body.getJSONArray(arrayField).size();
-            String preAssignedFe = i < preAssignedFeUrls.size() ? preAssignedFeUrls.get(i) : null;
-            plans.add(new ChunkPlan(body, start, chunkSize, preAssignedFe));
-            start += chunkSize;
+            int size = chunkBodies.get(i).getJSONArray(spec.getRequestArrayField()).size();
+            layouts.add(ChunkLayout.contiguous(i, start, size));
+            start += size;
+        }
+        return dispatchChunks(fePath, chunkBodies, preAssignedFeUrls, spec, inboundHeaders, rawQuery, layouts);
+    }
+
+    public Mono<List<SubBatchResult>> dispatchChunks(String fePath, List<JSONObject> chunkBodies,
+            List<String> preAssignedFeUrls, BatchEndpointSpec spec, HttpHeaders inboundHeaders,
+            String rawQuery, List<ChunkLayout> layouts) {
+        List<ChunkPlan> plans = new ArrayList<>(chunkBodies.size());
+        for (int i = 0; i < chunkBodies.size(); i++) {
+            String fe = i < preAssignedFeUrls.size() ? preAssignedFeUrls.get(i) : null;
+            plans.add(new ChunkPlan(chunkBodies.get(i), layouts.get(i), fe));
         }
         return Mono.defer(() -> {
             AtomicByteBudget responseBudget = new AtomicByteBudget(maxAggregateResponseBytes);
@@ -62,6 +70,27 @@ public class FanoutService {
                                     rawQuery, responseBudget, requestBudget),
                             effectiveConcurrency())
                     .collectList();
+        });
+    }
+
+    /** Acquire only after an inner fanout slot is subscribed, and release before terminal delivery. */
+    public Mono<List<SubBatchResult>> dispatchAdaptive(String fePath, BatchChunkAssembler batch,
+            BatchEndpointSpec spec, HttpHeaders inboundHeaders, String rawQuery,
+            DispatchTargetAllocator allocator, boolean assignBe) {
+        return Mono.defer(() -> {
+            allocator.preflight(assignBe);
+            AtomicByteBudget responseBudget = new AtomicByteBudget(maxAggregateResponseBytes);
+            AtomicByteBudget requestBudget = new AtomicByteBudget(maxAggregateRequestBytes);
+            return Flux.fromIterable(batch.layouts()).flatMapSequential(layout ->
+                    Mono.using(() -> allocator.acquire(assignBe), assignment -> Mono.defer(() -> {
+                        JSONObject body = batch.chunk(layout.chunkOrdinal(), assignment.backend());
+                        return dispatchOne(fePath, new ChunkPlan(body, layout, assignment.feUrl()), spec,
+                                inboundHeaders, rawQuery, responseBudget, requestBudget);
+                    }), DispatchAssignment::close, true)
+                    .onErrorResume(DispatchTargetUnavailableException.class, unavailable -> {
+                        metricsReporter.reportChunk(DispatcherMetricsReporter.CHUNK_NO_FE, 0);
+                        return Mono.just(new SubBatchResult(null, layout, 0));
+                    }), effectiveConcurrency()).collectList();
         });
     }
 
@@ -76,7 +105,7 @@ public class FanoutService {
                 Logger.warn("chunk has no {} FE assignment: size={}",
                         feAllocationMode.toString().toLowerCase(java.util.Locale.ROOT), plan.chunkSize());
             }
-            return Mono.just(SubBatchResult.failed(plan.chunkSize(), plan.startIndex(), 0));
+            return Mono.just(new SubBatchResult(null, plan.layout(), 0));
         }
         AtomicByteBudget.Reservation responseReservation = responseBudget.newReservation();
         return Mono.fromCallable(() -> {
@@ -94,7 +123,7 @@ public class FanoutService {
                             .publishOn(Schedulers.parallel())
                             .map(bytes -> {
                                 JSONObject parsed = BatchBodyParser.parseObject(bytes);
-                                SubBatchResult result = SubBatchResult.ok(parsed, plan.chunkSize(), plan.startIndex());
+                                SubBatchResult result = new SubBatchResult(parsed, plan.layout(), 200);
                                 // A malformed 2xx counts as a failure in both metrics and merging.
                                 String reason = ResponseMerger.wellFormed(result, spec)
                                         ? DispatcherMetricsReporter.CHUNK_OK
@@ -117,7 +146,7 @@ public class FanoutService {
             Logger.warn("FE chunk failed: url={}, path={}, size={}, err={}",
                     plan.feUrl(), path, plan.chunkSize(), reason);
         }
-        return Mono.just(SubBatchResult.failed(plan.chunkSize(), plan.startIndex(), status));
+        return Mono.just(new SubBatchResult(null, plan.layout(), status));
     }
 
     private int effectiveConcurrency() {
@@ -136,6 +165,7 @@ public class FanoutService {
         return DispatcherMetricsReporter.CHUNK_TRANSPORT;
     }
 
-    private record ChunkPlan(JSONObject body, int startIndex, int chunkSize, String feUrl) {
+    private record ChunkPlan(JSONObject body, ChunkLayout layout, String feUrl) {
+        int chunkSize() { return layout.originalIndices().size(); }
     }
 }

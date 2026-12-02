@@ -4,6 +4,8 @@ import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 
 /** Merges the ordered results emitted by FanoutService, padding failures at their input indices. */
@@ -16,27 +18,32 @@ public final class ResponseMerger {
     public static MergedResponse merge(List<SubBatchResult> subs, BatchEndpointSpec spec,
                                        JSONObject originalRequest) {
         JSONObject envelope = null;
-        JSONArray merged = new JSONArray();
+        // Explicit positions also make completion order irrelevant for non-contiguous raw batches.
+        subs = subs.stream().sorted(Comparator.comparingInt(s -> s.layout().chunkOrdinal())).toList();
+        int totalItems = subs.stream().mapToInt(SubBatchResult::chunkSize).sum();
+        JSONArray merged = new JSONArray(Collections.nCopies(totalItems, null));
         List<Integer> failedIndices = new ArrayList<>();
         List<String> failedReasons = new ArrayList<>();
-        int totalItems = 0;
         for (SubBatchResult sub : subs) {
-            totalItems += sub.chunkSize();
             if (wellFormed(sub, spec)) {
                 if (envelope == null) {
                     envelope = new JSONObject(sub.body());
                 }
-                merged.addAll(sub.body().getJSONArray(spec.getResponseArrayField()));
+                JSONArray values = sub.body().getJSONArray(spec.getResponseArrayField());
+                for (int i = 0; i < sub.chunkSize(); i++) {
+                    merged.set(sub.layout().originalIndices().get(i), values.get(i));
+                }
             } else {
                 String reason = reasonFor(sub);
                 failedReasons.add(reason);
                 for (int i = 0; i < sub.chunkSize(); i++) {
-                    int index = sub.startIndex() + i;
-                    merged.add(spec.failedItem(index, reason));
+                    int index = sub.layout().originalIndices().get(i);
+                    merged.set(index, spec.failedItem(index, reason));
                     failedIndices.add(index);
                 }
             }
         }
+        failedIndices.sort(Integer::compareTo);
         boolean allFailed = envelope == null && !subs.isEmpty();
         if (allFailed || (spec.isFailOnPartialFailure() && !failedIndices.isEmpty())) {
             return new MergedResponse(allFailed ? commonErrorStatus(subs) : 500,
@@ -83,7 +90,7 @@ public final class ResponseMerger {
         if (!s.success() || s.body() == null) {
             return false;
         }
-        JSONArray arr = s.body().getJSONArray(spec.getResponseArrayField());
-        return arr != null && arr.size() == s.chunkSize();
+        Object value = s.body().get(spec.getResponseArrayField());
+        return value instanceof List<?> arr && arr.size() == s.chunkSize();
     }
 }

@@ -2,6 +2,8 @@
 
 Dispatcher splits HTTP batches and merges FE responses in input order. Splittable text batches from `/` and `/batch_infer` are sent to FE `/batch_infer`, preserving top-level and nested generation settings without injecting a batch flag. Both FE routes share request parsing, access logging, metrics, disconnect checks and concurrency accounting; the HTTP route selects batch execution internally. Streaming, multimodal and adapter requests keep their original passthrough route. Callers that already split batches can use `POST /rtp_llm/batch_schedule` without enabling dispatcher routes.
 
+For opt-in UTF-8 length partitioning and process-local least-active HTTP placement, see [local load balancing (plan B)](http-dispatcher-local-load-balance.md). Ordinary POST `/dispatcher/v1/chat/completions` also supports whole-request FE least-active placement, including SSE; its lease lasts through the complete response or cancellation. Chat messages are not split and receive no BE preassignment. The public batch scheduling API remains stateless round robin.
+
 ## BE configuration
 
 Keep the deployment's `MODEL_SERVICE_CONFIG` and `HIPPO_ROLE`; use mainline schema version 2:

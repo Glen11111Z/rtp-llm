@@ -63,6 +63,11 @@ public class DispatcherConfiguration {
         Assert.isTrue(c.getProbePath().startsWith("/") && probe.getRawAuthority() == null && probe.getRawFragment() == null,
                 "dispatch.probe-path must be an absolute HTTP path without authority or fragment");
         Assert.notNull(c.getFeAllocation(), "dispatch.fe-allocation must be master or local");
+        Assert.notNull(c.getPartitionStrategy(), "dispatch.partition-strategy must be CONTIGUOUS or UTF8_GREEDY");
+        Assert.notNull(c.getTargetSelection(), "dispatch.target-selection must be ROUND_ROBIN or LEAST_ACTIVE");
+        Assert.isTrue(c.getTargetSelection() != DispatchConfig.TargetSelection.LEAST_ACTIVE
+                        || c.getFeAllocation() == DispatchConfig.FeAllocation.LOCAL,
+                "LEAST_ACTIVE requires dispatch.fe-allocation=LOCAL; counts belong to the HTTP sender");
         Assert.isTrue(c.getBatchTimeoutMs() > 0, "dispatch.batch-timeout-ms must be > 0");
         Assert.isTrue(c.getBodyReadMarginMs() >= 0, "dispatch.body-read-margin-ms must be >= 0");
         Assert.isTrue(c.getDiscoveryFailureGraceMs() >= 0, "dispatch.discovery-failure-grace-ms must be >= 0");

@@ -34,6 +34,29 @@ public enum BatchEndpointSpec {
         return this == ROOT || this == BATCH_INFER;
     }
 
+    /** Conservative opt-in boundary: unknown companions cannot safely follow a reordered batch. */
+    public String rawOptimizationFallback(JSONObject body) {
+        if (!isPreAssignable()) {
+            return "unsupported_protocol";
+        }
+        if (requiresWholeBody(body)) {
+            return "whole_body_required";
+        }
+        if (body.get("shared_images") != null) {
+            return "shared_images";
+        }
+        for (var entry : body.entrySet()) {
+            if (!PROMPT_BATCH_FIELD.equals(entry.getKey()) && entry.getValue() instanceof Collection<?>) {
+                return "companion_array";
+            }
+        }
+        if (!(body.get(PROMPT_BATCH_FIELD) instanceof JSONArray prompts)
+                || prompts.stream().anyMatch(p -> !(p instanceof String))) {
+            return "non_string_prompt";
+        }
+        return null;
+    }
+
     public boolean isFailOnPartialFailure() {
         return this == RERANKER;
     }

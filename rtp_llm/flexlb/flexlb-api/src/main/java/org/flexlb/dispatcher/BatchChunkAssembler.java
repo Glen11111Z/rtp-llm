@@ -15,16 +15,21 @@ public final class BatchChunkAssembler {
     private final JSONObject template;
     private final JSONArray items;
     private final BatchEndpointSpec endpoint;
-    private final SubBatchSpec split;
+    private final List<ChunkLayout> layouts;
     private final int count;
     private final String configKey;
 
     public BatchChunkAssembler(JSONObject body, BatchEndpointSpec endpoint,
                                 SubBatchSpec split) {
+        this(body, endpoint, split, DispatchConfig.PartitionStrategy.CONTIGUOUS);
+    }
+
+    public BatchChunkAssembler(JSONObject body, BatchEndpointSpec endpoint, SubBatchSpec split,
+                               DispatchConfig.PartitionStrategy strategy) {
         this.items = body.getJSONArray(endpoint.getRequestArrayField());
         this.endpoint = endpoint;
-        this.split = split;
-        this.count = chunkCount(items.size(), split);
+        this.layouts = ChunkLayout.partition(items, split, strategy);
+        this.count = layouts.size();
         template = new JSONObject(body);
         template.put(endpoint.getRequestArrayField(), new JSONArray());
         configKey = body.containsKey("generate_config") || !body.containsKey("generation_config")
@@ -37,9 +42,11 @@ public final class BatchChunkAssembler {
     }
 
     public int chunkSize(int index) {
-        return split.mode() == SubBatchSpec.Mode.SIZE
-                ? Math.min(split.value(), items.size() - index * split.value())
-                : items.size() / count + (index < items.size() % count ? 1 : 0);
+        return layouts.get(index).originalIndices().size();
+    }
+
+    public List<ChunkLayout> layouts() {
+        return layouts;
     }
 
     static int chunkCount(int total, SubBatchSpec split) {
@@ -67,22 +74,28 @@ public final class BatchChunkAssembler {
     /** Each chunk owns its array, envelope and mutable config; large read-only fields stay shared. */
     public List<JSONObject> chunks(List<BatchScheduleTarget> targets) {
         List<JSONObject> chunks = new ArrayList<>(count);
-        int offset = 0;
         for (int i = 0; i < count; i++) {
-            int size = chunkSize(i);
-            JSONObject chunk = new JSONObject(template);
-            chunk.put(endpoint.getRequestArrayField(), new JSONArray(items.subList(offset, offset + size)));
-            if (template.containsKey(configKey)) {
-                chunk.put(configKey, new JSONObject(template.getJSONObject(configKey)));
-            }
-            if (i < targets.size() && targets.get(i).getGrpcPort() != null) {
-                JSONObject config = (JSONObject) chunk.computeIfAbsent(configKey, key -> new JSONObject());
-                config.put("role_addrs", roleAddrs(targets.get(i)));
-            }
-            chunks.add(chunk);
-            offset += size;
+            chunks.add(chunk(i, i < targets.size() ? targets.get(i) : null));
         }
         return chunks;
+    }
+
+    /** Materialized only after acquiring an actual fanout slot in adaptive mode. */
+    public JSONObject chunk(int index, BatchScheduleTarget target) {
+        JSONObject chunk = new JSONObject(template);
+        JSONArray selected = new JSONArray();
+        for (int original : layouts.get(index).originalIndices()) {
+            selected.add(items.get(original));
+        }
+        chunk.put(endpoint.getRequestArrayField(), selected);
+        if (template.containsKey(configKey)) {
+            chunk.put(configKey, new JSONObject(template.getJSONObject(configKey)));
+        }
+        if (target != null && target.getGrpcPort() != null) {
+            JSONObject config = (JSONObject) chunk.computeIfAbsent(configKey, key -> new JSONObject());
+            config.put("role_addrs", roleAddrs(target));
+        }
+        return chunk;
     }
 
     private static JSONArray roleAddrs(BatchScheduleTarget target) {

@@ -14,6 +14,10 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 final class DispatcherTestSupport {
+    static long activeTotal(DispatchLoadTracker tracker) {
+        return tracker.activeCounts().values().stream().mapToLong(Long::longValue).sum();
+    }
+
     static DispatcherMetricsReporter noopMetrics() {
         return new DispatcherMetricsReporter(NoOpFlexMonitor.getInstance());
     }

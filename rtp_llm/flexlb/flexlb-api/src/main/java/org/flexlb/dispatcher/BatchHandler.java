@@ -13,6 +13,7 @@ import org.flexlb.dispatcher.DispatchConfig.FeAllocation;
 import org.flexlb.exception.BatchScheduleTransportException;
 import org.flexlb.service.BatchScheduleCoordinator;
 import org.flexlb.util.Logger;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.core.io.buffer.DataBufferLimitException;
@@ -38,6 +39,12 @@ public class BatchHandler {
     private final FlexlbConfig loadBalanceConfig;
     private final FePool fePool;
     private final Scheduler cpuScheduler;
+    private DispatchTargetAllocator targetAllocator;
+
+    @Autowired
+    void setTargetAllocator(DispatchTargetAllocator targetAllocator) {
+        this.targetAllocator = targetAllocator;
+    }
 
     public BatchHandler(FanoutService fanoutService,
                         DispatchConfig cfg,
@@ -68,7 +75,7 @@ public class BatchHandler {
                 .onErrorResume(e -> {
                     String errMsg = e.toString();
                     Logger.warn("dispatcher request failed: spec={}, err={}", spec.getPath(), errMsg);
-                    if (e instanceof BatchScheduleTransportException) {
+                    if (e instanceof BatchScheduleTransportException || e instanceof DispatchTargetUnavailableException) {
                         return DispatcherResponses.error(503, "batch_schedule_failed", "batch target allocation failed");
                     }
                     if (e instanceof DataBufferLimitException) {
@@ -105,9 +112,12 @@ public class BatchHandler {
             return badRequest(generateConfigError);
         }
         JSONArray arr = body.get(spec.getRequestArrayField()) instanceof JSONArray value ? value : null;
-        if (!spec.isSplittableBatch(body, arr)) {
+        boolean optimizeRaw = spec.isPreAssignable() && (cfg.getPartitionStrategy() == DispatchConfig.PartitionStrategy.UTF8_GREEDY
+                || cfg.getTargetSelection() == DispatchConfig.TargetSelection.LEAST_ACTIVE);
+        String fallback = optimizeRaw ? spec.rawOptimizationFallback(body) : null;
+        if (!spec.isSplittableBatch(body, arr) || fallback != null) {
             if (dryRun) {
-                return preview("passthrough", List.of(body));
+                return preview("passthrough", List.of(body), null, fallback);
             }
             delegatedToPassthrough.set(true);
             return passthroughClient.forward(request, bytes);
@@ -122,24 +132,33 @@ public class BatchHandler {
 
         TrafficPolicyConfig policy = loadBalanceConfig.getRouter().getGroupSelector();
         boolean preAssignmentAllowed = policy == null || (policy.getRules().isEmpty() && policy.getDefaultTargets().isEmpty());
-        BatchChunkAssembler batch = new BatchChunkAssembler(body, spec, cfg.getSubBatchSpec());
-        int chunkCount = batch.chunkCount();
+        int chunkCount = BatchChunkAssembler.chunkCount(arr.size(), cfg.getSubBatchSpec());
 
         if (chunkCount > loadBalanceConfig.getRouter().getBatchScheduleMaxCount()) {
             return DispatcherResponses.error(413, "too_many_sub_batches",
                     "batch produces " + chunkCount + " sub-batches; maximum is "
                             + loadBalanceConfig.getRouter().getBatchScheduleMaxCount() + " (router.batchScheduleMaxCount)");
         }
+        BatchChunkAssembler batch = new BatchChunkAssembler(body, spec, cfg.getSubBatchSpec(),
+                optimizeRaw ? cfg.getPartitionStrategy() : DispatchConfig.PartitionStrategy.CONTIGUOUS);
         // Charge repeated envelopes before allocating targets or materializing chunks.
         if (batch.projectedBytes() > cfg.getMaxAggregateRequestBytes()) {
             throw new AggregateRequestTooLargeException(cfg.getMaxAggregateRequestBytes());
         }
 
         if (dryRun) {
-            return preview("split", batch.chunks(List.of()));
+            return preview("split", batch.chunks(List.of()), optimizeRaw ? batch.layouts() : null, null);
         }
 
         boolean assignBe = cfg.isPreAssignBe() && spec.isPreAssignable() && preAssignmentAllowed;
+        if (optimizeRaw && cfg.getTargetSelection() == DispatchConfig.TargetSelection.LEAST_ACTIVE) {
+            return fanoutService.dispatchAdaptive(spec == BatchEndpointSpec.ROOT
+                            ? BatchEndpointSpec.BATCH_INFER.getPath() : spec.getPath(), batch, spec,
+                            request.headers().asHttpHeaders(), request.uri().getRawQuery(), targetAllocator, assignBe)
+                    .publishOn(cpuScheduler)
+                    .map(subs -> ResponseMerger.merge(subs, spec, body))
+                    .flatMap(this::mergedResponse);
+        }
         boolean assignFe = cfg.getFeAllocation() == FeAllocation.MASTER;
         return resolveTargets(chunkCount, assignBe, assignFe)
                 .publishOn(cpuScheduler)
@@ -158,7 +177,7 @@ public class BatchHandler {
                                     spec == BatchEndpointSpec.ROOT ? BatchEndpointSpec.BATCH_INFER.getPath() : spec.getPath(), chunkBodies,
                                     preAssignedFeUrls, spec,
                                     request.headers().asHttpHeaders(),
-                                    request.uri().getRawQuery())
+                                    request.uri().getRawQuery(), batch.layouts())
                             .publishOn(cpuScheduler)
                             .map(subs -> ResponseMerger.merge(subs, spec, body))
                             .flatMap(this::mergedResponse);
@@ -166,8 +185,16 @@ public class BatchHandler {
     }
 
     /** Preview uses the outbound byte budget and stops before any target allocation. */
-    private Mono<ServerResponse> preview(String mode, List<JSONObject> chunks) {
-        byte[] body = BatchBodyParser.serialize(JSONObject.of("mode", mode, "chunk_count", chunks.size(), "chunks", chunks));
+    private Mono<ServerResponse> preview(String mode, List<JSONObject> chunks, List<ChunkLayout> layouts, String fallback) {
+        JSONObject preview = JSONObject.of("mode", mode, "chunk_count", chunks.size(), "chunks", chunks);
+        if (layouts != null) {
+            preview.put("layouts", layouts.stream().map(l -> JSONObject.of("chunk_ordinal", l.chunkOrdinal(),
+                    "original_indices", l.originalIndices(), "input_bytes", l.inputBytes())).toList());
+        }
+        if (fallback != null) {
+            preview.put("fallback_reason", fallback);
+        }
+        byte[] body = BatchBodyParser.serialize(preview);
         if (body.length > cfg.getMaxAggregateRequestBytes()) {
             throw new AggregateRequestTooLargeException(cfg.getMaxAggregateRequestBytes());
         }

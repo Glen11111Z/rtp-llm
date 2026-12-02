@@ -9,6 +9,11 @@ import lombok.Setter;
 @Setter
 public class DispatchConfig {
     public enum FeAllocation { MASTER, LOCAL }
+    public enum PartitionStrategy { CONTIGUOUS, UTF8_GREEDY }
+    public enum TargetSelection { ROUND_ROBIN, LEAST_ACTIVE }
+
+    private PartitionStrategy partitionStrategy = PartitionStrategy.CONTIGUOUS;
+    private TargetSelection targetSelection = TargetSelection.ROUND_ROBIN;
 
     /** Empty discovery may retain the previous pool for this long; zero disables retention. */
     private long discoveryFailureGraceMs = 300_000;

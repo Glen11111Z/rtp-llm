@@ -17,6 +17,23 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class DispatchConfigTest {
     @Test
+    void environmentCanEnableBothStrategiesWithoutChangingGenerationSettings() {
+        DispatchConfig config = load(Map.of("DISPATCH_FE_POOL_SERVICE_ID", "fe",
+                "DISPATCH_PRE_ASSIGN_BE", "false", "DISPATCH_FE_ALLOCATION", "LOCAL",
+                "DISPATCH_PARTITION_STRATEGY", "UTF8_GREEDY", "DISPATCH_TARGET_SELECTION", "LEAST_ACTIVE"));
+        assertEquals(DispatchConfig.PartitionStrategy.UTF8_GREEDY, config.getPartitionStrategy());
+        assertEquals(DispatchConfig.TargetSelection.LEAST_ACTIVE, config.getTargetSelection());
+    }
+
+    @Test
+    void localSelectionCannotSilentlyBypassMasterAllocation() {
+        MockEnvironment env = new MockEnvironment().withProperty("dispatch.fe-pool-service-id", "fe")
+                .withProperty("dispatch.pre-assign-be", "false")
+                .withProperty("dispatch.target-selection", "LEAST_ACTIVE");
+        assertThrows(IllegalArgumentException.class, () -> DispatcherConfiguration.loadAndValidate(env));
+    }
+
+    @Test
     void defaultsAndEnvironmentOverridesUseOneValidatedConfiguration() {
         assertTrue(assertThrows(IllegalArgumentException.class,
                 () -> load(Map.of("DISPATCH_FE_POOL_SERVICE_ID", "fe")))

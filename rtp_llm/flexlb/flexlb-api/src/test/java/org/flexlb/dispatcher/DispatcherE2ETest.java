@@ -24,6 +24,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.http.MediaType;
 import org.springframework.http.server.reactive.ReactorHttpHandlerAdapter;
 import org.springframework.test.web.reactive.server.WebTestClient;
@@ -55,6 +56,46 @@ import static org.mockito.Mockito.when;
 /** Real HTTP coverage for routing, fanout, wire schemas and streaming passthrough. */
 @Timeout(30)
 class DispatcherE2ETest {
+    @ParameterizedTest
+    @EnumSource(DispatchConfig.TargetSelection.class)
+    void greedyRoundTripKeepsPromptTextAndOriginalOutputPositions(DispatchConfig.TargetSelection selection) throws Exception {
+        cfg.setPreAssignBe(false);
+        cfg.setFeAllocation(FeAllocation.LOCAL);
+        cfg.setTargetSelection(selection);
+        cfg.setPartitionStrategy(DispatchConfig.PartitionStrategy.UTF8_GREEDY);
+        for (MockWebServer frontend : frontends) {
+            frontend.setDispatcher(new okhttp3.mockwebserver.Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    JSONObject body = JSON.parseObject(request.getBody().clone().readUtf8());
+                    return new MockResponse().setHeader("Content-Type", "application/json")
+                            .setBody(JSONObject.of("response_batch", body.getJSONArray("prompt_batch")).toJSONString());
+                }
+            });
+        }
+        startDispatcher(2);
+        JSONArray prompts = JSONArray.of("<|im_start|>user\n中文<|im_end|>\n", "aaaa", "bbb", "cc", "d");
+        String input = JSONObject.of("prompt_batch", prompts, "generate_config",
+                JSONObject.of("request_format", "raw", "max_new_tokens", 1), "yield_generator", false).toJSONString();
+        JSONObject dryrun = post("/_dryrun/", input, 200);
+        assertEquals(3, dryrun.getJSONArray("layouts").size());
+        assertNoFeTraffic();
+        assertEquals(prompts, post("/", input, 200).getJSONArray("response_batch"));
+        verifyNoInteractions(coordinator);
+        int sent = 0;
+        for (MockWebServer frontend : frontends) {
+            for (int i = 0; i < frontend.getRequestCount(); i++) {
+                RecordedRequest request = frontend.takeRequest(2, TimeUnit.SECONDS);
+                assertEquals("/batch_infer", request.getPath());
+                JSONObject body = JSON.parseObject(request.getBody().readUtf8());
+                assertEquals(1, body.getJSONObject("generate_config").getIntValue("max_new_tokens"));
+                org.junit.jupiter.api.Assertions.assertTrue(body.getJSONArray("prompt_batch").size() <= 2);
+                sent++;
+            }
+        }
+        assertEquals(3, sent);
+    }
+
     private final List<MockWebServer> frontends = List.of(new MockWebServer(), new MockWebServer(), new MockWebServer());
     private final DispatchConfig cfg = new DispatchConfig();
     private final FlexlbConfig lb = new FlexlbConfig();
@@ -291,6 +332,9 @@ class DispatcherE2ETest {
         });
         PassthroughClient passthrough = new PassthroughClient(WebClient.create(), pool, metrics, cfg);
         BatchHandler handler = new BatchHandler(fanout, cfg, coordinator, passthrough, metrics, DispatcherTestSupport.configService(lb), pool, Schedulers.immediate());
+        handler.setTargetAllocator(new DispatchTargetAllocator(pool,
+                mock(org.flexlb.balance.strategy.BackendCandidateProvider.class), new DispatchLoadTracker(), cfg,
+                mock(org.flexlb.consistency.LBStatusConsistencyService.class)));
         DispatchRouter router = new DispatchRouter(handler, passthrough);
         // A real transport is required to exercise lazy DataBuffer bodies and their ownership.
         server = HttpServer.create().port(0).handle(new ReactorHttpHandlerAdapter(RouterFunctions.toHttpHandler(router.routes()))).bindNow();
