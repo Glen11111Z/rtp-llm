@@ -162,6 +162,26 @@ class Qwen3PpuInt8FusionTest(unittest.TestCase):
                 self.assertEqual(layer.mlp.down_proj.silu_calls, int(tp == 1))
                 self.assertEqual(reductions, (int(tp > 1), int(tp > 1)))
 
+    def test_direct_tp_consumers_use_plain_norm(self):
+        layer = self.make_layer("all", tp=2)
+        x = torch.tensor([[1.0, -2.0, 3.0, 4.0]], dtype=torch.bfloat16)
+        fmha = SimpleNamespace(forward=lambda qkv, cache, layer_idx: qkv)
+        with patch.object(causal_attention, "all_reduce", side_effect=lambda x, **_: x):
+            layer.self_attn(x, fmha, None, input_norm=layer.input_layernorm)
+        layer.mlp(x, skip_allreduce=True, input_norm=layer.post_attention_layernorm)
+
+        for norm, proj in (
+            (layer.input_layernorm, layer.self_attn.qkv_proj),
+            (layer.post_attention_layernorm, layer.mlp.up_proj),
+        ):
+            with self.subTest(projection=proj):
+                self.assertEqual(len(proj.norm_inputs), 0)
+                self.assertEqual(len(norm.inputs), 1)
+                self.assertEqual(len(proj.plain_inputs), 1)
+                torch.testing.assert_close(
+                    proj.plain_inputs[0], norm.normalized(x, norm.weight, norm.variance_epsilon)
+                )
+
     def test_non_gated_mlp_keeps_gelu(self):
         _, expected, _ = self.run_layer(self.make_layer(gated=False))
         layer = self.make_layer("all", gated=False)

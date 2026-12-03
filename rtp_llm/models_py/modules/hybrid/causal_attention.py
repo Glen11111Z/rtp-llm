@@ -37,6 +37,10 @@ class CausalAttention(nn.Module):
         self.layer_idx = layer_idx
         self.parallelism_config = parallelism_config
         self.tp_size = parallelism_config.get_attn_tp_size()
+        self.is_attn_tp1 = (
+            self.tp_size == 1
+            and getattr(parallelism_config, "tp_size", self.tp_size) == 1
+        )
         self.head_num = attn_config.head_num
         self.num_key_value_groups = attn_config.head_num // attn_config.kv_head_num
         self.head_dim = attn_config.size_per_head
@@ -87,7 +91,9 @@ class CausalAttention(nn.Module):
         input_shape = hidden_states.shape[:-1]
         qkv = None
         if input_norm is not None:
-            if getattr(self.qkv_proj, "supports_fused_rmsnorm_quant", False):
+            if self.is_attn_tp1 and getattr(
+                self.qkv_proj, "supports_fused_rmsnorm_quant", False
+            ):
                 qkv = self.qkv_proj.forward_rmsnorm_quantized(
                     hidden_states, input_norm.weight, input_norm.variance_epsilon
                 )

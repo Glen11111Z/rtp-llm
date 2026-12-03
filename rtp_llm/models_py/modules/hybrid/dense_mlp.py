@@ -124,7 +124,9 @@ class DenseMLP(nn.Module):
         else:
             up = None
             if input_norm is not None:
-                if getattr(self.up_proj, "supports_fused_rmsnorm_quant", False):
+                if self.is_ffn_tp1 and getattr(
+                    self.up_proj, "supports_fused_rmsnorm_quant", False
+                ):
                     up = self.up_proj.forward_rmsnorm_quantized(
                         x, input_norm.weight, input_norm.variance_epsilon
                     )

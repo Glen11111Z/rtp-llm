@@ -13,7 +13,7 @@ _IS_PPU = is_ppu()
 
 @triton.jit
 def _fused_rmsnorm_int8_quant_kernel(x, gamma, output, scales, eps, K: tl.constexpr):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, K)
     values = tl.load(x + row * K + cols).to(tl.float32)
     weights = tl.load(gamma + cols).to(tl.float32)

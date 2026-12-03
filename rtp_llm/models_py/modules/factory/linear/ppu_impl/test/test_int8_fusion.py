@@ -53,14 +53,15 @@ else:
 class DenseInt8LinearTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear import (
-            PpuInt8DeepGemmLinear,
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl import (
+            int8_deepgemm_linear,
         )
         from rtp_llm.models_py.kernels.ppu.int8_kernel.int8_quant import (
             per_token_quant_int8,
         )
 
-        cls.linear = PpuInt8DeepGemmLinear
+        cls.implementation = int8_deepgemm_linear
+        cls.linear = int8_deepgemm_linear.PpuInt8DeepGemmLinear
         cls.quantize = staticmethod(per_token_quant_int8)
 
     def make_linear(self, k=1024, n=1024, mode="off", bias=None):
@@ -87,6 +88,36 @@ class DenseInt8LinearTest(unittest.TestCase):
         without_bias = linear.forward_quantized(q, scale, output_dtype=torch.bfloat16)
         expected = (without_bias + bias.bfloat16()).to(x.dtype)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_fusion_and_prequantized_paths_do_not_requantize(self):
+        linear = self.make_linear()
+        down = self.make_linear(3072, 1024, mode="silu")
+        qkv = self.make_linear(1024, 4096, mode="norm")
+        up = self.make_linear(1024, 6144, mode="norm")
+        x = torch.ones(1, 1024, dtype=torch.bfloat16, device="cuda")
+        gamma = torch.ones_like(x[0])
+        gate_up = torch.ones(1, 6144, dtype=x.dtype, device=x.device)
+        q, scale = self.quantize(x)
+        steps = (
+            ("ordinary", lambda: linear(x), 1),
+            ("prequantized", lambda: linear.forward_quantized(
+                q, scale, output_dtype=x.dtype
+            ), 0),
+            ("silu", lambda: down.forward_silu_and_mul_quantized(gate_up), 0),
+            ("qkv_norm", lambda: qkv.forward_rmsnorm_quantized(x, gamma, 1e-6), 0),
+            ("up_norm", lambda: up.forward_rmsnorm_quantized(x, gamma, 1e-6), 0),
+        )
+        for name, run, expected_quantize_count in steps:
+            with self.subTest(name=name), patch.object(
+                self.implementation, "per_token_quant_int8",
+                wraps=self.implementation.per_token_quant_int8,
+            ) as quantize, patch.object(
+                self.implementation, "int8_gemm_nt",
+                wraps=self.implementation.int8_gemm_nt,
+            ) as gemm:
+                self.assertIsNotNone(run())
+                self.assertEqual(quantize.call_count, expected_quantize_count)
+                self.assertEqual(gemm.call_count, 1)
 
     def test_empty_gemm_preserves_shape(self):
         linear = self.make_linear()

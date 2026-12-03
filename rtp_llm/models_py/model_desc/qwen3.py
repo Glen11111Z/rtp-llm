@@ -60,8 +60,7 @@ class Qwen3DecoderLayer(nn.Module):
         )
 
         self.fuse_attention_input_norm = (
-            self.self_attn.tp_size == 1
-            and getattr(parallelism_config, "tp_size", self.self_attn.tp_size) == 1
+            self.self_attn.is_attn_tp1
             and getattr(self.self_attn.qkv_proj, "supports_fused_rmsnorm_quant", False)
             and self.input_layernorm.weight.dtype == torch.bfloat16
             and self.input_layernorm.weight.is_contiguous()

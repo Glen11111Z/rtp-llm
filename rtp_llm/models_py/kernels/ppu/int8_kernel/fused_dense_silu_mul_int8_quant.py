@@ -13,7 +13,7 @@ _IS_PPU = is_ppu()
 
 @triton.jit
 def _fused_dense_silu_mul_int8_quant_kernel(gate_up, output, scales, K: tl.constexpr):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, 4096)
     valid = cols < K
     gate_ptr = gate_up + row * (2 * K) + cols
