@@ -209,14 +209,6 @@ class Qwen3Model(GptModelBase):
         if fmha_impl is None:
             fmha_impl = self.prepare_fmha_impl(inputs)
         capture = self.capture_context(inputs.capture_hidden_states)
-        fusion_mode = None
-        if is_ppu():
-            from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_fusion_config import (
-                get_int8_quant_fusion_mode,
-            )
-
-            fusion_mode = get_int8_quant_fusion_mode()
-
         layer_ids = self.layer_ids()
         # Cache surfaces are indexed by model-local layer ids (the C++ layout is projected to this stage).
         for local_idx, decoder_layer in enumerate(self.layers):
