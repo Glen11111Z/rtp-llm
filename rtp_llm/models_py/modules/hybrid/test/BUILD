@@ -237,3 +237,14 @@ py_library(
     visibility = ["//visibility:public"],
     deps = ["//rtp_llm:testlib"],
 )
+
+py_test(
+    name = "test_qwen3_ppu_int8_fusion",
+    srcs = ["test_qwen3_ppu_int8_fusion.py"],
+    tags = ["manual"],
+    deps = [
+        "//rtp_llm/models_py:models",
+        "//rtp_llm/models_py:ppu_modules",
+        "//rtp_llm:torch",
+    ],
+)

@@ -1,0 +1,184 @@
+"""Tests for PPU dense W8A8 fusion configuration and Linear contracts."""
+
+import importlib.util
+import os
+from pathlib import Path
+import unittest
+from importlib.util import find_spec
+from unittest.mock import patch
+
+# Configuration also runs on hosts without the engine extensions.
+_config_path = Path(__file__).resolve().parents[1] / "int8_fusion_config.py"
+
+
+class FusionConfigTest(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("int8_fusion_config", _config_path)
+        self.config = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.config)
+
+    def test_default_is_off(self):
+        with patch.dict(os.environ, clear=True):
+            self.assertEqual(self.config.get_int8_quant_fusion_mode(), "off")
+
+    def test_valid_modes(self):
+        for mode in ("off", "silu", "norm", "all"):
+            with self.subTest(mode=mode), patch.dict(
+                os.environ, PPU_INT8_QUANT_FUSION=mode
+            ):
+                self.assertEqual(self.config.get_int8_quant_fusion_mode(), mode)
+
+    def test_invalid_modes_raise(self):
+        for mode in ("", "ON", "silu,norm"):
+            with self.subTest(mode=mode), patch.dict(
+                os.environ, PPU_INT8_QUANT_FUSION=mode
+            ):
+                with self.assertRaisesRegex(ValueError, "PPU_INT8_QUANT_FUSION"):
+                    self.config.get_int8_quant_fusion_mode()
+
+
+if find_spec("torch") is not None:
+    import torch
+
+    def ppu_available():
+        return torch.cuda.is_available() and (
+            os.environ.get("PPU_HOME") or "ppu" in torch.__version__.lower()
+        )
+else:
+    def ppu_available():
+        return False
+
+
+@unittest.skipUnless(ppu_available(), "requires the PPU wheel and hardware")
+class DenseInt8LinearTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear import (
+            PpuInt8DeepGemmLinear,
+        )
+        from rtp_llm.models_py.kernels.ppu.int8_kernel.int8_quant import (
+            per_token_quant_int8,
+        )
+
+        cls.linear = PpuInt8DeepGemmLinear
+        cls.quantize = staticmethod(per_token_quant_int8)
+
+    def make_linear(self, k=1024, n=1024, mode="off", bias=None):
+        weight = torch.randint(-15, 16, (n, k), device="cuda", dtype=torch.int8)
+        scales = torch.full((n, 1), 0.001, device="cuda")
+        with patch.dict(
+            os.environ,
+            PPU_INT8_QUANT_FUSION=mode,
+            RTP_LLM_PPU_DEEPGEMM_WARMUP="skip",
+        ):
+            return self.linear(weight.reshape(k, n), scales, bias=bias)
+
+    def test_shared_gemm_preserves_dtype_shape_and_bias(self):
+        torch.manual_seed(851)
+        bias = torch.linspace(-0.7, 1.1, 1024, device="cuda")
+        linear = self.make_linear(bias=bias)
+        x = torch.randn(2, 3, 1024, dtype=torch.float16, device="cuda")
+        q, scale = self.quantize(x)
+        actual = linear.forward_quantized(q, scale, output_dtype=x.dtype)
+        self.assertEqual(actual.dtype, x.dtype)
+        self.assertEqual(actual.shape, x.shape)
+        torch.testing.assert_close(actual, linear(x), rtol=0, atol=0)
+        linear.bias = None
+        without_bias = linear.forward_quantized(q, scale, output_dtype=torch.bfloat16)
+        expected = (without_bias + bias.bfloat16()).to(x.dtype)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_empty_gemm_preserves_shape(self):
+        linear = self.make_linear()
+        q = torch.empty((2, 0, 1024), dtype=torch.int8, device="cuda")
+        scale = torch.empty((2, 0, 1), dtype=torch.float32, device="cuda")
+        output = linear.forward_quantized(q, scale, output_dtype=torch.float16)
+        self.assertEqual(output.shape, (2, 0, 1024))
+        self.assertEqual(output.dtype, torch.float16)
+
+    def test_gemm_rejects_invalid_contract(self):
+        linear = self.make_linear()
+        q = torch.empty((2, 1024), dtype=torch.int8, device="cuda")
+        scale = torch.empty((2, 1), dtype=torch.float32, device="cuda")
+        for args in (
+            (q.float(), scale),
+            (q, scale.bfloat16()),
+            (q, scale.view(1, 2)),
+            (q, scale.cpu()),
+            (q[:, ::2], scale),
+            (q[:, :512].repeat(1, 2).T.contiguous().T, scale),
+        ):
+            with self.subTest(shapes=[t.shape for t in args]), self.assertRaises(ValueError):
+                linear.forward_quantized(*args, output_dtype=torch.bfloat16)
+
+    def test_fused_gemm_on_multiple_streams(self):
+        from rtp_llm.models_py.modules.base import FusedSiluAndMul
+
+        torch.manual_seed(413)
+        linear = self.make_linear(3072, 1024, mode="silu")
+        activation = FusedSiluAndMul()
+        first, second = (
+            torch.randn(rows, 6144, device="cuda", dtype=torch.bfloat16)
+            for rows in (45, 129)
+        )
+        expected = (linear(activation(first)), linear(activation(second)))
+        streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+        torch.cuda.synchronize()
+        results = []
+        for stream, x in zip(streams, (first, second)):
+            with torch.cuda.stream(stream):
+                results.append(linear.forward_silu_and_mul_quantized(x))
+        for stream in streams:
+            stream.synchronize()
+        for actual, reference in zip(results, expected):
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+    def test_capture_replay_reads_current_input(self):
+        from rtp_llm.models_py.modules.base import RMSNorm
+
+        torch.manual_seed(614)
+        linear = self.make_linear(1024, 4096, mode="norm")
+        x = torch.randn(45, 1024, device="cuda", dtype=torch.bfloat16)
+        gamma = torch.ones(1024, device=x.device, dtype=x.dtype)
+        norm = RMSNorm(gamma)
+        eps = norm.variance_epsilon
+        linear.forward_rmsnorm_quantized(x, gamma, eps)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream()
+        with torch.cuda.graph(graph, stream=stream):
+            actual = linear.forward_rmsnorm_quantized(x, gamma, eps)
+        for _ in range(2):
+            x.normal_()
+            expected = linear(norm(x))
+            graph.replay()
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_fusion_capabilities_and_fallbacks(self):
+        down = self.make_linear(3072, 1024, mode="all")
+        self.assertTrue(down.supports_fused_silu_quant)
+        self.assertFalse(down.supports_fused_rmsnorm_quant)
+        up = self.make_linear(1024, 6144, mode="norm")
+        self.assertFalse(up.supports_fused_silu_quant)
+        self.assertTrue(up.supports_fused_rmsnorm_quant)
+        x = torch.zeros(2, 1024, device="cuda", dtype=torch.bfloat16)
+        gamma = torch.ones(1024, device=x.device, dtype=x.dtype)
+        self.assertIsNone(up.forward_rmsnorm_quantized(x.float(), gamma, 1e-6))
+        self.assertIsNone(up.forward_rmsnorm_quantized(x, gamma.float(), 1e-6))
+        self.assertIsNone(up.forward_rmsnorm_quantized(
+            x.view(1, 2, 1024), gamma, 1e-6
+        ))
+        self.assertIsNone(up.forward_rmsnorm_quantized(
+            x.T.contiguous().T, gamma, 1e-6
+        ))
+        self.assertIsNone(down.forward_silu_and_mul_quantized(x))
+        self.assertIsNone(down.forward_silu_and_mul_quantized(
+            torch.empty(6144, 2, device=x.device, dtype=x.dtype).T
+        ))
+        self.assertFalse(self.make_linear(3072, 1024).supports_fused_silu_quant)
+        with self.assertRaisesRegex(ValueError, "PPU_INT8_QUANT_FUSION"):
+            self.make_linear(mode="invalid")
+
+
+if __name__ == "__main__":
+    unittest.main()

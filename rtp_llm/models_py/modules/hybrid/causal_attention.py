@@ -5,6 +5,7 @@ import torch.nn as nn
 
 from rtp_llm.device.device_type import DeviceType, get_device_type
 from rtp_llm.models_py.distributed.collective_torch import Group, all_reduce
+from rtp_llm.models_py.modules.base.common.norm import BaseNorm
 from rtp_llm.models_py.modules.factory import LinearFactory
 from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import FMHAImplBase
 from rtp_llm.ops import AttentionConfigs, HWKernelConfig, ParallelismConfig
@@ -80,9 +81,20 @@ class CausalAttention(nn.Module):
         fmha_impl: FMHAImplBase,
         kv_cache: Optional[LayerKVCache],
         gate: Optional[torch.Tensor] = None,
+        *,
+        input_norm: Optional[BaseNorm] = None,
     ) -> torch.Tensor:
         input_shape = hidden_states.shape[:-1]
-        qkv = self.qkv_proj(hidden_states)
+        qkv = None
+        if input_norm is not None:
+            if getattr(self.qkv_proj, "supports_fused_rmsnorm_quant", False):
+                qkv = self.qkv_proj.forward_rmsnorm_quantized(
+                    hidden_states, input_norm.weight, input_norm.variance_epsilon
+                )
+            if qkv is None:
+                hidden_states = input_norm(hidden_states)
+        if qkv is None:
+            qkv = self.qkv_proj(hidden_states)
         if self.qk_fuse_norm is not None:
             qkv = self.qk_fuse_norm(qkv)
         attn_output = fmha_impl.forward(qkv, kv_cache, self.layer_idx)

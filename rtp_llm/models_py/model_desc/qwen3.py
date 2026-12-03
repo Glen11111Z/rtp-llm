@@ -1,9 +1,11 @@
+import logging
 from typing import Any, Dict, Optional
 
 import torch
 from torch import nn
 
 from rtp_llm.config.model_config import ModelConfig
+from rtp_llm.device.device_type import is_ppu
 from rtp_llm.model_loader.model_weight_info import ModelWeights
 from rtp_llm.models_py.model_desc.block_map import select_fmha_impl_for_layer
 from rtp_llm.models_py.model_desc.module_base import GptModelBase
@@ -17,6 +19,9 @@ from rtp_llm.models_py.modules import (
 from rtp_llm.ops import HWKernelConfig, ParallelismConfig
 from rtp_llm.ops.compute_ops import LayerKVCache, PyModelInputs, PyModelOutputs
 from rtp_llm.utils.model_weight import W
+
+
+logger = logging.getLogger(__name__)
 
 
 class Qwen3DecoderLayer(nn.Module):
@@ -54,6 +59,21 @@ class Qwen3DecoderLayer(nn.Module):
             weights[W.post_ln_gamma], eps=config.layernorm_eps
         )
 
+        self.fuse_attention_input_norm = (
+            self.self_attn.tp_size == 1
+            and getattr(parallelism_config, "tp_size", self.self_attn.tp_size) == 1
+            and getattr(self.self_attn.qkv_proj, "supports_fused_rmsnorm_quant", False)
+            and self.input_layernorm.weight.dtype == torch.bfloat16
+            and self.input_layernorm.weight.is_contiguous()
+        )
+        self.fuse_mlp_input_norm = (
+            self.mlp.is_ffn_tp1
+            and self.mlp.is_gated
+            and getattr(self.mlp.up_proj, "supports_fused_rmsnorm_quant", False)
+            and self.post_attention_layernorm.weight.dtype == torch.bfloat16
+            and self.post_attention_layernorm.weight.is_contiguous()
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -61,19 +81,24 @@ class Qwen3DecoderLayer(nn.Module):
         kv_cache: Optional[LayerKVCache] = None,
     ) -> torch.Tensor:
         residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
+        input_norm = self.input_layernorm if self.fuse_attention_input_norm else None
+        if input_norm is None:
+            hidden_states = self.input_layernorm(hidden_states)
         # Self Attention
         hidden_states = self.self_attn(
             hidden_states=hidden_states,
             fmha_impl=fmha_impl,
             kv_cache=kv_cache,
+            input_norm=input_norm,
         )
         hidden_states = residual + hidden_states
 
         # Fully Connected
         residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
+        input_norm = self.post_attention_layernorm if self.fuse_mlp_input_norm else None
+        if input_norm is None:
+            hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states, input_norm=input_norm)
         hidden_states = residual + hidden_states
 
         return hidden_states
@@ -100,6 +125,14 @@ class Qwen3Model(GptModelBase):
             py_hw_kernel_config=py_hw_kernel_config,
         )
 
+        fusion_mode = None
+        if is_ppu():
+            from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_fusion_config import (
+                get_int8_quant_fusion_mode,
+            )
+
+            fusion_mode = get_int8_quant_fusion_mode()
+
         layer_ids = self.layer_ids()
         self.embed_tokens = (
             Embedding(
@@ -121,6 +154,26 @@ class Qwen3Model(GptModelBase):
                 for idx in layer_ids
             ]
         )
+        if fusion_mode is not None:
+            logger.info(
+                "PPU INT8 quant fusion mode=%s layers=%d attention_norm=%d "
+                "mlp_norm=%d silu=%d attention_tp=%d ffn_tp=%d "
+                "attention_gamma_dtypes=%s mlp_gamma_dtypes=%s "
+                "(eligibility depends on mode, backend, projection width, TP, and gamma)",
+                fusion_mode,
+                len(self.layers),
+                sum(layer.fuse_attention_input_norm for layer in self.layers),
+                sum(layer.fuse_mlp_input_norm for layer in self.layers),
+                sum(
+                    layer.mlp.fused_silu_quant_enabled
+                    and getattr(layer.mlp.down_proj, "fused_silu_quant_requires_tp1", False)
+                    for layer in self.layers
+                ),
+                parallelism_config.get_attn_tp_size(),
+                parallelism_config.get_ffn_tp_size(),
+                sorted({str(layer.input_layernorm.weight.dtype) for layer in self.layers}),
+                sorted({str(layer.post_attention_layernorm.weight.dtype) for layer in self.layers}),
+            )
         self.norm = (
             RMSNorm(
                 weights.get_global_weight(W.final_ln_gamma), eps=config.layernorm_eps
@@ -157,6 +210,14 @@ class Qwen3Model(GptModelBase):
         if fmha_impl is None:
             fmha_impl = self.prepare_fmha_impl(inputs)
         capture = self.capture_context(inputs.capture_hidden_states)
+        fusion_mode = None
+        if is_ppu():
+            from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_fusion_config import (
+                get_int8_quant_fusion_mode,
+            )
+
+            fusion_mode = get_int8_quant_fusion_mode()
+
         layer_ids = self.layer_ids()
         # Cache surfaces are indexed by model-local layer ids (the C++ layout is projected to this stage).
         for local_idx, decoder_layer in enumerate(self.layers):
