@@ -192,6 +192,14 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
         self.params = rtp_llm_ops.FlashInferMlaAttnParams()
         self.empty_sequence_lengths = torch.empty(0, dtype=torch.int32, device="cpu")
         self.rope = MhaRotaryEmbeddingOp(attn_configs)
+        # The process-wide RoPE cache keeps the size of its first model. The
+        # capture scratch slot and a full real slot can both index up to T - 1.
+        rope_cache = self.rope.cos_sin_cache
+        if rope_cache is not None and rope_cache.size(0) < self.token_capacity:
+            raise ValueError(
+                f"RoPE cache has {rope_cache.size(0)} rows, "
+                f"but the PPU FA3 graph requires {self.token_capacity}"
+            )
         self.rope.set_params(self.params)
         self.cache_writer = KVCacheWriteOp(
             attn_configs.kv_head_num,

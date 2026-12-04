@@ -22,21 +22,22 @@ from rtp_llm.ops.compute_ops import (
 )
 
 HEADS, KV_HEADS, DIM, PAGE = 16, 8, 128, 64
+MODEL_MAX_SEQ_LEN = 2050
 ENV = {"PPU_USE_FA3_FULL_PREFILL_GRAPH": "1", "PPU_USE_FA3_PREFILL": "1"}
 
 
-def make_config(capacity):
+def make_config(max_seq_len=MODEL_MAX_SEQ_LEN):
     config = AttentionConfigs()
     config.head_num, config.kv_head_num, config.size_per_head = HEADS, KV_HEADS, DIM
     config.tokens_per_block = config.kernel_tokens_per_block = PAGE
     config.dtype = torch.bfloat16
     config.kv_cache_dtype = KvCacheDataType.BASE
     config.need_rope_kv_cache = config.is_causal = True
-    config.max_seq_len = capacity + 2
+    config.max_seq_len = max_seq_len
     config.rope_config.style = RopeStyle.Base
     config.rope_config.dim = DIM
     config.rope_config.base = 10000
-    config.rope_config.max_pos = capacity + 2
+    config.rope_config.max_pos = max_seq_len
     return config
 
 
@@ -83,7 +84,7 @@ class Fa3GraphEligibilityTest(unittest.TestCase):
         ):
             context.start()
             self.addCleanup(context.stop)
-        self.config = make_config(128)
+        self.config = make_config()
         self.table = torch.zeros((5, 2), dtype=torch.int32)
 
     def inputs(self):
@@ -133,13 +134,13 @@ class Fa3GraphEligibilityTest(unittest.TestCase):
             ("max_seq_len", 100),
         ):
             with self.subTest(field=field):
-                config = make_config(128)
+                config = make_config()
                 setattr(config, field, value)
                 self.assertFalse(
                     PpuFA3PagedFullPrefillGraphImpl.support(config, self.inputs())
                 )
         for field, value in (("dim", 64), ("style", RopeStyle.No)):
-            config = make_config(128)
+            config = make_config()
             setattr(config.rope_config, field, value)
             self.assertFalse(
                 PpuFA3PagedFullPrefillGraphImpl.support(config, self.inputs())
@@ -230,7 +231,7 @@ class Fa3GraphPlannerPolicyTest(unittest.TestCase):
             [0, 0, 0, 0, 128], torch.zeros(5, 2, dtype=torch.int32)
         )
         impl = object.__new__(PpuFA3PagedFullPrefillGraphImpl)
-        impl.config = make_config(128)
+        impl.config = make_config()
         impl.slots, impl.token_capacity, impl.table_shape = 5, 128, (5, 2)
         impl.page_table_host = torch.empty_like(self.inputs.kv_cache_kernel_block_id)
         impl.page_table = torch.empty_like(impl.page_table_host)
@@ -308,8 +309,25 @@ class PpuFa3GraphReplayTest(unittest.TestCase):
         self.assertTrue(torch.cuda.is_available(), "requires PPU graph runtime")
         torch.manual_seed(20261204)
 
+    def test_constructor_rejects_short_cached_rope_before_capture(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_impl import (
+            base_rotary_embedding_op,
+        )
+
+        config = make_config()
+        table = torch.zeros(5, 4, dtype=torch.int32)
+        initial = make_inputs([0, 0, 0, 0, 256], table)
+        # Model a 131-row process cache left by a shorter previous model. Only
+        # construct the adapter: no attention or rotary kernel may see it.
+        short_cache = SimpleNamespace(data=torch.empty(131, DIM, device="cuda"))
+        with patch.object(
+            base_rotary_embedding_op, "get_rope_cache_once", return_value=short_cache
+        ):
+            with self.assertRaisesRegex(ValueError, "RoPE cache"):
+                PpuFA3PagedFullPrefillGraphImpl(config, initial)
+
     def test_constructor_and_replay_capacity(self):
-        config = make_config(128)
+        config = make_config()
         table = torch.zeros((5, 2), dtype=torch.int32)
         initial = make_inputs([0, 0, 0, 0, 128], table)
         initial.is_s_padded = True
@@ -476,7 +494,7 @@ class PpuFa3GraphReplayTest(unittest.TestCase):
             FA3PrefillPagedImpl,
         )
 
-        config = make_config(capacity)
+        config = make_config()
         width = math.ceil(
             (capacity + 2) / PAGE
         )  # include pages for the decode consumers
