@@ -160,7 +160,9 @@ class FrontendWorker:
         frontend_metric_observer=None,
         *,
         request_ids: Optional[List[int]] = None,
+        fe_timing_enabled: bool = False,
     ) -> BatchPipelineResponse:
+        fe_timing: Optional[Dict[str, int]] = {} if fe_timing_enabled else None
         responses = await self.pipeline.batch_infer(
             prompts=prompts,
             base_request_id=request_id,
@@ -169,6 +171,7 @@ class FrontendWorker:
             generate_env_config=self.generate_env_config,
             frontend_metric_tags=frontend_metric_tags,
             frontend_metric_observer=frontend_metric_observer,
+            timing_out=fe_timing,
         )
         # Reconstruct GenerateConfig to check flags (aux_info, calculate_loss, etc.)
         gc = self.pipeline.create_generate_config(
@@ -191,6 +194,17 @@ class FrontendWorker:
                 if gc.has_num_beams():
                     aux.beam_responses = generate_texts
                 aux_info_dict = asdict(aux)
+                if fe_timing is not None:
+                    # Chunk-level split from Pipeline.batch_infer, same value on
+                    # every prompt of the chunk. Worker/dump/e2e are added by the
+                    # HTTP handler after model_dump.
+                    aux_info_dict.update(
+                        {
+                            "fe_pre_rt_ms": fe_timing.get("pre"),
+                            "fe_rpc_rt_ms": fe_timing.get("rpc"),
+                            "fe_post_rt_ms": fe_timing.get("post"),
+                        }
+                    )
             prompt_logits_dict = (
                 build_prompt_logits_dict(out.prompt_logits)
                 if gc.return_prompt_logits

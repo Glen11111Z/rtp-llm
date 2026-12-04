@@ -95,6 +95,50 @@ class CustomOutputResponseTest(unittest.TestCase):
         self.assertEqual(result.response, "text")
         self.assertEqual(result.aux_info["beam_responses"], ["text", "text"])
 
+    def test_batch_infer_fe_timing_fields_gated_by_switch(self):
+        response = GenerateResponse(
+            generate_texts=["text"],
+            generate_outputs=GenerateOutputs(
+                generate_outputs=[
+                    GenerateOutput(
+                        finished=True,
+                        aux_info=AuxInfo(),
+                        input_ids=torch.tensor([[1, 2]]),
+                        output_ids=torch.tensor([[3]]),
+                    )
+                ]
+            ),
+        )
+        config = GenerateConfig()
+
+        async def pipeline_batch_infer(**kwargs):
+            timing_out = kwargs.get("timing_out")
+            if timing_out is not None:
+                timing_out.update({"pre": 1, "rpc": 2, "post": 3})
+            return [response]
+
+        worker = object.__new__(FrontendWorker)
+        worker.generate_env_config = None
+        worker.pipeline = SimpleNamespace(
+            batch_infer=pipeline_batch_infer,
+            tokenizer=[],
+            _special_tokens=None,
+            create_generate_config=lambda *args, **kwargs: config,
+        )
+
+        enabled = asyncio.run(
+            worker.batch_infer(["prompt"], 1, {}, fe_timing_enabled=True)
+        ).response_batch[0]
+        self.assertEqual(enabled.aux_info["fe_pre_rt_ms"], 1)
+        self.assertEqual(enabled.aux_info["fe_rpc_rt_ms"], 2)
+        self.assertEqual(enabled.aux_info["fe_post_rt_ms"], 3)
+
+        disabled = asyncio.run(
+            worker.batch_infer(["prompt"], 1, {})
+        ).response_batch[0]
+        for key in ("fe_pre_rt_ms", "fe_rpc_rt_ms", "fe_post_rt_ms"):
+            self.assertNotIn(key, disabled.aux_info)
+
     def test_integer_output_keeps_json_number_type(self):
         result = self.format_response([[2147483647]], 0)
         self.assertIs(type(result.custom_output[0]), int)

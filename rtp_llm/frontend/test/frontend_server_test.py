@@ -42,6 +42,10 @@ class FakeAuxResponse(BaseModel):
     aux_info: dict[str, Any]
 
 
+class FakeBatchResponse(BaseModel):
+    response_batch: list[dict[str, Any]]
+
+
 class FakeFrontendWorker(object):
     class FakeBackendRpcServerVisitor:
         def __init__(self):
@@ -255,6 +259,42 @@ class FrontendServerTest(TestCase):
     async def _async_run(self, *args: Any, **kwargs: Any):
         res = await self.frontend_server.inference(*args, **kwargs)
         return res
+
+    def test_batch_fe_timing_injection_gated_by_switch(self):
+        original_worker = self.frontend_server._frontend_worker
+        original_enabled = self.frontend_server._batch_fe_timing_enabled
+        worker = MagicMock()
+        worker.batch_infer = AsyncMock(
+            return_value=FakeBatchResponse(
+                response_batch=[{"response": "x", "aux_info": {"input_len": 3}}]
+            )
+        )
+        self.frontend_server._frontend_worker = worker
+        try:
+            self.frontend_server._batch_fe_timing_enabled = True
+            response = asyncio.run(
+                self.frontend_server.batch_infer(
+                    {"prompt_batch": ["hello"]}, FakeRawRequest()
+                )
+            )
+            aux = json.loads(response.body)["response_batch"][0]["aux_info"]
+            for key in ("fe_worker_rt_ms", "fe_dump_rt_ms", "fe_e2e_rt_ms"):
+                self.assertIn(key, aux)
+            self.assertTrue(worker.batch_infer.call_args.kwargs["fe_timing_enabled"])
+
+            self.frontend_server._batch_fe_timing_enabled = False
+            response = asyncio.run(
+                self.frontend_server.batch_infer(
+                    {"prompt_batch": ["hello"]}, FakeRawRequest()
+                )
+            )
+            aux = json.loads(response.body)["response_batch"][0]["aux_info"]
+            for key in ("fe_worker_rt_ms", "fe_dump_rt_ms", "fe_e2e_rt_ms"):
+                self.assertNotIn(key, aux)
+            self.assertFalse(worker.batch_infer.call_args.kwargs["fe_timing_enabled"])
+        finally:
+            self.frontend_server._frontend_worker = original_worker
+            self.frontend_server._batch_fe_timing_enabled = original_enabled
 
     def test_batch_request_ids_cross_sequence_windows_without_overlapping(self):
         worker = MagicMock()

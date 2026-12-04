@@ -737,6 +737,7 @@ class Pipeline(object):
         generate_config_json: dict,
         generate_env_config=None,
         request_ids: Optional[List[int]] = None,
+        timing_out: Optional[Dict[str, int]] = None,
         **kwargs: Any,
     ) -> List[Union[GenerateResponse, FtRuntimeException]]:
         frontend_metric_observer = kwargs.pop("frontend_metric_observer", None)
@@ -818,11 +819,14 @@ class Pipeline(object):
             )
             inputs.append(gen_input)
 
+        pre_end_time = current_time_ms() if timing_out is not None else None
         kmonitor.report(
             GaugeMetrics.BATCH_INFER_PRE_RT_METRIC,
-            current_time_ms() - begin_time,
+            (pre_end_time if pre_end_time is not None else current_time_ms())
+            - begin_time,
         )
         batch_outputs = await self.backend_rpc_server_visitor.batch_enqueue(inputs)
+        rpc_end_time = current_time_ms() if timing_out is not None else None
 
         stop_word_strs = generate_config.stop_words_str
         stop_word_str_slices = get_stop_word_slices(stop_word_strs)
@@ -853,4 +857,9 @@ class Pipeline(object):
                     generate_texts=generate_texts,
                 )
             )
+        if timing_out is not None:
+            post_end_time = current_time_ms()
+            timing_out["pre"] = pre_end_time - begin_time
+            timing_out["rpc"] = rpc_end_time - pre_end_time
+            timing_out["post"] = post_end_time - rpc_end_time
         return responses

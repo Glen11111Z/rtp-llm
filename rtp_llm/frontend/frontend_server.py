@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 import threading
 import time
 from contextlib import aclosing
@@ -143,6 +144,13 @@ class _ClosingStreamingResponse(StreamingResponse):
                             callback()
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on", "t")
+
+
 def _field(value: Any, name: str) -> Any:
     if isinstance(value, dict):
         return value.get(name)
@@ -255,6 +263,7 @@ class FrontendServer(object):
         self._openai_endpoint = None
         self._embedding_endpoint = None
         self.is_embedding = False
+        self._batch_fe_timing_enabled = _env_bool("RTP_LLM_FE_BATCH_TIMING")
         self.thread_lock_ = threading.Lock()
         self._global_controller = get_global_controller()
         self.rank_id = str(rank_id)
@@ -1293,8 +1302,22 @@ class FrontendServer(object):
                 ],
                 frontend_metric_tags=metric_tags,
                 frontend_metric_observer=metric_observer,
+                fe_timing_enabled=self._batch_fe_timing_enabled,
             )
-            response = ORJSONResponse(content=result.model_dump(exclude_none=True))
+            if self._batch_fe_timing_enabled:
+                worker_done = current_time_ms()
+            payload = result.model_dump(exclude_none=True)
+            if self._batch_fe_timing_enabled:
+                dump_done = current_time_ms()
+                # aux_info is the only field the Dispatcher passes through
+                # untouched; worker_done precedes model_dump serialization.
+                for item in payload.get("response_batch") or []:
+                    aux = item.get("aux_info") if isinstance(item, dict) else None
+                    if isinstance(aux, dict) and aux:
+                        aux["fe_worker_rt_ms"] = worker_done - begin_time
+                        aux["fe_dump_rt_ms"] = dump_done - worker_done
+                        aux["fe_e2e_rt_ms"] = dump_done - begin_time
+            response = ORJSONResponse(content=payload)
             self._report_batch_chunk(begin_time, len(prompts))
             return response
 
