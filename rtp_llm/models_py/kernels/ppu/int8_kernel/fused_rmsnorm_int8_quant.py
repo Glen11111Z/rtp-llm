@@ -96,6 +96,8 @@ def rmsnorm_per_token_quant_int8_dense(
     *,
     num_warps=None,
     num_stages=None,
+    out_q: torch.Tensor | None = None,
+    out_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if (
         not _IS_PPU
@@ -122,8 +124,25 @@ def rmsnorm_per_token_quant_int8_dense(
             "on x's device"
         )
 
-    q = x.new_empty(x.shape, dtype=torch.int8)
-    scale = x.new_empty((*x.shape[:-1], 1), dtype=torch.float32)
+    if out_q is None:
+        q = x.new_empty(x.shape, dtype=torch.int8)
+        scale = x.new_empty((*x.shape[:-1], 1), dtype=torch.float32)
+    else:
+        q, scale = out_q, out_scale
+        if (
+            q.dtype != torch.int8
+            or q.shape != x.shape
+            or q.device != x.device
+            or not q.is_contiguous()
+            or scale is None
+            or scale.dtype != torch.float32
+            or scale.shape != (*x.shape[:-1], 1)
+            or scale.device != x.device
+            or not scale.is_contiguous()
+        ):
+            raise ValueError(
+                "rmsnorm_per_token_quant_int8_dense got incompatible out buffers"
+            )
     if x.ndim == 2:
         x_2d, q_2d, scale_2d = x, q, scale
     else:

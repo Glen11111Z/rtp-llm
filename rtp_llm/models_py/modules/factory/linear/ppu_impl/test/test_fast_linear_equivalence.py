@@ -36,10 +36,12 @@ class FastLinearEquivalenceTest(unittest.TestCase):
         from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear_fast import (
             PpuInt8DeepGemmLinearFast,
             _per_token_quant_int8_2d,
+            _quant_scratch,
         )
 
         cls.quantize = staticmethod(per_token_quant_int8)
         cls.quantize_2d = staticmethod(_per_token_quant_int8_2d)
+        cls.scratch = staticmethod(_quant_scratch)
         cls.classes = (PpuInt8DeepGemmLinear, PpuInt8DeepGemmLinearFast)
 
     def make_pair(self, k=1024, n=1024, bias=None):
@@ -87,6 +89,31 @@ class FastLinearEquivalenceTest(unittest.TestCase):
         x = torch.empty(0, 1024, dtype=torch.bfloat16, device="cuda")
         self.assert_identical(fast(x), base(x))
 
+    def test_quant_scratch_reuses_storage_within_bucket(self):
+        q10, s10 = self.scratch(10, 1024, torch.device("cuda"))
+        q20, s20 = self.scratch(20, 1024, torch.device("cuda"))
+        self.assertIsNotNone(q10)
+        self.assertEqual(q10.shape, (10, 1024))
+        self.assertEqual(q20.shape, (20, 1024))
+        self.assertEqual(q10.data_ptr(), q20.data_ptr())
+        self.assertEqual(s10.data_ptr(), s20.data_ptr())
+
+        q_wide, _ = self.scratch(20, 3072, torch.device("cuda"))
+        self.assertNotEqual(q20.data_ptr(), q_wide.data_ptr())
+
+        q_big, s_big = self.scratch(8192, 1024, torch.device("cuda"))
+        self.assertIsNone(q_big)
+        self.assertIsNone(s_big)
+
+    def test_repeated_calls_across_shapes_stay_bitwise_equal(self):
+        torch.manual_seed(97)
+        base, fast = self.make_pair()
+        # 22 and 30 share the 64-row bucket, which exercises scratch reuse.
+        for rows in (22, 30, 22, 1, 64):
+            x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
+            with self.subTest(rows=rows):
+                self.assert_identical(fast(x), base(x))
+
     def test_fused_paths_match(self):
         x = torch.randn(22, 1024, dtype=torch.bfloat16, device="cuda")
         gamma = torch.randn(1024, dtype=torch.bfloat16, device="cuda")
@@ -109,6 +136,19 @@ class FastLinearEquivalenceTest(unittest.TestCase):
             self.assert_identical(
                 fast_up.forward_quantized(q, scale, output_dtype=x.dtype),
                 base_up.forward_quantized(q, scale, output_dtype=x.dtype),
+            )
+        # 3D inputs bypass the scratch pool and fall back to the migrated path.
+        x3 = torch.randn(2, 22, 1024, dtype=torch.bfloat16, device="cuda")
+        gate_up3 = torch.randn(2, 22, 6144, dtype=torch.bfloat16, device="cuda")
+        with self.subTest("rmsnorm_3d"):
+            self.assert_identical(
+                fast_qkv.forward_rmsnorm_quantized(x3, gamma, 1e-6),
+                base_qkv.forward_rmsnorm_quantized(x3, gamma, 1e-6),
+            )
+        with self.subTest("silu_3d"):
+            self.assert_identical(
+                fast_down.forward_silu_and_mul_quantized(gate_up3),
+                base_down.forward_silu_and_mul_quantized(gate_up3),
             )
 
 

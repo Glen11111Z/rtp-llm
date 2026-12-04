@@ -77,6 +77,8 @@ def silu_mul_per_token_quant_int8_dense(
     *,
     num_warps=None,
     num_stages=None,
+    out_q: torch.Tensor | None = None,
+    out_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if (
         not _IS_PPU
@@ -96,8 +98,25 @@ def silu_mul_per_token_quant_int8_dense(
     if not dense_fusion_supported_width(width):
         raise ValueError(f"Dense SiLU INT8 fusion does not support width {width}")
 
-    q = gate_up.new_empty((*gate_up.shape[:-1], width), dtype=torch.int8)
-    scale = gate_up.new_empty((*gate_up.shape[:-1], 1), dtype=torch.float32)
+    if out_q is None:
+        q = gate_up.new_empty((*gate_up.shape[:-1], width), dtype=torch.int8)
+        scale = gate_up.new_empty((*gate_up.shape[:-1], 1), dtype=torch.float32)
+    else:
+        q, scale = out_q, out_scale
+        if (
+            q.dtype != torch.int8
+            or q.shape != (*gate_up.shape[:-1], width)
+            or q.device != gate_up.device
+            or not q.is_contiguous()
+            or scale is None
+            or scale.dtype != torch.float32
+            or scale.shape != (*gate_up.shape[:-1], 1)
+            or scale.device != gate_up.device
+            or not scale.is_contiguous()
+        ):
+            raise ValueError(
+                "silu_mul_per_token_quant_int8_dense got incompatible out buffers"
+            )
     if gate_up.ndim == 2:
         gate_up_2d, q_2d, scale_2d = gate_up, q, scale
     else:
