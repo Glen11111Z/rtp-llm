@@ -210,6 +210,7 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
         # on every fill, identical to the validated host cu_seqlens.
         self.cu_seqlens = self.params.qo_indptr_d
         self.scheduler_metadata = None
+        self._scheduler_initialized = False
         self.launch_options = dict(
             max_seqlen_q=self.token_capacity,
             max_seqlen_k=self.token_capacity,
@@ -255,19 +256,30 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
             page_size=self.config.kernel_tokens_per_block,
             **self.launch_options,
         )
-        if (
+        if metadata is not None and (
             not isinstance(metadata, torch.Tensor)
             or metadata.device != self.page_table.device
         ):
-            raise RuntimeError("FA3 scheduler must return a tensor on the graph device")
-        if self.scheduler_metadata is None:
-            self.scheduler_metadata = metadata.clone()
-        elif (
-            metadata.shape != self.scheduler_metadata.shape
-            or metadata.dtype != self.scheduler_metadata.dtype
-        ):
-            raise RuntimeError("FA3 scheduler metadata changed captured shape or dtype")
-        else:
+            raise RuntimeError(
+                "FA3 scheduler must return None or a tensor on the graph device"
+            )
+        if not self._scheduler_initialized:
+            # The ZW610E vendor build returns None for this geometry. Preserve
+            # its API contract for both capture and every subsequent replay.
+            self.scheduler_metadata = None if metadata is None else metadata.clone()
+            self._scheduler_initialized = True
+        elif (metadata is None) != (self.scheduler_metadata is None):
+            raise RuntimeError(
+                "FA3 scheduler changed its captured None/tensor representation"
+            )
+        elif metadata is not None:
+            if (
+                metadata.shape != self.scheduler_metadata.shape
+                or metadata.dtype != self.scheduler_metadata.dtype
+            ):
+                raise RuntimeError(
+                    "FA3 scheduler metadata changed captured shape or dtype"
+                )
             # Refresh the entire buffer, including the semaphore consumed by FA3.
             self.scheduler_metadata.copy_(metadata)
 

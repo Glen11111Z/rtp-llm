@@ -5,7 +5,7 @@ import math
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -222,6 +222,84 @@ class Fa3GraphEligibilityTest(unittest.TestCase):
             self.assertEqual(support(parallel), expected)
 
 
+class Fa3GraphPlannerPolicyTest(unittest.TestCase):
+    def setUp(self):
+        # Exercise prepare's storage policy with CPU tensors. The native planner
+        # and vendor scheduler are boundary doubles; no attention kernel runs.
+        self.inputs = make_inputs(
+            [0, 0, 0, 0, 128], torch.zeros(5, 2, dtype=torch.int32)
+        )
+        impl = object.__new__(PpuFA3PagedFullPrefillGraphImpl)
+        impl.config = make_config(128)
+        impl.slots, impl.token_capacity, impl.table_shape = 5, 128, (5, 2)
+        impl.page_table_host = torch.empty_like(self.inputs.kv_cache_kernel_block_id)
+        impl.page_table = torch.empty_like(impl.page_table_host)
+        impl.cu_seqlens = self.inputs.cu_seqlens.clone()
+        impl.empty_sequence_lengths = self.inputs.sequence_lengths
+        impl.params = SimpleNamespace(
+            fill_params=Mock(), kvlen_d=self.inputs.input_lengths.clone()
+        )
+        impl.fa3 = SimpleNamespace(get_scheduler_metadata=Mock())
+        impl.launch_options = {}
+        impl.scheduler_metadata = None
+        impl._scheduler_initialized = False
+        self.impl = impl
+
+    def prepare(self, vendor_result):
+        self.impl.fa3.get_scheduler_metadata.return_value = vendor_result
+        self.impl.prepare_cuda_graph(self.inputs)
+
+    def test_vendor_without_scheduler_keeps_none_and_rejects_tensor_transition(self):
+        self.prepare(None)
+        self.prepare(None)
+        self.assertIsNone(self.impl.scheduler_metadata)
+        with self.assertRaises(RuntimeError):
+            self.prepare(torch.zeros(1, dtype=torch.int32))
+
+    def test_tensor_scheduler_refreshes_capture_storage_and_rejects_incompatible_results(
+        self,
+    ):
+        source = torch.tensor([1, 3, 0], dtype=torch.int32)
+        self.prepare(source)
+        captured = self.impl.scheduler_metadata
+        self.assertNotEqual(captured.data_ptr(), source.data_ptr())
+        captured.fill_(99)  # Include a semaphore value dirtied by a previous launch.
+        self.prepare(torch.tensor([2, 4, 0], dtype=torch.int32))
+        self.assertEqual(self.impl.scheduler_metadata.data_ptr(), captured.data_ptr())
+        self.assertEqual(captured.tolist(), [2, 4, 0])
+        for invalid in (None, source.half(), source[:2], source.to("meta"), []):
+            with self.subTest(result=invalid), self.assertRaises(RuntimeError):
+                self.prepare(invalid)
+        self.assertEqual(self.impl.scheduler_metadata.data_ptr(), captured.data_ptr())
+
+    def test_reservation_covers_page_rounding_and_empty_slots(self):
+        for slots, capacity, expected, pages in (
+            (5, 128, [1, 1, 1, 1, 124], 6),
+            (5, 3, [1, 1, 1, 0, 0], 3),
+        ):
+            with self.subTest(slots=slots, capacity=capacity):
+                inputs = make_inputs(
+                    [0] * (slots - 1) + [capacity],
+                    torch.zeros(slots, math.ceil(capacity / PAGE), dtype=torch.int32),
+                )
+                planner = SimpleNamespace(fill_params=Mock())
+                with patch.object(torch.cuda, "current_stream"):
+                    fa3_full_prefill._reserve_cache_params(
+                        planner, inputs, slots, capacity, PAGE, inputs.sequence_lengths
+                    )
+                prefix, seq, lengths, table, page_size, forbid_realloc = (
+                    planner.fill_params.call_args.args
+                )
+                self.assertEqual(prefix.tolist(), [0] * slots)
+                self.assertEqual(seq.numel(), 0)
+                self.assertEqual(lengths.tolist(), expected)
+                self.assertEqual(
+                    sum(math.ceil(n / page_size) for n in lengths.tolist()), pages
+                )
+                torch.testing.assert_close(table, inputs.kv_cache_kernel_block_id)
+                self.assertFalse(forbid_realloc)
+
+
 class PpuFa3GraphReplayTest(unittest.TestCase):
     def setUp(self):
         environment = patch.dict(os.environ, ENV)
@@ -390,7 +468,7 @@ class PpuFa3GraphReplayTest(unittest.TestCase):
             params.paged_kv_last_page_len_d,
         )
         return [
-            (t.data_ptr(), t.shape) for t in tensors
+            None if t is None else (t.data_ptr(), t.shape) for t in tensors
         ], params.page_indice_d.data_ptr()
 
     def replay_layouts(self, slots, capacity, layouts):
@@ -514,7 +592,9 @@ class PpuFa3GraphReplayTest(unittest.TestCase):
         self.replay_layouts(
             5, 128, [(45, 45), (128,), (32,) * 4, (1, 63, 64), (45, 45)]
         )
-        self.replay_layouts(5, 256, [(63,), (63, 64, 65), (64,) * 4, (256,), (65,)])
+        self.replay_layouts(
+            5, 256, [(63,), (63, 64, 65), (64,) * 4, (256,), (65,), (63,)]
+        )
         self.replay_layouts(9, 2048, [(65,), (63, 64, 65), (256,) * 8, (2048,), (65,)])
 
 
