@@ -7,15 +7,20 @@ from typing import TYPE_CHECKING, Optional
 from rtp_llm.access_logger.access_logger import AccessLogger
 from rtp_llm.config.engine_config import EngineConfig, update_worker_addrs
 from rtp_llm.config.log_config import get_log_path
+from rtp_llm.config.mega_moe import MEGA_MOE_STRATEGIES
 from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.distribute.distributed_server import DistributedServer, get_world_info
 from rtp_llm.metrics import kmonitor
 from rtp_llm.model_factory import ModelFactory
 from rtp_llm.models_py.distributed.collective_torch import init_distributed_environment
+from rtp_llm.ops import TaskType
 from rtp_llm.server.server_args.hw_kernel_group_args import (
     validate_hw_kernel_group_args,
 )
 from rtp_llm.utils.concurrency_controller import get_global_controller
+from rtp_llm.utils.scr import network
+from rtp_llm.utils.scr.lifecycle import get_template_lifecycle, template_phase_active
+from rtp_llm.utils.scr.restore_context import RestoreContext
 
 if TYPE_CHECKING:
     from rtp_llm.async_decoder_engine.base_engine import BaseEngine
@@ -24,7 +29,7 @@ USAGE_HEADER = "USAGE"
 
 
 class BackendManager(object):
-    def __init__(self, py_env_configs: PyEnvConfigs):
+    def __init__(self, py_env_configs: PyEnvConfigs, service_draining=None):
         self.py_env_configs = py_env_configs
         self._access_logger = AccessLogger(
             get_log_path(),
@@ -40,7 +45,21 @@ class BackendManager(object):
         if py_env_configs.parallelism_config.world_rank == 0:
             kmonitor.init()
         self.engine: Optional["BaseEngine"] = None
+        self._engine_config = None
+        self._world_info = None
         self._shutdown_requested = threading.Event()
+        self._service_draining = service_draining
+        self._metrics_state_lock = threading.RLock()
+        self._stop_lock = threading.Lock()
+        self._stopped = False
+        self._status_watcher_stop = threading.Event()
+        kmonitor.bind_service_draining(service_draining)
+        if service_draining is not None:
+            threading.Thread(
+                target=self._watch_service_draining,
+                name="backend_service_status",
+                daemon=True,
+            ).start()
 
     def start(self):
         """Initialize backend server without entering service loop"""
@@ -51,6 +70,10 @@ class BackendManager(object):
             nccl_comm_config=self._distributed_server.get_nccl_comm_config(),
         )
 
+        from rtp_llm.models_py.distributed import pynccl_cp
+
+        # Each spawned worker must publish this before CP communicators are built.
+        pynccl_cp.configure(self.py_env_configs.py_hw_kernel_config.glm5_cp_opt)
         if engine_config.parallelism_config.world_size > 1:
             init_distributed_environment(
                 engine_config.parallelism_config,
@@ -66,11 +89,16 @@ class BackendManager(object):
             self.py_env_configs.parallelism_config,
             distributed_server=self._distributed_server,
         )
+        # Preparation keeps the checkpointed VIP topology. CacheStore opens no
+        # transports here; restore_fixup supplies current container IPs later.
         update_worker_addrs(
             engine_config.runtime_config,
             engine_config.parallelism_config,
             world_info,
+            role_type=engine_config.pd_sep_config.role_type,
         )
+        self._engine_config = engine_config
+        self._world_info = world_info
         # Build main model_config
         model_config = ModelFactory.create_model_config(
             model_args=self.py_env_configs.model_args,
@@ -109,6 +137,17 @@ class BackendManager(object):
             task_type=model_config.task_type,
         )
 
+        # Embedding engines have no deferred phase; an SCR template must not
+        # capture one because its listeners would already be bound.
+        if (
+            template_phase_active()
+            and model_config.task_type != TaskType.LANGUAGE_MODEL
+        ):
+            raise RuntimeError(
+                "SCR template startup does not support embedding engines yet; "
+                "refusing to start listeners before the arrival barrier"
+            )
+
         # Initialize DeepEP/MoriEP wrapper if MOE model and EP is enabled
         if (
             model_config.expert_num > 0
@@ -122,10 +161,7 @@ class BackendManager(object):
             # DeepEP/NVSHMEM wrapper. Initializing it anyway poisons the CUDA
             # context when unused NVSHMEM device state cannot start, so the
             # wrapper is skipped for those strategies.
-            skip_deepep = engine_config.moe_config.moe_strategy in (
-                "mega_moe",
-                "mega_moe_se",
-            )
+            skip_deepep = engine_config.moe_config.moe_strategy in MEGA_MOE_STRATEGIES
             if skip_deepep and engine_config.moe_config.use_deepep_moe:
                 logging.info(
                     "moe_strategy=%s does not use DeepEP; skipping DeepEP wrapper "
@@ -190,6 +226,77 @@ class BackendManager(object):
             "engine created successfully: self.engine.task_type=%s",
             self.engine.task_type,
         )
+        get_template_lifecycle().register_fixup("backend-endpoints", self)
+
+    def restore_fixup(self, context: RestoreContext) -> None:
+        if self._engine_config is None or self._world_info is None:
+            raise RuntimeError("backend endpoint fixup requested before start")
+        current = get_world_info(
+            self.py_env_configs.server_config,
+            self.py_env_configs.distribute_config,
+            self.py_env_configs.parallelism_config,
+            distributed_server=self._distributed_server,
+        )
+        world_info = network.resolve_world_info(
+            current,
+            self.py_env_configs.parallelism_config,
+            self._distributed_server.gang_info,
+        )
+        self.py_env_configs.server_config.ip = context.pod_ip
+        # The platform projection is live data, unlike the checkpointed world.
+        # Use node ranks directly; RPC/control endpoints remain on their VIPs.
+        update_worker_addrs(
+            self._engine_config.runtime_config,
+            self._engine_config.parallelism_config,
+            world_info,
+            (
+                self._distributed_server.gang_info.read()
+                if network.enabled(self.py_env_configs.parallelism_config)
+                else None
+            ),
+            role_type=self._engine_config.pd_sep_config.role_type,
+        )
+        self._world_info = world_info
+        if self.engine is None:
+            raise RuntimeError("engine does not support template endpoint fixup")
+        self.engine.update_runtime_endpoints(
+            self._engine_config.runtime_config, world_info
+        )
+
+    def start_service(self) -> None:
+        """Bind listeners deferred behind the startup barrier."""
+        if self.engine is not None:
+            self.engine.start_service()
+        self._mark_serving_when_ready()
+
+    def _watch_service_draining(self):
+        # This only updates tags; the process manager retains responsibility for
+        # draining frontend RPCs before stopping the backend engine.
+        while not self._status_watcher_stop.is_set():
+            if self._service_draining.wait(0.1):
+                self._mark_not_serving()
+                return
+
+    def _mark_not_serving(self):
+        with self._metrics_state_lock:
+            kmonitor.set_serving(False)
+            if self.engine is not None:
+                try:
+                    self.engine.set_serving(False)
+                except Exception:
+                    # A status update must never prevent the shutdown cleanup.
+                    logging.exception("failed to update backend serving metrics")
+
+    def _mark_serving_when_ready(self):
+        with self._metrics_state_lock:
+            if self._shutdown_requested.is_set() or (
+                self._service_draining is not None and self._service_draining.is_set()
+            ):
+                kmonitor.set_serving(False)
+                self.engine.set_serving(False)
+            else:
+                self.engine.set_serving(True)
+                kmonitor.start_serving_when_ready()
 
     def serve_forever(self):
         """Enter service loop to keep the process alive until shutdown is requested"""
@@ -207,9 +314,17 @@ class BackendManager(object):
         """Request graceful shutdown of the backend manager"""
         logging.info("BackendManager shutdown requested")
         self._shutdown_requested.set()
+        self._mark_not_serving()
 
     def stop(self) -> None:
         """Stop the backend manager and cleanup resources"""
+        with self._stop_lock:
+            if self._stopped:
+                return
+            self._stopped = True
+        self._shutdown_requested.set()
+        self._status_watcher_stop.set()
+        self._mark_not_serving()
         if self.engine is not None:
             from rtp_llm.utils.fuser import _nfs_manager
 

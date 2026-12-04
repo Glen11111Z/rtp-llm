@@ -7,6 +7,7 @@
 #include "rtp_llm/models_py/bindings/core/OpData.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/models_py/bindings/OpDefs.h"
+#include <algorithm>
 
 namespace rtp_llm {
 
@@ -256,10 +257,8 @@ void IContextParallelProcessor::handleInputs(GptModelInputs&                    
 
     static const auto pinned_i32 = torch::TensorOptions(torch::kInt32).pinned_memory(true);
 
-    // TODO(async): CP planning is CPU-vector based today. Keep explicit host
-    // mirrors here, then publish mutated model inputs back to CUDA.
-    auto total_input_tokens =
-        model_input.combo_tokens.is_cuda() ? model_input.combo_tokens.cpu().pin_memory() : model_input.combo_tokens;
+    auto total_input_tokens = model_input.combo_tokens;
+    const bool tokens_on_device = total_input_tokens.is_cuda();
     auto& total_hidden_states = model_input.last_hidden_states;
     // The rank-local rewrite below writes through this mirror, so it must not alias the
     // caller's host tensor: MtpExecutor snapshots the pre-split global lengths from that
@@ -312,11 +311,13 @@ void IContextParallelProcessor::handleInputs(GptModelInputs&                    
         chunk_lengths[p]   = token_layout.token_count_per_rank;
     }
 
-    auto cp_split_input_tokens =
-        torch::empty({(int64_t)(num_decode_stream + prefill_cp_split_tokens_size)}, pinned_i32);
     auto          prefill_shuffle_indices = torch::empty({(int64_t)prefill_cp_split_tokens_size}, pinned_i32);
     const int64_t global_token_num        = total_input_tokens.numel();
-    const int64_t local_token_num         = cp_split_input_tokens.numel();
+    const int64_t local_token_num         = static_cast<int64_t>(num_decode_stream + prefill_cp_split_tokens_size);
+    torch::Tensor cp_split_input_tokens;
+    if (!tokens_on_device) {
+        cp_split_input_tokens = torch::zeros({local_token_num}, pinned_i32);
+    }
 
     // Per-local-token remap: for each token this rank keeps after the CP split,
     // record its global source index + validity. Reused to CP-split every per-token
@@ -330,13 +331,13 @@ void IContextParallelProcessor::handleInputs(GptModelInputs&                    
     const bool need_token_remap = has_engram || model_input.text_tokens_mask.defined()
                                   || model_input.combo_tokens_type_ids.defined() || has_explicit_position_ids
                                   || has_multimodal_input;
-    const bool           need_source_map = need_token_remap || has_prefix_reuse;
+    const bool           need_source_map = need_token_remap || has_prefix_reuse || tokens_on_device;
     std::vector<int64_t> cp_select_indices;
     std::vector<uint8_t> cp_valid_mask;
 
     if (need_source_map) {
-        cp_select_indices.reserve(cp_split_input_tokens.numel());
-        cp_valid_mask.reserve(cp_split_input_tokens.numel());
+        cp_select_indices.reserve(local_token_num);
+        cp_valid_mask.reserve(local_token_num);
     }
 
     const bool has_hidden_states          = total_hidden_states.defined() && total_hidden_states.numel() > 0;
@@ -357,11 +358,11 @@ void IContextParallelProcessor::handleInputs(GptModelInputs&                    
     std::vector<int64_t> hidden_select_indices;
     std::vector<uint8_t> hidden_valid_mask;
     if (should_split_hidden_states) {
-        hidden_select_indices.reserve(cp_split_input_tokens.numel());
-        hidden_valid_mask.reserve(cp_split_input_tokens.numel());
+        hidden_select_indices.reserve(local_token_num);
+        hidden_valid_mask.reserve(local_token_num);
     }
 
-    int* input_token_ptr             = cp_split_input_tokens.data_ptr<int>();
+    int* input_token_ptr             = tokens_on_device ? nullptr : cp_split_input_tokens.data_ptr<int>();
     int* input_length_ptr            = input_lengths.data_ptr<int32_t>();
     int* prefill_shuffle_indices_ptr = prefill_shuffle_indices.data_ptr<int>();
 
@@ -369,9 +370,11 @@ void IContextParallelProcessor::handleInputs(GptModelInputs&                    
     int total_input_token_idx = 0;
 
     if (num_decode_stream > 0) {
-        std::memcpy(input_token_ptr,
-                    total_input_tokens.data_ptr<int32_t>() + total_input_token_idx,
-                    num_decode_stream * sizeof(int));
+        if (!tokens_on_device) {
+            std::memcpy(input_token_ptr,
+                        total_input_tokens.data_ptr<int32_t>() + total_input_token_idx,
+                        num_decode_stream * sizeof(int));
+        }
         if (need_source_map) {
             for (size_t i = 0; i < num_decode_stream; ++i) {
                 cp_select_indices.push_back(static_cast<int64_t>(i));
@@ -394,21 +397,14 @@ void IContextParallelProcessor::handleInputs(GptModelInputs&                    
         int input_length         = input_lengths.data_ptr<int32_t>()[num_decode_stream + p];
         int source_offset        = total_input_token_idx;
 
-        int*             src_tokens = total_input_tokens.data_ptr<int32_t>() + total_input_token_idx;
-        std::vector<int> total_input_token_vec(src_tokens, src_tokens + input_length);
-        std::vector<int> chunk_input_token(input_chunk_length, 0);
+        const int*       cpu_src = tokens_on_device ? nullptr : total_input_tokens.data_ptr<int32_t>() + source_offset;
+        int*             cpu_dst = tokens_on_device ? nullptr : input_token_ptr + input_token_idx;
         std::vector<int> shuffle_index(input_chunk_length, -1);
 
-        bool success = plan(total_input_token_vec,
-                            chunk_input_token,
-                            shuffle_index,
-                            prefill_cp_rank,
-                            prefill_cp_size,
-                            input_chunk_length,
-                            input_padding_length);
+        bool success = plan(input_length, cpu_src, cpu_dst, shuffle_index,
+                            prefill_cp_rank, prefill_cp_size, input_chunk_length, input_padding_length);
         RTP_LLM_CHECK_WITH_INFO(success, "Context parallel planning failed for prefill stream %zu", p);
 
-        std::memcpy(input_token_ptr + input_token_idx, chunk_input_token.data(), input_chunk_length * sizeof(int));
         std::memcpy(prefill_shuffle_indices_ptr + input_token_idx - num_decode_stream,
                     shuffle_index.data(),
                     input_chunk_length * sizeof(int));
@@ -432,12 +428,22 @@ void IContextParallelProcessor::handleInputs(GptModelInputs&                    
     }
 
     if (has_engram) {
-        auto history  = model_input.engram_token_windows.to(torch::kCPU);
-        auto indexes  = torch::tensor(cp_select_indices, torch::kInt64);
-        auto valid    = torch::tensor(cp_valid_mask, torch::kUInt8).to(torch::kBool);
-        auto selected = history.index_select(0, indexes).contiguous();
-        selected.masked_fill_(valid.logical_not().unsqueeze(1), -1);
-        model_input.engram_token_windows = selected.pin_memory();
+        auto history = model_input.engram_token_windows.to(torch::kCPU).contiguous();
+        RTP_LLM_CHECK_WITH_INFO(history.dim() == 2 && history.size(0) == global_token_num && history.size(1) == 4
+                                    && history.scalar_type() == torch::kInt32,
+                                "Engram history must be int32 [total_tokens, 4] before CP");
+        auto        selected = torch::empty({local_token_num, 4}, pinned_i32);
+        const auto* src      = history.data_ptr<int32_t>();
+        auto*       dst      = selected.data_ptr<int32_t>();
+        // Reuse the common CP remap, writing each pinned output row once.
+        for (int64_t i = 0; i < local_token_num; ++i) {
+            if (cp_valid_mask[i]) {
+                std::memcpy(dst + i * 4, src + cp_select_indices[i] * 4, 4 * sizeof(int32_t));
+            } else {
+                std::fill_n(dst + i * 4, 4, -1);
+            }
+        }
+        model_input.engram_token_windows = std::move(selected);
     }
     if (need_token_remap) {
         cp_params.prefill_mm_spans = model_input.mm_features_spans;
@@ -479,6 +485,16 @@ void IContextParallelProcessor::handleInputs(GptModelInputs&                    
         model_input.combo_position_ids = std::move(absolute_position_ids);
     }
 
+    if (tokens_on_device) {
+        auto token_select_indices = torch::tensor(cp_select_indices, torch::kInt64).pin_memory().to(
+            total_input_tokens.device(), /*non_blocking=*/true);
+        auto valid_mask = torch::tensor(cp_valid_mask, torch::kUInt8).pin_memory().to(
+            total_input_tokens.device(), /*non_blocking=*/true);
+        auto token_padding_mask = valid_mask.eq(0);
+        cp_split_input_tokens = total_input_tokens.index_select(0, token_select_indices);
+        cp_split_input_tokens.masked_fill_(token_padding_mask, 0);
+    }
+
     if (should_split_hidden_states) {
         auto select_indices = torch::from_blob(hidden_select_indices.data(),
                                                {(int64_t)hidden_select_indices.size()},
@@ -498,10 +514,17 @@ void IContextParallelProcessor::handleInputs(GptModelInputs&                    
         model_input.last_hidden_states = split_hidden;
     }
 
-    model_input.combo_tokens  = cp_split_input_tokens.to(torch::kCUDA, /*non_blocking=*/true);
-    model_input.input_lengths = input_lengths.to(torch::kCUDA, /*non_blocking=*/true);
-    model_input.sequence_lengths =
-        sequence_lengths.is_cuda() ? sequence_lengths : sequence_lengths.to(torch::kCUDA, /*non_blocking=*/true);
+    model_input.combo_tokens = cp_split_input_tokens.to(torch::kCUDA, /*non_blocking=*/true);
+    if (num_decode_stream == 0) {
+        // These local lengths were computed on the CPU above. Keep them for
+        // PyWrappedModel's host metadata planner instead of uploading and then
+        // reading them back. Its device views are staged before GPU consumers.
+        model_input.input_lengths = input_lengths;
+    } else {
+        model_input.input_lengths = input_lengths.to(torch::kCUDA, /*non_blocking=*/true);
+        model_input.sequence_lengths =
+            sequence_lengths.is_cuda() ? sequence_lengths : sequence_lengths.to(torch::kCUDA, /*non_blocking=*/true);
+    }
 
     auto cp_padding_lengths = prefill_cp_padding_lengths;
     auto cp_chunk_lengths   = prefill_cp_chunk_lengths;
@@ -524,20 +547,34 @@ void IContextParallelProcessor::handleInputs(GptModelInputs&                    
 
 size_t IContextParallelProcessor::handleOutputs(torch::Tensor&                            hidden_states,
                                                 const GptModelInputs&                     inputs,
-                                                const torch_ext::PyContextParallelParams& cp_params) {
+                                                const torch_ext::PyContextParallelParams& cp_params,
+                                                LocalOutputStage                          stage) {
 #if !USING_CUDA
     RTP_LLM_FAIL("Context parallel not supported on ROCm");
     return 0;
 #else
     int prefill_cp_size = parallelism_config_.tp_size;
-
-    auto all_hidden_t =
-        torch::empty({hidden_states.size(0) * prefill_cp_size, hidden_states.size(1)}, hidden_states.options());
-    execAllGather({{all_hidden_t}, ParallelMode::TP, {hidden_states}, false});
-
-    int64_t num_valid_tokens = all_hidden_t.size(0);
-    hidden_states            = all_hidden_t;
-    return num_valid_tokens;
+    auto allocate = [&] {
+        return torch::empty({hidden_states.size(0) * prefill_cp_size, hidden_states.size(1)}, hidden_states.options());
+    };
+    if (stage) {
+        std::vector<torch::Tensor> recv;
+        AllGatherParams params{recv, ParallelMode::TP, {}, false};
+        if (!stage([&] {
+                recv.emplace_back(allocate());
+                params.send_buffers.emplace_back(hidden_states.contiguous());
+            })) {
+            hidden_states = torch::Tensor();
+            return 0;
+        }
+        execAllGather(params);  // Communication failures are never capture-only drops.
+        hidden_states = std::move(recv.front());
+    } else {
+        auto all_hidden_t = allocate();
+        execAllGather({{all_hidden_t}, ParallelMode::TP, {hidden_states}, false});
+        hidden_states = std::move(all_hidden_t);
+    }
+    return hidden_states.size(0);
 #endif
 }
 

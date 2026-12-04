@@ -4,7 +4,9 @@
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 
+#include <chrono>
 #include <limits>
+#include <system_error>
 
 namespace rtp_llm {
 namespace transfer {
@@ -23,8 +25,14 @@ RdmaTransferService::RdmaTransferService(const std::shared_ptr<TransferTaskStore
     rdma_disconnect_after_deadline_ms_(std::max<int64_t>(0, rdma_disconnect_after_deadline_ms)) {}
 
 RdmaTransferService::~RdmaTransferService() {
-    if (wait_check_loop_thread_) {
-        wait_check_loop_thread_->stop();
+    if (match_thread_.joinable()) {
+        task_store_->setTaskAddedCallback({});
+        {
+            std::lock_guard<std::mutex> lock(match_wakeup_->mutex);
+            match_wakeup_->stopping = true;
+        }
+        match_wakeup_->cv.notify_one();
+        match_thread_.join();
     }
     if (transfer_deadline_loop_thread_) {
         transfer_deadline_loop_thread_->stop();
@@ -46,20 +54,11 @@ RdmaTransferService::~RdmaTransferService() {
     }
 }
 
-bool RdmaTransferService::init(int64_t wait_check_interval_us,
+bool RdmaTransferService::init(int64_t /*wait_check_interval_us*/,
                                int worker_thread_count,
                                uint64_t per_connection_block_count,
                                int worker_queue_size) {
     per_connection_block_count_ = per_connection_block_count;
-
-    wait_check_loop_thread_ =
-        autil::LoopThread::createLoopThread(std::bind(&RdmaTransferService::waitCheckProc, this),
-                                            wait_check_interval_us,
-                                            "RdmaTransferServiceWaitCheck");
-    if (!wait_check_loop_thread_) {
-        RTP_LLM_LOG_ERROR("create wait check loop thread failed");
-        return false;
-    }
 
     worker_thread_pool_ = std::make_shared<autil::LockFreeThreadPool>(
         worker_thread_count, worker_queue_size, nullptr, "RdmaTransferServiceWorker", false);
@@ -77,6 +76,19 @@ bool RdmaTransferService::init(int64_t wait_check_interval_us,
         return false;
     }
 
+    std::weak_ptr<MatchWakeup> wakeup = match_wakeup_;
+    task_store_->setTaskAddedCallback([wakeup] {
+        if (auto signal = wakeup.lock()) {
+            signal->notify();
+        }
+    });
+    try {
+        match_thread_ = std::thread(&RdmaTransferService::waitForTasks, this);
+    } catch (const std::system_error& error) {
+        task_store_->setTaskAddedCallback({});
+        RTP_LLM_LOG_ERROR("start RDMA matcher failed: %s", error.what());
+        return false;
+    }
     return true;
 }
 
@@ -84,7 +96,7 @@ void RdmaTransferService::transfer(::google::protobuf::RpcController*           
                                     const ::rdma_transfer::RdmaLayerBlockTransferRequest* request,
                                     ::rdma_transfer::RdmaLayerBlockTransferResponse*      response,
                                     ::google::protobuf::Closure*                          done) {
-    if (!wait_check_loop_thread_ || !worker_thread_pool_) {
+    if (!match_thread_.joinable() || !worker_thread_pool_) {
         response->set_error_code(::rdma_transfer::RDMA_TRANSFER_NOT_INITIALIZED);
         response->set_error_message("RdmaTransferService not initialized");
         done->Run();
@@ -92,11 +104,45 @@ void RdmaTransferService::transfer(::google::protobuf::RpcController*           
     }
 
     auto ctx = std::make_shared<RdmaTaskContext>(controller, request, response, done, metrics_reporter_);
-    std::lock_guard<std::mutex> lock(wait_tasks_mutex_);
-    wait_tasks_.push_back(ctx);
+    if (ctx->isTimeout()) {
+        ctx->run(false, TransferErrorCode::TIMEOUT, "RDMA transfer expired before matching");
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(wait_tasks_mutex_);
+        wait_tasks_.push_back(ctx);
+    }
+    match_wakeup_->notify();
 }
 
-void RdmaTransferService::waitCheckProc() {
+void RdmaTransferService::MatchWakeup::notify() {
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        changed = true;
+    }
+    cv.notify_one();
+}
+
+void RdmaTransferService::waitForTasks() {
+    auto& signal = *match_wakeup_;
+    std::unique_lock<std::mutex> lock(signal.mutex);
+    const auto ready = [&] { return signal.stopping || signal.changed; };
+    while (!signal.stopping) {
+        signal.changed = false;
+        lock.unlock();
+        const auto deadline_ms = matchWaitingTasks();
+        lock.lock();
+        if (deadline_ms == UINT64_MAX) {
+            signal.cv.wait(lock, ready);
+        } else {
+            const auto deadline = std::chrono::system_clock::time_point(std::chrono::milliseconds(deadline_ms));
+            signal.cv.wait_until(lock, deadline, ready);
+        }
+    }
+}
+
+uint64_t RdmaTransferService::matchWaitingTasks() {
+    uint64_t next_deadline_ms = UINT64_MAX;
     using DoneEntry = std::pair<std::shared_ptr<RdmaTaskContext>, std::shared_ptr<TransferTask>>;
     std::vector<std::shared_ptr<RdmaTaskContext>> ready_ctxs;
     std::vector<std::shared_ptr<RdmaTaskContext>> timeout_ctxs;
@@ -117,6 +163,7 @@ void RdmaTransferService::waitCheckProc() {
                     ready_ctxs.push_back(ctx);
                 }
             } else {
+                next_deadline_ms = std::min(next_deadline_ms, ctx->getDeadlineMs());
                 ++iter;
             }
         }
@@ -134,14 +181,31 @@ void RdmaTransferService::waitCheckProc() {
         }
     }
     for (auto& ctx : ready_ctxs) {
+        if (ctx->isTimeout()) {
+            ctx->run(false, TransferErrorCode::TIMEOUT, "matched RDMA transfer expired before worker enqueue");
+            continue;
+        }
+        if (ctx->isCancelled()) {
+            ctx->run(false, TransferErrorCode::CANCELLED, "matched RDMA transfer cancelled before worker enqueue");
+            continue;
+        }
         auto ret = worker_thread_pool_->pushTask([this, ctx]() { this->transferViaRdma(ctx); });
         if (ret != autil::ThreadPoolBase::ERROR_NONE) {
             ctx->run(false, TransferErrorCode::QUEUE_REJECTED, "push rdma task to thread pool failed");
         }
     }
+    return next_deadline_ms;
 }
 
 void RdmaTransferService::transferViaRdma(const std::shared_ptr<RdmaTaskContext>& ctx) {
+    if (ctx->isTimeout()) {
+        ctx->run(false, TransferErrorCode::TIMEOUT, "RDMA transfer expired in the Decode worker queue");
+        return;
+    }
+    if (ctx->isCancelled()) {
+        ctx->run(false, TransferErrorCode::CANCELLED, "RDMA transfer cancelled in the Decode worker queue");
+        return;
+    }
     if (!rdma_client_) {
         ctx->run(false, TransferErrorCode::NOT_INITIALIZED, "rdma client is null");
         return;
@@ -187,11 +251,21 @@ void RdmaTransferService::transferViaRdma(const std::shared_ptr<RdmaTaskContext>
                           bool success, TransferErrorCode ec = TransferErrorCode::OK, const std::string& msg = "") {
         auto        staging_transfer = std::move(resources->staging);
         std::string final_message = msg;
-        if (success && staging_transfer
-            && (!cuda_copy_util || !cuda_copy_util->batchCopyToDevice(staging_transfer->h2d_copy_tasks))) {
-            success = false;
-            ec = TransferErrorCode::COPY_FAILED;
-            final_message = "rdma staging h2d copy failed";
+        if (success && staging_transfer) {
+            ec = cuda_copy_util ? cuda_copy_util->batchCopyToDevice(staging_transfer->h2d_copy_tasks,
+                                                                   ctx->getDeadlineMs(),
+                                                                   [&ctx] { return ctx->isCancelled(); }) :
+                                  TransferErrorCode::COPY_FAILED;
+            success = ec == TransferErrorCode::OK;
+            if (!success) {
+                if (ec == TransferErrorCode::CANCELLED) {
+                    final_message = "recv task cancelled before rdma staging h2d copy";
+                } else if (ec == TransferErrorCode::TIMEOUT) {
+                    final_message = "deadline expired before rdma staging h2d copy";
+                } else {
+                    final_message = "rdma staging h2d copy failed";
+                }
+            }
         }
         bool expected = false;
         const bool owns_rpc_completion = already_run->compare_exchange_strong(expected, true);
@@ -260,19 +334,28 @@ void RdmaTransferService::transferViaRdma(const std::shared_ptr<RdmaTaskContext>
                     guardedRun(false, ec, detail);
                 }
             },
-            ctx->getDeadlineMs());
+            ctx->getDeadlineMs(),
+            [ctx] { return ctx->isCancelled(); });
         return;
     }
 
     struct BatchTransferState {
-        std::atomic<size_t> completed_count{0};
+        // Keep one reference until dispatch is sealed, including inline callbacks.
+        std::atomic<size_t> pending{1};
         std::atomic<bool> any_failed{false};
-        size_t total_batches{0};
     };
     auto shared_state = std::make_shared<BatchTransferState>();
-    shared_state->total_batches = batch_count;
+    auto finish = [shared_state, guardedRun] {
+        if (shared_state->pending.fetch_sub(1) == 1) {
+            const bool failed = shared_state->any_failed.load();
+            guardedRun(!failed, failed ? TransferErrorCode::RDMA_FAILED : TransferErrorCode::OK, "");
+        }
+    };
 
     for (size_t i = 0; i < batch_count; ++i) {
+        if (shared_state->any_failed.load()) {
+            break;
+        }
         size_t start_idx = i * per_connection_block_count_;
         size_t end_idx = std::min(start_idx + per_connection_block_count_, total_blocks);
         std::vector<std::pair<torch::Tensor, std::shared_ptr<RemoteBuffer>>> batch(
@@ -281,21 +364,20 @@ void RdmaTransferService::transferViaRdma(const std::shared_ptr<RdmaTaskContext>
 
         int64_t batch_posted_us = currentTimeUs();
 
+        shared_state->pending.fetch_add(1);
         conn->read(
             batch,
-            [ctx, guardedRun, shared_state, completed_count, unique_key, i, batch_count, batch_posted_us](
+            [ctx, finish, shared_state, completed_count, unique_key, i, batch_count, batch_posted_us](
                 TransferErrorCode ec, const std::string& message) {
                 const bool success = ec == TransferErrorCode::OK;
                 ctx->recordTransferError(ec,
                                          "RDMA key=" + unique_key + " batch=" + std::to_string(i) + "/"
                                              + std::to_string(batch_count) + ": " + message);
-                int64_t cb_latency_us = currentTimeUs() - batch_posted_us;
                 if (!success) {
                     shared_state->any_failed.store(true);
                 }
-                size_t prev_completed = shared_state->completed_count.fetch_add(1);
-                size_t done_now = prev_completed + 1;
-                completed_count->store(done_now);
+                int64_t cb_latency_us = currentTimeUs() - batch_posted_us;
+                const size_t done_now = completed_count->fetch_add(1) + 1;
 
                 RTP_LLM_LOG_DEBUG("transferViaRdma callback, unique_key=%s, batch_idx=%zu/%zu, "
                                   "success=%d, cb_latency_us=%ld, completed=%zu/%zu",
@@ -307,16 +389,12 @@ void RdmaTransferService::transferViaRdma(const std::shared_ptr<RdmaTaskContext>
                                   done_now,
                                   batch_count);
 
-                if (done_now == shared_state->total_batches) {
-                    if (shared_state->any_failed.load()) {
-                        guardedRun(false, TransferErrorCode::RDMA_FAILED, "");
-                    } else {
-                        guardedRun(true);
-                    }
-                }
+                finish();
             },
-            ctx->getDeadlineMs());
+            ctx->getDeadlineMs(),
+            [ctx, shared_state] { return ctx->isCancelled() || shared_state->any_failed.load(); });
     }
+    finish();
 }
 
 void RdmaTransferService::transferDeadlineCheckProc() {

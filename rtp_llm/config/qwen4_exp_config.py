@@ -223,12 +223,13 @@ def resolve_qwen4_parallelism(config, parallelism):
     cp = resolved.prefill_cp_config
     if (
         resolved.dp_size != 1
-        or resolved.pp_size != 1
-        or resolved.world_size != resolved.tp_size
+        or resolved.world_size != resolved.pp_size * resolved.tp_size
         or cp.is_enabled()
         or cp.is_prefill_enabled()
     ):
-        raise ValueError("Qwen4 NVFP4 requires pure TP or pure EP without DP/PP/CP")
+        raise ValueError(
+            "Qwen4 NVFP4 requires pure TP or pure EP per PP stage without DP/CP"
+        )
     if resolved.ep_size == 1 and resolved.tp_size in (1, 2):
         resolved.ffn_tp_size = resolved.tp_size
         resolved.ffn_tp_rank = resolved.tp_rank
@@ -269,8 +270,6 @@ def build_qwen4_quant_config(quantization, source_fp8):
             is_quanted=False,
             activation_amax=32.0,
             online_cache_dir=getattr(requested, "online_cache_dir", None),
-            prefill_library=getattr(requested, "prefill_library", None),
-            prefill_library_sha256=getattr(requested, "prefill_library_sha256", None),
             source_fp8_block_size=128,
             require_contiguous_experts=True,
             model_recipe=QWEN4_FP8_NVFP4_RECIPE,

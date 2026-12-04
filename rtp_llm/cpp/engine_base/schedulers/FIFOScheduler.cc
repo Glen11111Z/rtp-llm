@@ -2,6 +2,7 @@
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/models/context_parallel/ZigzagTokenLayout.h"
+#include "rtp_llm/cpp/telemetry/TelemetryRuntime.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
@@ -27,8 +28,7 @@ FIFOScheduler::FIFOScheduler(const RuntimeConfig&                   runtime_conf
                       parallelism_config,
                       cache_manager,
                       metrics_reporter),
-    cp_force_single_prefill_(parallelism_config.prefill_cp_config.is_enabled()
-                             && runtime_config.fifo_scheduler_config.cp_force_single_prefill),
+    max_batch_kv_len_(static_cast<size_t>(std::max<int64_t>(runtime_config.fifo_scheduler_config.max_batch_kv_len, 0))),
     max_batch_tokens_without_cache_(static_cast<size_t>(
         std::max<int64_t>(runtime_config.fifo_scheduler_config.max_batch_tokens_without_cache, 0))),
     prefill_cp_size_(parallelism_config.prefill_cp_config.is_enabled() ?
@@ -42,7 +42,7 @@ FIFOScheduler::FIFOScheduler(const RuntimeConfig&                   runtime_conf
                      max_generate_batch_size_,
                      max_batch_tokens_size_,
                      max_batch_tokens_without_cache_,
-                     cp_force_single_prefill_,
+                     force_single_prefill_,
                      prefill_cp_size_,
                      max_inited_kv_cache_streams_,
                      enable_batch_cache_reuse_);
@@ -68,6 +68,10 @@ void FIFOScheduler::cancelExtraStreams() {
     cancelGroups(waiting_group_queue_);
     cancelGroups(loading_cache_group_queue_);
     cancelStreams(pending_decode_streams_);
+    for (const auto& stream : queued_captures_) {
+        stream->cancelHiddenStateCapture();
+    }
+    queued_captures_.clear();
 }
 
 int64_t FIFOScheduler::extraOnflightStreams() const {
@@ -86,6 +90,31 @@ void FIFOScheduler::appendExtraRunningTaskList(std::vector<EngineScheduleInfo::T
     appendTaskInfos(task_list, pending_decode_streams_);
 }
 
+absl::Status FIFOScheduler::enqueue(const GenerateStreamPtr& stream) {
+    RTP_LLM_PROFILE_FUNCTION();
+    if (!checkInputLength(stream)) {
+        return absl::InvalidArgumentError("Check input length failed");
+    }
+    auto chunk_status = checkChunkedPrefillRequest(stream);
+    if (!chunk_status.ok()) {
+        return chunk_status;
+    }
+    CaptureSet captures;
+    if (stream->hasHiddenStateCaptureReservation()) {
+        captures.insert(stream);
+    }
+    stream->recordSchedulerEnqueueTime(autil::TimeUtility::currentTimeInMicroSeconds());
+    {
+        std::lock_guard<std::mutex> lock(lock_);
+        waiting_streams_.emplace_back(stream);
+        // Commit the preallocated nodes only after queue insertion (shared_ptr ordering cannot throw).
+        queued_captures_.merge(captures);
+        schedule_trigger_ = true;
+    }
+    cond_.notify_all();
+    return absl::OkStatus();
+}
+
 std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
 FIFOScheduler::enqueueGroup(const vector<GenerateStreamPtr>& streams) {
     RTP_LLM_PROFILE_FUNCTION();
@@ -102,11 +131,15 @@ FIFOScheduler::enqueueGroup(const vector<GenerateStreamPtr>& streams) {
     enqueue_successes.reserve(streams.size());
     std::vector<GenerateStreamPtr> valid_streams;
     valid_streams.reserve(streams.size());
+    CaptureSet captures;
     for (const auto& stream : streams) {
         const bool success = checkInputLength(stream) && checkChunkedPrefillRequest(stream).ok();
         enqueue_successes.push_back(success);
         if (success) {
             valid_streams.push_back(stream);
+            if (stream->hasHiddenStateCaptureReservation()) {
+                captures.insert(stream);
+            }
         }
     }
 
@@ -137,6 +170,7 @@ FIFOScheduler::enqueueGroup(const vector<GenerateStreamPtr>& streams) {
         } else {
             waiting_group_queue_.emplace_back(valid_streams.begin(), valid_streams.end());
         }
+        queued_captures_.merge(captures);
         schedule_trigger_ = true;
     }
     cond_.notify_all();
@@ -164,7 +198,7 @@ bool FIFOScheduler::evaluateRunningBatch(const ScheduleRuntime&   schedule_runti
     }
     // Conservative CP prefill mode: cap at one stream per round unless
     // runtime config explicitly allows CP prefill batching.
-    if (cp_force_single_prefill_ && admitted_stream_count > 0) {
+    if (force_single_prefill_ && admitted_stream_count > 0) {
         return false;
     }
     if (running_streams_.size() + pending_decode_streams_.size() + admitted_stream_count + 1
@@ -174,6 +208,7 @@ bool FIFOScheduler::evaluateRunningBatch(const ScheduleRuntime&   schedule_runti
 
     return fitsPrefillTokenLimits(admitted_stream_count,
                                   schedule_runtime.admitted_prefill_token_size_with_cache,
+                                  schedule_runtime.admitted_prefill_token_size_without_cache,
                                   schedule_runtime.admitted_prefill_max_seq_len_with_cache,
                                   schedule_runtime.admitted_prefill_sequence_count,
                                   new_stream);
@@ -193,22 +228,28 @@ bool FIFOScheduler::evaluateRunningBatch(const std::list<GenerateStreamPtr>& str
     if (!running_streams_.empty()) {
         return false;
     }
-    if (cp_force_single_prefill_ && admitted_count > 0) {
+    if (force_single_prefill_ && admitted_count > 0) {
         return false;
     }
     if (running_streams_.size() + admitted_count + 1 > max_generate_batch_size_) {
         return false;
     }
-    size_t admitted_tokens         = 0;
-    size_t admitted_max_seq_len    = 0;
-    size_t admitted_sequence_count = 0;
+    size_t admitted_tokens               = 0;
+    size_t admitted_tokens_without_cache = 0;
+    size_t admitted_max_seq_len          = 0;
+    size_t admitted_sequence_count       = 0;
     for (const auto& stream : streams) {
         admitted_tokens += prefillTokenCostWithCache(stream);
+        admitted_tokens_without_cache += prefillTokenCostWithoutCache(stream);
         admitted_max_seq_len = std::max(admitted_max_seq_len, prefillSeqLenWithCache(stream));
         admitted_sequence_count += static_cast<size_t>(stream->currentBatchSize());
     }
-    return fitsPrefillTokenLimits(
-        admitted_count, admitted_tokens, admitted_max_seq_len, admitted_sequence_count, new_stream);
+    return fitsPrefillTokenLimits(admitted_count,
+                                  admitted_tokens,
+                                  admitted_tokens_without_cache,
+                                  admitted_max_seq_len,
+                                  admitted_sequence_count,
+                                  new_stream);
 }
 
 bool FIFOScheduler::evaluateRunningMemory(const list<GenerateStreamPtr>& streams,
@@ -221,12 +262,16 @@ bool FIFOScheduler::evaluateRunningMemory(const list<GenerateStreamPtr>& streams
 
 bool FIFOScheduler::fitsPrefillTokenLimits(size_t                   admitted_stream_count,
                                            size_t                   admitted_tokens,
+                                           size_t                   admitted_tokens_without_cache,
                                            size_t                   admitted_max_seq_len,
                                            size_t                   admitted_sequence_count,
                                            const GenerateStreamPtr& candidate) const {
     // Preserve the historical singleton fast path for all execution modes,
     // including when the batch token budget is smaller than the prompt or zero.
-    if (admitted_stream_count == 0 && candidate->contextLength() + running_streams_.size() < int(max_seq_len_)) {
+    // Prefill-only requests need no decode-token reserve at the sequence limit.
+    const auto singleton_tokens = candidate->contextLength() + running_streams_.size();
+    if (admitted_stream_count == 0
+        && (singleton_tokens < max_seq_len_ || (isPrefillOnly(candidate) && singleton_tokens == max_seq_len_))) {
         return true;
     }
 
@@ -234,6 +279,19 @@ bool FIFOScheduler::fitsPrefillTokenLimits(size_t                   admitted_str
     // Prefill is not mixed with a running batch, so this is normally zero, but
     // keeping it here makes both callers retain the original boundary semantics.
     const auto running_token_reserve = running_streams_.size();
+    if (max_batch_kv_len_ > 0) {
+        const auto fits = [running_token_reserve, prefill_only = isPrefillOnly(candidate)](
+                              size_t admitted, size_t candidate_tokens, size_t limit) {
+            if (running_token_reserve >= limit) {
+                return false;
+            }
+            const auto available_tokens = limit - running_token_reserve - (prefill_only ? 0 : 1);
+            return admitted <= available_tokens && candidate_tokens <= available_tokens - admitted;
+        };
+        return fits(admitted_tokens, prefillTokenCostWithCache(candidate), max_batch_kv_len_)
+               && fits(admitted_tokens_without_cache, prefillTokenCostWithoutCache(candidate), max_batch_tokens_size_);
+    }
+
     if (running_token_reserve >= max_batch_tokens_size_) {
         return false;
     }
@@ -358,18 +416,16 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
     // queues. group_id/group_size on a stream in waiting_streams are status metadata;
     // they must not delay or isolate ordinary FIFO admission.
 
-    bool       has_execution_mode      = false;
-    bool       scheduling_prefill_only = false;
+    GenerateStreamPtr scheduling_stream;
     const auto capture_execution_mode  = [&](const list<GenerateStreamPtr>& streams) {
-        if (has_execution_mode) {
+        if (scheduling_stream) {
             return;
         }
         const auto it = std::find_if(streams.begin(), streams.end(), [](const auto& stream) {
             return stream && stream->getStatus() == StreamState::RUNNING;
         });
         if (it != streams.end()) {
-            has_execution_mode      = true;
-            scheduling_prefill_only = isPrefillOnly(*it);
+            scheduling_stream = *it;
         }
     };
     capture_execution_mode(running_streams_);
@@ -389,6 +445,7 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
             ++last_admitted_context_batch_size_;
             last_admitted_context_token_size_ += stream->contextLength();
             schedule_runtime.admitted_prefill_token_size_without_cache += prefillTokenCostWithoutCache(stream);
+            schedule_runtime.forward_prefill_token_size_without_cache += prefillTokenCostWithoutCache(stream);
         }
     }
 
@@ -410,16 +467,15 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
             continue;
         }
 
-        const bool prefill_only = isPrefillOnly(stream);
-        if (has_execution_mode && scheduling_prefill_only != prefill_only) {
+        if (scheduling_stream && !areStreamsBatchCompatible(scheduling_stream, stream)) {
             continue;
         }
 
-        // Stop admitting new work once this scheduling round reaches the uncached
-        // token quota. Keep scanning so errored streams behind it can still be
-        // finalized.
+        // Stop admitting new work once the executable prefill batch reaches the uncached
+        // token quota. Pending cache loads and waiters do not consume this quota.
+        // Keep scanning so errored streams behind it can still be finalized.
         if (max_batch_tokens_without_cache_ > 0
-            && schedule_runtime.admitted_prefill_token_size_without_cache >= max_batch_tokens_without_cache_) {
+            && schedule_runtime.forward_prefill_token_size_without_cache >= max_batch_tokens_without_cache_) {
             continue;
         }
 
@@ -435,7 +491,9 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
             continue;
         }
 
-        if (!evaluateRunningBatch(schedule_runtime, stream)) {
+        bool newly_reserved = false;
+        if (!evaluateRunningBatch(schedule_runtime, stream)
+            || !stream->streamCacheResource().reserveLinearReplaySlot(&newly_reserved)) {
             continue;
         }
 
@@ -454,11 +512,13 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
         const bool scheduling_progress = new_state == StreamState::RUNNING || new_state == StreamState::LOADING_CACHE
                                          || (new_state == StreamState::WAITING && (kv_initialized || load_initiated));
 
+        if (newly_reserved && !scheduling_progress) {
+            stream->streamCacheResource().releaseUnusedLinearReplaySlot();
+        }
         if (scheduling_progress) {
             // A failed KV allocation owns no work this round and must not pin its execution mode.
-            if (!has_execution_mode) {
-                has_execution_mode      = true;
-                scheduling_prefill_only = prefill_only;
+            if (!scheduling_stream) {
+                scheduling_stream = stream;
             }
             // Admission limits cover every stream that made progress in this
             // round, including an async cache load. Otherwise multiple pending
@@ -476,6 +536,9 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
                 ++last_admitted_context_batch_size_;
                 last_admitted_context_token_size_ += stream->contextLength();
                 schedule_runtime.admitted_prefill_token_size_without_cache += prefillTokenCostWithoutCache(stream);
+                if (new_state == StreamState::RUNNING) {
+                    schedule_runtime.forward_prefill_token_size_without_cache += prefillTokenCostWithoutCache(stream);
+                }
             }
         }
 
@@ -488,6 +551,14 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
 
 void FIFOScheduler::advanceLoadingGroup(StreamGroup& group) {
     for (auto it = group.begin(); it != group.end();) {
+        // Ready context members have not executed yet. Advancing RUNNING would
+        // perform decode KV maintenance in PDFUSION and can prune prefix pages
+        // still needed by their first prefill. Continue polling terminal events.
+        if ((*it)->getStatus() == StreamState::RUNNING && (*it)->isContextStream() && !(*it)->checkTimeoutAndHasError()
+            && !(*it)->hasEvent(StreamEvents::GenerateDone)) {
+            ++it;
+            continue;
+        }
         auto state = (*it)->moveToNext();
         // Cache completion returns to WAITING, but this group already owns its admission.
         // Resume it immediately so a ready group does not consume another scheduling round.
@@ -503,7 +574,23 @@ void FIFOScheduler::advanceLoadingGroup(StreamGroup& group) {
 }
 
 void FIFOScheduler::moveGroupToNewStreams(StreamGroup& group) {
+    size_t forward_prefill_tokens = 0;
+    for (const auto& stream : new_streams_) {
+        if (stream->isContextStream()) {
+            forward_prefill_tokens += prefillTokenCostWithoutCache(stream);
+        }
+    }
     for (auto it = group.begin(); it != group.end();) {
+        // A prepared group may contain RUNNING members while another member is
+        // still loading. Only charge tokens when a member actually joins this
+        // execution batch, using its final cache reuse length.
+        if ((*it)->isContextStream()) {
+            if (max_batch_tokens_without_cache_ > 0 && forward_prefill_tokens >= max_batch_tokens_without_cache_) {
+                break;
+            }
+            // Preserve the soft limit: keep the stream that crosses the quota.
+            forward_prefill_tokens += prefillTokenCostWithoutCache(*it);
+        }
         accountBatchMetrics(*it);
         new_streams_.splice(new_streams_.end(), group, it++);
     }
@@ -518,7 +605,10 @@ void FIFOScheduler::dispatchPreparedGroup(StreamGroup& group) {
         group.begin(), group.end(), [](const auto& stream) { return stream->getStatus() == StreamState::RUNNING; });
     if (all_running) {
         moveGroupToNewStreams(group);
-    } else {
+    }
+    if (!group.empty()) {
+        // Keep both pending loads and quota-deferred ready members in their
+        // original group, ahead of later groups.
         moveGroupToAllocatingGroup(group);
     }
 }
@@ -544,7 +634,9 @@ void FIFOScheduler::evaluateLoadingCacheGroupQueue() {
     }
 
     moveGroupToNewStreams(group);
-    loading_cache_group_queue_.pop_front();
+    if (group.empty()) {
+        loading_cache_group_queue_.pop_front();
+    }
 }
 
 bool FIFOScheduler::loadingGroupReady() const {
@@ -585,12 +677,17 @@ void FIFOScheduler::evaluateWaitingGroupQueue() {
     for (auto it = group.begin(); it != group.end();) {
         auto       current           = it++;
         auto&      stream            = *current;
+        if (!admitted_streams.empty() && !areStreamsBatchCompatible(admitted_streams.front(), stream)) {
+            continue;
+        }
         const bool already_inited_kv = stream->curBlocksNum() > 0;
         if (max_inited_kv_cache_streams_ > 0 && !already_inited_kv
             && inited_kv_streams + newly_inited_kv_streams >= max_inited_kv_cache_streams_) {
             continue;
         }
-        if (!evaluateRunningBatch(admitted_streams, stream)) {
+        bool newly_reserved = false;
+        if (!evaluateRunningBatch(admitted_streams, stream)
+            || !stream->streamCacheResource().reserveLinearReplaySlot(&newly_reserved)) {
             continue;
         }
 
@@ -599,6 +696,9 @@ void FIFOScheduler::evaluateWaitingGroupQueue() {
             stream->reportEvent(StreamEvents::CanRun);
         }
         const auto state = stream->moveToNext();
+        if (newly_reserved && state == StreamState::WAITING) {
+            stream->streamCacheResource().releaseUnusedLinearReplaySlot();
+        }
         if (!already_inited_kv && stream->curBlocksNum() > 0) {
             ++newly_inited_kv_streams;
         }
@@ -657,6 +757,27 @@ bool FIFOScheduler::partitionChunkContinuations() {
         return true;
     }
     return false;
+}
+
+void FIFOScheduler::retireQueuedCaptures() {
+    if (queued_captures_.empty()) {
+        return;
+    }
+    // Once selected, even a concurrently cancelled row belongs to the forward batch.
+    for (const auto& stream : new_streams_) {
+        queued_captures_.erase(stream);
+    }
+    // A barrier can defer both admission and terminal cleanup indefinitely. Return the token
+    // without advancing the row, dismantling its group, or waiting for the last RPC reference.
+    for (auto it = queued_captures_.begin(); it != queued_captures_.end();) {
+        const auto& stream = *it;
+        if (stream->isFinished() || stream->checkTimeoutAndHasError()) {
+            stream->cancelHiddenStateCapture();
+            it = queued_captures_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 absl::StatusOr<ScheduleOutput> FIFOScheduler::schedule() {
@@ -806,8 +927,10 @@ absl::StatusOr<ScheduleOutput> FIFOScheduler::schedule() {
             }
         }
     }
+    retireQueuedCaptures();
     running_streams_.insert(running_streams_.end(), new_streams_.begin(), new_streams_.end());
     new_streams_.clear();
+    updateCacheExposedWait();
 
     // If streams were scheduled, trigger next scheduling round
     if (waiting_streams_.size() < waiting_size_before_admission) {
@@ -839,6 +962,43 @@ absl::StatusOr<ScheduleOutput> FIFOScheduler::schedule() {
     reportMetrics();
     last_schedule_time_ = autil::TimeUtility::currentTimeInMilliSeconds();
     return ScheduleOutput{running_streams_};
+}
+
+void FIFOScheduler::updateCacheExposedWait() {
+    // Measure scheduler-observed stalls between batches, after both lanes had
+    // a chance to provide runnable work. A group parked here may already be ready.
+    const bool waiting_for_cache =
+        running_streams_.empty()
+        && (!loading_cache_streams_.empty()
+            || (!loading_cache_group_queue_.empty()
+                && std::any_of(loading_cache_group_queue_.front().begin(),
+                               loading_cache_group_queue_.front().end(),
+                               [](const auto& stream) { return stream->getStatus() == StreamState::LOADING_CACHE; })));
+    if (telemetry::TelemetryRuntime::isActive()) {
+        const auto observation_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
+        // When ordinary or group waiters also remain, an empty batch has more
+        // than one possible blocker; do not attribute that interval to cache.
+        const bool cache_only_stall =
+            waiting_for_cache && waiting_streams_.empty() && waiting_group_queue_.empty() && !need_fill_fake_stream_;
+        const auto observe_stream = [cache_only_stall, observation_time_us](const GenerateStreamPtr& stream) {
+            if (!stream->isContextStream() || stream->getStatus() != StreamState::LOADING_CACHE) {
+                return;
+            }
+            if (cache_only_stall) {
+                stream->startCacheExposedWait(observation_time_us);
+            } else {
+                stream->endCacheExposedWait(observation_time_us);
+            }
+        };
+        for (const auto& stream : loading_cache_streams_) {
+            observe_stream(stream);
+        }
+        if (!loading_cache_group_queue_.empty()) {
+            for (const auto& stream : loading_cache_group_queue_.front()) {
+                observe_stream(stream);
+            }
+        }
+    }
 }
 
 int64_t FIFOScheduler::waitingStreamsSize() {

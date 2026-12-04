@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <torch/torch.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
 
 #include "rtp_llm/cpp/cache/BlockInfo.h"
@@ -130,7 +131,12 @@ public:
 
     void read(const std::vector<std::pair<torch::Tensor, std::shared_ptr<RemoteBuffer>>>& pairs,
               RdmaReadCallback cb,
-              uint64_t) override {
+              uint64_t,
+              std::function<bool()> is_cancelled) override {
+        if (is_cancelled && is_cancelled()) {
+            cb(TransferErrorCode::CANCELLED, "mock RDMA read cancelled before submission");
+            return;
+        }
         if (!success_) {
             cb(TransferErrorCode::RDMA_FAILED, "mock RDMA read failed");
             return;
@@ -199,7 +205,17 @@ public:
 
     void read(const std::vector<std::pair<torch::Tensor, std::shared_ptr<RemoteBuffer>>>&,
               RdmaReadCallback cb,
-              uint64_t) override {
+              uint64_t,
+              std::function<bool()> is_cancelled) override {
+        const int call = read_calls_.fetch_add(1) + 1;
+        if (is_cancelled && is_cancelled()) {
+            cb(TransferErrorCode::CANCELLED, "mock RDMA read cancelled before submission");
+            return;
+        }
+        if (call == fail_inline_on_call_) {
+            cb(TransferErrorCode::RDMA_FAILED, "mock inline RDMA failure");
+            return;
+        }
         std::lock_guard<std::mutex> lock(mu_);
         held_callbacks_.push_back(std::move(cb));
     }
@@ -241,6 +257,8 @@ public:
     }
 
     std::atomic<int> close_count_{0};
+    std::atomic<int> read_calls_{0};
+    int fail_inline_on_call_ = -1;
 
 private:
     const bool                    flush_on_close_;
@@ -312,6 +330,15 @@ static KeyBlockInfoMap makeKvBlocks(int64_t cache_key, void* dst_addr, size_t si
     KeyBlockInfoMap result;
     result[cache_key] = kbi;
     return result;
+}
+
+// The receive service copies on its own stream after raw pointers are published.
+// Finish only the test producer stream: B5 deliberately blocks the copy stream.
+static torch::Tensor makeReadyCudaZeros(size_t bytes) {
+    auto tensor =
+        torch::zeros({static_cast<int64_t>(bytes)}, torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA));
+    at::cuda::getCurrentCUDAStream(tensor.get_device()).synchronize();
+    return tensor;
 }
 
 static KeyBlockInfoMap makeCudaKvBlocks(int64_t cache_key, const torch::Tensor& tensor) {
@@ -443,6 +470,27 @@ TEST_F(RdmaTransferServiceTest, StagingPoolTimeoutDoesNotRetainReleasedSlot) {
     EXPECT_EQ(memory_manager->dereg_count.load(), 1);
 }
 
+TEST_F(RdmaTransferServiceTest, CancellingStagingWaitDoesNotRequireFreeSlot) {
+    auto memory_manager = std::make_shared<MockRdmaMemoryManager>();
+    auto pool = RdmaStagingBufferPool::create(
+        memory_manager, HostStagingBlockPool::kAlignment, HostStagingBlockPool::kAlignment);
+    ASSERT_NE(pool, nullptr);
+    auto held = pool->mallocBatchWithBackoff(1, std::chrono::seconds(1));
+    ASSERT_TRUE(held.has_value());
+    auto task = std::make_shared<TransferTask>(KeyBlockInfoMap{}, currentTimeMs() + 5000);
+    auto wait = std::async(std::launch::async, [pool, task] {
+        return pool->mallocBatchWithBackoff(1, std::chrono::seconds(5), task);
+    });
+
+    EXPECT_EQ(wait.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+    task->cancel();
+    ASSERT_EQ(wait.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    EXPECT_FALSE(wait.get().has_value());
+
+    held.reset();
+    EXPECT_TRUE(pool->mallocBatchWithBackoff(1, std::chrono::seconds(1)).has_value());
+}
+
 TEST_F(RdmaTransferServiceTest, A3_RdmaReadToPinnedStagingThenH2d_Success) {
     service_.reset();
     auto memory_manager = std::make_shared<MockRdmaMemoryManager>();
@@ -457,8 +505,7 @@ TEST_F(RdmaTransferServiceTest, A3_RdmaReadToPinnedStagingThenH2d_Success) {
     constexpr size_t size = 64;
     char src[size];
     std::memset(src, 'C', size);
-    auto dst =
-        torch::zeros({static_cast<int64_t>(size)}, torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA));
+    auto dst  = makeReadyCudaZeros(size);
     auto task = task_store_->addTask("k_a3", makeCudaKvBlocks(1, dst), currentTimeMs() + 5000);
     ASSERT_NE(task, nullptr);
 
@@ -497,10 +544,8 @@ TEST_F(RdmaTransferServiceTest, A4_TotalBytesAllowTransferToSpanDerivedStagingBl
     char src1[size];
     std::memset(src0, 'D', size);
     std::memset(src1, 'E', size);
-    auto dst0 =
-        torch::zeros({static_cast<int64_t>(size)}, torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA));
-    auto dst1 =
-        torch::zeros({static_cast<int64_t>(size)}, torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA));
+    auto dst0 = makeReadyCudaZeros(size);
+    auto dst1 = makeReadyCudaZeros(size);
 
     auto blocks = makeCudaKvBlocks(1, dst0);
     blocks.emplace(2, makeCudaKvBlocks(2, dst1).at(2));
@@ -540,7 +585,7 @@ TEST_F(RdmaTransferServiceTest, B1_ContextTimeout_NoMatchingRecvTask) {
     EXPECT_EQ(resp.error_code(), ::rdma_transfer::RDMA_TRANSFER_CONTEXT_TIMEOUT);
 }
 
-TEST_F(RdmaTransferServiceTest, B3_ReadFailureIsNotReclassifiedByElapsedTaskDeadline) {
+TEST_F(RdmaTransferServiceTest, B3_ExpiredRecvTaskIsRejectedBeforeRead) {
     service_.reset();
     auto failing_client = std::make_shared<MockRdmaClient>(true /*conn*/, false /*read*/);
     service_ = std::make_shared<RdmaTransferService>(task_store_, failing_client);
@@ -557,8 +602,8 @@ TEST_F(RdmaTransferServiceTest, B3_ReadFailureIsNotReclassifiedByElapsedTaskDead
     auto closure = issueTransfer(&req, &resp);
 
     ASSERT_TRUE(closure->waitFor(kWait));
-    EXPECT_EQ(resp.error_code(), ::rdma_transfer::RDMA_TRANSFER_RDMA_FAILED);
-    EXPECT_NE(resp.error_message().find("mock RDMA read failed"), std::string::npos);
+    EXPECT_EQ(resp.error_code(), ::rdma_transfer::RDMA_TRANSFER_CONTEXT_TIMEOUT);
+    EXPECT_NE(resp.error_message().find("matched RDMA transfer expired before worker enqueue"), std::string::npos);
 }
 
 TEST_F(RdmaTransferServiceTest, B4_WatchdogRepliesBeforePhysicalCallbackButTaskRemainsInflight) {
@@ -631,8 +676,7 @@ TEST_F(RdmaTransferServiceTest, B5_BlockedStagingH2d_KeepsTaskInflightAfterDeadl
     ASSERT_EQ(stream_primed_future.get(), cudaSuccess);
 
     std::memset(src, 'J', size);
-    dst =
-        torch::zeros({static_cast<int64_t>(size)}, torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA));
+    dst                       = makeReadyCudaZeros(size);
     const int64_t deadline_ms = currentTimeMs() + 100;
     auto task = task_store_->addTask("k_b5", makeCudaKvBlocks(1, dst), deadline_ms);
     ASSERT_NE(task, nullptr);
@@ -1137,5 +1181,39 @@ TEST(RdmaReadFirstCauseTest, LaterIndexFailureSurvivesWatchdogAndCancellationUnt
     EXPECT_EQ(task->errorCode(), TransferErrorCode::RDMA_FAILED);
     EXPECT_EQ(task->errorMessage(), first_message);
     EXPECT_EQ(response.error_message(), first_message);
+}
+
+TEST(RdmaReadFirstCauseTest, InlineFailureSkipsUnsentBatchesAndDrainsEarlierRead) {
+    auto store = std::make_shared<TransferTaskStore>();
+    auto client = std::make_shared<HangingRdmaClient>();
+    client->conn_->fail_inline_on_call_ = 2;
+    RdmaTransferService service(store, client);
+    service.per_connection_block_count_ = 1;
+    char source[3][64]{};
+    char target[3][64]{};
+    const auto deadline = currentTimeMs() + 60000;
+    auto blocks = makeKvBlocks(1, target[0], 64);
+    for (int i = 1; i < 3; ++i) {
+        blocks.emplace(i + 1, makeKvBlocks(i + 1, target[i], 64).at(i + 1));
+    }
+    auto task = store->addTask("inline-error", std::move(blocks), deadline);
+    ASSERT_NE(task, nullptr);
+    auto request = makeRequest("inline-error", deadline);
+    for (int i = 0; i < 3; ++i) {
+        addRdmaBlock(request, i + 1, source[i], 64);
+    }
+    ::rdma_transfer::RdmaLayerBlockTransferResponse response;
+    MockRpcController controller;
+    BlockingClosure closure;
+    auto context = std::make_shared<RdmaTaskContext>(&controller, &request, &response, &closure, nullptr);
+    context->setTask(task);
+    service.transferViaRdma(context);
+    EXPECT_EQ(client->conn_->read_calls_.load(), 2);
+    EXPECT_FALSE(closure.waitFor(std::chrono::milliseconds(0)));
+    EXPECT_FALSE(task->done());
+    client->conn_->completeAll(true);
+    EXPECT_TRUE(closure.waitFor(std::chrono::milliseconds(0)));
+    EXPECT_TRUE(task->done());
+    EXPECT_EQ(response.error_code(), ::rdma_transfer::RDMA_TRANSFER_RDMA_FAILED);
 }
 }  // namespace rtp_llm::transfer::barex_rdma

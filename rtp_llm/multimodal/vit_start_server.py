@@ -24,7 +24,11 @@ def vit_start_server(
     http_port: Optional[int] = None,
     is_proxy_mode: bool = False,
     rdma_port: Optional[int] = None,
+    service_draining=None,
 ):
+    from rtp_llm.metrics import kmonitor
+
+    kmonitor.bind_service_draining(service_draining)
     # Set server_id on the passed config
     py_env_configs.server_config.vit_server_id = server_id
     if rdma_port is not None:
@@ -74,6 +78,7 @@ def vit_start_server(
         f"[VIT_SERVER_{server_id}] Creating multimodal process engine finished"
     )
 
+    vit_process_engine.start_remote_embedding_cache()
     app = VitEndpointApp(py_env_configs, vit_process_engine, local_rank)
     app.start(
         grpc_port=grpc_port,

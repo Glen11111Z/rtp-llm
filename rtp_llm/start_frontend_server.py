@@ -18,6 +18,11 @@ from rtp_llm.utils.concurrency_controller import (
     ConcurrencyController,
     set_global_controller,
 )
+from rtp_llm.utils.scr.template_utils import (
+    ScrParticipantManifest,
+    arrive_scr_template_barrier,
+    template_phase_active,
+)
 
 setup_logging()
 
@@ -46,7 +51,12 @@ def start_frontend_server(
     server_id: int,
     global_controller: ConcurrencyController,
     py_env_configs: PyEnvConfigs,
+    service_draining=None,
+    scr_manifest: ScrParticipantManifest | None = None,
 ):
+    from rtp_llm.metrics import kmonitor
+
+    kmonitor.bind_service_draining(service_draining)
     pc = py_env_configs.parallelism_config
     # Topology uses the global rank; listening ports use the derived local rank.
     set_parallelism_config(
@@ -76,7 +86,32 @@ def start_frontend_server(
         set_global_controller(global_controller)
         separated_frontend = py_env_configs.role_config.role_type == RoleType.FRONTEND
         app = FrontendApp(py_env_configs, separated_frontend)
-        app.start()
+
+        def on_prebind() -> None:
+            if not template_phase_active():
+                return
+            if scr_manifest is None:
+                # A template phase without a manifest means the launcher did
+                # not enroll this process; binding anyway would serve during
+                # the snapshot and leave the quorum incomplete.
+                raise RuntimeError(
+                    "SCR template phase is active but the frontend participant "
+                    "manifest is missing"
+                )
+            worker_id = scr_manifest.worker_id("frontend", f"{world_rank}:{server_id}")
+            result = arrive_scr_template_barrier(
+                worker_id=worker_id,
+                worker_num=scr_manifest.worker_num,
+                fail_closed=True,
+            )
+            logging.info(
+                "sCR frontend reached prebind arrival worker_id=%d worker_num=%d result=%r",
+                worker_id,
+                scr_manifest.worker_num,
+                result,
+            )
+
+        app.start(on_prebind=on_prebind)
     except BaseException as e:
         logging.error(
             f"start frontend server error: {e}, trace: {traceback.format_exc()}"

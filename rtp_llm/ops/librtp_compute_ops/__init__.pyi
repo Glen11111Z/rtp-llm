@@ -12,6 +12,8 @@ __all__: list[str] = [
     "CacheGroupType",
     "CacheStoreWriter",
     "LayerKVCache",
+    "LinearReplayInputs",
+    "LinearReplayLayerCache",
     "KVCache",
     "ParamsBase",
     "PyAttentionInputs",
@@ -49,7 +51,7 @@ class BertEmbeddingInputs:
     ) -> None: ...
     def __repr__(self) -> str: ...
     @property
-    def combo_position_ids(self) -> torch.Tensor:
+    def combo_position_ids(self) -> torch.Tensor | None:
         """
         Combined position IDs tensor
         """
@@ -57,7 +59,7 @@ class BertEmbeddingInputs:
     @combo_position_ids.setter
     def combo_position_ids(self, arg0: torch.Tensor) -> None: ...
     @property
-    def combo_tokens_type_ids(self) -> torch.Tensor:
+    def combo_tokens_type_ids(self) -> torch.Tensor | None:
         """
         Combined token type IDs tensor
         """
@@ -73,7 +75,7 @@ class BertEmbeddingInputs:
     @input_embedding_scalar.setter
     def input_embedding_scalar(self, arg0: float) -> None: ...
     @property
-    def position_encoding(self) -> torch.Tensor:
+    def position_encoding(self) -> torch.Tensor | None:
         """
         Position encoding tensor
         """
@@ -81,7 +83,7 @@ class BertEmbeddingInputs:
     @position_encoding.setter
     def position_encoding(self, arg0: torch.Tensor) -> None: ...
     @property
-    def token_type_embedding(self) -> torch.Tensor:
+    def token_type_embedding(self) -> torch.Tensor | None:
         """
         Token type embedding tensor
         """
@@ -119,6 +121,24 @@ class CacheGroupType:
     @property
     def value(self) -> int: ...
 
+class LinearReplayInputs:
+    def __init__(self) -> None: ...
+    slot_ids: torch.Tensor
+    active_block_ids: torch.Tensor
+    prev_accept_lengths: torch.Tensor
+    history_valid_lengths: torch.Tensor
+    history_log_banks: torch.Tensor
+    init_kinds: torch.Tensor
+    state_read_block_ids: torch.Tensor
+    anchor_processed_lengths: torch.Tensor
+
+class LinearReplayLayerCache:
+    def __init__(self) -> None: ...
+    k: torch.Tensor
+    u: torch.Tensor
+    g: torch.Tensor
+    conv_inputs: torch.Tensor
+
 class LayerKVCache:
     """Per-layer KV cache view. Returned by KVCache.get_layer_cache()."""
 
@@ -149,6 +169,11 @@ class LayerKVCache:
 
     @kv_scale_base.setter
     def kv_scale_base(self, arg0: torch.Tensor) -> None: ...
+    linear_replay: LinearReplayLayerCache | None
+    @property
+    def group_id(self) -> int:
+        """Physical cache group index, or -1 for a standalone view."""
+
     @property
     def layer_id(self) -> int:
         """
@@ -237,6 +262,10 @@ class PyAttentionInputs:
     is_prefill: bool
     is_s_padded: bool
     is_target_verify: bool
+    is_draft_extend: bool
+    mtp_indexer_seed_rows: torch.Tensor
+    linear_replay: LinearReplayInputs | None
+    is_packed_target_verify: bool
     padding_offset: torch.Tensor
     prefill_cuda_graph_copy_params: PyPrefillCudaGaphCopyParams | None
     prefix_lengths: torch.Tensor
@@ -275,7 +304,7 @@ class PyEmbeddingInputs:
     def __init__(self) -> None: ...
     def __repr__(self) -> str: ...
     @property
-    def combo_tokens_type_ids(self) -> torch.Tensor:
+    def combo_tokens_type_ids(self) -> torch.Tensor | None:
         """
         Combined token type IDs tensor
         """
@@ -283,7 +312,7 @@ class PyEmbeddingInputs:
     @combo_tokens_type_ids.setter
     def combo_tokens_type_ids(self, arg0: torch.Tensor) -> None: ...
     @property
-    def text_tokens_mask(self) -> torch.Tensor:
+    def text_tokens_mask(self) -> torch.Tensor | None:
         """
         Text tokens mask tensor
         """
@@ -309,6 +338,9 @@ class PyModelInputs:
     need_all_hidden_states: bool
     need_all_logits: bool
     engram_token_windows: torch.Tensor
+    expert_token_counts: torch.Tensor | None
+    input_ids_host: torch.Tensor | None
+    text_tokens_mask_host: torch.Tensor | None
     @typing.overload
     def __init__(self) -> None: ...
     @typing.overload
@@ -415,15 +447,39 @@ class PyModelOutputs:
         Initialize with hidden states and speculative target features
         """
 
+    @typing.overload
+    def __init__(
+        self,
+        hidden_states: torch.Tensor,
+        mtp_target_hidden_states: torch.Tensor,
+        dspark_confidence_hidden_logits: torch.Tensor,
+    ) -> None:
+        """Initialize with hidden states, target features and scalar confidence contributions."""
+
     @property
     def hidden_states(self) -> torch.Tensor:
         """
-        Hidden states output tensor
+        Canonical hidden states output tensor
         """
 
     @hidden_states.setter
     def hidden_states(self, arg0: torch.Tensor) -> None: ...
+    @property
+    def captured_hidden_states(self) -> torch.Tensor | None:
+        """
+        Optional packed hidden states for capture side path
+        """
 
+    @captured_hidden_states.setter
+    def captured_hidden_states(self, arg0: torch.Tensor | None) -> None: ...
+    @property
+    def capture_error(self) -> str | None:
+        """
+        Recoverable capture-side diagnostic
+        """
+
+    @capture_error.setter
+    def capture_error(self, arg0: str | None) -> None: ...
     @property
     def mtp_target_hidden_states(self) -> torch.Tensor | None:
         """
@@ -438,6 +494,13 @@ class PyModelOutputs:
     @pp_intermediates.setter
     def pp_intermediates(self, arg0: dict[str, torch.Tensor]) -> None: ...
 
+    @property
+    def dspark_confidence_hidden_logits(self) -> torch.Tensor | None:
+        """Optional FP32 [tokens, 1] pre-norm hidden contribution to V4.1 confidence logits."""
+
+    @dspark_confidence_hidden_logits.setter
+    def dspark_confidence_hidden_logits(self, arg0: torch.Tensor | None) -> None: ...
+
 class PyMultimodalInputs:
     mm_features_spans: torch.Tensor
     def __init__(self) -> None: ...
@@ -451,7 +514,7 @@ class PyMultimodalInputs:
     @mm_extra_input.setter
     def mm_extra_input(self, arg0: list[torch.Tensor]) -> None: ...
     @property
-    def mm_features_locs(self) -> torch.Tensor:
+    def mm_features_locs(self) -> torch.Tensor | None:
         """
         Multimodal features locations tensor
         """

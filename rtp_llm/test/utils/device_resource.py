@@ -14,6 +14,10 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from filelock import FileLock, Timeout
 
+# Internal allocation receipt consumed by perf launchers. Keep the wrapper
+# independent of perf libraries, and leave ordinary smoke visibility unchanged.
+_GPU_LOCKED_DEVICES_ENV = "RTP_LLM_GPU_LOCKED_DEVICES"
+
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
 )
@@ -171,6 +175,7 @@ def get_gpu_ids(cuda_info: Optional[Tuple[str, int]] = None):
 get_smoke_gpu_pool = get_gpu_ids
 
 
+_NVIDIA_SMI_TIMEOUT_SECONDS = 60
 _nvidia_smi_path: Optional[str] = None
 _nvidia_smi_resolved = False
 
@@ -273,7 +278,7 @@ class DeviceResource:
                 ],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=_NVIDIA_SMI_TIMEOUT_SECONDS,
             )
             if result.returncode != 0:
                 logging.warning(
@@ -349,7 +354,7 @@ class DeviceResource:
                 ],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=_NVIDIA_SMI_TIMEOUT_SECONDS,
             )
             if result.returncode != 0:
                 logging.warning(
@@ -687,7 +692,7 @@ class DeviceResource:
                 ["nvidia-smi", "topo", "-m"],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=_NVIDIA_SMI_TIMEOUT_SECONDS,
             )
             if result.returncode != 0:
                 return []
@@ -811,7 +816,7 @@ def _log_test_placement() -> None:
                 [smi, "-i", gpus, "--query-gpu=uuid", "--format=csv,noheader"],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=_NVIDIA_SMI_TIMEOUT_SECONDS,
             )
             if result.returncode == 0:
                 found = [
@@ -1004,6 +1009,9 @@ def _run_test_command(device_resource: Optional[DeviceResource] = None) -> int:
 
 
 def main():
+    # A receipt is valid only for this invocation's actual lock acquisition.
+    # CPU and no-GPU fallbacks must never forward a previous allocation.
+    os.environ.pop(_GPU_LOCKED_DEVICES_ENV, None)
     # CPU-only targets must not initialize CUDA or acquire GPU locks.
     if os.environ.get("GPU_COUNT") == "0":
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
@@ -1030,6 +1038,7 @@ def main():
         else:
             env_name = "CUDA_VISIBLE_DEVICES"
         os.environ[env_name] = ",".join(gpu_resource.gpu_ids)
+        os.environ[_GPU_LOCKED_DEVICES_ENV] = os.environ[env_name]
         return _run_test_command(gpu_resource)
 
 

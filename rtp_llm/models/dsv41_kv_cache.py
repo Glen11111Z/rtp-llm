@@ -5,9 +5,13 @@ producer layer id and the same cache tag; no duplicate physical pools or native
 model-specific allocator are needed.
 """
 
+import logging
+import os
+
 from rtp_llm.models.dsv4_kv_cache import (
+    CSA_KV_TAG,
+    HCA_KV_TAG,
     _make_dsv4_desc,
-    _use_host_pinned_memory,
     apply_dsv4_explicit_pool_blocks,
     resolve_dsv4_tokens_per_block,
 )
@@ -29,23 +33,30 @@ def build_v41_kv_cache_spec_descs(
     *,
     bounded_replay=False,
     draft=False,
-    fixed_pool_use_host_memory=False,
+    compact_indexer=True,
 ):
     """Declare byte-exact FP4 global/indexer and FP8 sliding-window pools.
 
-    Indexer blocks keep one entry per raw token for both ratios, matching the
-    kernel's payload/scale planes (ratio two fills the first half). CP sizing
-    and placement are delegated to the descriptor's generic policies.
+    Each indexer page stores only the compressed entries. Distinct ratio tags
+    keep the main cache topology's one-physical-prototype-per-tag contract.
+    CP sizing and placement use the descriptor's generic policies.
     """
     global_pools = {
-        ratio: _make_dsv4_desc(
-            f"global_kv_{ratio}", "compressed_kv", 288, DataType.TYPE_UINT8, ratio
-        )
-        for ratio in (1, 2)
+        ratio: _make_dsv4_desc(tag, "compressed_kv", 288, DataType.TYPE_UINT8, ratio)
+        for ratio, tag in ((1, HCA_KV_TAG), (2, CSA_KV_TAG))
     }
     for desc in global_pools.values():
         desc.block_stride_bytes_alignment = 4608  # lcm(512, 288)
-    indexer = _make_dsv4_desc("indexer_kv", "compressed_kv", 68, DataType.TYPE_UINT8, 1)
+    indexer_pools = {
+        ratio: _make_dsv4_desc(
+            "indexer_kv_c2" if compact_indexer and ratio == 2 else "indexer_kv",
+            "compressed_kv",
+            68,
+            DataType.TYPE_UINT8,
+            ratio if compact_indexer else 1,
+        )
+        for ratio in (1, 2)
+    }
     state = _make_dsv4_desc(
         "csa_state", "fixed_state", 2 * head_dim, DataType.TYPE_FP32
     )
@@ -63,9 +74,6 @@ def build_v41_kv_cache_spec_descs(
     reuse = CacheReusePolicyDesc()
     reuse.enable_prefix_reuse = False
     decoder_swa.reuse = reuse
-    if fixed_pool_use_host_memory:
-        for desc in (state, swa, decoder_swa):
-            _use_host_pinned_memory(desc)
     sources = set(source_layers)
     decoder_start = max(sources) + 1 if sources else 0
     descs = []
@@ -79,7 +87,7 @@ def build_v41_kv_cache_spec_descs(
             )
         ]
         if layer_id in sources:
-            layer.extend((global_pools[ratio], indexer))
+            layer.extend((global_pools[ratio], indexer_pools[ratio]))
             if ratio == 2:
                 layer.append(state)
         descs.append(layer)
@@ -89,6 +97,11 @@ def build_v41_kv_cache_spec_descs(
 def configure_v41_kv_cache(model_config, kv_cache_config=None):
     from rtp_llm.models_py.modules.dsv41.bounded_replay import enabled
 
+    # The inherited legacy hook runs after parsed settings have been applied.
+    # Explicit settings may rebuild earlier defaults; the fallback must not.
+    if kv_cache_config is None and model_config.kv_cache_spec_descs:
+        return
+
     attn = model_config.attn_config
     promoted = resolve_dsv4_tokens_per_block(int(attn.tokens_per_block))
     if promoted is not None:
@@ -97,6 +110,7 @@ def configure_v41_kv_cache(model_config, kv_cache_config=None):
         attn.tokens_per_block = promoted
     bounded = enabled()
     draft = bool(model_config.is_mtp)
+    compact_indexer = os.environ.get("DSV41_COMPACT_INDEXER_KV", "1") == "1"
     model_config.hybrid_attention_config.hybrid_attention_types = [
         HybridAttentionType.NONE
     ] * model_config.num_layers
@@ -107,9 +121,7 @@ def configure_v41_kv_cache(model_config, kv_cache_config=None):
         int(attn.size_per_head),
         bounded_replay=bounded,
         draft=draft,
-        fixed_pool_use_host_memory=bool(
-            kv_cache_config and kv_cache_config.dsv4_fixed_pool_use_memory
-        ),
+        compact_indexer=compact_indexer,
     )
     fixed_blocks = (
         int(kv_cache_config.dsv4_fixed_pool_blocks or 0) if kv_cache_config else 0
@@ -117,10 +129,30 @@ def configure_v41_kv_cache(model_config, kv_cache_config=None):
     if fixed_blocks > 0:
         for tag in ("csa_state", "swa_kv", "decoder_swa_kv"):
             apply_dsv4_explicit_pool_blocks(descs, tag, fixed_blocks)
+    decoder_blocks = (
+        int(kv_cache_config.dsv41_decoder_swa_pool_blocks) if kv_cache_config else 0
+    )
+    if decoder_blocks:
+        if not 2 <= decoder_blocks <= 2**31 - 1:
+            raise ValueError(
+                "decoder SWA pool needs block zero and usable blocks within the int32 index range"
+            )
+        if not bounded:
+            raise ValueError("DSV41_DECODER_SWA_POOL_BLOCKS requires bounded replay")
+        apply_dsv4_explicit_pool_blocks(descs, "decoder_swa_kv", decoder_blocks)
+    logging.info(
+        "V4.1 KV pool policy: draft=%s fixed_pool_blocks=%d "
+        "decoder_swa_pool_blocks=%d (single-pool override wins; zero uses fallback)",
+        draft,
+        fixed_blocks,
+        decoder_blocks,
+    )
     model_config.kv_cache_spec_descs = descs
     model_config.cache_min_replay_tokens = 128 if bounded else 1
     # Token-interleaved FlashMLA bytes must never alias the old planar format.
-    # Full and bounded replay also need independent encoder checkpoint keys.
+    # Full/bounded replay and compact/legacy index pages need independent keys.
     model_config.cache_key_hash_seed = (
-        0x4453563431494231 if bounded else 0x4453563431494631
+        (0x4453563431494232 if bounded else 0x4453563431494632)
+        if compact_indexer
+        else (0x4453563431494231 if bounded else 0x4453563431494631)
     )

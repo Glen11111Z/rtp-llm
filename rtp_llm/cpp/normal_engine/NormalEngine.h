@@ -3,6 +3,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include "absl/status/status.h"
 #include "kmonitor/client/MetricsReporter.h"
 #include "rtp_llm/cpp/engine_base/TorchProfiler.h"
@@ -12,6 +13,7 @@
 #include "rtp_llm/cpp/engine_base/ProposeModelEngineInitParams.h"
 #include "rtp_llm/cpp/cache/WarmUpResult.h"
 #include "rtp_llm/cpp/engine_base/Executor.h"
+#include "rtp_llm/cpp/utils/ServingDeviceHealth.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/models_py/bindings/core/DeviceData.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerBase.h"
@@ -20,9 +22,12 @@
 
 namespace rtp_llm {
 
+struct AccuracyScenario;
+
 class NormalEngine: public EngineBase {
 public:
-    NormalEngine(const EngineInitParams& params, std::unique_ptr<ProposeModelEngineInitParams> propose_params);
+    NormalEngine(const EngineInitParams&                       params,
+                 std::unique_ptr<ProposeModelEngineInitParams> propose_params);
     ~NormalEngine();
 
     std::shared_ptr<GenerateStream> makeStream(const std::shared_ptr<GenerateInput>& input) override;
@@ -30,33 +35,48 @@ public:
     std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
          enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>& inputs) override;
     void enqueue(std::shared_ptr<GenerateStream>& stream) override;
+    std::vector<GenerateStreamPtr> batchEnqueue(const std::vector<GenerateStreamPtr>& streams) override;
     absl::StatusOr<GenerateStreamPtr> preRun(const std::shared_ptr<GenerateInput>& generate_input,
                                              preRunMode                            mode) override;
     absl::Status                      stop() override;
+    ErrorInfo checkHealth() const override;
 
     KVCacheInfo  getCacheStatusInfo(int64_t latest_version, bool need_cache_keys) override;
     absl::Status step();
     absl::Status pp_step();
-    absl::Status startLoop();
+    absl::Status startLoop() override;
     int64_t      getLastScheduleTime() override;
     void         reportMetrics(RtpLLMEngineMetricsCollector collector) {
         if (metrics_reporter_) {
             metrics_reporter_->report<RtpLLMEngineMetrics, RtpLLMEngineMetricsCollector>(nullptr, &collector);
         }
     }
-    bool updateEplbConfig(const EPLBConfig& config) override;
-    void startTimelineProfiling(const std::string& trace_name, int start_step, int num_steps) override;
+    void startTimelineProfiling(const std::string& trace_name,
+                                int                start_step,
+                                int                num_steps,
+                                bool               profile_light = false) override;
 
 private:
     static int calculateReserveStep(const EngineInitParams& params);
+#if USING_CUDA
+    static std::vector<AccuracyScenario> accuracyScenariosForStartup(const ModelConfig& model_config,
+                                                                    const RuntimeConfig& runtime_config,
+                                                                    const KVCacheConfig& cache_config,
+                                                                    size_t block_size,
+                                                                    size_t temporary_block_num);
+#endif
 
     void                            initScheduler();
     std::shared_ptr<GenerateStream> createStream(const std::shared_ptr<GenerateInput>& input);
     bool                            validateStreamForScheduling(const GenerateStreamPtr& stream) const;
+    std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
+    enqueuePreparedGroup(std::vector<GenerateStreamPtr> streams);
     std::shared_ptr<GenerateStream> createMinFakeStream(int32_t max_new_tokens);
     WarmUpResult                    warmUp(const EngineInitParams& params);
     WarmUpResult                    prefillWarmUp(const EngineInitParams& params);
     WarmUpResult                    decodeWarmUp(const EngineInitParams& params);
+    // False means the configuration uses static decode; errors remain fatal.
+    absl::StatusOr<bool>              runAttentionAccuracyCheck(const EngineInitParams& params);
     absl::StatusOr<GenerateStreamPtr> runPrefillWarmupShape(const std::shared_ptr<GenerateInput>& generate_input,
                                                             const ResourceContext& resource_context,
                                                             int                    reuse_length,
@@ -88,9 +108,15 @@ private:
     bool isDSpark() override;
 
 private:
+    int64_t                                       previous_execution_release_us_ = 0;
     autil::ThreadPtr                              loop_thread_;
     std::atomic<bool>                             running_{false};
+    bool                                          dynamic_decode_gate_enabled_ = false;
+    // Serializes request-thread capture admission with stop's executor detachment.
+    std::mutex                                   capture_admission_mutex_;
     std::unique_ptr<Executor>                     executor_;
+    // Published once before serving; stays valid after executor detachment.
+    ServingDeviceHealthPtr                        serving_device_health_;
     ModelConfig                                   model_config_;
     py::object                                    custom_output_selector_;
     ParallelismConfig                             parallelism_config;

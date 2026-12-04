@@ -2,6 +2,16 @@ load("@arch_config//:arch_select.bzl", "cuda13_x86_test_gpu", "torch_deps")
 load("//:def.bzl", "copts")
 load("@rules_cc//cc:defs.bzl", cuda13_cc_test = "cc_test")
 
+cc_test(
+    name = "dspark_cuda_graph_budget_test",
+    srcs = ["dspark_cuda_graph_budget_test.cc"],
+    copts = copts(),
+    deps = [
+        "//rtp_llm/cpp/cuda_graph:dspark_cuda_graph_budget",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 [
     cuda13_cc_test(
         name = "cuda_graph_replay_retry_integration_test_" + platform["suffix"],
@@ -16,6 +26,9 @@ load("@rules_cc//cc:defs.bzl", cuda13_cc_test = "cc_test")
         }),
         deps = [
             "//rtp_llm/cpp/cuda_graph:cuda_graph_impl",
+            # Standalone binaries need ExecOps state and its CUDA implementations.
+            "//rtp_llm/models_py/bindings/core:exec_ops_test_lib",
+            "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
             "//rtp_llm/cpp/utils:torch_cuda_oom",
             "@com_google_googletest//:gtest_main",
         ] + torch_deps(),
@@ -107,6 +120,7 @@ cc_library(
     copts = copts(),
     deps = [
         "//rtp_llm/cpp/cuda_graph:cuda_graph_impl",
+        "//rtp_llm/cpp/cuda_graph:dspark_cuda_graph_budget",
         "//rtp_llm/cpp/pybind:py_utils",
         "//rtp_llm/cpp/pybind:th_compute_lib",
     ] + torch_deps(),

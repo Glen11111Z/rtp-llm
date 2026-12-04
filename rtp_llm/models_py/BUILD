@@ -1,13 +1,32 @@
 load("@arch_config//:arch_select.bzl", "requirement", "triton_deps")
 load("@local_config_cuda//cuda:build_defs.bzl", "cuda_default_copts_without_arch")
 
+exports_files(
+    ["modules/factory/linear/fixed_m_linear.py"],
+    visibility = ["//rtp_llm/models_py/modules/factory/linear/test:__pkg__"],
+)
+# Import-only dependency checks reuse the production Python 3.10 adapter.
+exports_files(["modules/dsv41/vision_swiglu.py"])
+
+filegroup(
+    name = "hidden_state_capture_sources",
+    srcs = [
+        "model_desc/hidden_state_capture.py",
+        "utils/profiler.py",
+    ],
+    visibility = ["//rtp_llm/cpp/models/test:__pkg__"],
+)
+
 py_library(
     name = "utils",
     srcs = glob([
         "utils/*.py",
     ]),
     visibility = ["//visibility:public"],
-    deps = ["//rtp_llm:torch"],
+    deps = [
+        "//rtp_llm:ops",
+        "//rtp_llm:torch",
+    ],
 )
 
 # CPU-only subset of the DSv4 decode package: pure-torch modules plus the
@@ -102,6 +121,7 @@ filegroup(
         "modules/dsv41/**/*.cu",
         "modules/dsv41/**/*.cuh",
         "modules/dsv41/**/*.cc",
+        "modules/dsv41/**/*.cpp",
         "modules/dsv41/**/*.h",
         "modules/dsv41/**/*.LICENSE",
     ]),
@@ -189,21 +209,24 @@ py_library(
     data = [
         ":cutlass_moe_config",
         ":dsv41_jit_sources",
+        "//rtp_llm/models_py/bindings/cuda/kernels:topk_v3_jit_headers",
         ":rocm_fp8_ptpc_hipb_solutions",
     ] + select({
         "@//:using_ppu": [":ppu_sources"],
         "//conditions:default": [],
     }),
     deps = [
+        "//rtp_llm/models_py/modules/dsv41/engram_distributed:runtime",
         ":utils",
         ":kernels",
         ":tile_kernels_mhc",
         "//rtp_llm:warmup",
+        "//rtp_llm/models_py/kernel_tuning",
+        "//rtp_llm/resident_weights",
         "//rtp_llm/models_py/triton_kernels:triton_kernels",
         "//rtp_llm/models_py/distributed:deepep_wrapper",
         "//rtp_llm/models_py/distributed:moriep_wrapper",
         "//rtp_llm/models_py/distributed:collective_torch",
-        "//rtp_llm/models_py/distributed:cpu_status",
         "//rtp_llm/models_py/distributed:rank_layout",
         "//rtp_llm/models_py/distributed:user_buffers",
     ] + select({
@@ -219,7 +242,7 @@ py_library(
         "//conditions:default": [],
     }) + select({
         # cuda12_arm (kept from main) has no branch here: its lock ships none of these.
-        "@//:using_cuda13_x86": ["flash-mla", "fast-hadamard-transform", "tilelang"],
+        "@//:using_cuda13_x86": ["flash-mla", "flash-mla-legacy", "fast-hadamard-transform", "tilelang"],
         "@//:using_cuda13_arm": ["flash-mla", "flash-mla-legacy", "tilelang"],
         "@//:using_cuda12_9_x86": flashmla,
         "//conditions:default": [],
@@ -336,7 +359,9 @@ py_library(
     ] + glob(["kernels/cuda/qsa/*.cu", "kernels/cuda/qsa/*.cuh"]),
     deps = [
         ":utils",
+        "//rtp_llm/resident_weights",
         "//rtp_llm:torch",
+        "//rtp_llm:torch_extension_lock",
         "//rtp_llm/models_py/triton_kernels:common",
         "//rtp_llm/models_py/triton_kernels:fla",
     ] + triton_deps(["triton"]),
@@ -424,5 +449,54 @@ filegroup(
         "modules/factory/fused_moe/ppu_impl/*.py",
         "kernels/ppu/**/*.py",
     ], exclude = ["**/test/**", "**/tests/**"]) + [":ppu_jit_sources", "//rtp_llm:models/deepseek_v4.py"],
+    visibility = ["//visibility:public"],
+)
+
+exports_files(
+    ["model_desc/cp_mtp_hidden_handoff.py"],
+    visibility = ["//rtp_llm/models_py/model_desc/test:__pkg__"],
+)
+
+# CPU adapters for the existing model, scale and warmup implementations.
+py_library(
+    name = "engram_model_cpu",
+    testonly = True,
+    srcs = [
+        "modules/__init__.py",
+        "modules/dsv41/__init__.py",
+        "modules/dsv41/engram.py",
+        "modules/dsv41/_engram_decode_prefetch.py",
+    ],
+    data = ["//rtp_llm:__init__.py"],
+    deps = [
+        "//rtp_llm/models_py/modules/dsv41/engram_distributed:core",
+        "//rtp_llm:numpy",
+        "//rtp_llm:safetensors",
+        "//rtp_llm:torch",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "engram_scale_source_cpu",
+    testonly = True,
+    srcs = ["modules/dsv41/_engram_scale_shards.py"],
+    deps = [":engram_model_cpu"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "engram_warmup_cpu",
+    testonly = True,
+    srcs = [
+        "modules/dsv41/_engram_decode_prefetch.py",
+        "modules/dsv41/dsv4_kernel_jit_warmup.py",
+        "modules/dsv41/dsv41_kernel_jit_warmup.py",
+    ],
+    deps = [
+        ":engram_model_cpu",
+        "//rtp_llm:torch",
+        "//rtp_llm:warmup",
+    ],
     visibility = ["//visibility:public"],
 )

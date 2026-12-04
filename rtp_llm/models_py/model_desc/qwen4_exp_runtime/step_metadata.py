@@ -54,6 +54,41 @@ def cached_query_geometry(context, prefixes, query_len, ratio):
     )
 
 
+def cached_indexer_padding(context, visible, compressed, state_table, kv_table):
+    """Share padding from the same indexer tables within a forward or graph."""
+
+    def materialize():
+        active = state_table.ne(0).any(dim=1, keepdim=True) | kv_table.ne(0).any(
+            dim=1, keepdim=True
+        )
+        return (
+            active,
+            torch.where(active, visible, 0),
+            torch.where(active, compressed, 0),
+        )
+
+    return cached_step_value(
+        context,
+        (
+            "indexer_padding",
+            tensor_signature(visible),
+            tensor_signature(compressed),
+            tensor_signature(state_table),
+            tensor_signature(kv_table),
+        ),
+        materialize,
+    )
+
+
+def cached_main_padded_lengths(context, visible, main_table):
+    """Use the main KV table's padding mask, independent of the side tables."""
+    return cached_step_value(
+        context,
+        ("main_padding", tensor_signature(visible), tensor_signature(main_table)),
+        lambda: torch.where(main_table.ne(0).any(dim=1, keepdim=True), visible, 0),
+    )
+
+
 def cached_text_rope(
     context, positions, rope_config, indexer, *, token_count, dtype, device
 ):
@@ -90,6 +125,19 @@ def cached_text_rope(
             "mrope_dim3",
         )
     )
+
+    def materialize():
+        rope = build_qsa_rope_from_logical_positions(
+            positions,
+            rope_config,
+            token_count=token_count,
+            dtype=dtype,
+            device=device,
+            inv_freq=frequency,
+        )
+        # Keep the input storage alive while its address is a cache key.
+        return positions, rope
+
     return cached_step_value(
         context,
         (
@@ -101,12 +149,5 @@ def cached_text_rope(
             dtype,
             device,
         ),
-        lambda: build_qsa_rope_from_logical_positions(
-            positions,
-            rope_config,
-            token_count=token_count,
-            dtype=dtype,
-            device=device,
-            inv_freq=frequency,
-        ),
-    )
+        materialize,
+    )[1]

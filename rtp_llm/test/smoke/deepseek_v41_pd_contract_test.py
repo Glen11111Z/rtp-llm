@@ -20,8 +20,9 @@ class DeepSeekV41PDContractTest(contract.DeepSeekV41ContractTest):
     # Prefill owns request-level historical-cache accounting. Decode has its
     # own cache history and excludes the current request's P/D transfer.
     reuse_field = "prefill_total_reuse_len"
+    decode_env = {}
 
-    def start_servers(self):
+    def start_servers(self, role_suffix: str = ""):
         gpu_ids = list(get_gpu_ids())
         role_size = self.prefill_cp_size
         self.assertGreaterEqual(len(gpu_ids), 2 * role_size)
@@ -82,12 +83,13 @@ class DeepSeekV41PDContractTest(contract.DeepSeekV41ContractTest):
             manager = MagaServerManager(
                 env_args={
                     **common_env,
+                    **(self.decode_env if role == "decode" else {}),
                     "REMOTE_SERVER_PORT": peer,
                     "MODEL_SERVICE_CONFIG": route.model_dump_json(),
                 },
                 device_ids=devices,
                 port=port,
-                role_name=f"deepseek_v41_{role}_contract",
+                role_name=f"deepseek_v41_{role}_contract{role_suffix}",
                 smoke_args_str=f"{common_args} {args}",
             )
             self.addCleanup(manager.stop_server)
@@ -112,10 +114,9 @@ class DeepSeekV41PDContractTest(contract.DeepSeekV41ContractTest):
                 self.assertTrue(result.result())
 
     def _long_prefix_reuse_checks(self, prompt):
-        # Fresh SWA uses BF16 while a reused prefix uses MXFP8-dequantized KV.
-        # Independent cache-format/attention references validate those values;
-        # bounded replay does not promise cross-path token equality. Each path
-        # must reproduce its complete output and observed generation logits.
+        # Check repeatability and reuse accounting independently for full
+        # prefill and bounded replay. The full-feature smoke also checks
+        # the token IDs and text from each path against its saved reference.
         baseline = self.request("long_uncached", prompt, False)
         self.assertEqual(baseline["aux_info"][self.reuse_field], 0)
         cold = self.request("long_cache_fill", prompt, True)

@@ -1,6 +1,7 @@
 import copy
 import json
 import logging
+import math
 import os
 import sys
 from typing import Any, Dict, Optional, Type, Union
@@ -25,6 +26,8 @@ from rtp_llm.config.py_config_modules import (
 from rtp_llm.device.device_type import is_hip
 from rtp_llm.model_factory_register import _model_factory, ensure_model_registered
 from rtp_llm.ops import (
+    DataType,
+    KvCacheDataType,
     ProfilingDebugLoggingConfig,
     SpeculativeType,
     TaskType,
@@ -112,6 +115,7 @@ class ModelFactory:
             force_cpu_load_weights=engine_config.load_config.force_cpu_load_weights,
             loader_recycle_handles=engine_config.load_config.loader_recycle_handles,
             moe_pure_tp_preshard=engine_config.load_config.moe_pure_tp_preshard,
+            resident_weights_config=engine_config.load_config.resident_weights_config,
         )
         return model
 
@@ -155,6 +159,7 @@ class ModelFactory:
             or sp_type == SpeculativeType.EAGLE3
             or sp_type == SpeculativeType.EAGLE
             or sp_type == SpeculativeType.DSPARK
+            or sp_type == SpeculativeType.DFLASH
         ):
             model_type = propose_model_config.model_type
             if model_type == "deepseek-v3-mtp" or model_type == "mixtbstars-mtp":
@@ -208,8 +213,9 @@ class ModelFactory:
 
             propose_hw_kernel_config = engine_config.hw_kernel_config
             if (
-                sp_type == SpeculativeType.DSPARK
-                and propose_model_config.model_type == "qwen_3_dspark"
+                sp_type in (SpeculativeType.DSPARK, SpeculativeType.DFLASH)
+                and propose_model_config.model_type
+                in ("qwen_3_dspark", "qwen_3_dflash")
                 and is_hip()
                 and propose_hw_kernel_config.use_swizzleA
             ):
@@ -221,9 +227,10 @@ class ModelFactory:
                 propose_hw_kernel_config = copy.deepcopy(propose_hw_kernel_config)
                 propose_hw_kernel_config.use_swizzleA = False
                 logging.info(
-                    "disable ROCm swizzleA for BF16 qwen_3_dspark propose model"
+                    "disable ROCm swizzleA for BF16 Qwen3 block-draft propose model"
                 )
 
+            resident_config = engine_config.load_config.resident_weights_config
             gpt_model = model_cls.from_config(
                 model_config=propose_model_config,
                 parallelism_config=engine_config.parallelism_config,
@@ -235,8 +242,10 @@ class ModelFactory:
                 max_generate_batch_size=engine_config.runtime_config.max_generate_batch_size,
                 vit_config=None,  # Propose model doesn't need vit_config
                 merge_lora=False,  # Propose model doesn't need merge_lora
+                force_cpu_load_weights=engine_config.load_config.force_cpu_load_weights,
                 loader_recycle_handles=engine_config.load_config.loader_recycle_handles,
                 moe_pure_tp_preshard=engine_config.load_config.moe_pure_tp_preshard,
+                resident_weights_config=resident_config.with_role("draft"),
                 weight_alias_owner=target_model if alias_names else None,
                 weight_alias_names=alias_names,
             )
@@ -482,18 +491,19 @@ class ModelFactory:
         if not sp_config.checkpoint_path:
             return None
 
-        # Current learned-draft SP engine supports MTP, EAGLE and DSpARK.
+        # Current learned-draft SP engine supports MTP, EAGLE, DSpARK and DFlash.
         if sp_config.type not in [
             SpeculativeType.MTP,
             SpeculativeType.EAGLE,
             SpeculativeType.DSPARK,
+            SpeculativeType.DFLASH,
         ]:
             logging.error(
-                "Speculative engine only supports MTP, EAGLE and DSpARK, but got %s",
+                "Speculative engine only supports MTP, EAGLE, DSpARK and DFlash, but got %s",
                 sp_config.type.name,
             )
             raise ValueError(
-                "Speculative engine only supports MTP, EAGLE and DSpARK, but got %s"
+                "Speculative engine only supports MTP, EAGLE, DSpARK and DFlash, but got %s"
                 % sp_config.type.name
             )
 
@@ -522,6 +532,9 @@ class ModelFactory:
             f"ckpt_path: {propose_model_config.ckpt_path}, quantization: {propose_model_config.quantization}"
         )
 
+        if sp_config.type == SpeculativeType.DSPARK:
+            propose_model_config.eplb_config = model_config.eplb_config
+
         # Build propose model config (no finalize_scheduler_config for propose model)
         build_model_config(
             model_config=propose_model_config,
@@ -539,6 +552,10 @@ class ModelFactory:
             ModelFactory._setup_dspark_configs(
                 sp_config, model_config, propose_model_config
             )
+        elif sp_config.type == SpeculativeType.DFLASH:
+            ModelFactory._setup_dflash_configs(
+                sp_config, model_config, propose_model_config
+            )
 
         return propose_model_config
 
@@ -546,12 +563,12 @@ class ModelFactory:
     def _setup_dspark_configs(
         sp_config, model_config: ModelConfig, propose_model_config: ModelConfig
     ) -> None:
-        """Validate fixed-width DSpARK and wire target aux-state capture.
+        """Validate DSpARK proposal/verification and wire target aux-state capture.
 
         DeepSeek-V4 DSpARK uses a draft query block of exactly ``gamma`` rows
-        (one anchor plus ``gamma - 1`` noise tokens). The target verifies
-        ``gamma + 1`` rows. ``gen_num_per_cycle`` therefore remains the single
-        source of truth for the fixed proposal width in the engine.
+        (one anchor plus ``gamma - 1`` noise tokens). Dense target verification
+        computes ``gamma + 1`` rows; packed verification uses its selected prefix
+        plus the anchor. ``gen_num_per_cycle`` remains the fixed proposal width.
         """
         required = {
             "dspark_noise_token_id": propose_model_config.dspark_noise_token_id,
@@ -570,6 +587,79 @@ class ModelFactory:
             raise ValueError(
                 f"dspark requires a positive gen_num_per_cycle, got {gamma}"
             )
+
+        try:
+            confidence_mode = sp_config.sp_dspark_confidence_mode
+        except AttributeError:
+            confidence_mode = "off"
+        if confidence_mode not in ("off", "observe", "bounded"):
+            raise ValueError(f"invalid DSpark confidence mode: {confidence_mode}")
+        try:
+            verify_mode = sp_config.sp_dspark_verify_mode
+        except AttributeError:
+            verify_mode = "dense"
+        if verify_mode not in ("dense", "packed"):
+            raise ValueError(f"invalid DSpark verify mode: {verify_mode}")
+        try:
+            verify_budget_mode = sp_config.sp_dspark_verify_budget_mode
+        except AttributeError:
+            verify_budget_mode = "fixed"
+        if verify_budget_mode not in ("fixed", "adaptive"):
+            raise ValueError(f"invalid DSpark verify budget mode: {verify_budget_mode}")
+        try:
+            sample_from_anchor = propose_model_config.dspark_sample_from_anchor
+        except AttributeError:
+            sample_from_anchor = True
+        confidence_enabled = confidence_mode != "off"
+        if confidence_enabled:
+            try:
+                v41_pair = (
+                    model_config.is_deepseek_v41
+                    and propose_model_config.is_deepseek_v41
+                )
+            except AttributeError:
+                v41_pair = False
+            if not v41_pair:
+                raise ValueError(
+                    "DSpark confidence is supported only for DeepSeek V4.1"
+                )
+            if not sample_from_anchor:
+                raise ValueError(
+                    "DeepSeek V4.1 confidence requires sampling from anchor"
+                )
+        try:
+            temperature = sp_config.sp_dspark_confidence_temperature
+        except AttributeError:
+            temperature = 1.0
+        confidence_temperature = float(temperature)
+        if not math.isfinite(confidence_temperature) or confidence_temperature <= 0:
+            raise ValueError(
+                "DSpark confidence temperature must be positive and finite"
+            )
+        try:
+            budget = sp_config.sp_dspark_verify_budget
+        except AttributeError:
+            budget = -1
+        verify_budget = int(budget)
+        if verify_budget < -1 or verify_budget > gamma:
+            raise ValueError("DSpark verify budget must be -1 or between 0 and gamma")
+        if confidence_mode != "bounded" and verify_budget != -1:
+            raise ValueError("DSpark verify budget requires bounded confidence mode")
+        if verify_budget_mode == "adaptive" and (
+            confidence_mode != "bounded" or verify_mode != "packed" or verify_budget < 0
+        ):
+            raise ValueError(
+                "Adaptive DSpark verification requires bounded confidence mode, "
+                "packed verification and an explicit nonnegative cold-start budget"
+            )
+        if verify_mode == "packed" and (
+            confidence_mode != "bounded" or verify_budget < 0
+        ):
+            raise ValueError(
+                "Packed DSpark verification requires bounded confidence mode "
+                "and an explicit nonnegative verification budget"
+            )
+        propose_model_config.dspark_confidence_enabled = confidence_enabled
 
         noise_token_id = int(propose_model_config.dspark_noise_token_id)
         # The noise token is consumed by the draft backbone embedding, not by
@@ -616,9 +706,7 @@ class ModelFactory:
             raise ValueError(f"invalid dspark_markov_rank: {markov_rank}")
 
         sp_config.sp_dspark_mask_token_id = noise_token_id
-        sp_config.sp_dspark_sample_from_anchor = bool(
-            getattr(propose_model_config, "dspark_sample_from_anchor", True)
-        )
+        sp_config.sp_dspark_sample_from_anchor = bool(sample_from_anchor)
         # Both models carry the capture ids: the target uses them to capture
         # and to size the shared MTP hidden buffer rows; the draft only needs
         # them for the same row-width derivation (it never captures).
@@ -631,4 +719,173 @@ class ModelFactory:
             noise_token_id,
             target_layer_ids,
             markov_rank,
+        )
+
+    @staticmethod
+    def _setup_dflash_configs(
+        sp_config, model_config: ModelConfig, propose_model_config: ModelConfig
+    ) -> None:
+        """Validate DFlash V1 metadata and wire target hidden capture.
+
+        DFlash uses the existing fixed-block ABI during the initial rollout,
+        but has independent checkpoint metadata and no Markov state.
+        """
+        gamma = int(sp_config.gen_num_per_cycle)
+        if gamma not in tuple(range(1, 8)) + (15,):
+            raise ValueError(
+                "DFlash V1 supports proposal gamma=1..7 or native gamma=15 "
+                f"(query width gamma+1), got {gamma}"
+            )
+        noise_token_id = getattr(propose_model_config, "dflash_mask_token_id", None)
+        layer_ids = getattr(propose_model_config, "dflash_target_layer_ids", None)
+        layer_types = getattr(propose_model_config, "dflash_layer_types", None)
+        window = getattr(propose_model_config, "dflash_sliding_window", None)
+        native_block_size = getattr(
+            propose_model_config, "dflash_native_block_size", None
+        )
+        if noise_token_id is None or layer_ids is None or layer_types is None:
+            raise ValueError(
+                "sp_type dflash requires mask token, target layer ids, and layer types"
+            )
+        input_vocab = int(
+            getattr(propose_model_config, "input_vocab_size", 0)
+            or propose_model_config.vocab_size
+        )
+        noise_token_id = int(noise_token_id)
+        if noise_token_id < 0 or noise_token_id >= input_vocab:
+            raise ValueError(
+                f"invalid dflash_mask_token_id {noise_token_id} for input_vocab_size {input_vocab}"
+            )
+        layer_ids = [int(layer_id) for layer_id in layer_ids]
+        if not layer_ids or layer_ids != sorted(set(layer_ids)):
+            raise ValueError("dflash target layer ids must be unique and ordered")
+        if any(layer_id < 0 or layer_id >= model_config.num_layers for layer_id in layer_ids):
+            raise ValueError(
+                f"dflash target layer ids {layer_ids} are invalid for target layers={model_config.num_layers}"
+            )
+        layer_types = [str(layer_type) for layer_type in layer_types]
+        if len(layer_types) != propose_model_config.num_layers:
+            raise ValueError(
+                "dflash layer_types count must equal draft num_layers: "
+                f"{len(layer_types)} != {propose_model_config.num_layers}"
+            )
+        if any(layer_type not in ("sliding_attention", "full_attention") for layer_type in layer_types):
+            raise ValueError(f"unsupported dflash layer types: {layer_types}")
+        if "sliding_attention" in layer_types and (window is None or int(window) <= 0):
+            raise ValueError("dflash sliding_attention requires a positive sliding_window")
+        if native_block_size is None:
+            raise ValueError(
+                "sp_type dflash requires checkpoint dflash_native_block_size "
+                "metadata"
+            )
+        if native_block_size != 16:
+            raise ValueError(
+                "DFlash V1 requires checkpoint native block_size=16, got "
+                f"{native_block_size}"
+            )
+        if int(propose_model_config.hidden_size) != int(model_config.hidden_size):
+            raise ValueError(
+                "dflash target/draft hidden sizes must match for shared target features: "
+                f"{model_config.hidden_size} != {propose_model_config.hidden_size}"
+            )
+        if int(propose_model_config.vocab_size) != int(model_config.vocab_size):
+            raise ValueError(
+                "dflash requires the target full vocabulary for the shared lm head: "
+                f"{propose_model_config.vocab_size} != {model_config.vocab_size}"
+            )
+        target_input_vocab = int(
+            getattr(model_config, "input_vocab_size", 0) or model_config.vocab_size
+        )
+        if input_vocab != target_input_vocab:
+            raise ValueError(
+                "dflash requires input_vocab_size to match the target shared embedding: "
+                f"{input_vocab} != {target_input_vocab}"
+            )
+        config_dtype = str(getattr(propose_model_config, "config_dtype", None) or "").lower()
+        effective_dtype = getattr(propose_model_config, "data_type", None)
+        # The effective dtype is resolved by init_precision_config from
+        # --act_type or the checkpoint dtype, so a checkpoint json without an
+        # explicit dtype/torch_dtype is fine as long as the effective dtype is
+        # BF16; only an explicitly declared non-BF16 dtype is a hard error.
+        if effective_dtype != DataType.TYPE_BF16 or config_dtype not in (
+            "",
+            "none",
+            "bfloat16",
+            "bf16",
+        ):
+            raise ValueError(
+                "DFlash V1 supports BF16 draft weights and activations only, got "
+                f"config_dtype={config_dtype!r}, data_type={effective_dtype!r}"
+            )
+        if getattr(propose_model_config, "quantization", None) not in (None, "", "none"):
+            raise ValueError("DFlash V1 does not support quantized draft weights")
+        if getattr(propose_model_config, "quant_config", None) is not None:
+            raise ValueError("DFlash V1 does not support a draft quant_config")
+        quant_algo = getattr(propose_model_config, "quant_algo", None)
+        if quant_algo is not None and quant_algo.isQuant():
+            raise ValueError("DFlash V1 does not support a quantized draft quant_algo")
+        if not bool(getattr(propose_model_config, "qk_norm", False)):
+            raise ValueError("DFlash V1 requires Qwen3 Q/K RMSNorm and RoPE")
+        # The draft reuses the target's full-attention cache pool through
+        # CacheConfig::mergeMTPModule's default-group alias, which requires a
+        # byte-identical target group (dtype, KV geometry, block token span).
+        # DFlash writer/attention kernels are BF16-only, so an FP8 target
+        # cache can never back the draft, and a geometry/span mismatch would
+        # likewise leave mergeMTPModule without a compatible target group.
+        # Both cases otherwise only fail deep inside engine construction
+        # (RTP_LLM_FAIL in CacheConfig::mergeMTPModule); fail here instead
+        # with an actionable message.
+        if model_config.attn_config.kv_cache_dtype != KvCacheDataType.BASE:
+            raise ValueError(
+                "DFlash V1 requires the target KV cache dtype to be BASE (BF16); "
+                f"got {model_config.attn_config.kv_cache_dtype}. FP8_KV_CACHE on "
+                "the target cannot back a BF16-only DFlash draft"
+            )
+        for geometry_field in ("kv_head_num", "size_per_head"):
+            draft_value = int(
+                getattr(propose_model_config.attn_config, geometry_field)
+            )
+            target_value = int(getattr(model_config.attn_config, geometry_field))
+            if draft_value != target_value:
+                raise ValueError(
+                    f"DFlash draft/target attention geometry mismatch on "
+                    f"{geometry_field}: draft={draft_value}, target={target_value}; "
+                    "the draft's default cache group must alias a byte-identical "
+                    "target group"
+                )
+        draft_tokens_per_block = int(
+            getattr(propose_model_config.attn_config, "tokens_per_block", 0) or 0
+        )
+        target_tokens_per_block = int(
+            getattr(model_config.attn_config, "tokens_per_block", 0) or 0
+        )
+        if (
+            draft_tokens_per_block > 0
+            and target_tokens_per_block > 0
+            and draft_tokens_per_block != target_tokens_per_block
+        ):
+            raise ValueError(
+                "DFlash draft/target tokens_per_block mismatch: "
+                f"draft={draft_tokens_per_block}, target={target_tokens_per_block}; "
+                "the draft's default cache group must alias a byte-identical "
+                "target group"
+            )
+        # The draft has its own cache allocation.  Never inherit the target's
+        # FP8 cache request into the BF16-only DFlash writer/attention kernels.
+        propose_model_config.attn_config.kv_cache_dtype = KvCacheDataType.BASE
+
+        # Reuse the current fixed block input fields until the C++ ABI grows
+        # DFlash-specific names.  This is geometry only, never a claim that
+        # DFlash has DSpARK's Markov sampler.
+        sp_config.sp_dspark_mask_token_id = noise_token_id
+        sp_config.sp_dspark_sample_from_anchor = False
+        model_config.capture_aux_hidden_layer_ids = layer_ids
+        propose_model_config.capture_aux_hidden_layer_ids = layer_ids
+        logging.info(
+            "DFlash fixed-block wiring: gamma=%d, mask_token_id=%d, "
+            "target capture layer ids=%s, layer_types=%s",
+            gamma,
+            noise_token_id,
+            layer_ids,
+            layer_types,
         )

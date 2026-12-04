@@ -42,6 +42,8 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         "//rtp_llm/cpp/model_rpc/proto:model_rpc_service_cc_proto",
+        "//rtp_llm/cpp/utils:error_code",
+        "@grpc//:grpc++",
     ],
 )
 
@@ -101,6 +103,7 @@ cc_library(
             "ResponseBuffer.cc",
             "PrefillRequestLogger.cc",
             "RegisteredCacheStaging.cc",
+            "ShutdownCoordinator.cc",
         ],
     ),
     hdrs = glob(
@@ -110,6 +113,7 @@ cc_library(
             "PrefillRequestLogger.h",
             # Owned by :response_buffer so its public header has a single cc_library.
             "ResponseBuffer.h",
+            "ShutdownCoordinator.h",
         ],
     ),
     visibility = ["//visibility:public"],
@@ -119,28 +123,35 @@ cc_library(
         ":response_buffer",
         ":prefill_request_logger",
         ":registered_cache_staging",
+        ":shutdown_coordinator",
         ":rpc_error_code",
         ":tensor_pb_convert",
         "//rtp_llm/cpp/cache:cache_types",
         "//rtp_llm/cpp/cache:batch_kv_cache_resource",
         "//rtp_llm/cpp/cache:kv_cache_transfer_planner",
         "//rtp_llm/cpp/cache:cp_slot_mapper",
+        "//rtp_llm/cpp/cache/connector/p2p:metrics",
         "//rtp_llm/cpp/config:rank_layout",
         "//rtp_llm/cpp/config:stage_layer_range",
+        "//rtp_llm/cpp/cache/connector/p2p:asymmetric_tp_util",
         "//rtp_llm/cpp/disaggregate/cache_store",
         "//rtp_llm/cpp/engine_base:profiler",
         "//rtp_llm/cpp/engine_base/stream:generate_types",
         "//rtp_llm/cpp/metrics",
+        "//rtp_llm/cpp/multimodal_processor",
+        "//rtp_llm/cpp/normal_engine",
+        "//rtp_llm/cpp/utils:atomic_util",
+        "//rtp_llm/cpp/utils:deferred_completion_queue_drainer",
+        "//rtp_llm/cpp/utils:grpc_address_util",
+        "//rtp_llm/cpp/utils:rpc_completion_queue",
         "//rtp_llm/cpp/model_rpc/proto:model_rpc_service_cc_proto",
         "//rtp_llm/cpp/utils:core_utils",
+        "//rtp_llm/cpp/utils:device_pin",
         "//rtp_llm/cpp/utils:kv_cache_utils",
         "//rtp_llm/cpp/utils:hash_util",
         "//rtp_llm/cpp/utils:torch_cuda_oom",
-        "//rtp_llm/cpp/multimodal_processor",
         "//rtp_llm/cpp/multimodal_processor:mm_processor_config",
-        "//rtp_llm/cpp/normal_engine",
         "//rtp_llm/cpp/telemetry",
-        "//rtp_llm/cpp/utils:atomic_util",
         "//rtp_llm/cpp/utils:profiling_scope",
         "@havenask//aios/autil:scope",
     ],
@@ -180,7 +191,9 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":model_rpc_pool",
+        ":rpc_error_code",
         ":registered_cache_staging",
+        "//rtp_llm/cpp/utils:rpc_completion_queue",
     ],
 )
 
@@ -198,4 +211,13 @@ cc_library(
         "@grpc//:grpc++",
         "@havenask//aios/autil:time",
     ],
+)
+
+cc_library(
+    name = "shutdown_coordinator",
+    srcs = ["ShutdownCoordinator.cc"],
+    hdrs = ["ShutdownCoordinator.h"],
+    copts = copts(),
+    deps = ["//rtp_llm/cpp/model_rpc/proto:model_rpc_service_cc_proto"],
+    visibility = ["//visibility:public"],
 )

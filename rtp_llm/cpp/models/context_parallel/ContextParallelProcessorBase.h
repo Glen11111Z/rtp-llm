@@ -1,4 +1,5 @@
 #pragma once
+#include <c10/util/FunctionRef.h>
 #include <memory>
 #include <vector>
 #include <torch/extension.h>
@@ -27,10 +28,14 @@ public:
     /// @brief Prepare context parallel inputs: split and shuffle tokens, compute restore indices and masks.
     void handleInputs(GptModelInputs& model_input, torch_ext::PyContextParallelParams& cp_params);
 
+    // Capture only: run local work and agree on success before the next collective.
+    using LocalOutputStage = c10::function_ref<bool(c10::function_ref<void()>)>;
+
     /// @brief Gather outputs from all CP ranks and restore original token order.
     virtual size_t handleOutputs(torch::Tensor&                            hidden_states,
                                  const GptModelInputs&                     inputs,
-                                 const torch_ext::PyContextParallelParams& cp_params) = 0;
+                                 const torch_ext::PyContextParallelParams& cp_params,
+                                 LocalOutputStage                          stage = {}) = 0;
 
     /// @brief CP exit variant that materializes only the last-token rows lm_head needs.
     ///
@@ -50,21 +55,17 @@ public:
                                          const torch_ext::PyContextParallelParams& cp_params) = 0;
 
 protected:
-    /// @brief Process and distribute input tokens across context parallel ranks
-    ///
-    /// Plans the distribution of input tokens by splitting and padding as needed.
-    /// Each rank receives a processed chunk according to the processing strategy.
-    /// Valid shuffle_indices entries must reference total_input_tokens and be
-    /// strictly increasing. Invalid entries represent padding. handleInputs relies
-    /// on this ordering to remap per-token and multimodal side inputs in one pass;
-    /// every processing strategy must preserve this contract.
-    virtual bool plan(const std::vector<int>& total_input_tokens,
-                      std::vector<int>&       input_tokens,
-                      std::vector<int>&       shuffle_indices,
-                      int                     cp_rank,
-                      int                     cp_size,
-                      int                     cp_chunk_size,
-                      int                     cp_padding_size) = 0;
+    /** Valid shuffle indices must be strictly increasing for per-token and multimodal remapping.
+     * Indices outside [0, input_length) represent padding. CPU callers provide a zero-filled
+     * destination. CUDA callers pass two null pointers and use the indices to gather on device. */
+    virtual bool plan(int               input_length,
+                      const int*        cpu_src,
+                      int*              cpu_dst,
+                      std::vector<int>& shuffle_indices,
+                      int               cp_rank,
+                      int               cp_size,
+                      int               cp_chunk_size,
+                      int               cp_padding_size) = 0;
 
     /// @brief Generate indices to restore original QKV order after parallel processing
     virtual torch::Tensor generateQKVRestoreIndices(const torch::Tensor& prefill_cp_chunk_lengths, int cp_size) = 0;

@@ -1,7 +1,9 @@
 #include "rtp_llm/cpp/cache/connector/p2p/plan/KVCacheTransferPlanner.h"
 #include "rtp_llm/cpp/cache/connector/p2p/plan/ShardLayoutFactory.h"
+#include "rtp_llm/cpp/cache/connector/p2p/plan/PipelineLayoutCodec.h"
 
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/cache/LinearKVCacheSpec.h"
 #include "rtp_llm/cpp/cache/OpaqueKVCacheSpec.h"
 
 #include <gtest/gtest.h>
@@ -160,7 +162,201 @@ void expectNoHeadPartitioning(const TransferPlan& plan) {
     }
 }
 
+PipelineTransferLayout pipeline(const std::vector<int>& cuts, const ShardLayout& shards) {
+    PipelineTransferLayout result;
+    int                    layer_begin = 0;
+    for (int count : cuts) {
+        auto& stage            = result.stages.emplace_back();
+        stage.main_layer_begin = layer_begin;
+        stage.main_layer_count = count;
+        stage.main_shards      = shards;
+        stage.layer_tags.resize(count, {kFullTag});
+        for (int lane = 0; lane < shards.rankCount(); ++lane) {
+            stage.worker_indices.push_back(static_cast<int>(result.worker_count++));
+        }
+        layer_begin += count;
+    }
+    return result;
+}
+
+ShardLayout layoutFromSpec(const KVCacheSpecPtr& spec, const ParallelismConfig& pc, CacheGroupType type) {
+    GroupBase group;
+    group.tag           = spec->tag;
+    group.spec          = spec;
+    group.policy        = defaultCacheGroupPolicy(type);
+    group.block_num     = 8;
+    const auto topology = CacheTopology::create({group}, {{0, {spec->tag}}});
+    return ShardLayoutFactory::fromTopology(*topology, pc, pc.role_type, spec->seq_size_per_block);
+}
+
 }  // namespace
+
+TEST(PlannerPipeline, CoversDifferentStageCutsInBothDirections) {
+    const std::vector<std::pair<std::vector<int>, std::vector<int>>> cuts = {
+        {{8}, {3, 5}}, {{3, 5}, {8}}, {{3, 5}, {2, 6}}, {{3, 5}, {2, 4, 2}}};
+    for (const auto& [src_cuts, dst_cuts] : cuts) {
+        auto       src    = pipeline(src_cuts, mhaLayout(1));
+        auto       dst    = pipeline(dst_cuts, mhaLayout(2));
+        const auto result = KVCacheTransferPlanner::planStages(src, dst, "request");
+        ASSERT_TRUE(result.ok()) << result.error.ToString();
+        expectUniqueRouteIds(result.plan);
+        expectAllRouteBytesMatch(result.plan);
+        std::set<std::pair<int, int>> seen;
+        for (const auto& route : result.plan.routes) {
+            const auto& source_stage = src.stages.at(route.src_rank);
+            const auto& target_stage = dst.stages.at(route.dst_rank / 2);
+            EXPECT_EQ(route.src_partition.count, 2);
+            ASSERT_FALSE(route.layers.empty());
+            for (const auto& layer : route.layers) {
+                EXPECT_EQ(layer.global_id, source_stage.main_layer_begin + layer.src_local_id);
+                EXPECT_EQ(layer.global_id, target_stage.main_layer_begin + layer.dst_local_id);
+                EXPECT_LT(layer.src_local_id, source_stage.main_layer_count);
+                EXPECT_LT(layer.dst_local_id, target_stage.main_layer_count);
+                EXPECT_TRUE(seen.emplace(layer.global_id, route.dst_rank % 2).second);
+            }
+        }
+        EXPECT_EQ(seen.size(), 16u);
+        EXPECT_EQ(result.plan.digest(), KVCacheTransferPlanner::planStages(src, dst, "request").plan.digest());
+    }
+}
+
+TEST(PlannerPipeline, PreservesCpKeyRulesAndUsesPublishedDraftGeometry) {
+    auto src                       = pipeline({3, 5}, mlaLayout(2, CPRotateMethod::ALL_GATHER, true));
+    auto dst                       = pipeline({2, 4, 2}, mlaLayout(1));
+    src.stages.back().draft_shards = src.stages.back().main_shards;
+    dst.stages.back().draft_shards = dst.stages.back().main_shards;
+    for (auto* side : {&src, &dst}) {
+        auto& stage = side->stages.back();
+        stage.draft_shards.groups.at(kFullTag).kv_block_stride_bytes *= 2;
+        stage.layer_tags.push_back({kFullTag});
+    }
+    auto& mixed_src                       = src.stages.back();
+    auto& mixed_dst                       = dst.stages[1];
+    for (auto* side : {&src, &dst}) {
+        auto& root                       = side->stages.front();
+        root.main_shards.groups["mixed"] = root.main_shards.groups.at(kFullTag);
+        root.layer_tags.front().push_back("mixed");
+    }
+    mixed_src.main_shards.groups["mixed"] = mixed_src.main_shards.groups.at(kFullTag);
+    mixed_dst.main_shards.groups["mixed"] = mixed_dst.main_shards.groups.at(kFullTag);
+    mixed_src.layer_tags[2].push_back("mixed");
+    mixed_dst.layer_tags[3].push_back("mixed");
+    const auto result = KVCacheTransferPlanner::planStages(src, dst, "request");
+    ASSERT_TRUE(result.ok()) << result.error.ToString();
+    std::set<size_t> draft_positions;
+    int              mixed_routes = 0;
+    for (const auto& route : result.plan.routes) {
+        ASSERT_FALSE(route.layers.empty());
+        if (route.cache_tag == "mixed") {
+            ASSERT_EQ(route.layers.size(), 1u);
+            const auto& layer = route.layers.front();
+            if (layer.global_id == 5) {
+                EXPECT_EQ(layer.src_local_id, 2);
+                EXPECT_EQ(layer.dst_local_id, 3);
+            } else {
+                EXPECT_EQ(layer.global_id, 0);
+                EXPECT_EQ(layer.src_local_id, 0);
+                EXPECT_EQ(layer.dst_local_id, 0);
+            }
+            ++mixed_routes;
+        }
+        for (const auto& layer : route.layers) {
+            EXPECT_LE(layer.global_id, 8);
+            if (layer.global_id == 8) {
+                EXPECT_EQ(route.src_bytes, 2 * kMlaBlockBytes);
+                EXPECT_EQ(route.dst_rank, 2);
+                EXPECT_EQ(layer.src_local_id, 5);
+                EXPECT_EQ(layer.dst_local_id, 2);
+                for (auto pos : KVCacheTransferPlanner::resolveKeys(route.src_keys, 5)) {
+                    if (pos >= 2) {  // A Decode hit on the first two keys leaves [2, 5) to copy.
+                        EXPECT_TRUE(draft_positions.insert(pos).second);
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(mixed_routes, 4);
+    EXPECT_EQ(draft_positions, (std::set<size_t>{2, 3, 4}));
+}
+
+TEST(PlannerPipeline, RejectsInvalidCoverageAndWorkerMapping) {
+    const auto src                     = pipeline({3, 5}, mlaLayout(1));
+    const auto dst                     = pipeline({2, 4, 2}, mlaLayout(1));
+    auto       overlap                 = dst;
+    overlap.stages[1].main_layer_begin = 1;
+    EXPECT_FALSE(KVCacheTransferPlanner::planStages(src, overlap, "request").ok());
+
+    auto duplicate_worker                        = dst;
+    duplicate_worker.stages[1].worker_indices[0] = 0;
+    EXPECT_FALSE(KVCacheTransferPlanner::planStages(src, duplicate_worker, "request").ok());
+
+    auto missing_src_tag = src;
+    missing_src_tag.stages[1].layer_tags[2].clear();
+    const auto missing = KVCacheTransferPlanner::planStages(missing_src_tag, dst, "request");
+    EXPECT_FALSE(missing.ok());
+    EXPECT_TRUE(missing.plan.routes.empty());
+    EXPECT_NE(missing.error.ToString().find("PP stage 1 local_layer=2"), std::string::npos);
+
+    auto missing_dst_tag = dst;
+    missing_dst_tag.stages[1].layer_tags[3].clear();
+    const auto missing_destination = KVCacheTransferPlanner::planStages(src, missing_dst_tag, "request");
+    EXPECT_FALSE(missing_destination.ok());
+    EXPECT_TRUE(missing_destination.plan.routes.empty());
+    EXPECT_NE(missing_destination.error.ToString().find("empty or duplicate layer tags"), std::string::npos);
+}
+
+TEST(PlannerPipeline, RejectsMissingDecodeDraftLayers) {
+    auto src = pipeline({8}, mlaLayout(1));
+    auto dst = pipeline({3, 5}, mlaLayout(1));
+    for (auto* side : {&src, &dst}) {
+        auto& tail        = side->stages.back();
+        tail.draft_shards = tail.main_shards;
+    }
+    auto& src_layers = src.stages.back().layer_tags;
+    dst.stages.back().layer_tags.resize(7, {kFullTag});
+    for (int published = 0; published < 2; ++published) {
+        src_layers.resize(8 + published, {kFullTag});
+        const auto result = KVCacheTransferPlanner::planStages(src, dst, "request");
+        EXPECT_FALSE(result.ok());
+        EXPECT_TRUE(result.plan.routes.empty());
+        EXPECT_NE(result.error.ToString().find("PP source is missing draft layers required by target"),
+                  std::string::npos);
+    }
+    for (int published = 2; published <= 3; ++published) {
+        src_layers.resize(8 + published, {kFullTag});
+        const auto result = KVCacheTransferPlanner::planStages(src, dst, "request");
+        ASSERT_TRUE(result.ok()) << result.error.ToString();
+        std::set<int> transferred_draft_layers;
+        for (const auto& route : result.plan.routes) {
+            for (const auto& layer : route.layers) {
+                if (layer.global_id >= 8) {
+                    transferred_draft_layers.insert(layer.global_id);
+                    EXPECT_EQ(route.dst_rank, 1);
+                }
+            }
+        }
+        EXPECT_EQ(transferred_draft_layers, (std::set<int>{8, 9}));
+    }
+}
+
+TEST(PlannerPipeline, UsesExplicitWorkerIndicesInRoutesAndDigest) {
+    const auto src = pipeline({8}, mlaLayout(1));
+    auto       dst = pipeline({3, 5}, mlaLayout(2));
+    const auto original = KVCacheTransferPlanner::planStages(src, dst, "request");
+    ASSERT_TRUE(original.ok()) << original.error.ToString();
+
+    std::swap(dst.stages[0].worker_indices[1], dst.stages[1].worker_indices[1]);
+    const auto remapped = KVCacheTransferPlanner::planStages(src, dst, "request");
+    ASSERT_TRUE(remapped.ok()) << remapped.error.ToString();
+    ASSERT_EQ(remapped.plan.routes.size(), 4u);
+    ASSERT_FALSE(remapped.plan.routes[1].layers.empty());
+    ASSERT_FALSE(remapped.plan.routes[3].layers.empty());
+    EXPECT_EQ(remapped.plan.routes[1].dst_rank, 3);
+    EXPECT_EQ(remapped.plan.routes[1].layers.front().global_id, 0);
+    EXPECT_EQ(remapped.plan.routes[3].dst_rank, 1);
+    EXPECT_EQ(remapped.plan.routes[3].layers.front().global_id, 3);
+    EXPECT_NE(remapped.plan.digest(), original.plan.digest());
+}
 
 // ===========================================================================
 // 组 A：plan() 产出的 route 集与字段
@@ -191,6 +387,28 @@ TEST(PlannerGroupA, A1_SymmetricTpNoCp) {
     expectNoSlicing(result.plan);
     expectAllRouteBytesMatch(result.plan);
     expectUniqueRouteIds(result.plan);
+}
+
+TEST(PlannerWriteback, ReverseRoundRobinCpCoversEveryBlockExactlyOnce) {
+    for (int cp_size : {2, 4, 8}) {
+        const auto decode  = mhaLayout(1);
+        const auto prefill = mhaLayout(cp_size, CPRotateMethod::ALL_GATHER, true);
+        const auto result  = KVCacheTransferPlanner::plan(decode, prefill, {kFullTag});
+        ASSERT_TRUE(result.ok()) << result.error.ToString();
+        ASSERT_EQ(result.plan.routes.size(), cp_size);
+        for (size_t count : {1u, 7u, 8u, 33u}) {
+            std::vector<int> owners(count, 0);
+            for (const auto& route : result.plan.routes) {
+                EXPECT_EQ(route.src_bytes, route.dst_bytes);
+                EXPECT_EQ(route.src_rank, 0);
+                for (const auto position : KVCacheTransferPlanner::resolveKeys(route.src_keys, count)) {
+                    EXPECT_EQ(position % cp_size, route.dst_rank);
+                    ++owners[position];
+                }
+            }
+            EXPECT_EQ(owners, std::vector<int>(count, 1));
+        }
+    }
 }
 
 // 用例 A2: RR CP 对称（现状行为的等价基准）
@@ -541,6 +759,32 @@ TEST(PlannerGroupA, A11b_BothSidesShardedAndEqualIsAllowed) {
     expectAllRouteBytesMatch(result.plan);
 }
 
+TEST(PlannerGroupA, LocalFullPageRoundRobinRoutesEachKeyOnce) {
+    for (const auto& [src_tp, dst_tp] : {std::pair<int, int>{8, 4}, {4, 8}, {8, 8}}) {
+        auto src               = mlaLayout(src_tp, CPRotateMethod::ALL_GATHER, true);
+        auto dst               = mlaLayout(dst_tp);
+        src.local_full_page_rr = true;
+        dst.local_full_page_rr = true;
+        dst.pc.role_type       = RoleType::DECODE;
+
+        const auto result = KVCacheTransferPlanner::plan(src, dst, {kFullTag});
+        ASSERT_TRUE(result.ok()) << result.error.ToString();
+        ASSERT_EQ(result.plan.routes.size(), static_cast<size_t>(std::max(src_tp, dst_tp)));
+        constexpr size_t kKeyCount = 17;
+        std::vector<int> visits(kKeyCount, 0);
+        for (const auto& route : result.plan.routes) {
+            EXPECT_EQ(route.filter_prefill_keys, src_tp < dst_tp);
+            for (const auto pos : KVCacheTransferPlanner::resolveKeys(route.src_keys, kKeyCount)) {
+                EXPECT_EQ(route.src_rank, static_cast<int>(pos % src_tp));
+                EXPECT_EQ(route.dst_rank, static_cast<int>(pos % dst_tp));
+                ++visits[pos];
+            }
+        }
+        EXPECT_EQ(visits, std::vector<int>(kKeyCount, 1));
+        expectAllRouteBytesMatch(result.plan);
+    }
+}
+
 // ===========================================================================
 // 组 B：键选择规则的展开
 // ===========================================================================
@@ -642,6 +886,84 @@ TEST(PlannerGroupB, LinearStateRejectsUnsupportedAsymmetricHeadSharding) {
         EXPECT_EQ(route.src_partition.count, 1);
         EXPECT_EQ(route.dst_partition.count, 1);
     }
+}
+
+TEST(PlannerGroupB, LegacyLinearStateUsesHeadShardsWithLocalPageRoundRobin) {
+    auto linear_group      = makeMhaFullGroup();
+    linear_group.spec_type = KVCacheSpecType::LinearAttention;
+    linear_group.policy    = defaultCacheGroupPolicy(CacheGroupType::LINEAR);
+
+    auto src =
+        makeLayout(2, CPRotateMethod::DISABLED, true, {{kFullTag, makeMlaFullGroup()}, {kFixedTag, linear_group}});
+    src.pc.role_type       = RoleType::PREFILL;
+    src.local_full_page_rr = true;
+    auto dst               = src;
+    dst.pc.role_type       = RoleType::DECODE;
+
+    const auto result = KVCacheTransferPlanner::plan(src, dst, {kFullTag, kFixedTag});
+    ASSERT_TRUE(result.ok()) << result.error.ToString();
+    EXPECT_EQ(rankPairs(result.plan, kFixedTag), (std::set<std::pair<int, int>>{{0, 0}, {1, 1}}));
+    const auto linear_routes = result.plan.forTag(kFixedTag);
+    ASSERT_EQ(linear_routes.size(), 2u);
+    for (const auto* route : linear_routes) {
+        EXPECT_FALSE(route->linear_qkv_segments);
+        EXPECT_EQ(KVCacheTransferPlanner::resolveKeys(route->src_keys, 5), (std::vector<size_t>{4}));
+    }
+    const auto full_routes = result.plan.forTag(kFullTag);
+    ASSERT_EQ(full_routes.size(), 2u);
+    for (const auto* route : full_routes) {
+        EXPECT_EQ(route->src_rank, route->dst_rank);
+        EXPECT_EQ(route->src_keys.modulus, 2);
+        EXPECT_EQ(route->src_keys.residue, route->src_rank);
+    }
+    expectNoHeadPartitioning(result.plan);
+    expectNoSlicing(result.plan);
+    expectAllRouteBytesMatch(result.plan);
+}
+
+TEST(PlannerGroupB, LinearQkvRoutesHeadPartitionsIndependentlyOfPageRoundRobin) {
+    const auto linear_layout = [](int tp, RoleType role) {
+        ShardLayout layout;
+        layout.pc                                      = makePc(tp, CPRotateMethod::ALL_GATHER, true);
+        layout.pc.role_type                            = role;
+        layout.pc.prefill_cp_config.preserve_tp_layout = true;
+        layout.local_full_page_rr                      = true;
+        layout.cache_key_tokens_per_block              = kSeqSizePerBlock;
+        auto&        group                             = layout.groups[kFixedTag];
+        const size_t factor                            = 8 / tp;
+        group.policy                                   = defaultCacheGroupPolicy(CacheGroupType::LINEAR);
+        group.spec_type                                = KVCacheSpecType::LinearAttention;
+        group.seq_size_per_block                       = kSeqSizePerBlock;
+        group.k_block_payload_bytes                    = 64 * factor;
+        group.linear_history_rows                      = 3;
+        group.linear_q_row_bytes                       = 8 * factor;
+        group.linear_k_row_bytes                       = 8 * factor;
+        group.linear_v_row_bytes                       = 16 * factor;
+        group.kv_block_stride_bytes                    = (64 + 3 * (8 + 8 + 16)) * factor;
+        layout.deriveHeadShardCounts();
+        return layout;
+    };
+
+    const auto src    = linear_layout(8, RoleType::PREFILL);
+    auto       dst    = linear_layout(4, RoleType::DECODE);
+    const auto result = KVCacheTransferPlanner::plan(src, dst, {kFixedTag});
+    ASSERT_TRUE(result.ok()) << result.error.ToString();
+    ASSERT_EQ(result.plan.routes.size(), 8u);
+    for (const auto& route : result.plan.routes) {
+        EXPECT_TRUE(route.linear_qkv_segments);
+        EXPECT_EQ(route.dst_rank, route.src_rank / 2);
+        EXPECT_EQ(route.src_partition, (PartitionSpec{1, 0}));
+        EXPECT_EQ(route.dst_partition, (PartitionSpec{2, route.src_rank % 2}));
+        EXPECT_EQ(KVCacheTransferPlanner::resolveKeys(route.src_keys, 17), (std::vector<size_t>{16}));
+    }
+    expectAllRouteBytesMatch(result.plan);
+
+    // Total bytes still match, but changing the component boundaries is unsafe.
+    ++dst.groups[kFixedTag].linear_q_row_bytes;
+    --dst.groups[kFixedTag].linear_v_row_bytes;
+    const auto mismatched = KVCacheTransferPlanner::plan(src, dst, {kFixedTag});
+    EXPECT_FALSE(mismatched.ok());
+    EXPECT_NE(mismatched.error.ToString().find("incompatible LINEAR_QKV layout"), std::string::npos);
 }
 
 TEST(PlannerGroupB, UnscaledStateGroupDoesNotCompactKeysByTransportCp) {
@@ -1037,6 +1359,152 @@ TEST(PlannerGroupD, DigestDistinguishesTailKeySelection) {
     EXPECT_NE(result.plan.digest(), last_two.digest());
 }
 
+TEST(PlannerGroupD, ReplicatedKvHeadsMatchRealSpecsAndWeightRankMapping) {
+    for (int global_heads : {1, 2, 3, 6, 8}) {
+        for (int prefill_tp : {1, 2, 4, 8}) {
+            for (int decode_tp : {1, 2, 4, 8}) {
+                for (const auto dtype : {DataType::TYPE_FP16, DataType::TYPE_FP8_E4M3}) {
+                    SCOPED_TRACE(::testing::Message() << "heads=" << global_heads << " P=" << prefill_tp
+                                                      << " D=" << decode_tp << " dtype=" << dtype);
+                    const auto make_layout = [&](int tp, RoleType role) {
+                        auto pc      = makePc(tp, CPRotateMethod::DISABLED, false);
+                        pc.role_type = role;
+                        AttentionConfigs attention;
+                        attention.kv_head_num   = global_heads;
+                        attention.size_per_head = 2;
+                        KVCacheSpecDesc desc;
+                        desc.tag   = kFullTag;
+                        desc.dtype = dtype;
+                        SpecBuildContext context;
+                        context.seq_size_per_block = 4;
+                        context.attn_config        = &attention;
+                        context.parallelism_config = &pc;
+                        return layoutFromSpec(MHAKVCacheSpec::build(desc, context), pc, CacheGroupType::FULL);
+                    };
+                    const auto prefill = make_layout(prefill_tp, RoleType::PREFILL);
+                    const auto decode  = make_layout(decode_tp, RoleType::DECODE);
+                    for (bool reverse : {false, true}) {
+                        const auto& source = reverse ? decode : prefill;
+                        const auto& target = reverse ? prefill : decode;
+                        const auto  inferred_target =
+                            ShardLayoutFactory::peerOf(source, target.rankCount(), false, target.pc.role_type);
+                        const auto inferred_source =
+                            ShardLayoutFactory::peerOf(target, source.rankCount(), false, source.pc.role_type);
+                        EXPECT_EQ(inferred_target.group(kFullTag).kv_block_stride_bytes,
+                                  target.group(kFullTag).kv_block_stride_bytes);
+                        EXPECT_EQ(inferred_source.group(kFullTag).kv_scale_stride_bytes,
+                                  source.group(kFullTag).kv_scale_stride_bytes);
+                        const auto on_source = KVCacheTransferPlanner::plan(source, inferred_target, {kFullTag});
+                        const auto on_target = KVCacheTransferPlanner::plan(inferred_source, target, {kFullTag});
+                        ASSERT_TRUE(on_source.ok()) << on_source.error.ToString();
+                        ASSERT_TRUE(on_target.ok()) << on_target.error.ToString();
+                        EXPECT_EQ(on_source.plan.digest(), on_target.plan.digest());
+                        const int source_shards = std::gcd(global_heads, source.rankCount());
+                        const int target_shards = std::gcd(global_heads, target.rankCount());
+                        EXPECT_EQ(source.headShardCount(kFullTag), source_shards);
+                        EXPECT_EQ(target.headShardCount(kFullTag), target_shards);
+                        for (bool scales : {false, true}) {
+                            const auto source_bytes = scales ? source.group(kFullTag).kv_scale_stride_bytes :
+                                                               source.group(kFullTag).kv_block_stride_bytes;
+                            const auto target_bytes = scales ? target.group(kFullTag).kv_scale_stride_bytes :
+                                                               target.group(kFullTag).kv_block_stride_bytes;
+                            if (source_bytes == 0) {
+                                continue;
+                            }
+                            const size_t global_half = source_bytes / 2 * source_shards;
+                            for (int rank = 0; rank < target.rankCount(); ++rank) {
+                                std::vector<size_t> actual(target_bytes, global_half * 2);
+                                std::vector<int>    writes(target_bytes, 0);
+                                for (const auto& route : on_source.plan.routes) {
+                                    if (route.dst_rank != rank) {
+                                        continue;
+                                    }
+                                    const auto   source_parts = splitKVPartitionBytes(source_bytes,
+                                                                                    source_bytes / 2,
+                                                                                    source_bytes / 2,
+                                                                                    global_heads / source_shards,
+                                                                                    route.src_partition.count,
+                                                                                    route.src_partition.id,
+                                                                                    "test source");
+                                    const auto   target_parts = splitKVPartitionBytes(target_bytes,
+                                                                                    target_bytes / 2,
+                                                                                    target_bytes / 2,
+                                                                                    global_heads / target_shards,
+                                                                                    route.dst_partition.count,
+                                                                                    route.dst_partition.id,
+                                                                                    "test target");
+                                    const size_t source_head_offset =
+                                        route.src_rank / (source.rankCount() / source_shards) * (source_bytes / 2);
+                                    ASSERT_EQ(source_parts.k_sz, target_parts.k_sz);
+                                    ASSERT_EQ(source_parts.v_sz, target_parts.v_sz);
+                                    for (size_t offset = 0; offset < source_parts.k_sz; ++offset) {
+                                        actual[target_parts.k_off + offset] =
+                                            source_head_offset + source_parts.k_off + offset;
+                                        ++writes[target_parts.k_off + offset];
+                                    }
+                                    for (size_t offset = 0; offset < source_parts.v_sz; ++offset) {
+                                        actual[target_parts.v_off + offset] = global_half + source_head_offset
+                                                                              + source_parts.v_off - source_bytes / 2
+                                                                              + offset;
+                                        ++writes[target_parts.v_off + offset];
+                                    }
+                                }
+                                const size_t target_head_offset =
+                                    rank / (target.rankCount() / target_shards) * (target_bytes / 2);
+                                for (size_t offset = 0; offset < target_bytes / 2; ++offset) {
+                                    EXPECT_EQ(actual[offset], target_head_offset + offset);
+                                    EXPECT_EQ(actual[target_bytes / 2 + offset],
+                                              global_half + target_head_offset + offset);
+                                }
+                                EXPECT_EQ(writes, std::vector<int>(target_bytes, 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(PlannerGroupD, RejectsAsymmetricLinearStateButPreservesSymmetricTransfers) {
+    LinearAttentionConfig linear;
+    linear.linear_num_key_heads   = 2;
+    linear.linear_num_value_heads = 2;
+    linear.linear_key_head_dim    = 2;
+    linear.linear_value_head_dim  = 2;
+    linear.linear_conv_kernel_dim = 2;
+    linear.ssm_state_dtype        = DataType::TYPE_FP32;
+    linear.conv_state_dtype       = DataType::TYPE_FP16;
+    const auto make_layout        = [&](int tp) {
+        auto            pc = makePc(tp, CPRotateMethod::DISABLED, false);
+        KVCacheSpecDesc desc;
+        desc.tag        = "linear";
+        desc.cache_type = KVCacheSpecType::LinearAttention;
+        desc.dtype      = DataType::TYPE_FP16;
+        SpecBuildContext context;
+        context.seq_size_per_block      = 4;
+        context.linear_attention_config = &linear;
+        context.parallelism_config      = &pc;
+        return layoutFromSpec(LinearKVCacheSpec::build(desc, context), pc, CacheGroupType::LINEAR);
+    };
+    const auto whole = make_layout(1);
+    const auto split = make_layout(2);
+    EXPECT_EQ(whole.group("linear").kv_block_stride_bytes, 56u);
+    EXPECT_EQ(whole.group("linear").k_block_payload_bytes, 32u);
+    for (const auto& source : {whole, split}) {
+        for (const auto& target : {whole, split}) {
+            const auto result = KVCacheTransferPlanner::plan(source, target, {"linear"});
+            if (source.rankCount() == target.rankCount()) {
+                EXPECT_TRUE(result.ok()) << result.error.ToString();
+            } else {
+                EXPECT_FALSE(result.ok());
+                EXPECT_NE(result.error.ToString().find("LinearAttention asymmetric head sharding"), std::string::npos);
+                EXPECT_TRUE(result.plan.routes.empty());
+            }
+        }
+    }
+}
+
 // 从真实状态缓存 spec 构造两端，避免手工填写 payload 掩盖 factory 的推导错误。
 TEST(PlannerGroupD, FactoryMirrorsCpStatePayloadFromRealSpecs) {
     for (int cp_size : {2, 4}) {
@@ -1079,6 +1547,7 @@ TEST(PlannerGroupD, FactoryMirrorsCpStatePayloadFromRealSpecs) {
                 };
                 const auto prefill = local_layout(prefill_pc);
                 const auto decode = local_layout(decode_pc);
+                ASSERT_EQ(prefill.group(kFixedTag).seq_size_per_block, kSeqSizePerBlock);
                 const auto inferred_prefill =
                     ShardLayoutFactory::peerOf(decode, cp_size, true, RoleType::PREFILL);
                 const auto inferred_decode =
@@ -1101,6 +1570,21 @@ TEST(PlannerGroupD, FactoryMirrorsCpStatePayloadFromRealSpecs) {
                 for (const auto& route : on_decode.plan.routes) {
                     EXPECT_EQ(route.src_bytes, prefill.group(kFixedTag).kv_block_stride_bytes);
                     EXPECT_EQ(route.dst_bytes, route.src_bytes);
+                }
+                const auto reverse_decode  = KVCacheTransferPlanner::plan(decode, inferred_prefill, {kFixedTag});
+                const auto reverse_prefill = KVCacheTransferPlanner::plan(inferred_decode, prefill, {kFixedTag});
+                ASSERT_TRUE(reverse_decode.ok()) << reverse_decode.error.ToString();
+                ASSERT_TRUE(reverse_prefill.ok()) << reverse_prefill.error.ToString();
+                EXPECT_EQ(reverse_decode.plan.digest(), reverse_prefill.plan.digest());
+                ASSERT_EQ(reverse_decode.plan.routes.size(), cp_size);
+                for (const auto& route : reverse_decode.plan.routes) {
+                    EXPECT_EQ(route.src_slice, (SliceSpec{mode, cp_size, route.dst_rank}));
+                    EXPECT_EQ(route.dst_slice.mode, CpBlockSliceMode::NONE);
+                    EXPECT_EQ(route.src_bytes, route.dst_bytes);
+                    EXPECT_EQ(route.dst_bytes, prefill.group(kFixedTag).kv_block_stride_bytes);
+                    EXPECT_EQ(KVCacheTransferPlanner::resolveKeys(route.src_keys, 4 * cp_size),
+                              (std::vector<size_t>{static_cast<size_t>(4 * cp_size - 2),
+                                                   static_cast<size_t>(4 * cp_size - 1)}));
                 }
             }
         }
@@ -1220,19 +1704,23 @@ TEST(PlannerGroupD, D4_MirrorConsistencyAcrossSides) {
     EXPECT_GT(checked, 0);
 }
 
-// 用例 D4b: 线上 factory 必须把角色相关的 CP method 规范化，不能照抄本端配置。
-// Prefill ALL_GATHER 的 attention cache 不按 TP 切 head，而 Decode PREFILL_CP 仍按 TP 切；
-// 两端仅知道对端 TP/CP 分片开关时，也必须独立推导出完全相同的 plan。
-TEST(PlannerGroupD, D4b_FactoryMirrorConsistencyForPrefillCpToDecodeTp) {
+// A non-sharded CP Prefill still has different attention head geometry from
+// ordinary TP. Decode must consume the advertised layout, not infer the CP
+// method from its own configuration or from cp_size == 1.
+TEST(PlannerGroupD, D4b_AdvertisedLayoutConsistencyForPrefillCpToDecodeTp) {
     auto prefill_self = mhaLayout(2, CPRotateMethod::ALL_GATHER, /*sharded=*/false);
     auto decode_self  = mhaLayout(2, CPRotateMethod::PREFILL_CP, /*sharded=*/false);
     prefill_self.pc.role_type = RoleType::PREFILL;
     decode_self.pc.role_type  = RoleType::DECODE;
 
-    const auto prefill_as_seen_by_decode =
-        ShardLayoutFactory::peerOf(decode_self, /*peer_tp_size=*/2, /*peer_kv_cache_sharded=*/false, RoleType::PREFILL);
-    const auto decode_as_seen_by_prefill =
-        ShardLayoutFactory::peerOf(prefill_self, /*peer_tp_size=*/2, /*peer_kv_cache_sharded=*/false, RoleType::DECODE);
+    P2PShardLayoutPB advertised_prefill;
+    encodeP2PShardLayout(prefill_self, &advertised_prefill);
+    ShardLayout prefill_as_seen_by_decode;
+    ASSERT_TRUE(decodeP2PShardLayout(advertised_prefill, RoleType::PREFILL, prefill_as_seen_by_decode));
+    P2PShardLayoutPB advertised_decode;
+    encodeP2PShardLayout(decode_self, &advertised_decode);
+    ShardLayout decode_as_seen_by_prefill;
+    ASSERT_TRUE(decodeP2PShardLayout(advertised_decode, RoleType::DECODE, decode_as_seen_by_prefill));
 
     EXPECT_EQ(prefill_as_seen_by_decode.pc.prefill_cp_config.method, CPRotateMethod::ALL_GATHER);
     EXPECT_EQ(decode_as_seen_by_prefill.pc.prefill_cp_config.method, CPRotateMethod::PREFILL_CP);

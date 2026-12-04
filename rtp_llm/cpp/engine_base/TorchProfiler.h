@@ -4,10 +4,13 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <thread>
+#include <c10/util/ThreadLocalDebugInfo.h>
 #include "torch/csrc/autograd/profiler_kineto.h"
+#include "rtp_llm/cpp/utils/AsyncProfilingScope.h"
 
 namespace rtp_llm {
 
@@ -21,9 +24,22 @@ using DisableProfilerFn = std::unique_ptr<torch::autograd::profiler::ProfilerRes
 
 // PyTorch profiler finalization can reject malformed backend traces. Profiling
 // is diagnostic-only, so a bad trace must not terminate the inference engine.
-std::unique_ptr<torch::autograd::profiler::ProfilerResult> tryDisableProfiler(DisableProfilerFn disable_profiler);
+std::unique_ptr<torch::autograd::profiler::ProfilerResult>
+tryDisableProfiler(DisableProfilerFn disable_profiler, const std::function<void()>& drain_device = {});
 
 }  // namespace detail
+
+// Keep custom records outside Kineto's thread-local event tree. Both synchronous
+// and background exports use the same append-only writer.
+struct CollectedProfile {
+    std::unique_ptr<torch::autograd::profiler::ProfilerResult> kineto;
+    std::vector<AsyncProfileEvent>                             async_events;
+
+    const auto& events() const {
+        return kineto->events();
+    }
+    void save(const std::string& path);
+};
 
 // Low-level profiler wrapper around Kineto.
 // IMPORTANT: start() and stop() MUST be called on the same thread (Kineto thread-affinity).
@@ -31,11 +47,11 @@ class TorchProfile {
 public:
     TorchProfile(const std::string& prefix, std::string output_dir = "");
     ~TorchProfile();
-    void start();
+    void start(bool profile_light = false);
 
     // Stops profiling and returns the result + filename for async saving.
     // Returns {nullptr, ""} if already stopped.
-    std::pair<std::unique_ptr<torch::autograd::profiler::ProfilerResult>, std::string> stopAndCollect();
+    std::pair<std::unique_ptr<CollectedProfile>, std::string> stopAndCollect();
 
     // Legacy synchronous stop (calls stopAndCollect + save inline).
     void stop();
@@ -44,12 +60,17 @@ public:
     TorchProfile& operator=(const TorchProfile&) = delete;
 
 private:
-    std::string                 prefix_;
-    std::string                 output_dir_;
-    static std::atomic<size_t>  count_;
-    tpi::ProfilerConfig         config_ = tpi::ProfilerConfig(tpi::ProfilerState::KINETO, /*report_input_shapes=*/true);
-    std::set<tpi::ActivityType> activities_{tpi::ActivityType::CPU, tpi::ActivityType::CUDA};
-    bool                        stopped_ = true;
+    friend struct TorchProfileTestPeer;
+
+    std::string                          prefix_;
+    std::string                          output_dir_;
+    static std::atomic<size_t>           count_;
+    tpi::ProfilerConfig                  config_{tpi::ProfilerState::KINETO};
+    std::set<tpi::ActivityType>          activities_{tpi::ActivityType::CPU, tpi::ActivityType::CUDA};
+    std::optional<c10::DebugInfoGuard>   light_context_;
+    bool                                 stopped_        = true;
+    int                                  profile_device_ = -1;
+    std::shared_ptr<AsyncProfileSession> async_profile_;
 };
 
 // Background thread that serializes profiler results to disk without blocking the engine loop.
@@ -59,7 +80,7 @@ public:
     ~ProfilerSaveWorker();
 
     // Enqueue a save task. Non-blocking, returns immediately.
-    void enqueue(std::unique_ptr<torch::autograd::profiler::ProfilerResult> result, std::string file_name);
+    void enqueue(std::unique_ptr<CollectedProfile> result, std::string file_name);
 
     ProfilerSaveWorker(const ProfilerSaveWorker&)            = delete;
     ProfilerSaveWorker& operator=(const ProfilerSaveWorker&) = delete;
@@ -68,8 +89,8 @@ private:
     void run();
 
     struct SaveTask {
-        std::unique_ptr<torch::autograd::profiler::ProfilerResult> result;
-        std::string                                                file_name;
+        std::unique_ptr<CollectedProfile> result;
+        std::string                       file_name;
     };
 
     std::mutex              mu_;
@@ -108,7 +129,8 @@ public:
     // The actual profiler start happens inside the next stepScope() (on the engine loop
     // thread), satisfying Kineto thread-affinity. If a session is already active, this is
     // a no-op (first-come-first-served).
-    void configure(bool enable, const std::string& trace_name, int start_step, int num_steps);
+    void
+    configure(bool enable, const std::string& trace_name, int start_step, int num_steps, bool profile_light = false);
 
     // Convenience overload: enable service-wide timeline profiling from config.
     // No-op if cfg.gen_timeline_sync is false.
@@ -123,6 +145,8 @@ public:
     // do not consume profiling windows on idle TP synchronization steps.
     void startStep();
     void finishStep();
+    // Close an unfinished window on the engine thread before that thread exits.
+    void stop();
 
     bool enabled() const {
         return enabled_.load(std::memory_order_relaxed);
@@ -131,22 +155,21 @@ public:
 private:
     friend class StepScope;
 
-    void beginStep();
-    void endStep();
-    void stopProfiler(const char* reason);
+    void stopProfilerLocked(const char* reason);
 
     std::string default_output_dir_;
 
-    // Atomic state set by configure(), read by beginStep()/endStep()
+    // Atomic state set by configure(), read by startStep()/finishStep()
     std::atomic<bool> enabled_{false};
     std::atomic<bool> reconfigure_{false};
     std::atomic<bool> has_profiler_{false};
     std::atomic<int>  start_step_{0};
     std::atomic<int>  num_steps_{0};
 
-    // State managed exclusively on the engine loop thread (inside begin/end/shutdown)
+    // The accepted request and profiler lifetime are protected by mu_.
     std::mutex                    mu_;
     std::string                   trace_name_;
+    bool                          profile_light_ = false;
     std::shared_ptr<TorchProfile> profiler_;
     int64_t                       waited_steps_   = 0;
     int64_t                       profiled_steps_ = 0;

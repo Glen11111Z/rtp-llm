@@ -93,6 +93,8 @@ void KVCacheResource::initGroups(std::shared_ptr<const CacheTopology> topology, 
     group_block_ids.rows_.swap(candidate.rows_);
     layer_group_tags_.swap(layer_tags);
     topology_ = materialize_layer_views ? nullptr : std::move(topology);
+    linear_replay_prefix_limits_.clear();
+    linear_replay_active_begins_.clear();
 }
 
 size_t BlockIds::blocksNum() const {
@@ -144,6 +146,7 @@ BlockIdxType BlockIds::popBack() {
     RTP_LLM_CHECK(!block_indices.empty());
     const BlockIdxType val = block_indices.back();
     block_indices.pop_back();
+    reclaimed_prefix_blocks_ = std::min(reclaimed_prefix_blocks_, block_indices.size());
     kernel_block_indices_.resize(block_indices.size() * kernel_blocks_per_kv_block_);
     if (cyclic_bank_count_ > 0) {
         syncKernelBlocks();
@@ -190,11 +193,13 @@ void BlockIds::swap(size_t pos_a, size_t pos_b) {
 }
 
 void BlockIds::assign(const BlockIndicesType& new_block_indices) {
+    reclaimed_prefix_blocks_ = 0;
     block_indices = new_block_indices;
     syncKernelBlocks();
 }
 
 void BlockIds::assign(BlockIndicesType&& new_block_indices) {
+    reclaimed_prefix_blocks_ = 0;
     block_indices = std::move(new_block_indices);
     syncKernelBlocks();
 }
@@ -211,10 +216,19 @@ void BlockIds::resize(size_t new_size, BlockIdxType value) {
         syncKernelBlocks();
     }
     block_indices.resize(new_size, value);
+    reclaimed_prefix_blocks_ = std::min(reclaimed_prefix_blocks_, new_size);
     kernel_block_indices_.resize(new_size * kernel_blocks_per_kv_block_);
     for (size_t i = old_size; i < new_size; ++i) {
         updateKernelSlotAt(i, value);
     }
+}
+
+void BlockIds::setReclaimedPrefixBlocks(size_t end) {
+    RTP_LLM_CHECK(end <= block_indices.size());
+    for (size_t pos = reclaimed_prefix_blocks_; pos < end; ++pos) {
+        RTP_LLM_CHECK(isNullBlockIdx(block_indices[pos]));
+    }
+    reclaimed_prefix_blocks_ = std::max(reclaimed_prefix_blocks_, end);
 }
 
 void BlockIds::updateKernelSlotAt(size_t pos, BlockIdxType val) const {
@@ -510,13 +524,15 @@ void KVCacheResource::swapBlocks(std::string_view group_tag, size_t rhs, size_t 
 
 KVCacheResource KVCacheResource::prefixCopy(size_t n_blocks) const {
     KVCacheResource copy;
-    copy.topology_                        = topology_;
-    copy.layer_group_tags_                = layer_group_tags_;
-    copy.cache_keys_are_cp_canonical_     = cache_keys_are_cp_canonical_;
-    copy.device_reuse_block_num_          = device_reuse_block_num_;
-    copy.memory_reuse_block_num_          = memory_reuse_block_num_;
-    copy.disk_reuse_block_num_            = disk_reuse_block_num_;
+    copy.topology_                    = topology_;
+    copy.layer_group_tags_            = layer_group_tags_;
+    copy.cache_keys_are_cp_canonical_ = cache_keys_are_cp_canonical_;
+    copy.device_reuse_block_num_      = device_reuse_block_num_;
+    copy.memory_reuse_block_num_      = memory_reuse_block_num_;
+    copy.disk_reuse_block_num_        = disk_reuse_block_num_;
     copy.storage_backend_reuse_block_num_ = storage_backend_reuse_block_num_;
+    copy.linear_replay_prefix_limits_     = linear_replay_prefix_limits_;
+    copy.linear_replay_active_begins_     = linear_replay_active_begins_;
     // The prefix is already block-aligned, so dropLastPartialBlock() downstream
     // must not pop another key from it.
     copy.last_block_aligned_ = true;
@@ -535,6 +551,7 @@ KVCacheResource KVCacheResource::prefixCopy(size_t n_blocks) const {
         if (block_n > 0) {
             sliced->assign(BlockIndicesType(src.begin(), src.begin() + block_n));
         }
+        sliced->setReclaimedPrefixBlocks(std::min(n_blocks, row->reclaimedPrefixBlocks()));
         copy.group_block_ids.rows_.push_back(std::move(sliced));
     }
     // block_dependencies are left empty: insertIntoCache only reads cacheKeys()

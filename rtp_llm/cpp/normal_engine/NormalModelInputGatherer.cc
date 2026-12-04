@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -105,6 +106,17 @@ enum class GatherContextMode {
     CONTEXT
 };
 
+// Single source of truth for "this model needs per-token position ids in the
+// gather buffers".  prepareDeviceStateInputs admits an async device state with
+// a valid context_position_ids anchor only under this predicate, and
+// processDecodeStreams / createGatherContext generate positions under the same
+// one; keeping them in one function prevents the anchor-capture gate and the
+// position-generation gate from diverging (an undefined anchor would otherwise
+// reach generateNextPositionId).
+bool needsGatherPositions(const NormalModelInputGathererConfig& config) {
+    return config.mm_position_ids_style != PositionIdsStyle::DEFAULT || config.has_positional_encoding;
+}
+
 GatherModelInputContext createGatherContext(const NormalModelInputGathererConfig& config,
                                             GptModelInputs&                       model_input,
                                             const StreamGroups&                   stream_groups,
@@ -112,8 +124,7 @@ GatherModelInputContext createGatherContext(const NormalModelInputGathererConfig
     GatherModelInputContext ctx{};
     ctx.input_vocab_size =
         config.input_vocab_size ? static_cast<int>(config.input_vocab_size) : static_cast<int>(config.vocab_size);
-    ctx.need_cal_position_id =
-        (config.mm_position_ids_style != PositionIdsStyle::DEFAULT) || config.has_positional_encoding;
+    ctx.need_cal_position_id = needsGatherPositions(config);
     ctx.max_blocks_num       = model_input.kv_cache_block_id.defined() ? model_input.kv_cache_block_id.size(2) : 0;
     ctx.merged_tokens        = model_input.combo_tokens.data_ptr<int32_t>();
     ctx.input_lengths        = model_input.input_lengths.data_ptr<int32_t>();
@@ -200,7 +211,8 @@ void copyKvCacheBlocksToModelInput(GptModelInputs&             model_input,
             + (row * batch + static_cast<size_t>(model_batch_idx)) * model_input.kv_cache_block_id.size(2);
         if (borrowed && stream->isMiddleChunk()) {
             // Cyclic banks will be overwritten; publish them only after the final chunk.
-            std::fill_n(store_dst, physical_blocks.size(), NULL_BLOCK_IDX);
+            // Mask padding too: the publisher tests the entire batch-width row.
+            std::fill_n(store_dst, model_input.kv_cache_block_id.size(2), NULL_BLOCK_IDX);
         } else {
             std::memcpy(store_dst, physical_blocks.data(), physical_blocks.size() * sizeof(int32_t));
         }
@@ -374,10 +386,46 @@ torch::Tensor publishInt32ToCuda(const torch::Tensor& tensor, TensorHolder& host
     return tensor.to(cuda_i32, /*non_blocking=*/true);
 }
 
-void publishModelInputCoreTensorsToCuda(GptModelInputs& model_input, TensorHolder& host_holder) {
+void publishModelInputCoreTensorsToCuda(GptModelInputs& model_input, TensorHolder& host_holder,
+                                      bool publish_page_tables) {
     // TODO(async): stream state is still gathered through CPU pointers above.
     // Publish only device tensors at the model boundary.
     RTP_LLM_PROFILE_SCOPE("normal_engine.model_input_gatherer.publish_core_tensors_to_cuda");
+    const std::array<torch::Tensor*, 4> fields = {&model_input.combo_tokens,
+                                                  &model_input.input_lengths,
+                                                  &model_input.sequence_lengths,
+                                                  &model_input.prefix_lengths};
+    std::array<int64_t, 4>              offsets{};
+    int64_t                             total = 0;
+    int                                 count = 0;
+    for (size_t i = 0; i < fields.size(); ++i) {
+        const auto& tensor = *fields[i];
+        if (tensor.defined() && tensor.device().is_cpu() && tensor.scalar_type() == torch::kInt32
+            && tensor.is_contiguous() && tensor.numel() > 0) {
+            total      = (total + 3) / 4 * 4;  // Preserve 16-byte alignment for every device view.
+            offsets[i] = total;
+            total += tensor.numel();
+            ++count;
+        } else {
+            offsets[i] = -1;
+        }
+    }
+    if (count > 1) {
+        auto packed = torch::empty({total}, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+        for (size_t i = 0; i < fields.size(); ++i) {
+            if (offsets[i] >= 0) {
+                std::memcpy(packed.data_ptr<int32_t>() + offsets[i],
+                            fields[i]->data_ptr<int32_t>(),
+                            fields[i]->numel() * sizeof(int32_t));
+            }
+        }
+        auto device = publishInt32ToCuda(packed, host_holder);
+        for (size_t i = 0; i < fields.size(); ++i) {
+            if (offsets[i] >= 0) {
+                *fields[i] = device.narrow(0, offsets[i], fields[i]->numel()).view(fields[i]->sizes());
+            }
+        }
+    }
     model_input.combo_tokens     = publishInt32ToCuda(model_input.combo_tokens, host_holder);
     model_input.input_lengths    = publishInt32ToCuda(model_input.input_lengths, host_holder);
     model_input.sequence_lengths = publishInt32ToCuda(model_input.sequence_lengths, host_holder);
@@ -386,13 +434,79 @@ void publishModelInputCoreTensorsToCuda(GptModelInputs& model_input, TensorHolde
     // consume both views, and the speculative async path snapshots the pair
     // atomically for the next round. This also replaces the former per-group
     // tensorHoldHostAndToCuda copies in PyWrappedModel.
-    model_input.kv_cache_block_id        = publishInt32ToCuda(model_input.kv_cache_block_id, host_holder);
-    model_input.kv_cache_kernel_block_id = publishInt32ToCuda(model_input.kv_cache_kernel_block_id, host_holder);
+    if (publish_page_tables) {
+        model_input.kv_cache_block_id        = publishInt32ToCuda(model_input.kv_cache_block_id, host_holder);
+        model_input.kv_cache_kernel_block_id = publishInt32ToCuda(model_input.kv_cache_kernel_block_id, host_holder);
+    }
 }
 
 }  // anonymous namespace
 
 NormalModelInputGatherer::NormalModelInputGatherer(const NormalModelInputGathererConfig& config): config_(config) {}
+
+StreamGroups::NormalDeviceStates
+NormalModelInputGatherer::prepareDeviceStateInputs(const std::list<GenerateStreamPtr>& streams) const {
+    if (!deviceInputEnabled() || streams.empty()) {
+        return {};
+    }
+    const bool needs_positions = needsGatherPositions(config_);
+    const size_t position_factor = config_.mm_position_ids_style == PositionIdsStyle::MROPE ? 3 : 1;
+    if (needs_positions
+        && (config_.position_id_len_factor != position_factor
+            || (config_.mm_position_ids_style != PositionIdsStyle::DEFAULT
+                && config_.mm_position_ids_style != PositionIdsStyle::MMWITHTAG
+                && config_.mm_position_ids_style != PositionIdsStyle::MROPE))) {
+        return {};
+    }
+
+    StreamGroups::NormalDeviceStates states;
+    for (const auto& stream : streams) {
+        // These checks use immutable configuration or published state. In
+        // particular, currentBatchSize() and seqLength() belong to the worker
+        // until NormalExecutor joins it before sampling.
+        if (stream->isContextStream() || stream->hasMtpCacheSnapshot() || stream->hasNumBeams()
+            || stream->maxBatchSize() != 1) {
+            return {};
+        }
+        auto       state        = stream->getNormalAsyncDeviceState();
+        const auto valid_scalar = [](const torch::Tensor& tensor) {
+            return tensor.defined() && tensor.is_cuda() && tensor.scalar_type() == torch::kInt32 && tensor.numel() == 1;
+        };
+        if (state.epoch == 0 || state.next_real_seq_len <= 0 || state.kv_cache_update_pending
+            || !valid_scalar(state.last_sample_token_gpu) || !valid_scalar(state.next_seq_len_gpu)
+            || state.last_sample_token_gpu.device() != state.next_seq_len_gpu.device()) {
+            return {};
+        }
+        if (config_.has_engram
+            && (!state.engram_token_window_gpu.defined() || !state.engram_token_window_gpu.is_cuda()
+                || state.engram_token_window_gpu.scalar_type() != torch::kInt32
+                || state.engram_token_window_gpu.dim() != 2 || state.engram_token_window_gpu.size(0) != 1
+                || state.engram_token_window_gpu.size(1) != 4
+                || state.engram_token_window_gpu.device() != state.last_sample_token_gpu.device())) {
+            return {};
+        }
+        for (const auto& processor : stream->getAllLogitsProcessorPtr()) {
+            if (processor && processor->isStateful() && !processor->supportsNormalAsyncDeviceState()
+                && stream->hasPendingAsyncBookkeeping()) {
+                return {};
+            }
+        }
+        torch::Tensor anchor;
+        if (needs_positions) {
+            // The prompt anchor is immutable after prefill/PD handoff. Only
+            // the length advances; validate the anchor before admitting async
+            // gather, where the legacy helper cannot repair missing metadata.
+            anchor = stream->getContextPositionIds();
+            if (!anchor.defined() || !anchor.device().is_cpu() || anchor.scalar_type() != torch::kInt32
+                || !anchor.is_contiguous() || anchor.numel() == 0 || anchor.numel() % position_factor != 0
+                || anchor.numel() / position_factor > state.next_real_seq_len) {
+                return {};
+            }
+        }
+        states.emplace(stream.get(), StreamGroups::NormalDeviceInput{std::move(state), std::move(anchor)});
+    }
+    return states;
+}
 
 GptModelInputs NormalModelInputGatherer::allocateModelInputBuffers(const StreamGroups& stream_groups) const {
     const size_t current_tokens_size      = stream_groups.modelExecuteTokenSize();
@@ -405,8 +519,7 @@ GptModelInputs NormalModelInputGatherer::allocateModelInputBuffers(const StreamG
     const size_t max_cache_keys_num       = std::max(max_blocks_num, stream_groups.maxCacheKeysNum());
     const size_t multimodal_features_len  = stream_groups.mmFeaturesLen();
     const bool   has_multimodal_input     = config_.is_multimodal && stream_groups.has_multimodal_input();
-    const bool   need_cal_position_id =
-        (config_.mm_position_ids_style != PositionIdsStyle::DEFAULT) || config_.has_positional_encoding;
+    const bool   need_cal_position_id = needsGatherPositions(config_);
     const bool needs_custom_output_indexes =
         std::any_of(stream_groups.contextStreams().begin(),
                     stream_groups.contextStreams().end(),
@@ -421,15 +534,24 @@ GptModelInputs NormalModelInputGatherer::allocateModelInputBuffers(const StreamG
     if (config_.has_engram) {
         model_input.engram_token_windows = torch::full({(int64_t)current_tokens_size, 4}, -1, pinned_i32);
     }
-    model_input.input_lengths                    = torch::empty({(int64_t)total_batch_size}, pinned_i32);
-    model_input.sequence_lengths                 = torch::empty({(int64_t)total_decode_batch_size}, pinned_i32);
-    model_input.prefix_lengths                   = torch::empty({(int64_t)total_context_batch_size}, pinned_i32);
-    model_input.cache_store_publish_start_tokens = torch::empty({(int64_t)total_context_batch_size}, pinned_i32);
+    model_input.input_lengths    = torch::empty({(int64_t)total_batch_size}, pinned_i32);
+    model_input.sequence_lengths = torch::empty({(int64_t)total_decode_batch_size}, pinned_i32);
+    model_input.prefix_lengths   = torch::empty({(int64_t)total_context_batch_size}, pinned_i32);
+    model_input.cache_store_publish_start_tokens =
+        torch::empty({(int64_t)total_context_batch_size}, pinned_i32);
+    if (config_.role_type == RoleType::PREFILL) {
+        model_input.p2p_final_prefill = torch::empty({(int64_t)total_context_batch_size}, pinned_bool);
+    }
     if (needs_custom_output_indexes) {
         model_input.custom_output_indexes = torch::empty({(int64_t)total_context_batch_size}, pinned_i64);
     }
     model_input.request_id            = torch::empty({(int64_t)total_context_batch_size}, pinned_i64);
     model_input.request_pd_separation = torch::empty({(int64_t)total_context_batch_size}, pinned_bool);
+    // Per-context-request absolute business deadline (ms since epoch). Used by
+    // P2P prefill to set ComputedLayerCacheBuffer lifetime aligned with the
+    // request's own deadline. INT64_MAX denotes an absent business deadline;
+    // P2P workers reject that value because layer publication requires a finite deadline.
+    model_input.request_deadline_ms = torch::empty({(int64_t)total_context_batch_size}, pinned_i64);
 
     if (max_blocks_num || kernel_width) {
         model_input.kv_cache_kernel_block_id = torch::zeros(
@@ -468,7 +590,6 @@ GptModelInputs NormalModelInputGatherer::allocateModelInputBuffers(const StreamG
     model_input.kernel_seq_size_per_block = config_.kernel_seq_size_per_block;
     model_input.pd_separation             = config_.role_type == RoleType::PREFILL;
     model_input.warmup                    = config_.warm_up;
-    model_input.decode_entrance           = config_.decode_entrance;
     model_input.use_opaque_kv_cache_store = config_.use_opaque_kv_cache_store;
     model_input.is_fake_stream            = stream_groups.isFakeStream();
 
@@ -501,23 +622,30 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
     RTP_LLM_PROFILE_SCOPE("normal_engine.model_input_gatherer.process_decode_streams");
     auto ctx = createGatherContext(config_, model_input, stream_groups, GatherContextMode::DECODE);
 
-    const char* device_input_env        = std::getenv("RTP_LLM_DEVICE_INPUT");
-    bool        use_normal_device_state = device_input_env != nullptr && std::string(device_input_env) == "1"
-                                   && stream_groups.totalContextBatchSize() == 0
-                                   && stream_groups.totalDecodeBatchSize() > 0 && !ctx.need_cal_position_id;
-    if (use_normal_device_state) {
-        for (const auto& stream : stream_groups.decodeStreams()) {
-            if (stream->hasMtpCacheSnapshot()) {
-                use_normal_device_state = false;
-                break;
-            }
-            const auto& state = stream->getNormalAsyncDeviceState();
-            if (stream->currentBatchSize() != 1 || !state.last_sample_token_gpu.defined()
-                || !state.last_sample_token_gpu.is_cuda() || !state.next_seq_len_gpu.defined()
-                || !state.next_seq_len_gpu.is_cuda()
-                || (config_.has_engram && !state.engram_token_window_gpu.defined())) {
-                use_normal_device_state = false;
-                break;
+    // Snapshot device states captured at batch selection keep MRoPE anchors
+    // and recorded lengths coherent across async steps. A StreamGroups built
+    // without snapshots (direct construction, e.g. unit tests) keeps main's
+    // live-state contract: read each stream's published device state under
+    // the same environment and batch-shape gates.
+    const bool has_normal_snapshot = stream_groups.hasNormalDeviceStates();
+    bool       use_normal_device_state = has_normal_snapshot;
+    if (!has_normal_snapshot) {
+        use_normal_device_state = deviceInputEnabled() && stream_groups.totalContextBatchSize() == 0
+                                  && stream_groups.totalDecodeBatchSize() > 0 && !ctx.need_cal_position_id;
+        if (use_normal_device_state) {
+            for (const auto& stream : stream_groups.decodeStreams()) {
+                if (stream->hasMtpCacheSnapshot()) {
+                    use_normal_device_state = false;
+                    break;
+                }
+                const auto& state = stream->getNormalAsyncDeviceState();
+                if (stream->currentBatchSize() != 1 || !state.last_sample_token_gpu.defined()
+                    || !state.last_sample_token_gpu.is_cuda() || !state.next_seq_len_gpu.defined()
+                    || !state.next_seq_len_gpu.is_cuda()
+                    || (config_.has_engram && !state.engram_token_window_gpu.defined())) {
+                    use_normal_device_state = false;
+                    break;
+                }
             }
         }
     }
@@ -536,7 +664,8 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
         if (config_.has_engram && !use_mtp_cache_snapshot && !use_normal_device_state) {
             stream->waitPendingAsyncBookkeeping();
         }
-        const auto current_batch_size = use_mtp_cache_snapshot ? 1 : stream->currentBatchSize();
+        const auto current_batch_size      =
+            use_mtp_cache_snapshot || use_normal_device_state ? 1 : stream->currentBatchSize();
         if (use_mtp_cache_snapshot) {
             RTP_LLM_CHECK_WITH_INFO(stream->maxBatchSize() == 1 && !stream->hasNumBeams(),
                                     "MTP cache snapshots require one non-beam sequence per stream, stream=%ld",
@@ -567,18 +696,21 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
                                 0);
                 }
             } else if (use_normal_device_state) {
-                const auto&             state = stream->getNormalAsyncDeviceState();
+                // Snapshot states captured at batch selection keep MRoPE
+                // anchors coherent; a snapshot-less StreamGroups reads the
+                // stream's live published state (the gate above keeps that
+                // fallback decode-only without position ids).
+                const StreamGroups::NormalDeviceInput* snapshot =
+                    has_normal_snapshot ? &stream_groups.normalDeviceInput(stream) : nullptr;
+                const auto&             state = snapshot != nullptr ? snapshot->state : stream->getNormalAsyncDeviceState();
                 static std::atomic<int> debug_log_budget{200};
                 if (asyncDebugEnabled() && stream->hasPendingAsyncBookkeeping()
                     && debug_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
-                    RTP_LLM_LOG_WARNING("[async-debug] gather decode with pending bookkeeping: stream=%ld pd_sep=%d "
-                                        "status=%s cpu_seq=%d state_next_real=%d cur_blocks=%zu batch_idx=%d",
+                    RTP_LLM_LOG_WARNING("[async-debug] gather decode snapshot: stream=%ld epoch=%lu "
+                                        "state_next_real=%d batch_idx=%d",
                                         stream->streamId(),
-                                        stream->queryPdSep(),
-                                        StreamStateToString(stream->getStatus()).c_str(),
-                                        stream->seqLength(),
+                                        state.epoch,
                                         state.next_real_seq_len,
-                                        stream->curBlocksNum(),
                                         ctx.batch_idx);
                 }
                 normal_combo_tokens_gpu.push_back(state.last_sample_token_gpu.reshape({1}));
@@ -594,6 +726,25 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
                     model_input.record_lengths->kv_tokens_before[ctx.batch_idx] =
                         state.next_real_seq_len > 0 ? state.next_real_seq_len - 1 : -1;
                 }
+                if (ctx.need_cal_position_id) {
+                    // L includes the token sampled in the previous forward.
+                    // Both sequence_lengths=L-1 and position IDs describe that
+                    // token, even while CPU token history still has length L-1.
+                    // Compute just 1/3 integers from the host mirror; no D2H.
+                    // needsGatherPositions is the single gate that admits this
+                    // device state with a valid anchor; a divergent gate would
+                    // feed an undefined anchor here, so fail loudly instead.
+                    // (The snapshot-less fallback never enables positions.)
+                    if (snapshot == nullptr || !snapshot->context_position_ids.defined()) {
+                        return absl::InternalError(
+                            "async device state lacks context_position_ids while the gather needs positions");
+                    }
+                    PositionIdsGenerator::generateNextPositionId(ctx.combo_position_ids
+                                                                     + ctx.batch_idx * config_.position_id_len_factor,
+                                                                 state.next_real_seq_len,
+                                                                 config_.mm_position_ids_style,
+                                                                 snapshot->context_position_ids);
+                }
             } else {
                 auto currentTokens = stream->currentExecuteTokens(i);
                 if (currentTokens[0] >= ctx.input_vocab_size) {
@@ -606,7 +757,8 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
                 ctx.input_lengths[ctx.batch_idx]    = stream->inputLength();
                 ctx.sequence_lengths[ctx.batch_idx] = stream->seqLength() - 1;
                 if (config_.has_engram) {
-                    fillEngramTokenWindows(stream->completeTokenIdsVec(i),
+                    fillEngramTokenWindows(stream->getCompleteTokenIds()->data(i),
+                                           stream->seqLength(),
                                            stream->seqLength() - 1,
                                            1,
                                            model_input.engram_token_windows.data_ptr<int32_t>() + ctx.batch_idx * 4);
@@ -631,11 +783,16 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
             }
             ctx.batch_idx += 1;
         }
-        addCacheUpdateCopy(ctx,
-                           stream->streamCacheResource().getKVBlockUpdateMapping(),
-                           model_input.kv_cache_group_tags,
-                           /*use_live_lengths=*/true);
-        stream->step();
+        if (!has_normal_snapshot) {
+            addCacheUpdateCopy(ctx,
+                               stream->streamCacheResource().getKVBlockUpdateMapping(),
+                               model_input.kv_cache_group_tags,
+                               /*use_live_lengths=*/true);
+            stream->step();
+        }
+        // Normal snapshots exclude remapping. Their worker may still clear
+        // the mapping and read iter_count, so NormalExecutor advances step()
+        // only after its pre-sampler join. MTP retains its existing contract.
     }
 
     if (use_normal_device_state) {
@@ -695,7 +852,8 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
             }
             memcpy(ctx.merged_tokens + ctx.token_idx, input_tokens.data(), input_tokens.size() * sizeof(int));
             if (config_.has_engram) {
-                fillEngramTokenWindows(stream->completeTokenIdsVec(i),
+                fillEngramTokenWindows(stream->getCompleteTokenIds()->data(i),
+                                       stream->seqLength(),
                                        stream->prefixLength(),
                                        input_tokens.size(),
                                        model_input.engram_token_windows.data_ptr<int32_t>() + ctx.token_idx * 4);
@@ -725,6 +883,9 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
             ctx.prefix_lengths_host[prefill_batch_idx] = stream->prefixLength();
             model_input.cache_store_publish_start_tokens.data_ptr<int32_t>()[prefill_batch_idx] =
                 stream->cacheStorePublishStartToken();
+            if (model_input.p2p_final_prefill.defined()) {
+                model_input.p2p_final_prefill.data_ptr<bool>()[prefill_batch_idx] = !stream->isMiddleChunk();
+            }
             gatherMultimodalInputsForContextBatch(
                 stream, ctx, gathered_mm_features, gathered_mm_extra_input, host_holder);
             if (model_input.record_lengths) {
@@ -759,6 +920,8 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
             *(model_input.request_id.data_ptr<int64_t>() + prefill_batch_idx) = stream->streamId();
             *(reinterpret_cast<bool*>(model_input.request_pd_separation.data_ptr()) + prefill_batch_idx) =
                 stream->queryPdSep();
+            // deadlineMs() returns INT64_MAX when timeout_ms <= 0 (no deadline set).
+            *(model_input.request_deadline_ms.data_ptr<int64_t>() + prefill_batch_idx) = stream->deadlineMs();
 
             ctx.batch_idx += 1;
             ctx.token_idx += input_tokens.size();
@@ -783,8 +946,10 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
         model_input.mm_features_locs  = model_input.mm_features_locs.slice(0, 0, ctx.mm_feature_index);
         model_input.mm_features_spans = model_input.mm_features_spans.slice(0, 0, ctx.mm_feature_index);
     }
-    model_input.prefix_lengths =
-        deviceInputEnabled() ? publishInt32ToCuda(prefix_lengths_host, host_holder) : prefix_lengths_host;
+    // Keep the CPU producer's metadata until the final placement decision.
+    // Prefill CP planning and cache publication both need these host lengths;
+    // uploading them here would force a D2H read inside the model forward.
+    model_input.prefix_lengths = prefix_lengths_host;
     if (model_input.custom_output_indexes.defined()) {
         model_input.custom_output_indexes = model_input.custom_output_indexes.narrow(0, 0, custom_output_count);
     }
@@ -888,8 +1053,8 @@ absl::StatusOr<torch::Tensor> NormalModelInputGatherer::gatherKvCacheKernelBlock
 }
 
 absl::StatusOr<GptModelInputs> NormalModelInputGatherer::gather(const StreamGroups& stream_groups,
-                                                                TensorHolder&       host_holder,
-                                                                bool                record_lengths) const {
+                                                                TensorHolder& host_holder, bool record_lengths,
+                                                                bool defer_page_tables, bool defer_token_metadata) const {
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
     RTP_LLM_LOG_DEBUG("context_streams size = %d, decode_streams size = %d",
                       stream_groups.contextStreams().size(),
@@ -937,7 +1102,41 @@ absl::StatusOr<GptModelInputs> NormalModelInputGatherer::gather(const StreamGrou
 
     auto model_input                  = allocateModelInputBuffers(stream_groups);
     model_input.skip_lm_head          = prefill_only;
-    model_input.capture_hidden_states = prefill_only;
+    const bool pure_context  = stream_groups.totalDecodeBatchSize() == 0 && stream_groups.totalContextBatchSize() > 0;
+
+    // Decide once before TP sync, using every packed row, including an admitted peer whose RPC was
+    // cancelled. The scheduled batch owns the streams through forward; RPC does not revoke their tokens.
+    // Errored rows do not select skip_lm_head above, but must still fit the selected mode for capture.
+    model_input.capture_hidden_states =
+        config_.enable_hidden_state_capture && pure_context && !mixed_execution_modes && !model_input.is_fake_stream
+        && std::all_of(context_streams.begin(), context_streams.end(), [prefill_only](const auto& stream) {
+               return isPrefillOnly(stream) == prefill_only && stream->canExecuteReservedHiddenStateCapture();
+           });
+    if (!model_input.capture_hidden_states) {
+        int64_t cancelled_requests = 0;
+        const bool report_cancellation = config_.capture_metrics_reporter && config_.enable_hidden_state_capture
+                                         && !config_.warm_up && !model_input.is_fake_stream;
+        for (const auto& stream : context_streams) {
+            // Count before cancelHiddenStateCapture consumes the reservation. Missing
+            // reservations were rejected earlier; never recount them at this layer.
+            if (report_cancellation && stream->hasHiddenStateCaptureReservation()) {
+                ++cancelled_requests;
+            }
+            if (stream->generateConfig()->requiresHiddenStateCaptureAdmission() && !stream->hasError()) {
+                // Preserve batch geometry and TP collective order, but never report
+                // successful required prefill when this gather suppresses capture.
+                stream->reportError(ErrorCode::EXECUTION_EXCEPTION,
+                                    "required hidden-state capture was disabled by the gathered batch");
+            }
+            stream->cancelHiddenStateCapture();
+        }
+        if (cancelled_requests > 0) {
+            RtpLLMHiddenStateCaptureMetricsCollector collector;
+            collector.batch_cancelled_requests = cancelled_requests;
+            config_.capture_metrics_reporter
+                ->report<RtpLLMHiddenStateCaptureMetrics, RtpLLMHiddenStateCaptureMetricsCollector>(nullptr, &collector);
+        }
+    }
     if (record_lengths) {
         model_input.record_lengths.emplace();
         model_input.record_lengths->q_tokens.resize(stream_groups.totalModelBatchSize(), -1);
@@ -946,11 +1145,20 @@ absl::StatusOr<GptModelInputs> NormalModelInputGatherer::gather(const StreamGrou
     initializeKvCacheMetadata(model_input);
     RETURN_IF_STATUS_ERROR(processDecodeStreams(model_input, stream_groups));
     RETURN_IF_STATUS_ERROR(processContextStreams(model_input, stream_groups, host_holder));
-    // No host mirrors are kept for ModelInputsLogger: it snapshots every tensor
-    // in place (device-side clone + per-device c10::Event) and only pays the D2H
-    // on its own worker thread, so it reads post-publish CUDA members directly.
-    if (deviceInputEnabled()) {
-        publishModelInputCoreTensorsToCuda(model_input, host_holder);
+    // Prefill starts from known host tokens, lengths and block tables. Preserve
+    // that representation for CP planning and cache-store metadata; the model
+    // publishes the device views asynchronously immediately before use. Decode
+    // keeps its device-state contract, including mixed-batch compatibility.
+    if (deviceInputEnabled() && stream_groups.totalDecodeBatchSize() > 0 && defer_token_metadata
+        && !defer_page_tables) {
+        model_input.kv_cache_block_id        = publishInt32ToCuda(model_input.kv_cache_block_id, host_holder);
+        model_input.kv_cache_kernel_block_id = publishInt32ToCuda(model_input.kv_cache_kernel_block_id, host_holder);
+    }
+    if (deviceInputEnabled() && stream_groups.totalDecodeBatchSize() > 0 && !defer_token_metadata) {
+        publishModelInputCoreTensorsToCuda(model_input, host_holder, !defer_page_tables);
+        if (stream_groups.hasNormalDeviceStates()) {
+            model_input.combo_position_ids = publishInt32ToCuda(model_input.combo_position_ids, host_holder);
+        }
         model_input.lm_output_indexes = buildLmOutputIndexesOnCuda(model_input, stream_groups);
     } else {
         model_input.lm_output_indexes = buildLmOutputIndexesOnHost(model_input, stream_groups);

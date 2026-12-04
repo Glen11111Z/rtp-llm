@@ -17,16 +17,15 @@ struct ResourceContext {
     std::shared_ptr<SystemPrompt>   system_prompt;
 
     RoleType role_type{RoleType::PDFUSION};
-    bool     decode_entrance{false};  // PD反转模式：Decode侧作为请求入口
     bool defer_grammar_to_pp_tail{false};
 
     bool reuse_cache{false};
-    bool enable_reuse_cache_in_batch{false};
     bool enable_device_cache{true};
     bool enable_memory_cache{false};
     bool enable_disk_cache{false};
     bool enable_remote_cache{false};
     bool ignore_request_cache_switches{false};
+    bool enable_reuse_cache_in_batch{false};
 
     void initCacheConfig(const KVCacheConfig& kv_cache_config);
 };

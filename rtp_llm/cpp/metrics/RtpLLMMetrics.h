@@ -2,15 +2,19 @@
 
 #include "autil/Log.h"
 #include "kmonitor/client/MetricsReporter.h"
+#include "rtp_llm/cpp/metrics/ServiceStatus.h"
 #include "rtp_llm/cpp/utils/ErrorCode.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 namespace kmonitor {
 class MetricsTags;
@@ -18,6 +22,28 @@ class MutableMetric;
 }  // namespace kmonitor
 
 namespace rtp_llm {
+
+inline std::map<std::string, std::string> buildStreamMetricTagMap(int32_t priority, bool timeout) {
+    std::map<std::string, std::string> tags{{"priority", std::to_string(priority)}};
+    if (timeout) {
+        tags["timeout"] = "true";
+    }
+    return tags;
+}
+
+struct RtpLLMGrpcConnectFailureMetricsCollector {
+    std::string direction;
+};
+
+class RtpLLMGrpcConnectFailureMetrics: public kmonitor::MetricsGroup {
+public:
+    bool init(kmonitor::MetricsGroupManager* manager) override;
+    void report(const kmonitor::MetricsTags* tags, RtpLLMGrpcConnectFailureMetricsCollector* collector);
+    kmonitor::MutableMetric* connect_failed_qps_metric{nullptr};
+
+private:
+    AUTIL_LOG_DECLARE();
+};
 
 class RpcMetricsCollector final {
 public:
@@ -284,6 +310,26 @@ private:
     AUTIL_LOG_DECLARE();
 };
 
+// Tokenizer/vision are measured per request; result processing is measured per batch.
+class RtpEmbeddingStageMetricsCollector final {
+public:
+    // Negative means this stage was not measured by this reporter. Zero is a valid sample.
+    double tokenizer_latency_us      = -1;
+    double vision_latency_us         = -1;
+    double result_process_latency_us = -1;
+};
+
+class RtpEmbeddingStageMetrics: public kmonitor::MetricsGroup {
+public:
+    bool init(kmonitor::MetricsGroupManager* manager) override;
+    void report(const kmonitor::MetricsTags* tags, RtpEmbeddingStageMetricsCollector* collector);
+
+private:
+    kmonitor::MutableMetric* tokenizer_latency_us_metric      = nullptr;
+    kmonitor::MutableMetric* vision_latency_us_metric         = nullptr;
+    kmonitor::MutableMetric* result_process_latency_us_metric = nullptr;
+};
+
 class RtpEmbeddingStreamMetricsCollector final {
 public:
     int64_t total_latency_us   = 0;
@@ -343,6 +389,8 @@ private:
 class RtpLLMEngineMetricsCollector final {
 public:
     int64_t step_latency_us = 0;
+    // Start-to-start interval between non-empty executor calls; zero skips the first sample.
+    int64_t step_interval_us = 0;
 };
 
 class RtpLLMEngineMetrics: public kmonitor::MetricsGroup {
@@ -351,7 +399,8 @@ public:
     void report(const kmonitor::MetricsTags* tags, RtpLLMEngineMetricsCollector* collector);
 
 public:
-    kmonitor::MutableMetric* step_latency_us_metric = nullptr;
+    kmonitor::MutableMetric* step_latency_us_metric  = nullptr;
+    kmonitor::MutableMetric* step_interval_us_metric = nullptr;
 
 private:
     AUTIL_LOG_DECLARE();
@@ -372,22 +421,30 @@ public:
     int64_t verdict_cache_budget_bytes  = 0;
 };
 
+// Report only the first update timeout per grammar processor.
+class RtpLLMGrammarUpdateMetricsCollector final {
+public:
+    bool update_timeout_qps = false;
+};
+
 class RtpLLMGrammarMetrics: public kmonitor::MetricsGroup {
 public:
     bool init(kmonitor::MetricsGroupManager* manager) override;
     void report(const kmonitor::MetricsTags* tags, RtpLLMGrammarMetricsCollector* collector);
+    void report(const kmonitor::MetricsTags* tags, RtpLLMGrammarUpdateMetricsCollector* collector);
 
 public:
-    kmonitor::MutableMetric* compile_qps_metric                  = nullptr;
-    kmonitor::MutableMetric* compile_invalid_qps_metric          = nullptr;
-    kmonitor::MutableMetric* cache_hit_qps_metric                = nullptr;
-    kmonitor::MutableMetric* overload_qps_metric                 = nullptr;
-    kmonitor::MutableMetric* compile_latency_us_metric           = nullptr;
-    kmonitor::MutableMetric* compile_inflight_metric             = nullptr;
-    kmonitor::MutableMetric* verdict_cache_bytes_metric          = nullptr;
-    kmonitor::MutableMetric* total_cache_budget_bytes_metric     = nullptr;
-    kmonitor::MutableMetric* compiler_cache_budget_bytes_metric  = nullptr;
-    kmonitor::MutableMetric* verdict_cache_budget_bytes_metric   = nullptr;
+    kmonitor::MutableMetric* compile_qps_metric                 = nullptr;
+    kmonitor::MutableMetric* update_timeout_qps_metric          = nullptr;
+    kmonitor::MutableMetric* compile_invalid_qps_metric         = nullptr;
+    kmonitor::MutableMetric* cache_hit_qps_metric               = nullptr;
+    kmonitor::MutableMetric* overload_qps_metric                = nullptr;
+    kmonitor::MutableMetric* compile_latency_us_metric          = nullptr;
+    kmonitor::MutableMetric* compile_inflight_metric            = nullptr;
+    kmonitor::MutableMetric* verdict_cache_bytes_metric         = nullptr;
+    kmonitor::MutableMetric* total_cache_budget_bytes_metric    = nullptr;
+    kmonitor::MutableMetric* compiler_cache_budget_bytes_metric = nullptr;
+    kmonitor::MutableMetric* verdict_cache_budget_bytes_metric  = nullptr;
 
 private:
     AUTIL_LOG_DECLARE();
@@ -395,6 +452,26 @@ private:
 
 class RtpLLMHiddenStateCaptureMetricsCollector final {
 public:
+    // CAPACITY includes permanent oversize and occupied quota; CONFIG includes
+    // invalid/duplicate requests; UNAVAILABLE includes disabled/stopping owners.
+    enum class SkipReason { CAPACITY, CONFIG, UNAVAILABLE };
+
+    // Disjoint request events: publisher rejection, pre-admission eligibility,
+    // or cancellation of an already admitted reservation by the batch gate.
+    // Set only one event per report. skip_reason classifies the first two;
+    // batch cancellation is already attributed to the batch gate.
+    bool       admission_rejected_qps   = false;
+    bool       eligibility_skip_qps     = false;
+    int64_t    batch_cancelled_requests = 0;
+    SkipReason skip_reason              = SkipReason::CONFIG;
+
+    // Occupied quota, not configured limits. Zero is a meaningful sample.
+    bool    has_quota     = false;
+    int64_t quota_samples = 0;
+    int64_t quota_bytes   = 0;
+    int64_t quota_tokens  = 0;
+
+    int64_t pending_put_dropped_samples = 0;
     bool batch_qps                  = false;
     bool publish_success_qps        = false;
     bool failure_qps                = false;
@@ -437,6 +514,17 @@ public:
     void report(const kmonitor::MetricsTags* tags, RtpLLMHiddenStateCaptureMetricsCollector* collector);
 
 public:
+    kmonitor::MutableMetric* admission_rejected_qps_metric   = nullptr;
+    kmonitor::MutableMetric* eligibility_skip_qps_metric     = nullptr;
+    kmonitor::MutableMetric* batch_cancelled_requests_metric = nullptr;
+    kmonitor::MutableMetric* skip_capacity_qps_metric        = nullptr;
+    kmonitor::MutableMetric* skip_config_qps_metric          = nullptr;
+    kmonitor::MutableMetric* skip_unavailable_qps_metric     = nullptr;
+    kmonitor::MutableMetric* quota_samples_metric            = nullptr;
+    kmonitor::MutableMetric* quota_bytes_metric              = nullptr;
+    kmonitor::MutableMetric* quota_tokens_metric             = nullptr;
+
+    kmonitor::MutableMetric* pending_put_dropped_samples_qps_metric = nullptr;
     kmonitor::MutableMetric* batch_qps_metric                  = nullptr;
     kmonitor::MutableMetric* publish_success_qps_metric        = nullptr;
     kmonitor::MutableMetric* failure_qps_metric                = nullptr;
@@ -636,14 +724,14 @@ private:
     }
 
 private:
-    int64_t                                       context_token_num_            = 0;
-    int64_t                                       context_time_us_              = 0;
-    int64_t                                       context_token_num_with_cache_ = 0;
-    int64_t                                       context_time_us_with_cache_   = 0;
-    int64_t                                       generate_token_num_           = 0;
-    int64_t                                       total_token_num_              = 0;
-    int64_t                                       report_window_us_             = 0;
-    bool                                          report_zero_tps_              = false;
+    int64_t                                          context_token_num_            = 0;
+    int64_t                                          context_time_us_              = 0;
+    int64_t                                          context_token_num_with_cache_ = 0;
+    int64_t                                          context_time_us_with_cache_   = 0;
+    int64_t                                          generate_token_num_           = 0;
+    int64_t                                          total_token_num_              = 0;
+    int64_t                                          report_window_us_             = 0;
+    bool                                             report_zero_tps_              = false;
     std::map<int32_t, RtpLLMTokenPSMetricsCollector> priority_collectors_;
 };
 
@@ -677,6 +765,8 @@ public:
 private:
     AUTIL_LOG_DECLARE();
 };
+
+bool kmonitorReportsDeferredForScr();
 
 template<typename MetricsType, typename CollectType>
 class MetricsLoopReporter {
@@ -738,7 +828,10 @@ public:
 
     void report(const CollectType* collector) {
         std::lock_guard<std::mutex> lock(mutex_);
-        collector_.merge(collector);
+        // Drop warmup samples at collection time, before the startup gate can open.
+        if (isKmonMetricReportingEnabled()) {
+            collector_.merge(collector);
+        }
     }
 
 private:
@@ -756,9 +849,15 @@ private:
 
     void reportLoop() {
         while (metrics_reporter_ && !stop_) {
+            if (kmonitorReportsDeferredForScr()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
+                continue;
+            }
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                if (collector_.hasMetrics()) {
+                if (!isKmonMetricReportingEnabled()) {
+                    collector_ = CollectType();
+                } else if (collector_.hasMetrics()) {
                     auto priority_collectors = collector_.priorityCollectorsForReport();
                     if (priority_collectors.empty()) {
                         kmonitor::MetricsTags tags("priority", "0");
@@ -786,7 +885,7 @@ private:
 
 private:
     std::mutex                   mutex_;
-    bool                         stop_ = false;
+    std::atomic<bool>            stop_{false};
     CollectType                  collector_;
     int                          active_count_ = 0;
     int                          interval_ms_  = 1000;
@@ -858,7 +957,10 @@ public:
 
     void report(const CollectType* collector) {
         std::lock_guard<std::mutex> lock(mutex_);
-        collector_.merge(collector);
+        // Drop warmup samples at collection time, before the startup gate can open.
+        if (isKmonMetricReportingEnabled()) {
+            collector_.merge(collector);
+        }
     }
 
 private:
@@ -875,7 +977,10 @@ private:
     }
 
     bool takeReportCollector(const std::chrono::steady_clock::time_point& now, CollectType& report_collector) {
-        auto window_us   = std::chrono::duration_cast<std::chrono::microseconds>(now - last_report_time_).count();
+        // The first serving window must not include time spent in warmup.
+        last_report_time_ = std::max(last_report_time_, kmonMetricReportingStartTime());
+        auto window_us    = std::max<int64_t>(
+            0, std::chrono::duration_cast<std::chrono::microseconds>(now - last_report_time_).count());
         report_collector = collector_;
         report_collector.setReportWindowUs(window_us);
         collector_        = CollectType();
@@ -885,12 +990,19 @@ private:
 
     void reportLoop() {
         while (metrics_reporter_ && !stop_.load(std::memory_order_acquire)) {
+            if (kmonitorReportsDeferredForScr()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
+                continue;
+            }
             bool        should_report = false;
             CollectType report_collector;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 auto                        now = std::chrono::steady_clock::now();
-                if (collector_.hasMetrics()) {
+                if (!isKmonMetricReportingEnabled()) {
+                    collector_        = CollectType();
+                    last_report_time_ = now;
+                } else if (collector_.hasMetrics()) {
                     should_report = takeReportCollector(now, report_collector);
                 } else if (active_count_ == 0) {
                     // Idle service reports 0 wall TPS with priority="0". In-flight long steps stay
@@ -1014,6 +1126,22 @@ private:
     AUTIL_LOG_DECLARE();
 };
 
+class RtpLLMCacheEventDropMetricsCollector final {
+public:
+    uint64_t queue_full_count    = 0;
+    uint64_t report_failed_count = 0;
+};
+
+class RtpLLMCacheEventDropMetrics: public kmonitor::MetricsGroup {
+public:
+    bool init(kmonitor::MetricsGroupManager* manager) override;
+    void report(const kmonitor::MetricsTags* tags, RtpLLMCacheEventDropMetricsCollector* collector);
+
+private:
+    kmonitor::MutableMetric* drop_qps_metric = nullptr;
+    AUTIL_LOG_DECLARE();
+};
+
 class RtpLLMCacheOperationMetricsCollector final {
 public:
     enum class OpType : int8_t {
@@ -1056,13 +1184,13 @@ public:
     int64_t total_blocks                      = 0;
     int64_t reserve_blocks                    = 0;
     int64_t request_ref_blocks                = 0;
+    int64_t remote_connector_ref_blocks       = 0;
+    int64_t pd_connector_ref_blocks           = 0;
     int64_t block_cache_ref_blocks            = 0;
     int64_t load_ref_blocks                   = 0;
-    int64_t eviction_target_ref_blocks        = 0;
-    int64_t store_ref_blocks                  = 0;
+    int64_t eviction_ref_blocks               = 0;
     int64_t frozen_ref_blocks                 = 0;
     float   used_ratio                        = 0;
-    bool    report_eviction_target_ref_blocks = false;
     bool    report_frozen_ref_blocks          = false;
 
     std::optional<int64_t> read_bytes;
@@ -1071,10 +1199,16 @@ public:
     std::optional<double>  write_bandwidth_bytes_per_sec;
 };
 
+class RtpLLMCacheUnfreezeMetricsCollector final {
+public:
+    int64_t blocks = 0;
+};
+
 class RtpLLMCachePoolMetrics: public kmonitor::MetricsGroup {
 public:
     bool init(kmonitor::MetricsGroupManager* manager) override;
     void report(const kmonitor::MetricsTags* tags, RtpLLMCachePoolMetricsCollector* collector);
+    void report(const kmonitor::MetricsTags* tags, RtpLLMCacheUnfreezeMetricsCollector* collector);
 
 public:
     kmonitor::MutableMetric* block_size_bytes_metric           = nullptr;
@@ -1085,13 +1219,13 @@ public:
     kmonitor::MutableMetric* total_blocks_metric               = nullptr;
     kmonitor::MutableMetric* reserve_blocks_metric             = nullptr;
     kmonitor::MutableMetric* request_ref_blocks_metric         = nullptr;
-    kmonitor::MutableMetric* block_cache_ref_blocks_metric     = nullptr;
-    kmonitor::MutableMetric* load_ref_blocks_metric            = nullptr;
-    kmonitor::MutableMetric* eviction_target_ref_blocks_metric = nullptr;
-    // Compatibility alias retained while dashboards migrate to the clarified name.
-    kmonitor::MutableMetric* eviction_ref_blocks_compat_metric = nullptr;
-    kmonitor::MutableMetric* store_ref_blocks_metric           = nullptr;
+    kmonitor::MutableMetric* remote_connector_ref_blocks_metric = nullptr;
+    kmonitor::MutableMetric* pd_connector_ref_blocks_metric     = nullptr;
+    kmonitor::MutableMetric* block_cache_ref_blocks_metric      = nullptr;
+    kmonitor::MutableMetric* load_ref_blocks_metric             = nullptr;
+    kmonitor::MutableMetric* eviction_ref_blocks_metric         = nullptr;
     kmonitor::MutableMetric* frozen_ref_blocks_metric          = nullptr;
+    kmonitor::MutableMetric* unfreeze_blocks_qps_metric         = nullptr;
     kmonitor::MutableMetric* used_ratio_metric                 = nullptr;
 
     kmonitor::MutableMetric* read_bytes_metric                    = nullptr;
@@ -1118,20 +1252,31 @@ public:
     std::vector<TransferBytesEntry> transfer_bytes;
     int64_t                         descriptors_per_transfer  = 0;
     int64_t                         latency_us                = 0;
-    int64_t                         queue_wait_latency_us     = 0;
     int64_t                         in_flight                 = 0;
-    int64_t                         queue_waiting_tasks       = 0;
     int64_t                         load_queue_backlog        = 0;
     int64_t                         background_queue_backlog  = 0;
     int64_t                         completion_queue_backlog  = 0;
     bool                            success                   = true;
     bool                            transfer_completed        = true;
     bool                            report_transfer           = true;
-    bool                            report_task_queue         = false;
-    bool                            report_callback_queue     = false;
-    bool                            report_queue_wait_latency = false;
     bool                            report_queue_backlog      = false;
     std::string                     pool_type;
+};
+
+class RtpLLMCacheTransferStageMetricsCollector final {
+public:
+    std::string operation{"load"};
+    std::string source_tier{"DISK"};
+    std::string target_tier{"DEVICE"};
+    std::string stage;
+    std::string scope;
+    int64_t     rank       = -1;
+    double      latency_us     = 0;
+    bool        success    = true;
+    uint64_t    sample_count   = 1;
+    uint64_t    latency_sum_us = 0;
+    uint64_t    dropped_count  = 0;
+    bool        tags_prepared  = false;
 };
 
 class RtpLLMCacheCopyErrorMetricsCollector final {
@@ -1145,22 +1290,23 @@ public:
     bool init(kmonitor::MetricsGroupManager* manager) override;
     void report(const kmonitor::MetricsTags* tags, RtpLLMCacheTransferMetricsCollector* collector);
     void report(const kmonitor::MetricsTags* tags, RtpLLMCacheCopyErrorMetricsCollector* collector);
+    void report(const kmonitor::MetricsTags* tags, RtpLLMCacheTransferStageMetricsCollector* collector);
 
 private:
-    kmonitor::MutableMetric* transfer_qps_metric             = nullptr;
-    kmonitor::MutableMetric* transfer_failed_qps_metric      = nullptr;
-    kmonitor::MutableMetric* memory_cache_copy_error_qps_metric = nullptr;
-    kmonitor::MutableMetric* descriptors_per_transfer_metric = nullptr;
+    kmonitor::MutableMetric* transfer_qps_metric                = nullptr;
+    kmonitor::MutableMetric* transfer_failed_qps_metric         = nullptr;
+    kmonitor::MutableMetric* host_cache_copy_error_qps_metric   = nullptr;
+    kmonitor::MutableMetric* descriptors_per_transfer_metric    = nullptr;
     // Compatibility alias retained while dashboards migrate to the clarified name.
     kmonitor::MutableMetric* transfer_descriptor_count_compat_metric    = nullptr;
     kmonitor::MutableMetric* transfer_latency_us_metric                 = nullptr;
-    kmonitor::MutableMetric* transfer_task_queue_wait_latency_us_metric = nullptr;
-    kmonitor::MutableMetric* task_queue_waiting_tasks_metric            = nullptr;
-    kmonitor::MutableMetric* callback_queue_waiting_tasks_metric        = nullptr;
-    kmonitor::MutableMetric* callback_queue_wait_latency_us_metric      = nullptr;
     kmonitor::MutableMetric* task_queue_backlog_metric                  = nullptr;
     kmonitor::MutableMetric* transfer_in_flight_metric                  = nullptr;
     kmonitor::MutableMetric* transfer_bytes_metric                      = nullptr;
+    kmonitor::MutableMetric* transfer_stage_latency_us_metric           = nullptr;
+    kmonitor::MutableMetric* transfer_stage_qps_metric                  = nullptr;
+    kmonitor::MutableMetric* transfer_stage_latency_sum_us_metric       = nullptr;
+    kmonitor::MutableMetric* transfer_stage_dropped_qps_metric          = nullptr;
 
 private:
     AUTIL_LOG_DECLARE();
@@ -1175,44 +1321,58 @@ public:
     int64_t     eviction_trigger_count    = 0;
     int64_t     eviction_required_blocks  = 0;
     int64_t     eviction_scheduled_blocks = 0;
-    int64_t     block_lifetime_ms         = 0;
-    int64_t     block_idletime_ms         = 0;
-    bool        report_evictable          = false;
-    bool        report_eviction_trigger   = false;
-    bool        report_eviction_blocks    = false;
-    bool        report_eviction           = false;
+    int64_t     eviction_blocks           = 0;
+    int64_t     eviction_cancelled_blocks = 0;
+    // Samples are borrowed for the synchronous report call.
+    const std::pair<int64_t, int64_t>* block_times_ms{nullptr};
+    size_t                             block_times_count{0};
+    bool                               report_evictable        = false;
+    bool                               report_eviction_trigger = false;
+    bool                               report_eviction_blocks  = false;
+    bool                               eviction_success        = false;
+};
+
+// Interval deltas; QPS metrics receive event counts/total work, never batch means.
+class RtpLLMCacheEvictionVictimMetricsCollector final {
+public:
+    uint64_t    candidates_sum{0};
+    uint64_t    calls{0};
+    uint64_t    selected{0};
+    double      latency_sum_us{0};
+    uint64_t    scanned_candidates{0};
+    const char* skip_reason{nullptr};
+    uint64_t    skipped{0};
 };
 
 class RtpLLMCacheEvictionMetrics: public kmonitor::MetricsGroup {
 public:
     bool init(kmonitor::MetricsGroupManager* manager) override;
     void report(const kmonitor::MetricsTags* tags, RtpLLMCacheEvictionMetricsCollector* collector);
+    void report(const kmonitor::MetricsTags* tags, RtpLLMCacheEvictionVictimMetricsCollector* collector);
 
 public:
     kmonitor::MutableMetric* evictable_candidate_count_metric = nullptr;
     kmonitor::MutableMetric* eviction_trigger_qps_metric      = nullptr;
     kmonitor::MutableMetric* eviction_blocks_count_metric     = nullptr;
+    kmonitor::MutableMetric* eviction_blocks_qps_metric       = nullptr;
     kmonitor::MutableMetric* evicted_block_lifetime_ms_metric = nullptr;
     kmonitor::MutableMetric* evicted_block_idletime_ms_metric = nullptr;
+
+    kmonitor::MutableMetric* choose_victim_qps_metric                    = nullptr;
+    kmonitor::MutableMetric* choose_victim_latency_sum_us_metric         = nullptr;
+    kmonitor::MutableMetric* choose_victim_scanned_candidates_qps_metric = nullptr;
+    kmonitor::MutableMetric* choose_victim_skip_qps_metric               = nullptr;
 
 private:
     AUTIL_LOG_DECLARE();
 };
 
-class RtpLLMTierStoreMetricsCollector final {
-public:
-    std::string target_tier;
-    std::string outcome;
-    int64_t     block_count = 0;
-};
-
-class RtpLLMTierStoreMetrics: public kmonitor::MetricsGroup {
+class RtpLLMCacheInvariantMetrics: public kmonitor::MetricsGroup {
 public:
     bool init(kmonitor::MetricsGroupManager* manager) override;
-    void report(const kmonitor::MetricsTags* tags, RtpLLMTierStoreMetricsCollector* collector);
+    void report(const kmonitor::MetricsTags* tags);
 
-private:
-    kmonitor::MutableMetric* store_publish_block_qps_metric = nullptr;
+    kmonitor::MutableMetric* violation_qps_metric = nullptr;
 
 private:
     AUTIL_LOG_DECLARE();
@@ -1220,6 +1380,8 @@ private:
 
 class RtpLLMCacheReuseMetricsCollector final {
 public:
+    int64_t writeback_reuse_len              = -1;
+    bool    report_reuse_lengths             = false;
     int64_t device_input_length              = 0;
     int64_t kv_cache_reuse_length            = 0;
     int64_t stream_cache_device_reuse_length = 0;
@@ -1230,25 +1392,25 @@ public:
     std::optional<double> reuse_block_first_hit_idletime_ms;
     double                reuse_block_hit_idletime_ms = 0;
 
-    int64_t match_cost_time_us                 = 0;
-    int64_t load_prepare_latency_us            = 0;
-    int64_t load_wait_latency_us               = 0;
-    int64_t match_to_ready_latency_us          = 0;
-    int64_t join_dependency_count              = 0;
-    int64_t join_wait_latency_us               = 0;
-    int64_t batch_private_blocks               = 0;
-    int64_t batch_private_match_cost_us        = 0;
-    int64_t batch_private_active_epochs        = 0;
-    bool    load_attempted                     = false;
-    bool    load_success                       = false;
-    bool    report_reuse_metrics               = false;
-    bool    report_reuse_time_metrics          = false;
-    bool    report_match_cost_time             = false;
-    bool    report_match_to_ready_latency      = false;
-    bool    report_load_metrics                = false;
-    bool    report_load_wait_latency           = false;
-    bool    report_load_join                   = false;
-    bool    report_load_join_wait              = false;
+    int64_t match_cost_time_us            = 0;
+    int64_t load_prepare_latency_us       = 0;
+    int64_t load_wait_latency_us          = 0;
+    int64_t match_to_ready_latency_us     = 0;
+    int64_t join_dependency_count         = 0;
+    int64_t join_wait_latency_us          = 0;
+    int64_t batch_private_blocks          = 0;
+    int64_t batch_private_match_cost_us   = 0;
+    int64_t batch_private_active_epochs   = 0;
+    bool    load_attempted                = false;
+    bool    load_success                  = false;
+    bool    report_reuse_metrics          = false;
+    bool    report_reuse_time_metrics     = false;
+    bool    report_match_cost_time        = false;
+    bool    report_match_to_ready_latency = false;
+    bool    report_load_metrics           = false;
+    bool    report_load_wait_latency      = false;
+    bool    report_load_join              = false;
+    bool    report_load_join_wait         = false;
     bool    report_batch_private_registered    = false;
     bool    report_batch_private_matched       = false;
     bool    report_batch_private_reclaimed     = false;
@@ -1286,6 +1448,7 @@ public:
 class RtpLLMRemoteCacheSDKMetricsCollector final {
 public:
     bool    remote_sdk_fail_qps     = true;
+    bool    report_details         = true;
     int64_t remote_sdk_block_num    = 0;
     int64_t remote_sdk_cost_time_us = 0;
 };
@@ -1353,65 +1516,35 @@ private:
     AUTIL_LOG_DECLARE();
 };
 
-class RtpLLMRemoteCacheQuarantineMetricsCollector final {
-public:
-    int64_t quarantined_lease_count = 0;
-    int64_t quarantined_block_count = 0;
-    double  quarantined_block_ratio = 0.0;
-};
-
-class RtpLLMRemoteCacheQuarantineEventMetricsCollector final {
-public:
-    const char* op          = "";
-    const char* reason      = "";
-    int64_t     block_count = 0;
-};
-
-class RtpLLMRemoteCacheQuarantineMetrics: public kmonitor::MetricsGroup {
-public:
-    bool init(kmonitor::MetricsGroupManager* manager) override;
-    void report(const kmonitor::MetricsTags* tags, RtpLLMRemoteCacheQuarantineMetricsCollector* collector);
-    void report(const kmonitor::MetricsTags* tags, RtpLLMRemoteCacheQuarantineEventMetricsCollector* collector);
-
-public:
-    kmonitor::MutableMetric* quarantined_lease_count_metric = nullptr;
-    kmonitor::MutableMetric* quarantined_block_count_metric = nullptr;
-    kmonitor::MutableMetric* quarantined_block_ratio_metric = nullptr;
-    kmonitor::MutableMetric* quarantine_qps_metric          = nullptr;
-    kmonitor::MutableMetric* quarantine_block_qps_metric    = nullptr;
-
-private:
-    AUTIL_LOG_DECLARE();
-};
-
 class RtpLLMCacheReuseMetrics: public kmonitor::MetricsGroup {
 public:
     bool init(kmonitor::MetricsGroupManager* manager) override;
     void report(const kmonitor::MetricsTags* tags, RtpLLMCacheReuseMetricsCollector* collector);
 
 public:
-    kmonitor::MutableMetric* device_input_length_metric              = nullptr;
-    kmonitor::MutableMetric* kv_cache_reuse_length_metric            = nullptr;
-    kmonitor::MutableMetric* stream_cache_device_reuse_length_metric = nullptr;
-    kmonitor::MutableMetric* stream_cache_memory_reuse_length_metric = nullptr;
-    kmonitor::MutableMetric* stream_cache_disk_reuse_length_metric   = nullptr;
-    kmonitor::MutableMetric* stream_cache_remote_reuse_length_metric = nullptr;
+    kmonitor::MutableMetric* writeback_reuse_len_metric               = nullptr;
+    kmonitor::MutableMetric* device_input_length_metric               = nullptr;
+    kmonitor::MutableMetric* kv_cache_reuse_length_metric             = nullptr;
+    kmonitor::MutableMetric* stream_cache_device_reuse_length_metric  = nullptr;
+    kmonitor::MutableMetric* stream_cache_memory_reuse_length_metric  = nullptr;
+    kmonitor::MutableMetric* stream_cache_disk_reuse_length_metric    = nullptr;
+    kmonitor::MutableMetric* stream_cache_remote_reuse_length_metric  = nullptr;
     kmonitor::MutableMetric* reuse_block_first_hit_idletime_ms_metric = nullptr;
     kmonitor::MutableMetric* reuse_block_hit_idletime_ms_metric       = nullptr;
-    kmonitor::MutableMetric* match_cost_time_us_metric               = nullptr;
-    kmonitor::MutableMetric* load_qps_metric                         = nullptr;
-    kmonitor::MutableMetric* load_fail_qps_metric                    = nullptr;
-    kmonitor::MutableMetric* load_prepare_latency_us_metric          = nullptr;
-    kmonitor::MutableMetric* load_wait_latency_us_metric             = nullptr;
-    kmonitor::MutableMetric* match_to_ready_latency_us_metric        = nullptr;
-    kmonitor::MutableMetric* load_joined_request_qps_metric          = nullptr;
-    kmonitor::MutableMetric* load_join_dependency_count_metric       = nullptr;
-    kmonitor::MutableMetric* load_join_wait_latency_us_metric        = nullptr;
-    kmonitor::MutableMetric* batch_private_registered_blocks_metric  = nullptr;
-    kmonitor::MutableMetric* batch_private_matched_blocks_metric     = nullptr;
-    kmonitor::MutableMetric* batch_private_reclaimed_blocks_metric   = nullptr;
-    kmonitor::MutableMetric* batch_private_active_epochs_metric      = nullptr;
-    kmonitor::MutableMetric* batch_private_match_cost_us_metric      = nullptr;
+    kmonitor::MutableMetric* match_cost_time_us_metric                = nullptr;
+    kmonitor::MutableMetric* load_qps_metric                          = nullptr;
+    kmonitor::MutableMetric* load_fail_qps_metric                     = nullptr;
+    kmonitor::MutableMetric* load_prepare_latency_us_metric           = nullptr;
+    kmonitor::MutableMetric* load_wait_latency_us_metric              = nullptr;
+    kmonitor::MutableMetric* match_to_ready_latency_us_metric         = nullptr;
+    kmonitor::MutableMetric* load_joined_request_qps_metric           = nullptr;
+    kmonitor::MutableMetric* load_join_dependency_count_metric        = nullptr;
+    kmonitor::MutableMetric* load_join_wait_latency_us_metric         = nullptr;
+    kmonitor::MutableMetric* batch_private_registered_blocks_metric   = nullptr;
+    kmonitor::MutableMetric* batch_private_matched_blocks_metric      = nullptr;
+    kmonitor::MutableMetric* batch_private_reclaimed_blocks_metric    = nullptr;
+    kmonitor::MutableMetric* batch_private_active_epochs_metric       = nullptr;
+    kmonitor::MutableMetric* batch_private_match_cost_us_metric       = nullptr;
 
 private:
     AUTIL_LOG_DECLARE();
@@ -1427,6 +1560,24 @@ public:
     int64_t total_accepted_token_num       = 0;
     int64_t total_stream_num               = 0;
     int64_t spec_steps                     = 0;
+    double  estimateTpotUs() const {
+        return total_stream_num > 0 && total_accepted_token_num > 0 ?
+                    static_cast<double>(step_latency_us)
+                       / (static_cast<double>(total_accepted_token_num) / total_stream_num) :
+                    0.0;
+    }
+    // Main-thread waits in the current async MTP decode batch, before sampling.
+    // -1 excludes other paths; zero means this batch did not wait at that join.
+    int64_t main_thread_wait_bookkeeping_us = -1;
+    int64_t main_thread_wait_spec_verify_us = -1;
+    // Current decode decision; zero is a valid anchor-only verification budget.
+    int64_t verify_budget              = -1;
+    int64_t decided_draft_token_num    = -1;
+    int64_t acceptance_metrics_dropped = 0;
+    // Completed verification budget, aligned with accepted tokens and stream
+    // count above. It may combine several ready rounds. -1 preserves legacy
+    // callers that verify spec_steps drafts per stream.
+    int64_t total_verify_draft_token_num = -1;
 };
 
 class RtpLLMSpeculativeEngineMetrics: public kmonitor::MetricsGroup {
@@ -1435,16 +1586,22 @@ public:
     void report(const kmonitor::MetricsTags* tags, RtpLLMSpeculativeEngineMetricsCollector* collector);
 
 public:
-    kmonitor::MutableMetric* step_latency_us_metric                = nullptr;
-    kmonitor::MutableMetric* propose_step_latency_us_metric        = nullptr;
-    kmonitor::MutableMetric* score_step_latency_us_metric          = nullptr;
-    kmonitor::MutableMetric* speculative_sampler_latency_us_metric = nullptr;
-    kmonitor::MutableMetric* total_propose_token_num_metric        = nullptr;
-    kmonitor::MutableMetric* total_accepted_token_num_metric       = nullptr;
-    kmonitor::MutableMetric* sp_avg_accept_token_num_metric        = nullptr;
-    kmonitor::MutableMetric* sp_avg_accept_rate_metric             = nullptr;
-    kmonitor::MutableMetric* sp_avg_fix_accept_rate_metric         = nullptr;
-    kmonitor::MutableMetric* sp_estimate_tpot_us_metric            = nullptr;
+    kmonitor::MutableMetric* step_latency_us_metric                 = nullptr;
+    kmonitor::MutableMetric* propose_step_latency_us_metric         = nullptr;
+    kmonitor::MutableMetric* score_step_latency_us_metric           = nullptr;
+    kmonitor::MutableMetric* speculative_sampler_latency_us_metric  = nullptr;
+    kmonitor::MutableMetric* main_thread_wait_bookkeeping_us_metric = nullptr;
+    kmonitor::MutableMetric* main_thread_wait_spec_verify_us_metric = nullptr;
+    kmonitor::MutableMetric* total_propose_token_num_metric         = nullptr;
+    kmonitor::MutableMetric* total_accepted_token_num_metric        = nullptr;
+    kmonitor::MutableMetric* sp_avg_accept_token_num_metric         = nullptr;
+    kmonitor::MutableMetric* sp_avg_accept_rate_metric              = nullptr;
+    kmonitor::MutableMetric* sp_avg_fix_accept_rate_metric          = nullptr;
+    kmonitor::MutableMetric* sp_estimate_tpot_us_metric             = nullptr;
+    kmonitor::MutableMetric* verify_budget_metric                   = nullptr;
+    kmonitor::MutableMetric* decided_draft_token_num_metric         = nullptr;
+    kmonitor::MutableMetric* total_verify_draft_token_num_metric    = nullptr;
+    kmonitor::MutableMetric* acceptance_metrics_dropped_metric      = nullptr;
 
 private:
     AUTIL_LOG_DECLARE();
@@ -1452,14 +1609,9 @@ private:
 
 class RtpLLmEplbMetricsCollector final {
 public:
-    int64_t ep_rank;
-    int64_t update_layer_id;
-
-    int64_t update_weights_latency_ms;
-    bool    update_weights_qps;
-
-    int64_t              layer_begin = 0;  // Global ID of the first reported layer.
-    std::vector<int64_t> gpu_loads;
+    // Planner steps and monitor windows report independently.
+    int64_t step_latency_us = -1;
+    double  moe_lb          = -1;
 };
 
 class RtpLLmEplbMetrics: public kmonitor::MetricsGroup {
@@ -1468,10 +1620,8 @@ public:
     void report(const kmonitor::MetricsTags* tags, RtpLLmEplbMetricsCollector* collector);
 
 public:
-    kmonitor::MutableMetric* update_weights_qps_metric        = nullptr;
-    kmonitor::MutableMetric* update_layer_weights_qps_metric  = nullptr;
-    kmonitor::MutableMetric* update_weights_latency_ms_metric = nullptr;
-    kmonitor::MutableMetric* gpu_loads_metric                 = nullptr;
+    kmonitor::MutableMetric* step_latency_us_metric = nullptr;
+    kmonitor::MutableMetric* moe_lb_metric          = nullptr;
 
 private:
     AUTIL_LOG_DECLARE();
@@ -1595,7 +1745,43 @@ private:
 
 bool initKmonitorFactory();
 void stopKmonitorFactory();
+bool resumeKmonitorAfterScr();
 
 void setHippoTags(kmonitor::MetricsConfig& config);
+
+}  // namespace rtp_llm
+
+namespace rtp_llm {
+
+class RtpLLMRemoteCacheControlMetricsCollector final {
+public:
+    bool enabled{true};
+};
+
+class RtpLLMRemoteCacheControlMetrics: public kmonitor::MetricsGroup {
+public:
+    bool init(kmonitor::MetricsGroupManager* manager) override;
+    void report(const kmonitor::MetricsTags* tags, RtpLLMRemoteCacheControlMetricsCollector* collector);
+    kmonitor::MutableMetric* enabled_metric{nullptr};
+
+private:
+    AUTIL_LOG_DECLARE();
+};
+
+class RtpLLMRemoteCacheOutcomeMetricsCollector final {
+public:
+    const char* stage{"lookup"};
+    const char* outcome{"failed"};
+};
+
+class RtpLLMRemoteCacheOutcomeMetrics: public kmonitor::MetricsGroup {
+public:
+    bool                     init(kmonitor::MetricsGroupManager* manager) override;
+    void                     report(const kmonitor::MetricsTags*, RtpLLMRemoteCacheOutcomeMetricsCollector*);
+    kmonitor::MutableMetric* outcome_qps_metric{nullptr};
+
+private:
+    AUTIL_LOG_DECLARE();
+};
 
 }  // namespace rtp_llm

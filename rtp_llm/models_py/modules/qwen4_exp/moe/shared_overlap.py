@@ -5,7 +5,6 @@ The routed TP reduction stays on the original stream. The unsharded shared
 branch retains its BF16 output and original fused sigmoid-scale-add boundary.
 """
 
-import os
 from functools import lru_cache
 
 import torch
@@ -26,15 +25,6 @@ class Qwen4MoeLayer(GenericMoeLayer):
     _shared_stream = None
     _reused_shared_stream = None
 
-    def __init__(self, config, parallelism_config, weights, *args, **kwargs):
-        super().__init__(config, parallelism_config, weights, *args, **kwargs)
-        if os.getenv("RTP_QWEN4_BF16_SHARED_TP2", "0") == "1":
-            from rtp_llm.models_py.modules.qwen4_exp.moe.shared_tp2 import (
-                maybe_prepare_bf16_shared_tp2,
-            )
-
-            maybe_prepare_bf16_shared_tp2(self, weights)
-
     def prepare_shared_expert_overlap(self) -> None:
         """Allocate streams only for the explicitly qualified Qwen4 layout."""
         from rtp_llm.models_py.modules.base.common.fp8_linear import Fp8Linear
@@ -44,6 +34,9 @@ class Qwen4MoeLayer(GenericMoeLayer):
         )
         from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.pure_tp_router import (
             PureTpRouterNvfp4Cutlass,
+        )
+        from rtp_llm.models_py.modules.factory.linear.impl.cuda.f16_linear import (
+            CudaF16Linear,
         )
         from rtp_llm.models_py.modules.qwen4_exp.dense_mlp import (
             Qwen4DenseMLP as DenseMLP,
@@ -68,7 +61,7 @@ class Qwen4MoeLayer(GenericMoeLayer):
             and type(self.fused_moe.fused_experts) is CutlassNvfp4Executor
             and type(shared.up_proj) is Fp8Linear
             and type(shared.down_proj) is Fp8Linear
-            and type(self.shared_expert_gate) is Fp8Linear
+            and type(self.shared_expert_gate) in (Fp8Linear, CudaF16Linear)
             and tuple(shared.up_proj.weight.shape) == (1280, 2560)
             and tuple(shared.down_proj.weight.shape) == (2560, 640)
             and tuple(self.shared_expert_gate.weight.shape) == (1, 2560)
@@ -85,7 +78,9 @@ class Qwen4MoeLayer(GenericMoeLayer):
         self._shared_input_ready = torch.cuda.Event()
         self._shared_output_ready = torch.cuda.Event()
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, expert_load=None) -> torch.Tensor:
+        if expert_load is not None:
+            return super().forward(hidden_states, expert_load=expert_load)
         stream = self._shared_stream
         # Larger shapes did not improve in the complete TP2 consumer. Keep
         # their established schedule and each layer's distinct event pair.
@@ -97,6 +92,7 @@ class Qwen4MoeLayer(GenericMoeLayer):
             stream = self._reused_shared_stream
         if not (
             stream is not None
+            and not torch.are_deterministic_algorithms_enabled()
             and hidden_states.is_cuda
             and hidden_states.device == stream.device
             and hidden_states.dtype == torch.bfloat16

@@ -7,6 +7,7 @@
 #include <future>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -22,6 +23,7 @@
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/cpp/model_rpc/LocalRpcServer.h"
 #include "rtp_llm/cpp/model_rpc/RpcErrorCode.h"
+#include "rtp_llm/cpp/model_rpc/RpcServerRuntimeMeta.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 
 using namespace ::testing;
@@ -48,12 +50,15 @@ public:
 
 class TestLocalRpcServer: public LocalRpcServer {
 public:
+    using LocalRpcServer::serializeErrorMsg;
     grpc::Status poll(std::shared_ptr<GenerateStream>& stream) {
         return pollStreamOutput(nullptr, "request", nullptr, stream);
     }
 
-    grpc::Status poll(WriterInterface* writer, std::shared_ptr<GenerateStream>& stream) {
-        return pollStreamOutput(nullptr, "request", writer, stream);
+    grpc::Status poll(WriterInterface*                             writer,
+                      std::shared_ptr<GenerateStream>&             stream,
+                      const std::function<FirstError::Snapshot()>& check_remote = {}) {
+        return pollStreamOutput(nullptr, "request", writer, stream, check_remote);
     }
 
     void setModelType(const std::string& model_type) {
@@ -66,6 +71,10 @@ public:
 
     ErrorInfo collect(std::shared_ptr<GenerateStream>& stream) {
         GenerateOutputs last_outputs;
+        return collectStreamOutput(nullptr, stream, nullptr, last_outputs);
+    }
+
+    ErrorInfo collect(std::shared_ptr<GenerateStream>& stream, GenerateOutputs& last_outputs) {
         return collectStreamOutput(nullptr, stream, nullptr, last_outputs);
     }
 
@@ -121,6 +130,21 @@ public:
 
     void setEngineForTest(const std::shared_ptr<EngineBase>& engine) {
         engine_ = engine;
+    }
+
+    void configureProfile(int tp_size, int world_size, int world_rank, const std::vector<std::string>& worker_addrs) {
+        auto& parallelism                                        = maga_init_params_.parallelism_config;
+        parallelism.tp_size                                      = tp_size;
+        parallelism.dp_size                                      = world_size / tp_size;
+        parallelism.world_size                                   = world_size;
+        parallelism.world_rank                                   = world_rank;
+        parallelism.tp_rank                                      = world_rank % tp_size;
+        parallelism.dp_rank                                      = world_rank / tp_size;
+        maga_init_params_.runtime_config.shutdown_worker_grpc_addrs = worker_addrs;
+    }
+
+    const BroadcastManager* worldBroadcaster() const {
+        return world_broadcaster_.get();
     }
 
     std::atomic<bool> cancelled{false};
@@ -201,6 +225,10 @@ public:
         return {std::vector<bool>(streams.size(), true), streams};
     }
 
+    absl::Status startLoop() override {
+        return absl::OkStatus();
+    }
+
     absl::Status stop() override {
         return absl::OkStatus();
     }
@@ -210,14 +238,345 @@ public:
     }
 
     KVCacheInfo getCacheStatusInfo(int64_t, bool) override {
-        return {};
+        ++cache_reads;
+        return cache_status;
     }
 
+    ErrorInfo checkHealth() const override {
+        return health;
+    }
+
+    ErrorInfo health;
+    int cache_reads{0};
     std::vector<GenerateStreamPtr> streams;
+    KVCacheInfo                    cache_status;
 
 private:
     EngineFailureMode mode_;
 };
+
+class WorkerStatusRpcTest: public ::testing::Test {
+protected:
+    void SetUp() override {
+        engine_                                  = std::make_shared<FailingEngine>(EngineFailureMode::REJECT_ALL);
+        engine_->cache_status.available_kv_cache = 80000;
+        engine_->cache_status.total_kv_cache     = 100000;
+        server_.setEngineForTest(engine_);
+        server_.meta_                                        = std::make_shared<RpcServerRuntimeMeta>();
+        server_.maga_init_params_.parallelism_config.pp_size = 1;
+        server_.maga_init_params_.pd_sep_config.role_type    = RoleType::PREFILL;
+    }
+
+    WorkerStatusPB workerStatus() {
+        grpc::ServerContext context;
+        StatusVersionPB     request;
+        WorkerStatusPB      response;
+        EXPECT_TRUE(server_.GetWorkerStatus(&context, &request, &response).ok());
+        return response;
+    }
+
+    TestLocalRpcServer             server_;
+    std::shared_ptr<FailingEngine> engine_;
+};
+
+TEST_F(WorkerStatusRpcTest, ReportsBothFifoBudgetsWithoutClampingPhysicalKv) {
+    struct Budgets {
+        int64_t query;
+        int64_t kv;
+        int64_t reported;
+    };
+    for (const auto& budgets : std::vector<Budgets>{{262144, 16384, 16384},
+                                                    {8192, 16384, 8192},
+                                                    {262144, 0, 262144},
+                                                    {262144, -1, 262144},
+                                                    {0, 16384, 1},
+                                                    {-1, 16384, 16384},
+                                                    {0, 0, 0},
+                                                    {1, 16384, 1},
+                                                    {262144, 1, 1}}) {
+        SCOPED_TRACE(::testing::Message() << "query=" << budgets.query << " kv=" << budgets.kv);
+        auto& config                 = server_.maga_init_params_.runtime_config.fifo_scheduler_config;
+        config.max_batch_tokens_size = budgets.query;
+        config.max_batch_kv_len      = budgets.kv;
+        const auto response          = workerStatus();
+        EXPECT_EQ(response.max_batch_tokens_size(), budgets.reported);
+        EXPECT_EQ(response.available_kv_cache(), 80000);
+        EXPECT_EQ(response.total_kv_cache(), 100000);
+    }
+}
+
+TEST_F(WorkerStatusRpcTest, AppliesKvBudgetOnlyToSelectedFifoScheduler) {
+    struct SchedulerConfig {
+        int         pp_size;
+        bool        batch_decode;
+        RoleType    role;
+        std::string mode;
+        int64_t     reported;
+    };
+    for (const auto& scheduler : std::vector<SchedulerConfig>{{1, false, RoleType::PREFILL, "", 16384},
+                                                              {2, false, RoleType::PREFILL, "", 262144},
+                                                              {1, true, RoleType::PREFILL, "", 262144},
+                                                              {1, false, RoleType::PDFUSION, "ratio", 262144},
+                                                              {1, false, RoleType::PREFILL, "ratio", 16384},
+                                                              {1, false, RoleType::PDFUSION, "unknown", 16384}}) {
+        SCOPED_TRACE(::testing::Message() << "pp=" << scheduler.pp_size << " batch=" << scheduler.batch_decode
+                                          << " role=" << scheduler.role << " mode=" << scheduler.mode);
+        auto& params                                     = server_.maga_init_params_;
+        params.parallelism_config.pp_size                = scheduler.pp_size;
+        params.pd_sep_config.role_type                   = scheduler.role;
+        params.runtime_config.use_batch_decode_scheduler = scheduler.batch_decode;
+        auto& config                                     = params.runtime_config.fifo_scheduler_config;
+        config.pdfusion_scheduler_mode                   = scheduler.mode;
+        config.max_batch_tokens_size                     = 262144;
+        config.max_batch_kv_len                          = 16384;
+        EXPECT_EQ(workerStatus().max_batch_tokens_size(), scheduler.reported);
+    }
+}
+
+class RecordingProfileEngine: public FailingEngine {
+public:
+    RecordingProfileEngine(): FailingEngine(EngineFailureMode::REJECT_ALL) {}
+
+    MOCK_METHOD(void, startTimelineProfiling, (const std::string&, int, int, bool), (override));
+};
+
+class RecordingProfileService: public RpcService::Service {
+public:
+    grpc::Status
+    StartProfileInternal(grpc::ServerContext*, const StartProfileInternalRequestPB* request, EmptyPB*) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            requests_.push_back(*request);
+        }
+        std::this_thread::sleep_for(delay);
+        return status;
+    }
+
+    std::vector<StartProfileInternalRequestPB> requests() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return requests_;
+    }
+
+    grpc::Status              status;
+    std::chrono::milliseconds delay{0};
+
+private:
+    mutable std::mutex                         mutex_;
+    std::vector<StartProfileInternalRequestPB> requests_;
+};
+
+class StartProfileFanoutTest: public ::testing::Test {
+protected:
+    void SetUp() override {
+        for (size_t rank = 0; rank < services_.size(); ++rank) {
+            grpc::ServerBuilder builder;
+            int                 port = 0;
+            builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+            builder.RegisterService(&services_[rank]);
+            servers_[rank] = builder.BuildAndStart();
+            ASSERT_NE(servers_[rank], nullptr);
+            ASSERT_GT(port, 0);
+            addresses_.push_back("127.0.0.1:" + std::to_string(port));
+        }
+        request_.set_enable_all_rank(true);
+        request_.set_trace_name("world_profile");
+        request_.set_start_step(7);
+        request_.set_num_steps(20);
+        request_.set_profile_light(true);
+    }
+
+    void TearDown() override {
+        for (auto& server : servers_) {
+            if (server) {
+                server->Shutdown();
+                server->Wait();
+            }
+        }
+    }
+
+    void expectAllWorkersConfigured() const {
+        for (size_t rank = 0; rank < services_.size(); ++rank) {
+            SCOPED_TRACE(rank);
+            const auto requests = services_[rank].requests();
+            ASSERT_EQ(requests.size(), 1);
+            EXPECT_EQ(requests[0].trace_name(), request_.trace_name());
+            EXPECT_EQ(requests[0].start_step(), request_.start_step());
+            EXPECT_EQ(requests[0].num_steps(), request_.num_steps());
+            EXPECT_EQ(requests[0].profile_light(), request_.profile_light());
+        }
+    }
+
+    std::array<RecordingProfileService, 4>       services_;
+    std::array<std::unique_ptr<grpc::Server>, 4> servers_;
+    std::vector<std::string>                     addresses_;
+    TestLocalRpcServer                           server_;
+    grpc::ServerContext                          context_;
+    StartProfileRequestPB                        request_;
+    EmptyPB                                      response_;
+};
+
+TEST_F(StartProfileFanoutTest, TpOneReachesEveryDpRankFromNonzeroLeader) {
+    server_.configureProfile(/*tp_size=*/1, /*world_size=*/4, /*world_rank=*/2, addresses_);
+    ASSERT_TRUE(server_.StartProfile(&context_, &request_, &response_).ok());
+    expectAllWorkersConfigured();
+}
+
+TEST_F(StartProfileFanoutTest, ReachesAllTpAndDpRanksFromNonzeroLeader) {
+    server_.configureProfile(/*tp_size=*/2, /*world_size=*/4, /*world_rank=*/2, addresses_);
+    ASSERT_TRUE(server_.StartProfile(&context_, &request_, &response_).ok());
+    expectAllWorkersConfigured();
+}
+
+TEST_F(StartProfileFanoutTest, RepeatedRequestsReuseBroadcaster) {
+    server_.configureProfile(/*tp_size=*/2, /*world_size=*/4, /*world_rank=*/2, addresses_);
+    EXPECT_EQ(server_.worldBroadcaster(), nullptr);
+    ASSERT_TRUE(server_.StartProfile(&context_, &request_, &response_).ok());
+    const auto* broadcaster = server_.worldBroadcaster();
+    ASSERT_NE(broadcaster, nullptr);
+
+    request_.set_trace_name("second_profile");
+    request_.clear_profile_light();
+    ASSERT_TRUE(server_.StartProfile(&context_, &request_, &response_).ok());
+    EXPECT_EQ(server_.worldBroadcaster(), broadcaster);
+    for (const auto& service : services_) {
+        const auto requests = service.requests();
+        ASSERT_EQ(requests.size(), 2);
+        EXPECT_EQ(requests[0].trace_name(), "world_profile");
+        EXPECT_EQ(requests[1].trace_name(), "second_profile");
+        EXPECT_TRUE(requests[0].profile_light());
+        EXPECT_FALSE(requests[1].profile_light());
+    }
+}
+
+TEST_F(StartProfileFanoutTest, ConcurrentFirstRequestsReachEveryWorker) {
+    server_.configureProfile(/*tp_size=*/2, /*world_size=*/4, /*world_rank=*/2, addresses_);
+    std::promise<void>                       start;
+    const auto                               ready = start.get_future().share();
+    std::array<std::future<grpc::Status>, 4> calls;
+    for (auto& call : calls) {
+        call = std::async(std::launch::async, [&] {
+            ready.wait();
+            grpc::ServerContext context;
+            EmptyPB             response;
+            return server_.StartProfile(&context, &request_, &response);
+        });
+    }
+    start.set_value();
+    for (auto& call : calls) {
+        EXPECT_TRUE(call.get().ok());
+    }
+    ASSERT_NE(server_.worldBroadcaster(), nullptr);
+    for (const auto& service : services_) {
+        const auto requests = service.requests();
+        ASSERT_EQ(requests.size(), calls.size());
+        for (const auto& request : requests) {
+            EXPECT_EQ(request.trace_name(), request_.trace_name());
+            EXPECT_EQ(request.start_step(), request_.start_step());
+            EXPECT_EQ(request.num_steps(), request_.num_steps());
+        }
+    }
+}
+
+TEST_F(StartProfileFanoutTest, MissingOrPartialWorldAddressesAreRejectedBeforeFanout) {
+    for (const auto& addresses : {std::vector<std::string>{}, std::vector<std::string>{addresses_[2]}}) {
+        server_.configureProfile(/*tp_size=*/1, /*world_size=*/4, /*world_rank=*/2, addresses);
+        const auto status = server_.StartProfile(&context_, &request_, &response_);
+        EXPECT_EQ(status.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+    }
+    for (const auto& service : services_) {
+        EXPECT_TRUE(service.requests().empty());
+    }
+}
+
+TEST_F(StartProfileFanoutTest, NonTpLeaderIsRejected) {
+    server_.configureProfile(/*tp_size=*/2, /*world_size=*/4, /*world_rank=*/3, addresses_);
+    EXPECT_EQ(server_.StartProfile(&context_, &request_, &response_).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    for (const auto& service : services_) {
+        EXPECT_TRUE(service.requests().empty());
+    }
+}
+
+TEST_F(StartProfileFanoutTest, WorkerFailureIsReturnedWithAddress) {
+    services_[3].status = grpc::Status(grpc::StatusCode::UNAVAILABLE, "injected profiler failure");
+    server_.configureProfile(/*tp_size=*/1, /*world_size=*/4, /*world_rank=*/0, addresses_);
+    const auto status = server_.StartProfile(&context_, &request_, &response_);
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::INTERNAL);
+    EXPECT_THAT(status.error_message(), HasSubstr(addresses_[3]));
+    EXPECT_THAT(status.error_message(), HasSubstr("injected profiler failure"));
+    expectAllWorkersConfigured();
+    const auto* broadcaster = server_.worldBroadcaster();
+    services_[3].status     = grpc::Status::OK;
+    ASSERT_TRUE(server_.StartProfile(&context_, &request_, &response_).ok());
+    EXPECT_EQ(server_.worldBroadcaster(), broadcaster);
+    for (const auto& service : services_) {
+        EXPECT_EQ(service.requests().size(), 2);
+    }
+}
+
+TEST_F(StartProfileFanoutTest, WorkerDeadlineIsReturnedWithoutThrowing) {
+    services_[3].status = grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "injected profiler timeout");
+    server_.configureProfile(/*tp_size=*/1, /*world_size=*/4, /*world_rank=*/0, addresses_);
+    const auto status = server_.StartProfile(&context_, &request_, &response_);
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::DEADLINE_EXCEEDED);
+    EXPECT_THAT(status.error_message(), HasSubstr(addresses_[3]));
+    expectAllWorkersConfigured();
+}
+
+TEST_F(StartProfileFanoutTest, UnresponsiveWorkerHasBoundedDeadline) {
+    services_[3].delay = std::chrono::milliseconds(3500);
+    server_.configureProfile(/*tp_size=*/1, /*world_size=*/4, /*world_rank=*/0, addresses_);
+    const auto start   = std::chrono::steady_clock::now();
+    const auto status  = server_.StartProfile(&context_, &request_, &response_);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::DEADLINE_EXCEEDED);
+    EXPECT_THAT(status.error_message(), HasSubstr(addresses_[3]));
+    EXPECT_GE(elapsed, std::chrono::milliseconds(2800));
+    EXPECT_LT(elapsed, std::chrono::seconds(5));
+    expectAllWorkersConfigured();
+}
+
+TEST_F(StartProfileFanoutTest, DisabledFanoutOnlyConfiguresLocalEngine) {
+    auto engine = std::make_shared<RecordingProfileEngine>();
+    server_.setEngineForTest(engine);
+    server_.configureProfile(/*tp_size=*/2, /*world_size=*/4, /*world_rank=*/3, addresses_);
+    request_.set_enable_all_rank(false);
+    EXPECT_CALL(*engine, startTimelineProfiling("world_profile", 7, 20, true)).Times(1);
+    ASSERT_TRUE(server_.StartProfile(&context_, &request_, &response_).ok());
+    EXPECT_EQ(server_.worldBroadcaster(), nullptr);
+    for (const auto& service : services_) {
+        EXPECT_TRUE(service.requests().empty());
+    }
+}
+
+TEST(StartProfileTest, StandaloneWithoutWorldAddressesConfiguresLocalEngine) {
+    TestLocalRpcServer server;
+    auto               engine = std::make_shared<RecordingProfileEngine>();
+    server.setEngineForTest(engine);
+    server.configureProfile(/*tp_size=*/1, /*world_size=*/1, /*world_rank=*/0, {});
+    grpc::ServerContext   context;
+    StartProfileRequestPB request;
+    request.set_enable_all_rank(true);
+    request.set_trace_name("standalone");
+    request.set_num_steps(3);
+    EmptyPB response;
+    EXPECT_CALL(*engine, startTimelineProfiling("standalone", 0, 3, false)).Times(1);
+    EXPECT_TRUE(server.StartProfile(&context, &request, &response).ok());
+}
+
+TEST(StartProfileTest, InternalRequestConfiguresLocalEngine) {
+    TestLocalRpcServer server;
+    auto               engine = std::make_shared<RecordingProfileEngine>();
+    server.setEngineForTest(engine);
+    grpc::ServerContext           context;
+    StartProfileInternalRequestPB request;
+    request.set_trace_name("world_profile");
+    request.set_start_step(7);
+    request.set_num_steps(20);
+    request.set_profile_light(true);
+    EmptyPB response;
+    EXPECT_CALL(*engine, startTimelineProfiling("world_profile", 7, 20, true)).Times(1);
+    EXPECT_TRUE(server.StartProfileInternal(&context, &request, &response).ok());
+}
 
 class RecordingWriter: public LocalRpcServer::WriterInterface {
 public:
@@ -256,7 +615,7 @@ std::shared_ptr<MockGenerateStream> createMockStream() {
     return std::make_shared<MockGenerateStream>(input, model_config, RuntimeConfig{});
 }
 
-std::shared_ptr<NormalGenerateStream> createNormalStream() {
+std::shared_ptr<NormalGenerateStream> createNormalStream(RoleType role = RoleType::PDFUSION) {
     auto input             = std::make_shared<GenerateInput>();
     input->generate_config = std::make_shared<GenerateConfig>();
     input->begin_time_us   = autil::TimeUtility::currentTimeInMicroSeconds();
@@ -264,7 +623,9 @@ std::shared_ptr<NormalGenerateStream> createNormalStream() {
 
     ModelConfig model_config;
     model_config.max_seq_len = 3;
-    return std::make_shared<NormalGenerateStream>(input, model_config, RuntimeConfig{}, ResourceContext{}, nullptr);
+    ResourceContext resources;
+    resources.role_type = role;
+    return std::make_shared<NormalGenerateStream>(input, model_config, RuntimeConfig{}, resources, nullptr);
 }
 
 ErrorResult<GenerateOutputs> wakeResult(WakeReason reason) {
@@ -317,6 +678,10 @@ public:
         }
         return {{true, true}, streams};
     }
+    absl::Status startLoop() override {
+        return absl::OkStatus();
+    }
+
     absl::Status stop() override {
         return absl::OkStatus();
     }
@@ -343,6 +708,49 @@ public:
 private:
     LocalRpcServer& server_;
 };
+
+TEST(LocalRpcServerTest, StopBeforeEngineInitializationIsSafe) {
+    LocalRpcServer server;
+    ASSERT_EQ(server.getEngine(), nullptr);
+    EXPECT_NO_THROW(server.stop());
+}
+
+TEST(LocalRpcServerTest, DeviceHealthReachesHealthWorkerAndCacheProbes) {
+    class HealthStatusServer: public TestLocalRpcServer {
+    public:
+        EngineScheduleInfo getEngineScheduleInfo(int64_t) override { return {}; }
+    };
+    for (const bool healthy : {true, false}) {
+        SCOPED_TRACE(healthy);
+        HealthStatusServer server;
+        auto engine = std::make_shared<FailingEngine>(EngineFailureMode::REJECT_ALL);
+        if (!healthy) {
+            engine->health = ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "device unavailable");
+        }
+        server.setEngineForTest(engine);
+        grpc::ServerContext context;
+        EmptyPB empty;
+        CheckHealthResponsePB health_response;
+        auto health_status = server.CheckHealth(&context, &empty, &health_response);
+        EXPECT_EQ(health_status.ok(), healthy);
+        EXPECT_EQ(health_response.health(), healthy ? "OK" : "UNHEALTHY");
+        if (!healthy) {
+            EXPECT_EQ(health_status.error_code(), grpc::StatusCode::UNAVAILABLE);
+        }
+        StatusVersionPB version;
+        WorkerStatusPB worker;
+        EXPECT_TRUE(server.GetWorkerStatus(&context, &version, &worker).ok());
+        EXPECT_EQ(worker.alive(), healthy);
+        CacheVersionPB cache_version;
+        CacheStatusPB cache;
+        auto cache_status = server.GetCacheStatus(&context, &cache_version, &cache);
+        EXPECT_EQ(cache_status.ok(), healthy);
+        if (!healthy) {
+            EXPECT_EQ(cache_status.error_code(), grpc::StatusCode::UNAVAILABLE);
+        }
+        EXPECT_EQ(engine->cache_reads, healthy ? 2 : 0);
+    }
+}
 
 TEST(LocalRpcServerTest, BatchTraceKeepsPerItemParentsErrorsAndTransportOk) {
     namespace memory = opentelemetry::exporter::memory;
@@ -1010,7 +1418,34 @@ TEST(LocalRpcServerTest, GenerateStreamCallRejectsNullWriterBeforeEngineAccess) 
 TEST(RpcErrorCodeTest, InvalidParamsUsesDeclaredRpcEnum) {
     EXPECT_EQ(transErrorCodeToRPC(ErrorCode::INVALID_PARAMS), ErrorCodePB::INVALID_PARAMS);
     EXPECT_EQ(transRPCErrorCode(ErrorCodePB::INVALID_PARAMS), ErrorCode::INVALID_PARAMS);
-    EXPECT_NE(static_cast<int>(ErrorCodePB::INVALID_PARAMS), static_cast<int>(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(static_cast<int>(ErrorCodePB::INVALID_PARAMS), 26);
+    EXPECT_EQ(static_cast<int>(ErrorCode::INVALID_PARAMS), 605);
+    EXPECT_EQ(transErrorCodeToRPC(ErrorCode::EXECUTION_EXCEPTION), ErrorCodePB::EXECUTION_EXCEPTION);
+    EXPECT_EQ(transRPCErrorCode(ErrorCodePB::EXECUTION_EXCEPTION), ErrorCode::EXECUTION_EXCEPTION);
+    EXPECT_EQ(static_cast<int>(ErrorCodePB::EXECUTION_EXCEPTION), 27);
+    EXPECT_EQ(static_cast<int>(ErrorCode::EXECUTION_EXCEPTION), 606);
+}
+
+TEST(RpcErrorCodeTest, CaptureBackpressureRoundTripsDeclaredRpcEnum) {
+    const auto code = ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE;
+    EXPECT_EQ(static_cast<int>(code), 8107);
+    EXPECT_EQ(static_cast<int>(ErrorCodePB::HIDDEN_STATE_CAPTURE_BACKPRESSURE), 28);
+    EXPECT_EQ(ErrorCodeToString(code), "HIDDEN_STATE_CAPTURE_BACKPRESSURE");
+    EXPECT_EQ(transErrorCodeToRPC(code), ErrorCodePB::HIDDEN_STATE_CAPTURE_BACKPRESSURE);
+    EXPECT_EQ(transRPCErrorCode(transErrorCodeToRPC(code)), code);
+    EXPECT_EQ(transErrorCodeToGrpc(code), grpc::StatusCode::RESOURCE_EXHAUSTED);
+}
+
+TEST(LocalRpcServerTest, CaptureBackpressureSingleGrpcDetailsPreserveNativeCode) {
+    TestLocalRpcServer server;
+    const auto status = server.serializeErrorMsg(
+        "capture", ErrorInfo(ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE, "capture admission full"));
+
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
+    ErrorDetailsPB details;
+    ASSERT_TRUE(details.ParseFromString(status.error_details()));
+    EXPECT_EQ(details.error_code(), 8107);
+    EXPECT_EQ(details.error_message(), "capture admission full");
 }
 
 TEST(LocalRpcServerTest, UninitializedServerRejectsValidBatchRequests) {
@@ -1183,6 +1618,56 @@ TEST(LocalRpcServerTest, PollChecksCancellationBeforeHandlingEveryWakeReason) {
     }
 }
 
+TEST(LocalRpcServerTest, PollDrainsPrefillTokenAfterMetricOnlyHandoffMarker) {
+    TestLocalRpcServer server;
+    auto               mock_stream = createMockStream();
+    mock_stream->reportEvent(StreamEvents::PrefillHandoffReady);
+    GenerateOutputs metric;
+    metric.request_id           = 1;
+    metric.frontend_metric_only = true;
+    GenerateOutputs token;
+    token.request_id = 1;
+    token.generate_outputs.emplace_back();
+    token.generate_outputs.back().output_ids = torch::tensor({{7}}, torch::kInt32);
+    EXPECT_CALL(*mock_stream, nextOutput(_))
+        .WillOnce(Return(ErrorResult<GenerateOutputs>(std::move(metric))))
+        .WillOnce(Return(ErrorResult<GenerateOutputs>(std::move(token))));
+    std::shared_ptr<GenerateStream> stream = mock_stream;
+    RecordingWriter                 writer;
+    EXPECT_TRUE(server.poll(&writer, stream).ok());
+    ASSERT_EQ(writer.outputs_.size(), 2);
+    EXPECT_TRUE(writer.outputs_[0].frontend_metric_only());
+    EXPECT_FALSE(writer.outputs_[1].frontend_metric_only());
+    EXPECT_TRUE(writer.outputs_[1].flatten_output().has_output_ids());
+}
+
+TEST(LocalRpcServerTest, CollectPreservesMetricOnlySamplesInBatchTerminalResponse) {
+    TestLocalRpcServer server;
+    auto               mock_stream = createMockStream();
+    GenerateOutputs    metric;
+    metric.frontend_metric_only     = true;
+    metric.frontend_sp_tpot_samples = {{1, 50.0}};
+    GenerateOutputs terminal;
+    terminal.generate_outputs.emplace_back();
+    terminal.generate_outputs.back().finished = true;
+    terminal.frontend_generate_token_num      = 9;
+    terminal.frontend_sp_tpot_samples         = {{2, 75.0}};
+    EXPECT_CALL(*mock_stream, nextOutput(_))
+        .WillOnce(Return(ErrorResult<GenerateOutputs>(std::move(metric))))
+        .WillOnce(Return(ErrorResult<GenerateOutputs>(std::move(terminal))))
+        .WillOnce(Return(ErrorResult<GenerateOutputs>(ErrorCode::FINISHED, "finished")));
+    std::shared_ptr<GenerateStream> stream = mock_stream;
+    GenerateOutputs                 result;
+    EXPECT_TRUE(server.collect(stream, result).ok());
+    ASSERT_EQ(result.generate_outputs.size(), 1);
+    EXPECT_TRUE(result.generate_outputs[0].finished);
+    EXPECT_FALSE(result.frontend_metric_only);
+    EXPECT_EQ(result.frontend_generate_token_num, 9);
+    ASSERT_EQ(result.frontend_sp_tpot_samples.size(), 2);
+    EXPECT_EQ(result.frontend_sp_tpot_samples[0].first, 1);
+    EXPECT_EQ(result.frontend_sp_tpot_samples[1].first, 2);
+}
+
 TEST(LocalRpcServerTest, CollectChecksCancellationBeforeHandlingEveryWakeReason) {
     for (const auto reason :
          std::array{WakeReason::OUTPUT, WakeReason::FINISHED, WakeReason::STREAM_ERROR, WakeReason::TIMEOUT}) {
@@ -1258,6 +1743,153 @@ TEST(LocalRpcServerTest, CollectInterruptsBlockedNextOutputAfterClientCancellati
     EXPECT_EQ(stream->statusInfo().code(), ErrorCode::CANCELLED);
 }
 
+TEST(LocalRpcServerTest, DecodeTerminalResponseStopsPollingCompanionPrefillRpc) {
+    TestLocalRpcServer server;
+    RecordingWriter    writer;
+    auto               normal               = createNormalStream(RoleType::DECODE);
+    normal->generateConfig()->pd_separation = true;
+    GenerateOutputs outputs;
+    GenerateOutput  output;
+    output.finished   = true;
+    output.output_ids = torch::tensor({{42}}, torch::kInt32);
+    outputs.generate_outputs.push_back(std::move(output));
+    normal->enqueueGenerateOutput(std::move(outputs));
+    normal->generate_status_->status.store(StreamState::FINISHED);
+    std::shared_ptr<GenerateStream> stream = normal;
+
+    FirstError late_failure;
+    late_failure.record(ErrorInfo(ErrorCode::CANCELLED, "late Prefill error"));
+    int  polls = 0;
+    auto status =
+        server.poll(&writer, stream, [&] { return ++polls == 1 ? FirstError::Snapshot{} : late_failure.snapshot(); });
+
+    EXPECT_TRUE(status.ok()) << status.error_message();
+    EXPECT_EQ(polls, 1);
+    ASSERT_EQ(writer.outputs_.size(), 1u);
+}
+
+TEST(LocalRpcServerTest, PrefillCompletionWaitHonorsHandoffDeadline) {
+    TestLocalRpcServer server;
+    RecordingWriter    writer;
+    auto               normal                    = createNormalStream(RoleType::PREFILL);
+    normal->generateConfig()->pd_separation      = true;
+    normal->generateInput()->request_deadline_ms = currentTimeMs() - 1;
+    normal->generate_status_->status.store(StreamState::RUNNING);
+    GenerateOutputs outputs;
+    GenerateOutput  output;
+    output.finished   = true;
+    output.output_ids = torch::tensor({{42}}, torch::kInt32);
+    outputs.generate_outputs.push_back(std::move(output));
+    normal->enqueueGenerateOutput(std::move(outputs));
+    normal->reportEvent(StreamEvents::PrefillHandoffReady);
+    std::shared_ptr<GenerateStream> stream = normal;
+
+    const auto status = server.poll(&writer, stream);
+
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::DEADLINE_EXCEEDED);
+    EXPECT_EQ(normal->statusInfo().code(), ErrorCode::GENERATE_TIMEOUT);
+    ASSERT_EQ(writer.outputs_.size(), 1u);
+}
+
+TEST(LocalRpcServerTest, PollCollectsOnlyNonStreamingDecodeHandoffBlocks) {
+    for (const auto role : {RoleType::PDFUSION, RoleType::DECODE}) {
+        for (bool streaming : {false, true}) {
+            SCOPED_TRACE(static_cast<int>(role));
+            SCOPED_TRACE(streaming);
+            TestLocalRpcServer server;
+            RecordingWriter    writer;
+            auto               normal               = createNormalStream(role);
+            normal->generateConfig()->pd_separation = role == RoleType::DECODE;
+            normal->generateConfig()->is_streaming  = streaming;
+            normal->generateConfig()->aux_info      = true;
+            for (int block = 0; block < 2; ++block) {
+                GenerateOutputs outputs;
+                outputs.request_id = 123;
+                GenerateOutput output;
+                output.finished = block == 1;
+                output.output_ids =
+                    block == 0 ? torch::tensor({{7}}, torch::kInt32) : torch::tensor({{8, 9}}, torch::kInt32);
+                output.aux_info.output_len      = block == 0 ? 1 : 3;
+                output.aux_info.step_output_len = block == 0 ? 1 : 2;
+                output.aux_info.reuse_len       = 96;
+                if (block == 0) {
+                    output.logits = torch::ones({1, 4});
+                }
+                outputs.generate_outputs.push_back(std::move(output));
+                normal->enqueueGenerateOutput(std::move(outputs));
+            }
+            normal->generate_status_->status.store(StreamState::FINISHED);
+            std::shared_ptr<GenerateStream> stream = normal;
+            ASSERT_TRUE(server.poll(&writer, stream).ok());
+            const bool collected = role == RoleType::DECODE && !streaming;
+            ASSERT_EQ(writer.outputs_.size(), collected ? 1u : 2u);
+            const auto& final = writer.outputs_.back().flatten_output();
+            ASSERT_EQ(final.aux_info_size(), 1);
+            EXPECT_EQ(final.aux_info(0).step_output_len(), collected ? 3 : 2);
+            EXPECT_EQ(final.aux_info(0).total_reuse_len(), 96);
+            EXPECT_EQ(final.output_ids().shape(2), collected ? 3 : 2);
+            EXPECT_EQ(final.logits().shape_size(), 0);
+        }
+    }
+}
+
+TEST(LocalRpcServerTest, PollKeepsTerminalLogitsWhenSelectionCannotMatch) {
+    for (const bool aux_info : {false, true}) {
+        SCOPED_TRACE(aux_info);
+        auto input                               = std::make_shared<GenerateInput>();
+        input->generate_config                   = std::make_shared<GenerateConfig>();
+        input->begin_time_us                     = autil::TimeUtility::currentTimeInMicroSeconds();
+        input->input_ids                         = torch::tensor({1, 2, 3}, torch::kInt32);
+        input->generate_config->pd_separation    = true;
+        input->generate_config->is_streaming     = false;
+        input->generate_config->max_new_tokens   = 3;
+        input->generate_config->ignore_eos       = true;
+        input->generate_config->return_logits    = true;
+        input->generate_config->logits_index     = 4;
+        input->generate_config->aux_info         = aux_info;
+        input->generate_config->select_tokens_id = {3, 1};
+
+        ModelConfig model;
+        model.max_seq_len = 16;
+        model.vocab_size  = 16;
+        ResourceContext resources;
+        resources.role_type = RoleType::DECODE;
+        auto normal = std::make_shared<NormalGenerateStream>(input, model, RuntimeConfig{}, resources, nullptr);
+        normal->generate_status_->status.store(StreamState::RUNNING);
+
+        const auto logits = torch::zeros({1, 16});
+        for (int step = 1; step <= 3; ++step) {
+            logits.copy_(torch::arange(16, logits.options()) + step * 10);
+            normal->step();
+            normal->update(StreamUpdateInfo{.new_tokens             = torch::tensor({{step + 6}}, torch::kInt32),
+                                            .num_new_tokens         = 1,
+                                            .logits                 = logits,
+                                            .update_remote_generate = step > 1});
+        }
+
+        ASSERT_TRUE(normal->hasEvent(StreamEvents::GenerateDone));
+        TestLocalRpcServer             server;
+        RecordingWriter                writer;
+        std::shared_ptr<GenerateStream> stream = normal;
+        ASSERT_TRUE(server.poll(&writer, stream).ok());
+        ASSERT_EQ(writer.outputs_.size(), 1u);
+        const auto& output = writer.outputs_.front().flatten_output();
+        ASSERT_EQ(output.finished_size(), 1);
+        EXPECT_TRUE(output.finished(0));
+        ASSERT_EQ(output.aux_info_size(), aux_info ? 1 : 0);
+        if (aux_info) {
+            EXPECT_EQ(output.aux_info(0).output_len(), 3);
+        }
+        const auto expected_tokens = torch::tensor({7, 8, 9}, torch::kInt32);
+        EXPECT_EQ(output.output_ids().int32_data(),
+                  std::string(static_cast<const char*>(expected_tokens.data_ptr()), expected_tokens.nbytes()));
+        ASSERT_TRUE(output.has_logits());
+        const auto expected_logits = torch::tensor({33.0f, 31.0f});
+        EXPECT_EQ(output.logits().fp32_data(),
+                  std::string(static_cast<const char*>(expected_logits.data_ptr()), expected_logits.nbytes()));
+    }
+}
+
 TEST(LocalRpcServerTest, PollWritesFinalLocalOutputBeforeRemoteHandoff) {
     TestLocalRpcServer              server;
     RecordingWriter                 writer;
@@ -1271,7 +1903,7 @@ TEST(LocalRpcServerTest, PollWritesFinalLocalOutputBeforeRemoteHandoff) {
         GenerateOutputs             outputs;
         outputs.request_id = 123;
         normal_stream->enqueueGenerateOutput(std::move(outputs));
-        normal_stream->reportEventWithoutLock(StreamEvents::NeedRemoteGenerate);
+        normal_stream->reportEventWithoutLock(StreamEvents::PrefillHandoffReady);
     }
 
     const auto status = server.poll(&writer, stream);
@@ -1279,7 +1911,7 @@ TEST(LocalRpcServerTest, PollWritesFinalLocalOutputBeforeRemoteHandoff) {
     EXPECT_TRUE(status.ok());
     ASSERT_EQ(writer.outputs_.size(), 1);
     EXPECT_EQ(writer.outputs_[0].request_id(), 123);
-    EXPECT_TRUE(stream->hasEvent(StreamEvents::NeedRemoteGenerate));
+    EXPECT_TRUE(stream->hasEvent(StreamEvents::PrefillHandoffReady));
     EXPECT_EQ(stream->getStatus(), StreamState::RUNNING);
     EXPECT_FALSE(normal_stream->stream_cache_resource_->isResourceReleased());
     EXPECT_FALSE(normal_stream->hasOutput());

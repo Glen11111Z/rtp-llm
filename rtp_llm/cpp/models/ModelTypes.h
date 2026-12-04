@@ -2,16 +2,20 @@
 
 #include "rtp_llm/models_py/bindings/core/OpData.h"
 #include "rtp_llm/cpp/models/models_weight/Weights.h"
-#include "rtp_llm/cpp/models/eplb/stats/ExpertStats.h"
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 #include "rtp_llm/cpp/cache/BufferTypes.h"
 #include "rtp_llm/cpp/cache/Types.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
+#include "rtp_llm/cpp/utils/ErrorCode.h"
+#include "rtp_llm/cpp/utils/ServingDeviceHealth.h"
+#include "rtp_llm/cpp/cuda_graph/dspark_cuda_graph_budget.h"
 #include "rtp_llm/models_py/bindings/core/DeviceData.h"
 #include "rtp_llm/models_py/bindings/core/TensorHolder.h"
 #include <array>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -51,6 +55,12 @@ struct GptModelDescription {
     MoeConfig moe_runtime_config;
 };
 
+enum class MtpIndexerRole : int32_t {
+    NORMAL = 0,
+    SEED   = 1,
+    REUSE  = 2,
+};
+
 struct GptModelInitParams {
     const rtp_llm::Weights                       weights;
     const GptModelDescription                    description;
@@ -62,8 +72,8 @@ struct GptModelInitParams {
     RuntimeConfig                                runtime_config;
     ConcurrencyConfig                            concurrency_config;
     SpeculativeExecutionConfig                   sp_config;
-    int64_t                                      max_seq_len  = 0;
-    int64_t                                      hidden_size  = 0;
+    int64_t                                      max_seq_len = 0;
+    int64_t                                      hidden_size = 0;
     std::shared_ptr<KVCacheManager>              cache_manager;
     // nullopt selects the main-model cache config; otherwise selects this MTP module config.
     std::optional<int> mtp_cache_config_index;
@@ -76,9 +86,18 @@ struct GptModelInitParams {
 
     std::vector<int64_t>    hidden_state_capture_layer_ids;
     HiddenStateCaptureDtype hidden_state_capture_dtype = HiddenStateCaptureDtype::BF16;
+    int64_t                 hidden_state_capture_max_inflight_samples = 64;
+    int64_t                 hidden_state_capture_max_inflight_bytes   = 1073741824;
+    int64_t                 hidden_state_capture_max_inflight_tokens  = 131072;
+    int64_t                 hidden_state_capture_max_pending_batches  = 8;
+    int64_t                 hidden_state_capture_poll_interval_ms     = 1000;
 
     // Warmup wrappers borrow the Python model later used by the real executor.
     bool owns_py_model = true;
+    // Set uniformly on all ranks constructing the temporary accuracy-check executor.
+    bool accuracy_check_mode = false;
+    EPLBConfig              eplb_config;
+    QuantAlgo               quant_algo;
 };
 
 enum GptModelInputIndex : size_t {
@@ -87,6 +106,7 @@ enum GptModelInputIndex : size_t {
     sequenceLengths,
     prefixLengths,
     cacheStorePublishStartTokens,
+    p2pFinalPrefill,
     maxKernelBlocksPerBatch,
     maxBlocksPerBatch,
     cacheKeysWidth,
@@ -110,6 +130,8 @@ enum GptModelInputIndex : size_t {
     skipRun,
     gptModelRequestLength,  // length of request id & pd_separation
     isFakeStream,
+    linearReplayBatch,
+    linearReplayGroups,
     // last_hidden_states can have a different row count from combo_tokens for
     // DSpARK prefill seeding, so transmit its leading dimension explicitly.
     mtpHiddenStatesRows,
@@ -130,6 +152,7 @@ enum GptModelInputIndex : size_t {
     // [group, batch, blocks].
     kvCacheKernelBlockIdRank,
     kvCacheBlockIdRank,
+    requestDeadlineMsLength,
     // Root-owned execution flags used by target-prefill and hidden-state capture.
     // Keep these at the end so existing shape-hint indices remain unchanged.
     skipLmHead,
@@ -139,6 +162,7 @@ enum GptModelInputIndex : size_t {
     engramTokenWindowWidth,
     kvCacheCopyTokenLengths,
     recordExecutionId,
+    p2pDeadlineSourceTimeMs,
     gptModelInputLength,
 };
 
@@ -165,6 +189,7 @@ enum GptModelInputDeviceBit : uint32_t {
     kDeviceBitComboPositionIds    = 1u << 12,
     kDeviceBitTextTokensMask      = 1u << 13,
     kDeviceBitMmFeaturesLocs      = 1u << 14,
+    kDeviceBitRequestDeadlineMs   = 1u << 17,
     kDeviceBitEngramWindows       = 1u << 15,
     kDeviceBitMmFeaturesSpans     = 1u << 16,
 };
@@ -178,10 +203,10 @@ enum GptModelInputControlFlag : uint32_t {
     kControlFakeStream          = 1u << 5,
     kControlTargetVerify        = 1u << 6,
     kControlPdSeparation        = 1u << 7,
-    kControlDecodeEntrance      = 1u << 8,
     kControlOpaqueKvCacheStore  = 1u << 9,
     kControlShutdown            = 1u << 10,
     kControlMiddleChunkOnly     = 1u << 11,
+    kControlDraftExtend         = 1u << 12,
 };
 
 GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs);
@@ -191,17 +216,65 @@ std::vector<int64_t> decodeKvBlockTableShape(int64_t rank, int64_t group_num, in
 
 void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallelism_config);
 
+struct HiddenStateCaptureFatalState {
+    bool        failed{false};
+    std::string message;
+};
+
+// Shared by stream copies, but never owns an Executor/model. The cancellation
+// callback must be noexcept and may only release an unsubmitted reservation.
+class HiddenStateCaptureReservation final {
+public:
+    explicit HiddenStateCaptureReservation(std::function<void()> cancel_callback):
+        cancel_callback_(std::move(cancel_callback)) {}
+
+    ~HiddenStateCaptureReservation() {
+        cancel();
+    }
+
+    bool active() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return static_cast<bool>(cancel_callback_);
+    }
+
+    void cancel() noexcept {
+        std::function<void()> callback;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            callback.swap(cancel_callback_);
+        }
+        if (callback) {
+            callback();
+        }
+    }
+
+private:
+    mutable std::mutex    mutex_;
+    std::function<void()> cancel_callback_;
+};
+
+using HiddenStateCaptureReservationPtr = std::shared_ptr<HiddenStateCaptureReservation>;
+// Success must carry an active reservation; failures never represent an admitted request.
+using HiddenStateCaptureAdmissionResult = ErrorResult<HiddenStateCaptureReservationPtr>;
+
 class ModelBase {
 public:
     virtual ~ModelBase() = default;
+    virtual ServingDeviceHealthPtr servingDeviceHealth() const {
+        return nullptr;
+    }
     /** Runs this model instance; a partitioned target executes only its local stage. */
     virtual GptModelOutputs forward(const GptModelInputs& inputs) = 0;
     /** Builds rank-local PP warmup activations from full model inputs, applying CP padding when enabled. */
     virtual PPIntermediateTensors      makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp);
     virtual void                       releaseBuffers() {}
-    virtual void                       prepareAttentionInputs(const GptModelInputs& inputs) {}
-    virtual std::optional<std::string> takeDeferredHiddenStateCaptureError() {
+    virtual std::optional<DSparkCapturedCapacity> capturedDSparkCapacity(int64_t /*batch*/) const {
         return std::nullopt;
+    }
+    virtual void                       prepareAttentionInputs(const GptModelInputs& inputs) {}
+    virtual HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t /*request_id*/,
+                                                                           int64_t /*valid_tokens*/) {
+        return {ErrorCode::EXECUTION_EXCEPTION, "model does not support hidden-state capture"};
     }
 
     // Refresh only kv_cache_kernel_block_id-dependent state on a previously-
@@ -213,41 +286,6 @@ public:
     // after draining actual CacheStore publication; models without deferred
     // publication have nothing to wait for.
     virtual std::string waitCacheStorePublication() {
-        return {};
-    }
-
-    // Optional target-verify side-state transaction. Models that stage
-    // recurrent/side-cache candidates during speculative target verification
-    // opt in here. The prepare phase must validate and select the accepted
-    // candidates without mutating persistent cache pools. Once every TP rank
-    // has prepared successfully, finish(true) tentatively applies that
-    // prevalidated plan while retaining enough original state for rollback.
-    // finish(false) discards an uncommitted plan or rolls back a tentative
-    // commit and must be idempotent. Both finish paths report errors instead
-    // of throwing so every TP rank can reach the same status rendezvous.
-    virtual bool hasSpeculativeTargetCommitHooks() const {
-        return false;
-    }
-
-    // Optional host consensus, selected collectively at model startup. nullopt
-    // means the original device collective. A transport/protocol exception is
-    // fail-stop and must propagate; asymmetric fallback is forbidden.
-    virtual std::optional<bool> reduceSpeculativeTargetPrepareStatus(bool /*local_ok*/) {
-        return std::nullopt;
-    }
-
-    virtual std::string prepareSpeculativeTargetCommit(const torch::Tensor& /*accept_len*/) {
-        return {};
-    }
-
-    virtual std::string finishSpeculativeTargetCommit(bool /*commit*/) {
-        return {};
-    }
-
-    // Called only after every TP rank has tentatively committed. This releases
-    // the retained originals/undo log without changing the committed state.
-    // A finalize error is fail-stop because rollback is no longer legal.
-    virtual std::string finalizeSpeculativeTargetCommit() {
         return {};
     }
 
@@ -271,6 +309,10 @@ public:
     // Prefill CP cannot recover the full target hidden sequence from its
     // last-hidden output, so initialization must know whether this rank-local
     // hand-off exists before admitting CPRR execution.
+    virtual void          loadMtpIndexerTopk(const torch::Tensor&) {}
+    virtual torch::Tensor snapshotMtpIndexerTopk(int64_t) {
+        return {};
+    }
     virtual bool hasMtpTargetHiddenBuffer() const {
         return false;
     }
@@ -283,9 +325,8 @@ public:
         return torch::Tensor();
     }
 
-    rtp_llm::Weights            weights_;
-    rtp_llm::OverallExpertStats overall_expert_stats_;
-    size_t                      model_id_ = 0;
+    rtp_llm::Weights weights_;
+    size_t           model_id_ = 0;
 };
 
 }  // namespace rtp_llm

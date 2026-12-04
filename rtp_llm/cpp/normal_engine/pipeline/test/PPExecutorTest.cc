@@ -3,7 +3,7 @@
  *   Common: construction, warmup, communication waits and profiler boundaries.
  *   First: stream preparation, queued result processing and batch metrics.
  *   Middle: local target execution and activation handoff.
- *   Last: sampling state, request errors, target verification and draft execution.
+ *   Last: asynchronous result completion, sampling state, target verification and draft execution.
  * Add PD, MTP/EAGLE, DSpARK and TP/CP cases beside the stage behavior they exercise.
  *
  * Each execution case owns one PP stage. Build request-derived plans through gatherExecutionPlan,
@@ -44,7 +44,10 @@
 #include <pybind11/embed.h>
 #include <torch/extension.h>
 #include "torch/all.h"
+#include "autil/EnvUtil.h"
 #include "autil/TimeUtility.h"
+#include "autil/EnvUtil.h"
+#include "rtp_llm/cpp/metrics/ServiceStatus.h"
 #include "kmonitor/client/common/MinMaxCalculator.h"
 #include "kmonitor/client/core/MetricsCollector.h"
 
@@ -232,6 +235,39 @@ private:
     std::atomic<bool>       timed_out_{false};
 };
 
+/** Block result processing to verify batch ordering; a timeout prevents the test from hanging. */
+class ResultTaskGate {
+public:
+    void wait() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        entered_ = true;
+        cv_.notify_all();
+        timed_out_ = !cv_.wait_for(lock, std::chrono::seconds(10), [this] { return released_; });
+    }
+
+    bool waitUntilEntered() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_for(lock, std::chrono::seconds(5), [this] { return entered_; });
+    }
+
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        released_ = true;
+        cv_.notify_all();
+    }
+
+    bool timedOut() const {
+        return timed_out_.load();
+    }
+
+private:
+    std::mutex              mutex_;
+    std::condition_variable cv_;
+    bool                    entered_  = false;
+    bool                    released_ = false;
+    std::atomic<bool>       timed_out_{false};
+};
+
 /** A forward with pending GPU work and no CPU consumers, as on non-root or placeholder paths. */
 class PendingForwardModel: public ModelBase {
 public:
@@ -412,6 +448,9 @@ public:
 
     void releaseBuffers() override {
         ++releases;
+        if (on_release) {
+            on_release();
+        }
     }
 
     std::vector<bool>          has_input;
@@ -419,6 +458,7 @@ public:
     std::vector<torch::Tensor> received_hidden;
     int                        warmup_inputs = 0;
     int                        releases      = 0;
+    std::function<void()>      on_release;
 
 private:
     const bool is_last_stage_;
@@ -622,6 +662,22 @@ private:
 
 }  // namespace
 
+// Metrics ownership tests exercise an already-serving backend, without a
+// background heartbeat. Keep startup suppression intact in all other tests.
+class ScopedServingMetrics {
+public:
+    ScopedServingMetrics(): gate_scope_("RTP_LLM_STARTUP_WARMUP_HEALTH_GATE_FILE", "") {
+        startKmonServiceStatus(nullptr);
+        setKmonServiceServing(true);
+    }
+    ~ScopedServingMetrics() {
+        stopKmonServiceStatus();
+    }
+
+private:
+    autil::EnvGuard gate_scope_;
+};
+
 class PPExecutorTest: public DeviceTestBase {
 protected:
     void SetUp() override {
@@ -768,8 +824,8 @@ protected:
         }
         PPExecutionResult result;
         {
-            std::lock_guard<std::mutex> lock(executor.result_mutex_);
-            if (!executor.result_processing_ && executor.result_tasks_.empty()) {
+            std::lock_guard<std::mutex> lock(executor.result_recv_mutex_);
+            if (!executor.result_recv_processing_ && executor.result_recv_tasks_.empty()) {
                 return;
             }
         }
@@ -794,9 +850,9 @@ protected:
         auto lane_plan = plan;
         if (non_root) {
             /** The sender's TP peer owns execution inputs, while sampling and response state stay on root. */
-            lane_plan.request_ids                       = torch::Tensor();
-            lane_plan.sampling_plan                     = {};
-            lane_plan.output_config                     = {};
+            lane_plan.request_ids   = torch::Tensor();
+            lane_plan.sampling_plan = {};
+            lane_plan.output_config = {};
             lane_plan.finished_request_ids.clear();
             lane_plan.is_decode                         = false;
             lane_plan.draft_next_position_ids           = torch::Tensor();
@@ -1029,27 +1085,23 @@ protected:
         return params;
     }
 
-    /** Install the draft model for a speculative type and return its recorded inputs; SP_TYPE_NONE installs nothing.
-     * Optional callbacks attach to the installed model so a test can observe forward and publication. */
-    static std::vector<GptModelInputs>* installDraftModel(PPExecutor&                  executor,
-                                                          SpeculativeType              type,
-                                                          int64_t                      width,
-                                                          std::function<void()>        on_forward       = {},
-                                                          std::function<std::string()> wait_publication = {}) {
+    /** Install the draft model for a speculative type and return its recorded inputs; SP_TYPE_NONE installs nothing. */
+    static std::vector<GptModelInputs>* installDraftModel(PPExecutor&           executor,
+                                                          SpeculativeType       type,
+                                                          int64_t               width,
+                                                          std::function<void()> on_forward = {}) {
         if (type == SP_TYPE_DSPARK) {
-            auto calls              = installDSparkModels(executor, width);
-            calls->on_forward       = std::move(on_forward);
-            calls->wait_publication = std::move(wait_publication);
+            auto calls        = installDSparkModels(executor, width);
+            calls->on_forward = std::move(on_forward);
             return &calls->inputs;
         }
         if (type == SP_TYPE_NONE) {
             return nullptr;
         }
-        auto draft              = std::make_unique<RecordingDraftModel>();
-        draft->on_forward       = std::move(on_forward);
-        draft->wait_publication = std::move(wait_publication);
-        auto* inputs            = &draft->inputs;
-        executor.draft_model_   = std::move(draft);
+        auto  draft           = std::make_unique<RecordingDraftModel>();
+        draft->on_forward     = std::move(on_forward);
+        auto* inputs          = &draft->inputs;
+        executor.draft_model_ = std::move(draft);
         return inputs;
     }
 
@@ -1076,24 +1128,24 @@ class PPChunkLifecycleTest: public PPExecutorTest {
 protected:
     void SetUp() override {
         PPExecutorTest::SetUp();
-        params_ = makeStageParams(0);
-        params_.model_config_.max_seq_len = 64;
-        params_.model_config_.attn_config.tokens_per_block = 4;
-        params_.runtime_config.max_generate_batch_size = 8;
+        params_                                                            = makeStageParams(0);
+        params_.model_config_.max_seq_len                                  = 64;
+        params_.model_config_.attn_config.tokens_per_block                 = 4;
+        params_.runtime_config.max_generate_batch_size                     = 8;
         params_.runtime_config.fifo_scheduler_config.max_batch_tokens_size = 128;
-        params_.runtime_config.fifo_scheduler_config.prefill_chunk_size = 8;
-        params_.pd_sep_config.role_type = RoleType::PDFUSION;
+        params_.runtime_config.fifo_scheduler_config.prefill_chunk_size    = 8;
+        params_.pd_sep_config.role_type                                    = RoleType::PDFUSION;
         resources_.cache_manager =
             std::make_shared<KVCacheManager>(test::makeSimpleMhaCacheConfig(3, 32, 4, DataType::TYPE_FP16));
         ASSERT_TRUE(resources_.cache_manager->init());
         scheduler_ = std::make_unique<PPScheduler>(params_.runtime_config,
-                                                  params_.model_config_,
-                                                  params_.pd_sep_config,
-                                                  params_.parallelism_config,
-                                                  params_.sp_config,
-                                                  resources_.cache_manager);
-        executor_ = std::make_unique<PPExecutor>(params_, resources_.cache_manager, false);
-        wire_ = attachTransport(*executor_);
+                                                   params_.model_config_,
+                                                   params_.pd_sep_config,
+                                                   params_.parallelism_config,
+                                                   params_.sp_config,
+                                                   resources_.cache_manager);
+        executor_  = std::make_unique<PPExecutor>(params_, resources_.cache_manager, false);
+        wire_      = attachTransport(*executor_);
         installModel<RecordingStageModel>(*executor_, params_.parallelism_config);
     }
 
@@ -1113,19 +1165,19 @@ protected:
     }
 
     GenerateStreamPtr makeQueuedStream(int64_t id, int prompt_length) {
-        auto input = std::make_shared<GenerateInput>();
-        input->request_id = id;
-        input->input_ids = torch::full({prompt_length}, 3, torch::kInt32);
-        input->generate_config = std::make_shared<GenerateConfig>();
+        auto input                             = std::make_shared<GenerateInput>();
+        input->request_id                      = id;
+        input->input_ids                       = torch::full({prompt_length}, 3, torch::kInt32);
+        input->generate_config                 = std::make_shared<GenerateConfig>();
         input->generate_config->max_new_tokens = 8;
         return std::make_shared<NormalGenerateStream>(
             input, params_.model_config_, params_.runtime_config, resources_, nullptr);
     }
 
     void submit(const ScheduleOutput& schedule) {
-        PPExecutionResult result;
+        PPExecutionResult      result;
         std::vector<RequestId> ids;
-        int64_t sample_rows = 0;
+        int64_t                sample_rows = 0;
         for (const auto& stream : schedule.streams) {
             ids.push_back(stream->streamId());
             if (!stream->isMiddleChunk()) {
@@ -1136,7 +1188,7 @@ protected:
         result.request_errors.assign(ids.size(), ErrorInfo::OkStatus());
         result.request_outputs.resize(ids.size());
         if (sample_rows > 0) {
-            result.new_token_ids = torch::full({sample_rows, 1}, 7, torch::kInt32);
+            result.new_token_ids     = torch::full({sample_rows, 1}, 7, torch::kInt32);
             result.new_token_lengths = torch::ones({sample_rows}, torch::kInt32);
         }
         auto payload = pp_serialization::serializeExecutionResult(result);
@@ -1153,8 +1205,8 @@ protected:
             remaining.emplace_back(stream, stream->pp_inflight_.load() - 1);
         }
         wire_->enqueueObject(pending.payload);
-        std::unique_lock<std::mutex> lock(executor_->result_mutex_);
-        ASSERT_TRUE(executor_->result_cv_.wait_for(lock, std::chrono::seconds(5), [&] {
+        std::unique_lock<std::mutex> lock(executor_->result_recv_mutex_);
+        ASSERT_TRUE(executor_->result_recv_cv_.wait_for(lock, std::chrono::seconds(5), [&] {
             return std::all_of(remaining.begin(), remaining.end(), [](const auto& entry) {
                 return entry.first->pp_inflight_.load() == entry.second;
             });
@@ -1163,14 +1215,14 @@ protected:
 
     struct PendingResult {
         std::list<GenerateStreamPtr> streams;
-        torch::Tensor payload;
+        torch::Tensor                payload;
     };
-    EngineInitParams params_;
-    ResourceContext resources_;
+    EngineInitParams             params_;
+    ResourceContext              resources_;
     std::unique_ptr<PPScheduler> scheduler_;
-    std::unique_ptr<PPExecutor> executor_;
-    InMemoryPPTransport* wire_ = nullptr;
-    std::deque<PendingResult> pending_results_;
+    std::unique_ptr<PPExecutor>  executor_;
+    InMemoryPPTransport*         wire_ = nullptr;
+    std::deque<PendingResult>    pending_results_;
 };
 
 class PPExecutorTpTest: public PPExecutorTest {
@@ -1217,7 +1269,7 @@ TEST_F(PPExecutorTest, FirstLocalMoeLayerUsesStageRange) {
     }
 }
 
-TEST_F(PPExecutorTest, CommonDenseStageDoesNotStartExpertBalancer) {
+TEST_F(PPExecutorTest, CommonDenseStageRejectsExpertBalancer) {
     auto params                                     = makeStageParams(0);
     params.model_config_.num_layers                 = 8;
     params.model_config_.moe_style                  = 1;
@@ -1225,8 +1277,12 @@ TEST_F(PPExecutorTest, CommonDenseStageDoesNotStartExpertBalancer) {
     params.model_config_.moe_layer_index            = {2, 4, 5, 7};
     params.parallelism_config.pp_stage_layer_counts = {2, 3, 3};
     params.eplb_config.eplb_mode                    = EplbMode::ALL;
-    PPExecutor executor(params, nullptr, true);
-    EXPECT_EQ(executor.expert_balancer_, nullptr);
+    try {
+        PPExecutor executor(params, nullptr, true);
+        FAIL() << "PP with EPLB must be rejected";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string(error.what()).find("PP with EPLB is not supported"), std::string::npos);
+    }
 }
 
 TEST_F(PPExecutorTpTest, CommonPythonTargetIgnoresGenerationPrefillGraphBuckets) {
@@ -1305,9 +1361,7 @@ TEST_F(PPExecutorTest, CommonRejectsBatchDecodeSchedulerWithOrWithoutWarmup) {
 }
 
 TEST_F(PPExecutorTest, CommonAcceptsChunkedPrefillConfiguration) {
-    PPExecutor::test_model_factory = [](const GptModelInitParams&) {
-        return std::make_unique<RecordingDraftModel>();
-    };
+    PPExecutor::test_model_factory = [](const GptModelInitParams&) { return std::make_unique<RecordingDraftModel>(); };
     struct StageCase {
         RoleType role;
         int      stage;
@@ -1417,12 +1471,13 @@ TEST_F(PPExecutorTest, CommonProfileStartsBeforeActivationReceiveAndSkipsEmptyEx
     };
     executor.profile_step_finish_ = [&] {
         EXPECT_TRUE(profiling);
-        EXPECT_EQ(wire->sent_tensors.size(), 2u);
+        EXPECT_TRUE(wire->sent_tensors.empty());
         profiling = false;
         ++finishes;
     };
     auto model        = std::make_unique<RecordingStageModel>(params.parallelism_config);
     model->on_forward = [&] { EXPECT_TRUE(profiling); };
+    wire->on_send     = [&](const torch::Tensor&) { EXPECT_FALSE(profiling); };
     executor.setModel(std::move(model));
     ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
     EXPECT_FALSE(profiling);
@@ -1470,10 +1525,10 @@ TEST_F(PPExecutorTpTest, CommonWarmupSynchronizesLocallyOnEveryStageWithoutPipel
             if (rank != 0) {
                 broadcasts.replay();
             }
-            auto       params   = makeTpStageParams(stage, rank);
-            PPExecutor executor(params, nullptr, true);
-            auto*      recorded = installModel<RecordingStageModel>(executor, params.parallelism_config);
-            auto*      wire     = attachTransport(executor);
+            auto           params = makeTpStageParams(stage, rank);
+            PPExecutor     executor(params, nullptr, true);
+            auto*          recorded = installModel<RecordingStageModel>(executor, params.parallelism_config);
+            auto*          wire     = attachTransport(executor);
             ScheduleOutput schedule;
             if (rank == 0) {
                 auto stream = makeStream(ResourceContext{}, params.model_config_, 101, {1, 2}, 1);
@@ -1497,11 +1552,11 @@ TEST_F(PPExecutorTest, CommonChunkWarmupLeavesWindowProgressToCaller) {
     for (auto type : {SP_TYPE_NONE, SP_TYPE_MTP}) {
         for (int stage : {0, 1, 2}) {
             SCOPED_TRACE(::testing::Message() << "type=" << type << ", stage=" << stage);
-            auto params = makeStageParams(stage, type);
+            auto params                                                    = makeStageParams(stage, type);
             params.runtime_config.fifo_scheduler_config.prefill_chunk_size = 4;
             PPExecutor executor(params, nullptr, true);
-            auto* recorded = installModel<RecordingStageModel>(executor, params.parallelism_config);
-            auto* wire     = attachTransport(executor);
+            auto*      recorded = installModel<RecordingStageModel>(executor, params.parallelism_config);
+            auto*      wire     = attachTransport(executor);
 
             auto input             = std::make_shared<GenerateInput>();
             input->request_id      = 101;
@@ -1509,7 +1564,7 @@ TEST_F(PPExecutorTest, CommonChunkWarmupLeavesWindowProgressToCaller) {
             input->generate_config = std::make_shared<GenerateConfig>();
             ResourceContext context;
             context.role_type = RoleType::PDFUSION;
-            auto stream = std::make_shared<NormalGenerateStream>(
+            auto stream       = std::make_shared<NormalGenerateStream>(
                 input, params.model_config_, params.runtime_config, context, nullptr, 0, true);
             stream->setIsFakeStream(true);
             stream->enableWarmupChunkWindow();
@@ -1538,7 +1593,7 @@ TEST_F(PPExecutorTest, CommonChunkWarmupLeavesWindowProgressToCaller) {
             EXPECT_EQ(recorded->inputs.size(), 3u);
             EXPECT_TRUE(wire->sent_tensors.empty());
             EXPECT_EQ(wire->receive_index.load(), 0u);
-            EXPECT_TRUE(executor.result_tasks_.empty());
+            EXPECT_TRUE(executor.result_recv_tasks_.empty());
             EXPECT_TRUE(executor.sampling_states_.empty());
             EXPECT_EQ(executor.draft_model_, nullptr);
         }
@@ -1595,6 +1650,7 @@ TEST_F(PPExecutorTest, CommonPlanForwardingPrecedesSlotReuse) {
             enqueuePlan(*wire, makePlan(params));
         }
         ASSERT_TRUE(executor.process(schedule).ok());
+        executor.waitLastRun();
         ASSERT_EQ(model->inputs.size(), 1u);
         EXPECT_EQ(new_send_waits, 0);
         /** Draining the slot waits on the current plan. */
@@ -1702,9 +1758,9 @@ TEST_F(PPExecutorTest, CommonActivationSendKeepsSnapshotUntilReclaimedAndMetadat
         SCOPED_TRACE(noncontiguous);
         auto       params = makeStageParams(1);
         PPExecutor executor(params, nullptr, false);
-        auto* wire = attachTransport(executor);
-        auto backing = torch::arange(16, torch::TensorOptions(torch::kFloat32).device(torch::kCUDA)).reshape({4, 4});
-        auto source  = noncontiguous ? backing.narrow(1, 0, 2) : backing;
+        auto*      wire = attachTransport(executor);
+        auto backing    = torch::arange(16, torch::TensorOptions(torch::kFloat32).device(torch::kCUDA)).reshape({4, 4});
+        auto source     = noncontiguous ? backing.narrow(1, 0, 2) : backing;
         ASSERT_EQ(source.is_contiguous(), !noncontiguous);
         const auto expected = source.clone();
         auto&      tickets  = executor.slots_[0].activation_sends;
@@ -1991,7 +2047,7 @@ TEST_F(PPExecutorTest, FirstQueuedResultsOwnTheirArgumentsAcrossSlotWraparound) 
             EXPECT_EQ(streams[index]->completeTokenIdsVec(0), (std::vector<int>{1, 2, 20 + index}));
         }
         ASSERT_TRUE(executor.finish().ok());
-        EXPECT_FALSE(executor.result_thread_.joinable());
+        EXPECT_FALSE(executor.result_recv_thread_.joinable());
         expectSlotsDrained(executor);
     }
 }
@@ -2316,12 +2372,12 @@ TEST_F(PPExecutorTest, FirstEnginePauseWaitsForResultAfterRestart) {
     EXPECT_TRUE(pp->process(ScheduleOutput{{stream}}).ok());
     EXPECT_EQ(receive_started.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     const auto sends_before_pause = send_count.load();
-    observe_resume = true;
+    observe_resume                = true;
 
     engine->pause();
     std::promise<void> stepping;
     auto               step_started = stepping.get_future();
-    auto step = std::async(std::launch::async, [&] {
+    auto               step         = std::async(std::launch::async, [&] {
         cuda_graph::setDevice(static_cast<int>(params.parallelism_config.local_rank));
         c10::InferenceMode inference_guard(true);
         stepping.set_value();
@@ -2360,18 +2416,18 @@ TEST_F(PPExecutorTest, FirstEngineSystemPromptsDrainAndRetireBeforeRequestIdReus
     auto engine        = createMockEngine(config);
     ASSERT_TRUE(engine->stop().ok());
 
-    auto params                                    = makeStageParams(0);
-    params.model_config_                           = engine->model_config_;
-    params.kv_cache_config                         = engine->kv_cache_config;
-    params.parallelism_config.pp_size              = 2;
-    params.parallelism_config.world_size           = 2;
+    auto params                                     = makeStageParams(0);
+    params.model_config_                            = engine->model_config_;
+    params.kv_cache_config                          = engine->kv_cache_config;
+    params.parallelism_config.pp_size               = 2;
+    params.parallelism_config.world_size            = 2;
     params.parallelism_config.pp_stage_layer_counts = {1, 1};
-    auto  executor = std::make_unique<PPExecutor>(params, engine->resourceContext().cache_manager, false);
-    auto* pp       = executor.get();
-    auto* wire     = attachTransport(*pp);
-    auto* model    = installModel<RecordingStageModel>(*pp, params.parallelism_config);
-    engine->parallelism_config                      = params.parallelism_config;
-    engine->executor_                               = std::move(executor);
+    auto  executor             = std::make_unique<PPExecutor>(params, engine->resourceContext().cache_manager, false);
+    auto* pp                   = executor.get();
+    auto* wire                 = attachTransport(*pp);
+    auto* model                = installModel<RecordingStageModel>(*pp, params.parallelism_config);
+    engine->parallelism_config = params.parallelism_config;
+    engine->executor_          = std::move(executor);
     engine->kv_cache_config.multi_task_prompt_tokens = {{"first", {1, 2, 3}}, {"second", {4, 5, 6, 7}}};
 
     std::vector<PPExecutionPlan> plans;
@@ -2386,10 +2442,10 @@ TEST_F(PPExecutorTest, FirstEngineSystemPromptsDrainAndRetireBeforeRequestIdReus
         cleanup_payload_offsets.push_back(wire->sent_tensors.size() + 1);
     };
     std::vector<std::promise<void>> receiving(2);
-    auto   first_receiving  = receiving[0].get_future();
-    auto   second_receiving = receiving[1].get_future();
-    size_t receive_count   = 0;
-    wire->on_receive = [&](const torch::Tensor& tensor) {
+    auto                            first_receiving  = receiving[0].get_future();
+    auto                            second_receiving = receiving[1].get_future();
+    size_t                          receive_count    = 0;
+    wire->on_receive                                 = [&](const torch::Tensor& tensor) {
         if (tensor.scalar_type() == torch::kInt64 && receive_count < receiving.size()) {
             receiving[receive_count++].set_value();
         }
@@ -2433,7 +2489,7 @@ TEST_F(PPExecutorTest, FirstEngineSystemPromptsDrainAndRetireBeforeRequestIdReus
 
         GenerateConfig query_config;
         query_config.task_id = task_id;
-        const auto prompt = engine->resourceContext().system_prompt->getPromptParams(query_config);
+        const auto prompt    = engine->resourceContext().system_prompt->getPromptParams(query_config);
         EXPECT_EQ(prompt.prompt_tokens, tokens);
         ASSERT_FALSE(prompt.group_block_ids.at("full").empty());
 
@@ -2447,8 +2503,8 @@ TEST_F(PPExecutorTest, FirstEngineSystemPromptsDrainAndRetireBeforeRequestIdReus
         const auto& blocks = stream->kvCacheMutable().blocks(0, "full");
         ASSERT_GE(blocks.size(), reused_blocks);
         ASSERT_GE(prompt.group_block_ids.at("full").size(), reused_blocks);
-        EXPECT_TRUE(std::equal(
-            blocks.begin(), blocks.begin() + reused_blocks, prompt.group_block_ids.at("full").begin()));
+        EXPECT_TRUE(
+            std::equal(blocks.begin(), blocks.begin() + reused_blocks, prompt.group_block_ids.at("full").begin()));
     }
 }
 
@@ -2465,8 +2521,8 @@ TEST_F(PPExecutorTest, FirstPdDecodeUsesPreparedCandidatesWithoutOverwritingThem
         ASSERT_TRUE(resources.cache_manager->init());
         PPExecutor executor(params, resources.cache_manager, false);
         auto*      wire     = attachTransport(executor);
-        auto* recorded = installModel<RecordingDraftModel>(executor);
-        auto  stream   = makeStream(resources, params.model_config_, 101, {1, 2}, 1);
+        auto*      recorded = installModel<RecordingDraftModel>(executor);
+        auto       stream   = makeStream(resources, params.model_config_, 101, {1, 2}, 1);
         stream->fakeInitKVBlock(4);
         stream->update({intTensor({7}).reshape({1, 1}), 1}, false);
         stream->initSpeculativeHandoffPositions();
@@ -2588,8 +2644,8 @@ TEST_F(PPExecutorTest, FirstAdmissionRejectsAllProbsWithSpeculation) {
                 GenerateConfig config;
                 config.max_new_tokens   = 20;
                 config.return_all_probs = mode;
-                auto stream             = makeStream(
-                    ResourceContext{}, params.model_config_, 100 + static_cast<int>(mode), {1, 2}, config);
+                auto stream =
+                    makeStream(ResourceContext{}, params.model_config_, 100 + static_cast<int>(mode), {1, 2}, config);
                 stream->setPPInflight();
                 streams.push_back(stream);
                 rejected.push_back(stream);
@@ -2643,7 +2699,7 @@ TEST_F(PPExecutorTest, FirstAdmissionReturnsAllProbsWithoutSpeculation) {
         config.return_all_probs = mode;
         auto stream             = makeStream(ResourceContext{}, params.model_config_, 101, {1, 2}, config);
         stream->setPPInflight();
-        auto result = makeSingleTokenResult(101, 17);
+        auto result                         = makeSingleTokenResult(101, 17);
         result.request_outputs[0].all_probs = torch::full({1, 64}, 1.0f / 64, torch::kFloat32);
         wire->enqueueObject(pp_serialization::serializeExecutionResult(result));
 
@@ -2730,8 +2786,7 @@ TEST_F(PPExecutorTest, FirstAdmissionRejectsTiledSamplingWithSpeculation) {
         if (type != SP_TYPE_NONE) {
             EXPECT_EQ(stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
             EXPECT_NE(stream->statusInfo().ToString().find(
-                          type == SP_TYPE_DSPARK ? "num_return_sequences > 1" :
-                                                  "incompatible with logits processor"),
+                          type == SP_TYPE_DSPARK ? "num_return_sequences > 1" : "incompatible with logits processor"),
                       std::string::npos);
             EXPECT_FALSE(stream->isPPInflight());
             EXPECT_FALSE(stream->getSPOutputBuffer());
@@ -2950,8 +3005,8 @@ TEST_F(PPExecutorTpTest, ShutdownPlanStopsEveryTpRankBeforeOrDuringFinishWithout
                                         nullptr,
                                         nullptr,
                                         stage == 2 && type == SP_TYPE_MTP ? propose.get() : nullptr);
-                    auto*      wire     = attachTransport(executor);
-                    auto*      recorded = installModel<RecordingStageModel>(executor, params.parallelism_config);
+                    auto*      wire         = attachTransport(executor);
+                    auto*      recorded     = installModel<RecordingStageModel>(executor, params.parallelism_config);
                     broadcasts.on_broadcast = [&] {
                         EXPECT_EQ(stage, 0);
                         EXPECT_EQ(wire->sent_tensors.size(), 2 * executor.current_slot_);
@@ -3026,11 +3081,11 @@ TEST_F(PPExecutorTpTest, FirstTpPeerSendsAndExecutesSyncedInputWithoutOwningRequ
         if (rank != 0) {
             broadcasts.replay();
         }
-        auto           params = makeTpStageParams(0, rank);
-        PPExecutor     executor(params, nullptr, false);
-        auto*          wire     = attachTransport(executor);
-        auto*          recorded = installModel<RecordingStageModel>(executor, params.parallelism_config);
-        wire->on_send = [&](const torch::Tensor&) {
+        auto       params = makeTpStageParams(0, rank);
+        PPExecutor executor(params, nullptr, false);
+        auto*      wire     = attachTransport(executor);
+        auto*      recorded = installModel<RecordingStageModel>(executor, params.parallelism_config);
+        wire->on_send       = [&](const torch::Tensor&) {
             if (wire->sent_tensors.size() < 2) {
                 EXPECT_GT(broadcasts.position(), 0u);
                 EXPECT_EQ(broadcasts.position(), broadcasts.size());
@@ -3079,8 +3134,8 @@ TEST_F(PPExecutorTpTest, MiddleTpLanesExecuteAndForwardCompleteInputsWithoutBroa
         }
         auto       params = makeTpStageParams(1, rank);
         PPExecutor executor(params, nullptr, false);
-        auto*      wire                           = attachTransport(executor);
-        auto       plan                           = makePlan(params);
+        auto*      wire = attachTransport(executor);
+        auto       plan = makePlan(params);
         /** Distinct lane values expose an accidental root rebroadcast at the receiver. */
         plan.model_input.combo_tokens             = plan.model_input.combo_tokens + rank * 10;
         plan.model_input.need_all_logits          = true;
@@ -3090,7 +3145,7 @@ TEST_F(PPExecutorTpTest, MiddleTpLanesExecuteAndForwardCompleteInputsWithoutBroa
         plan.model_input.kv_cache_kernel_block_id = plan.model_input.kv_cache_block_id.clone();
         enqueuePlan(*wire, plan, rank != 0);
         auto* recorded = installModel<RecordingStageModel>(executor, params.parallelism_config);
-        wire->on_send = [&](const torch::Tensor&) {
+        wire->on_send  = [&](const torch::Tensor&) {
             if (wire->sent_tensors.size() < 2) {
                 EXPECT_EQ(broadcasts.position(), 0u);
             }
@@ -3117,24 +3172,22 @@ TEST_F(PPExecutorTpTest, MiddleTpLanesExecuteAndForwardCompleteInputsWithoutBroa
     }
 }
 
-/** A PP stage owns only part of the model's cache groups, so the [N,3] update mapping is
- * decoded by tag and rows whose tag is absent from the local topology are skipped. The raw
- * [N,3] tensor cannot go to the 2-column block-copy overload, which checks size(1) == 2. */
+/** PP receives updates for every group. Only groups with local layers need a block copy on this stage. */
 TEST_F(PPExecutorTest, MiddleStageDecodesCacheUpdateMappingByGroup) {
-    auto            params = makeStageParams(/*pp_rank=*/1);
+    auto       params       = makeStageParams(/*pp_rank=*/1);
+    auto       cache_config = test::makeSimpleMhaCacheConfig(1, 16, 4, DataType::TYPE_FP16);
+    const auto peer         = test::makeSimpleLinearCacheConfig(1, 16, 4, DataType::TYPE_FP16);
+    cache_config.setTopology({cache_config.group("default"), peer.group("linear")}, cache_config.topology().layers());
     ResourceContext resources;
-    resources.cache_manager = std::make_shared<KVCacheManager>(
-        test::makeSimpleMhaCacheConfig(/*layer_num=*/3, /*block_num=*/16, /*tokens_per_block=*/4, DataType::TYPE_FP16));
+    resources.cache_manager = std::make_shared<KVCacheManager>(cache_config);
     ASSERT_TRUE(resources.cache_manager->init());
     PPExecutor executor(params, resources.cache_manager, false);
     auto*      wire = attachTransport(executor);
 
     auto plan = makePlan(params);
-    // Payload carries "default" (owned by this stage) and "foreign" (owned by another stage).
-    plan.model_input.kv_cache_group_tags      = {"default", "foreign"};
+    plan.model_input.kv_cache_group_tags      = {"default", "linear"};
     plan.model_input.kv_cache_block_id        = intTensor({1, 2, 3, 4}).reshape({2, 2, 1});
     plan.model_input.kv_cache_kernel_block_id = plan.model_input.kv_cache_block_id.clone();
-    // Row 0 -> tag row 0 ("default"): copy block 3 to 4. Row 1 -> tag row 1 ("foreign"): skipped.
     plan.model_input.kv_cache_update_mapping = intTensor({0, 3, 4, 1, 5, 6}).reshape({2, 3});
 
     enqueuePlan(*wire, plan);
@@ -3145,6 +3198,7 @@ TEST_F(PPExecutorTest, MiddleStageDecodesCacheUpdateMappingByGroup) {
 
 /** Queued tasks retain metric ownership until their results are processed. */
 TEST_F(PPExecutorTest, FirstPendingBatchKeepsTpsActiveAcrossEmptyRoundsAndExplicitDrain) {
+    ScopedServingMetrics serving_metrics;
     for (int pp_size : {2, 3, 4}) {
         SCOPED_TRACE(pp_size);
         auto params                          = makeStageParams(0);
@@ -3275,8 +3329,9 @@ TEST_F(PPExecutorTest, FirstPrefillCountsInputWorkEvenWhenSamplingFails) {
 }
 
 TEST_F(PPExecutorTest, FirstReturnedAcceptanceSurvivesBudgetClippingAndCancellation) {
-    auto params = makeMtpParams(3);
-    auto cache_manager =
+    ScopedServingMetrics serving_metrics;
+    auto                 params = makeMtpParams(3);
+    auto                 cache_manager =
         std::make_shared<KVCacheManager>(test::makeSimpleMhaCacheConfig(2, 16, 4, DataType::TYPE_FP16));
     ASSERT_TRUE(cache_manager->init());
     PPExecutor executor(params, cache_manager, false);
@@ -3325,7 +3380,7 @@ TEST_F(PPExecutorTest, FirstReturnedAcceptanceSurvivesBudgetClippingAndCancellat
 
     StreamGroups::TokenCountsByPriority     counts;
     RtpLLMSpeculativeEngineMetricsCollector sp_collector;
-    const auto snapshot = PPBatchStreamProcessor::captureExecution(stream_groups);
+    const auto                              snapshot = PPBatchStreamProcessor::captureExecution(stream_groups);
     executor.collectTokenCounts(snapshot, result, counts, sp_collector);
     executor.receiveAndProcessResult(snapshot, schedule_time_us, executor_collector);
     EXPECT_EQ(accepted->seqLength(), 4);
@@ -3358,6 +3413,7 @@ TEST_F(PPExecutorTest, FirstReturnedAcceptanceSurvivesBudgetClippingAndCancellat
 }
 
 TEST_F(PPExecutorTest, GrammarMetricsAreReportedOnlyByFirstStageTpRoots) {
+    ScopedServingMetrics     serving_metrics;
     std::vector<std::string> vocab;
     for (int i = 0; i < 128; ++i) {
         vocab.emplace_back(1, static_cast<char>(i));
@@ -3438,6 +3494,7 @@ TEST_F(PPExecutorTest, GrammarMetricsAreReportedOnlyByFirstStageTpRoots) {
 }
 
 TEST_F(PPExecutorTest, FirstResultMetricsAreRestrictedToItsTpRootInEachDpReplica) {
+    ScopedServingMetrics serving_metrics;
     for (int world_rank = 0; world_rank < 12; ++world_rank) {
         SCOPED_TRACE(world_rank);
         auto params                                     = makeMtpParams(3);
@@ -3556,19 +3613,20 @@ TEST_F(PPExecutorTest, FirstWarmupAndDisabledReporterDoNotReportResults) {
 }
 
 TEST_F(PPExecutorTest, FirstQueuedTasksKeepTheirMetricsUntilResultProcessing) {
-    auto params = makeMtpParams(3);
-    auto cache  = std::make_shared<KVCacheManager>(test::makeSimpleMhaCacheConfig(2, 16, 4, DataType::TYPE_FP16));
+    ScopedServingMetrics serving_metrics;
+    auto                 params = makeMtpParams(3);
+    auto cache = std::make_shared<KVCacheManager>(test::makeSimpleMhaCacheConfig(2, 16, 4, DataType::TYPE_FP16));
     ASSERT_TRUE(cache->init());
     PPExecutor executor(params, cache, false);
     auto       monitor = std::make_shared<kmonitor::KMonitor>("pp_sampling_metrics_test");
     monitor->SetServiceName("");
     kmonitor::MetricsTags base_tags("dp_rank", "0");
-    executor.metrics_reporter_     = std::make_shared<kmonitor::MetricsReporter>(monitor, "", base_tags);
-    int64_t snapshot_time_ms       = 0;
+    executor.metrics_reporter_      = std::make_shared<kmonitor::MetricsReporter>(monitor, "", base_tags);
+    int64_t snapshot_time_ms        = 0;
     auto    expect_executor_metrics = [&](int64_t model_forward_us, int64_t sample_input_us) {
         const std::unordered_map<std::string, int64_t> durations{{"rtp_llm_model_forward_us", model_forward_us},
                                                                     {"rtp_llm_sample_input_us", sample_input_us}};
-        kmonitor::MetricsCollector snapshot;
+        kmonitor::MetricsCollector                     snapshot;
         monitor->GetMetrics(&snapshot, {kmonitor::NORMAL}, snapshot_time_ms += 10000);
         std::unordered_map<std::string, size_t> samples;
         for (const auto* record : snapshot.GetRecords().getRecords()) {
@@ -3642,12 +3700,12 @@ TEST_F(PPExecutorTest, FirstQueuedTasksKeepTheirMetricsUntilResultProcessing) {
     prefill_collector.model_forward_us   = 789;
 
     /** Distinct collectors queued together expose accidental sharing of per-batch metrics. */
-    executor.enqueueResultTask({PPBatchStreamProcessor::captureExecution(StreamGroups({decode})),
+    executor.enqueueResultRecvTask({PPBatchStreamProcessor::captureExecution(StreamGroups({decode})),
                                 schedule_time - 100000,
                                 decode_collector,
                                 {},
                                 {}});
-    executor.enqueueResultTask({PPBatchStreamProcessor::captureExecution(StreamGroups({prefill})),
+    executor.enqueueResultRecvTask({PPBatchStreamProcessor::captureExecution(StreamGroups({prefill})),
                                 schedule_time,
                                 prefill_collector,
                                 {},
@@ -3827,6 +3885,7 @@ TEST_F(PPExecutorTest, LastSamplesAcrossRoundsWithoutReinitializingRequestState)
     prefill.model_input.need_all_hidden_states = true;
     enqueuePlan(*wire, prefill);
     ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+    executor.waitLastRun();
     ASSERT_EQ(wire->sent_tensors.size(), 2u);
     auto first = lastResult(*wire);
     EXPECT_GT(first.sample_input_us, 0);
@@ -3854,6 +3913,7 @@ TEST_F(PPExecutorTest, LastSamplesAcrossRoundsWithoutReinitializingRequestState)
     recorded->next_tokens = {11, 21};
     enqueuePlan(*wire, decode);
     ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+    executor.waitLastRun();
     ASSERT_EQ(wire->sent_tensors.size(), 4u);
     const auto result = lastResult(*wire);
     EXPECT_GT(result.sample_input_us, 0);
@@ -3957,7 +4017,9 @@ TEST_F(PPExecutorTest, LastHistoryDeltasMatchFullHistorySamplingAcrossReorderedA
         enqueuePlan(*delta_wire, plan);
         enqueuePlan(*full_wire, reference);
         ASSERT_TRUE(delta.process(ScheduleOutput{}).ok());
+        delta.waitLastRun();
         ASSERT_TRUE(full.process(ScheduleOutput{}).ok());
+        full.waitLastRun();
         const auto actual   = lastResult(*delta_wire);
         const auto expected = lastResult(*full_wire);
         EXPECT_TRUE(torch::equal(actual.new_token_ids, expected.new_token_ids));
@@ -4018,6 +4080,7 @@ TEST_F(PPExecutorTest, LastRetirementAllowsRequestIdReuseWithFreshSamplingState)
         first.sampling_plan.random_seeds = {123, 456};
         enqueuePlan(*wire, first);
         ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+        executor.waitLastRun();
         const auto old_generator = executor.sampling_states_.at(101).sampling.generator;
         auto       old_processor = std::make_shared<RecordingLogitsProcessor>();
         executor.sampling_states_.at(101).sampling.logits_processors = {old_processor};
@@ -4028,6 +4091,7 @@ TEST_F(PPExecutorTest, LastRetirementAllowsRequestIdReuseWithFreshSamplingState)
         cleanup.finished_request_ids = {101, 202};
         enqueuePlan(*wire, cleanup);
         ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+        executor.waitLastRun();
         EXPECT_TRUE(executor.sampling_states_.empty());
         EXPECT_FALSE(executor.stopped_);
         EXPECT_EQ(wire->sent_tensors.size(), fake_cleanup ? 4u : 2u);
@@ -4036,6 +4100,7 @@ TEST_F(PPExecutorTest, LastRetirementAllowsRequestIdReuseWithFreshSamplingState)
         second.sampling_plan.random_seeds = {789, 999};
         enqueuePlan(*wire, second);
         ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+        executor.waitLastRun();
         EXPECT_EQ(executor.sampling_states_.at(101).sampling.generator.current_seed(), 789u);
         EXPECT_EQ(executor.sampling_states_.at(202).sampling.generator.current_seed(), 999u);
         EXPECT_NE(executor.sampling_states_.at(101).sampling.generator, old_generator);
@@ -4074,8 +4139,7 @@ TEST_F(PPExecutorTest, LastUpdatesStatesAtRequestSequenceOffsetsAndPreservesEarl
     result.request_outputs[1].cum_log_probs = torch::full({2}, -3.0, torch::kFloat32);
     result.request_outputs[2].cum_log_probs = torch::full({1}, -3.0, torch::kFloat32);
     result.request_errors[0]                = ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "sampling failed");
-    executor.advanceSamplingStates(
-        execution_plan->sampling_plan, result);
+    executor.advanceSamplingStates(execution_plan->sampling_plan, result);
     EXPECT_TRUE(first->committed_tokens.empty());
     ASSERT_EQ(second->committed_tokens.size(), 1u);
     EXPECT_EQ(tensorToVector<int32_t>(second->committed_tokens[0]), (std::vector<int32_t>{20, 21}));
@@ -4114,6 +4178,7 @@ TEST_F(PPExecutorTest, LastCleansFinishedRequestsBeforeEmptyOrActiveExecution) {
         plan.finished_request_ids = {303};
         enqueuePlan(*wire, plan);
         ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+        executor.waitLastRun();
         EXPECT_EQ(executor.sampling_states_.count(303), 0u);
         EXPECT_EQ(executor.sampling_states_.count(101), 1u);
         EXPECT_EQ(executor.sampling_states_.count(202), 1u);
@@ -4163,6 +4228,7 @@ TEST_F(PPExecutorTest, LastPrefetchesGrammarBeforeTargetForward) {
 
     enqueuePlan(*wire, plan);
     ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+    executor.waitLastRun();
     const auto result = lastResult(*wire);
     ASSERT_EQ(result.request_errors.size(), 2u);
     EXPECT_EQ(result.request_errors[0].code(), ErrorCode::INVALID_PARAMS);
@@ -4176,15 +4242,11 @@ TEST_F(PPExecutorTest, LastRequestErrorsPreserveHealthyExecutionAndStillSendResu
             SCOPED_TRACE(::testing::Message() << "type=" << type << ", phase=" << phase);
             auto       params  = makeStageParams(2, type);
             auto       propose = makeMtpProposeParams(params);
-            PPExecutor executor(params,
-                                nullptr,
-                                false,
-                                nullptr,
-                                nullptr,
-                                type == SP_TYPE_NONE ? nullptr : propose.get());
-            auto*      wire     = attachTransport(executor);
-            auto       plan     = makePlan(params);
-            auto       target   = std::make_unique<RecordingDraftModel>();
+            PPExecutor executor(
+                params, nullptr, false, nullptr, nullptr, type == SP_TYPE_NONE ? nullptr : propose.get());
+            auto* wire          = attachTransport(executor);
+            auto  plan          = makePlan(params);
+            auto  target        = std::make_unique<RecordingDraftModel>();
             target->next_tokens = {7, 8};
             executor.setModel(std::move(target));
             RecordingDraftModel* recorded_draft = nullptr;
@@ -4215,6 +4277,7 @@ TEST_F(PPExecutorTest, LastRequestErrorsPreserveHealthyExecutionAndStillSendResu
             }
             enqueuePlan(*wire, plan);
             ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+            executor.waitLastRun();
             ASSERT_EQ(wire->sent_tensors.size(), 2u);
             const auto result = lastResult(*wire);
             ASSERT_EQ(result.request_errors.size(), 2u);
@@ -4242,25 +4305,29 @@ TEST_F(PPExecutorTest, LastSamplingKeepsRawOutputsUntilResultAssembly) {
     for (bool verify : {false, true}) {
         for (bool all_failed : {false, true}) {
             SCOPED_TRACE(::testing::Message() << "verify=" << verify << ", all_failed=" << all_failed);
-            auto params = makeStageParams(2, SP_TYPE_MTP);
-            auto propose = makeMtpProposeParams(params);
+            auto       params  = makeStageParams(2, SP_TYPE_MTP);
+            auto       propose = makeMtpProposeParams(params);
             PPExecutor executor(params, nullptr, false, nullptr, nullptr, propose.get());
-            auto plan = makePlan(params, verify);
+            auto       plan = makePlan(params, verify);
             for (int row = all_failed ? 0 : 1; row < 2; ++row) {
                 plan.sampling_plan.logits_processor_configs[row].grammar_type = "unsupported";
             }
             RecordingDraftModel target;
-            target.next_tokens = verify ? std::vector<int32_t>{11, 40, 13, 14, 21, 22, 23, 24} :
-                                          std::vector<int32_t>{7, 8};
+            target.next_tokens =
+                verify ? std::vector<int32_t>{11, 40, 13, 14, 21, 22, 23, 24} : std::vector<int32_t>{7, 8};
             const auto model_output = target.forward(plan.model_input);
-            auto sampling = executor.sampleTokens(plan, model_output);
+            auto       sampling     = executor.sampleTokens(plan, model_output);
             EXPECT_TRUE(sampling.sampler_output.token_ids.is_cuda());
             EXPECT_TRUE(sampling.sampler_output.success.is_cuda());
             if (verify) {
                 EXPECT_TRUE(sampling.verify_output.accept_tokens.is_cuda());
             }
             PPExecutionResult result;
-            executor.batch_stream_processor_->fillExecutionResult(plan, model_output, sampling, {}, result);
+            auto              pending_result =
+                executor.batch_stream_processor_->submitExecutionResult(plan, model_output, sampling, {});
+            cuda_graph::graphGetCurrentStream().synchronize();
+            executor.batch_stream_processor_->finishExecutionResult(plan, pending_result);
+            result              = std::move(pending_result.result);
             const auto expected = verify ? sampling.verify_output.accept_tokens.cpu() :
                                            sampling.sampler_output.token_ids.slice(1, -1).cpu();
             EXPECT_TRUE(torch::equal(result.new_token_ids, expected));
@@ -4287,6 +4354,7 @@ TEST_F(PPExecutorTest, LastOrdinaryAllFailedRequestsStillSendTheirErrors) {
     first->process_error   = error;
     second->process_error  = error;
     ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+    executor.waitLastRun();
     ASSERT_EQ(wire->sent_tensors.size(), 2u);
     EXPECT_EQ(wire->sent_groups, (std::vector<std::string>{kPPResultGroupName, kPPResultGroupName}));
     const auto result = lastResult(*wire);
@@ -4309,60 +4377,228 @@ TEST_F(PPExecutorTest, LastShutdownPlanCleansFinishedStatesWithoutExecutionOrRes
     plan.finished_request_ids = {101};
     enqueuePlan(*wire, plan);
     ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+    executor.waitLastRun();
     EXPECT_TRUE(recorded->inputs.empty());
     EXPECT_TRUE(executor.stopped_);
     EXPECT_TRUE(executor.sampling_states_.empty());
     EXPECT_TRUE(wire->sent_tensors.empty());
 }
 
+/** Receive the next batch early, but wait for CPU state updates and send tickets before its forward. */
+TEST_F(PPExecutorTest, LastReceivesNextBatchBeforeCpuResultAndTicketRegistrationComplete) {
+    for (bool block_send : {false, true}) {
+        SCOPED_TRACE(block_send);
+        ResultTaskGate gate;
+        auto           params = makeStageParams(2);
+        PPExecutor     executor(params, nullptr, false);
+        auto*          wire            = attachTransport(executor);
+        auto*          model           = installModel<RecordingStageModel>(executor, params.parallelism_config);
+        auto           state           = recordState(executor, 101);
+        auto           first_plan      = makePlan(params);
+        auto           next_plan       = makePlan(params);
+        next_plan.finished_request_ids = {101, 202};
+        enqueuePlan(*wire, first_plan);
+        enqueuePlan(*wire, next_plan);
+
+        std::atomic<int>  forwards{0};
+        std::atomic<int>  releases{0};
+        std::atomic<int>  send_waits{0};
+        std::atomic<bool> first{true};
+        model->on_release = [&] { ++releases; };
+        model->on_forward = [&] {
+            if (++forwards == 2) {
+                EXPECT_EQ(state->committed_tokens.size(), 1u);
+                EXPECT_EQ(executor.sampling_states_.count(101), 0u);
+            }
+        };
+        state->on_update = [&] {
+            if (!block_send && first.exchange(false)) {
+                gate.wait();
+            }
+        };
+        wire->on_send = [&](const torch::Tensor& tensor) {
+            /** Block between size and payload sends to expose partially registered result tickets. */
+            if (block_send && tensor.scalar_type() == torch::kUInt8 && first.exchange(false)) {
+                gate.wait();
+            }
+        };
+        wire->on_send_wait    = [&](const torch::Tensor&) { ++send_waits; };
+        const auto first_slot = executor.current_slot_;
+        ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+        const bool entered = gate.waitUntilEntered();
+        if (!entered) {
+            gate.release();
+            executor.waitLastRun();
+        }
+        ASSERT_TRUE(entered);
+        EXPECT_TRUE(executor.last_compute_done_.query());
+        EXPECT_EQ(executor.current_slot_, (first_slot + 1) % executor.slots_.size());
+        EXPECT_EQ(executor.slots_[first_slot].execution_result_sends.size(), block_send ? 1u : 0u);
+
+        std::promise<void> received;
+        auto               receive_done = received.get_future();
+        wire->on_receive                = [&](const torch::Tensor& tensor) {
+            if (tensor.is_cuda()) {
+                received.set_value();
+            }
+        };
+        const auto stream = cuda_graph::graphGetCurrentStream();
+        auto       next   = std::async(std::launch::async, [&] {
+            cuda_graph::setDevice(static_cast<int>(stream.device_index()));
+            cuda_graph::GraphStreamGuard stream_guard(stream);
+            c10::InferenceMode           inference_guard(true);
+            return executor.process(ScheduleOutput{});
+        });
+        EXPECT_EQ(receive_done.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_EQ(next.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout);
+        EXPECT_EQ(forwards.load(), 1);
+        EXPECT_EQ(releases.load(), 1);
+        {
+            std::lock_guard<std::mutex> lock(executor.result_send_mutex_);
+            EXPECT_TRUE(executor.result_send_task_.has_value());
+            if (executor.result_send_task_) {
+                EXPECT_EQ(executor.result_send_task_->slot, first_slot);
+            }
+        }
+        gate.release();
+        ASSERT_TRUE(next.get().ok());
+        executor.waitLastRun();
+        EXPECT_FALSE(gate.timedOut());
+        EXPECT_EQ(forwards.load(), 2);
+        EXPECT_EQ(releases.load(), 2);
+        ASSERT_EQ(wire->sent_tensors.size(), 4u);
+        EXPECT_EQ(executor.slots_[first_slot].execution_result_sends.size(), 2u);
+        EXPECT_EQ(executor.slots_[(first_slot + 1) % executor.slots_.size()].execution_result_sends.size(), 2u);
+        EXPECT_EQ(send_waits.load(), 0);
+
+        /** Empty rounds wait for CPU results; only slot reuse waits for network sends. */
+        PPExecutionPlan empty;
+        empty.model_input.skip_run = true;
+        for (size_t round = 2; round <= executor.slots_.size(); ++round) {
+            enqueuePlan(*wire, empty);
+            ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+        }
+        EXPECT_TRUE(executor.slots_[first_slot].execution_result_sends.empty());
+        EXPECT_EQ(send_waits.load(), 2);
+        enqueuePlan(*wire, makeShutdownPlan());
+        ASSERT_TRUE(executor.finish().ok());
+        EXPECT_EQ(send_waits.load(), 4);
+        expectSlotsDrained(executor);
+    }
+}
+
+TEST_F(PPExecutorTest, LastEmptyAndShutdownPlansWaitForCpuResultBeforeRetiringState) {
+    for (bool shutdown : {false, true}) {
+        SCOPED_TRACE(shutdown);
+        ResultTaskGate gate;
+        auto           params = makeStageParams(2);
+        PPExecutor     executor(params, nullptr, false);
+        auto*          wire  = attachTransport(executor);
+        auto*          model = installModel<RecordingStageModel>(executor, params.parallelism_config);
+        auto           state = recordState(executor, 101);
+        state->on_update     = [&] { gate.wait(); };
+        enqueuePlan(*wire, makePlan(params));
+        PPExecutionPlan empty;
+        empty.model_input.skip_run = true;
+        empty.model_input.shutdown = shutdown;
+        empty.finished_request_ids = {101, 202};
+        enqueuePlan(*wire, empty);
+        ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+        const bool entered = gate.waitUntilEntered();
+        if (!entered) {
+            gate.release();
+            executor.waitLastRun();
+        }
+        ASSERT_TRUE(entered);
+
+        std::promise<void> received;
+        auto               receive_done = received.get_future();
+        wire->on_wait                   = [&](const torch::Tensor& tensor) {
+            if (tensor.scalar_type() == torch::kUInt8) {
+                received.set_value();
+            }
+        };
+        const auto stream = cuda_graph::graphGetCurrentStream();
+        auto       finish = std::async(std::launch::async, [&] {
+            cuda_graph::setDevice(static_cast<int>(stream.device_index()));
+            cuda_graph::GraphStreamGuard stream_guard(stream);
+            c10::InferenceMode           inference_guard(true);
+            return shutdown ? executor.finish() : executor.process(ScheduleOutput{});
+        });
+        EXPECT_EQ(receive_done.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_EQ(finish.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout);
+        gate.release();
+        ASSERT_TRUE(finish.get().ok());
+        EXPECT_FALSE(gate.timedOut());
+        EXPECT_EQ(state->committed_tokens.size(), 1u);
+        EXPECT_TRUE(executor.sampling_states_.empty());
+        EXPECT_EQ(model->inputs.size(), 1u);
+        EXPECT_EQ(wire->sent_tensors.size(), 2u);
+        EXPECT_EQ(executor.result_send_thread_.joinable(), !shutdown);
+        if (shutdown) {
+            expectSlotsDrained(executor);
+        }
+    }
+}
+
 /** Last-stage draft execution: PD prefill, verification, failed rows and hidden-state handoff. */
-TEST_F(PPExecutorTpTest, LastCompletionWaitsForNonRootAndPlaceholderForward) {
+TEST_F(PPExecutorTpTest, LastProcessReturnsBeforeNonRootAndPlaceholderGpuWorkCompletes) {
     for (int rank : {0, 1}) {
         for (const std::string phase : {"ordinary", "prefill_only", "fake"}) {
             if (rank == 0 && phase == "ordinary") {
                 continue;
             }
             SCOPED_TRACE(::testing::Message() << "rank=" << rank << ", phase=" << phase);
-            auto params = makeTpStageParams(2, rank, SP_TYPE_NONE);
+            auto       params = makeTpStageParams(2, rank, SP_TYPE_NONE);
             PPExecutor executor(params, nullptr, false);
-            auto* wire = attachTransport(executor);
-            auto plan = phase == "fake" ? makeFakePlan(params, false) :
-                                          makePlan(params, false, phase == "prefill_only");
+            auto*      wire = attachTransport(executor);
+            auto       plan =
+                phase == "fake" ? makeFakePlan(params, false) : makePlan(params, false, phase == "prefill_only");
             enqueuePlan(*wire, plan, rank != 0);
 
             std::unique_ptr<CudaStreamGate> gate;
-            std::promise<CudaStreamGate*> submitted;
-            auto pending = submitted.get_future();
-            std::promise<void> returned;
-            auto finished = returned.get_future();
-            auto completion = cuda_graph::makeGraphEvent();
+            std::promise<CudaStreamGate*>   submitted;
+            auto                            pending = submitted.get_future();
+            std::promise<void>              returned;
+            std::promise<void>              waited;
+            auto                            wait_finished = waited.get_future();
+            auto                            finished      = returned.get_future();
+            auto                            completion    = cuda_graph::makeGraphEvent();
             const auto producer = rank != 0 || phase == "prefill_only" ? cuda_graph::graphGetStreamFromPool(false) :
-                                                                       cuda_graph::graphGetCurrentStream();
+                                                                         cuda_graph::graphGetCurrentStream();
             completion.record(producer);
             producer.synchronize();
-            auto model = std::make_unique<PendingForwardModel>();
+            auto model    = std::make_unique<PendingForwardModel>();
             model->submit = [&] {
                 gate = std::make_unique<CudaStreamGate>(producer);
                 completion.record(producer);
+                completion.block(cuda_graph::graphGetCurrentStream());
                 submitted.set_value(gate.get());
             };
             executor.setModel(std::move(model));
-            auto release = std::async(std::launch::async, [&] {
+            wire->on_send                 = [&](const torch::Tensor&) { EXPECT_TRUE(completion.query()); };
+            auto       release            = std::async(std::launch::async, [&] {
                 if (pending.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
                     return false;
                 }
-                auto* active = pending.get();
+                auto*      active  = pending.get();
                 const bool entered = active->waitUntilEntered();
-                const bool waited = finished.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout;
+                const bool submitted_without_wait =
+                    finished.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+                const bool blocked =
+                    wait_finished.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout;
                 active->release();
-                return entered && waited;
+                return entered && submitted_without_wait && blocked;
             });
-            const auto status = executor.process(ScheduleOutput{});
+            const auto status             = executor.process(ScheduleOutput{});
             const bool complete_on_return = completion.query();
             returned.set_value();
+            executor.waitLastRun();
+            waited.set_value();
             EXPECT_TRUE(release.get());
             ASSERT_TRUE(status.ok());
-            EXPECT_TRUE(complete_on_return);
+            EXPECT_FALSE(complete_on_return);
+            EXPECT_TRUE(completion.query());
             ASSERT_NE(gate, nullptr);
             EXPECT_FALSE(gate->timedOut());
             EXPECT_EQ(wire->sent_tensors.size(), rank == 0 ? 2u : 0u);
@@ -4371,22 +4607,36 @@ TEST_F(PPExecutorTpTest, LastCompletionWaitsForNonRootAndPlaceholderForward) {
     }
 }
 
-TEST_F(PPExecutorTest, FillResultWaitsForTargetOutputsWithoutDraft) {
+TEST_F(PPExecutorTest, ResultSubmissionDoesNotWaitForTargetGpuOutputs) {
     for (bool verify : {false, true}) {
         SCOPED_TRACE(verify);
-        auto params  = makeStageParams(2, verify ? SP_TYPE_MTP : SP_TYPE_NONE, 2);
-        auto propose = verify ? makeMtpProposeParams(params) : nullptr;
+        auto       params  = makeStageParams(2, verify ? SP_TYPE_MTP : SP_TYPE_NONE, 2);
+        auto       propose = verify ? makeMtpProposeParams(params) : nullptr;
         PPExecutor executor(params, nullptr, false, nullptr, nullptr, propose.get());
-        auto       plan            = makePlan(params, verify);
-        const auto stream          = cuda_graph::graphGetCurrentStream();
-        const auto expected_tokens = verify ? intTensor({11, 12, 14, 21, 25, 0}).reshape({2, 3}) :
-                                             intTensor({1, 7, 3, 8}).reshape({2, 2});
-        const auto tokens_gpu  = expected_tokens.cuda();
-        const auto lengths_gpu = intTensor({3, 2}).cuda();
+        auto       plan   = makePlan(params, verify);
+        const auto stream = cuda_graph::graphGetCurrentStream();
+        const auto expected_tokens =
+            verify ? intTensor({11, 12, 14, 21, 25, 0}).reshape({2, 3}) : intTensor({1, 7, 3, 8}).reshape({2, 2});
+        const auto       tokens_gpu  = expected_tokens.cuda();
+        const auto       lengths_gpu = intTensor({3, 2}).cuda();
         PPSamplingOutput sampling;
         sampling.request_errors.assign(2, ErrorInfo::OkStatus());
         sampling.sampler_output.success =
             torch::zeros({verify ? 6 : 2}, torch::TensorOptions(torch::kBool).device(torch::kCUDA));
+        GptModelOutputs model_output;
+        if (!verify) {
+            plan.output_config.return_logits        = true;
+            plan.output_config.return_hidden_states = true;
+            plan.output_config.return_cum_log_probs = true;
+            auto& requested                         = plan.output_config.requests[0];
+            requested.return_logits                 = true;
+            requested.return_hidden_states          = true;
+            requested.return_cum_log_probs          = true;
+            const auto options                      = torch::TensorOptions(torch::kFloat32).device(torch::kCUDA);
+            model_output.logits                     = torch::full({2, 4}, 9.0f, options);
+            model_output.hidden_states              = torch::full({2, 3}, 3.0f, options);
+            sampling.sampler_output.cum_log_probs   = torch::full({2}, -2.0f, options);
+        }
         auto& tokens = verify ? sampling.verify_output.accept_tokens : sampling.sampler_output.token_ids;
         tokens       = torch::zeros_like(tokens_gpu);
         if (verify) {
@@ -4406,6 +4656,16 @@ TEST_F(PPExecutorTest, FillResultWaitsForTargetOutputsWithoutDraft) {
         stream.synchronize();
         tokens.zero_();
         sampling.sampler_output.success.zero_();
+        if (!verify) {
+            model_output.logits.zero_();
+            model_output.hidden_states.zero_();
+            sampling.sampler_output.cum_log_probs.zero_();
+        }
+        {
+            auto warm_result =
+                executor.batch_stream_processor_->submitExecutionResult(plan, model_output, sampling, {});
+            stream.synchronize();
+        }
         CudaStreamGate gate(stream);
         ASSERT_TRUE(gate.waitUntilEntered());
         tokens.copy_(tokens_gpu);
@@ -4415,21 +4675,37 @@ TEST_F(PPExecutorTest, FillResultWaitsForTargetOutputsWithoutDraft) {
             sampling.verify_output.accept_tokens_cpu.copy_(tokens, true);
             sampling.verify_output.accept_len_cpu.copy_(sampling.verify_output.accept_len, true);
             sampling.verify_output.transfer_done_event->record(stream);
+        } else {
+            model_output.logits.fill_(9);
+            model_output.hidden_states.fill_(3);
+            sampling.sampler_output.cum_log_probs.fill_(-2);
         }
         completion.record(stream);
         std::promise<void> returned;
-        auto finished = returned.get_future();
-        auto release = std::async(std::launch::async, [&] {
-            const bool waited = finished.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout;
+        auto               finished = returned.get_future();
+        auto               release  = std::async(std::launch::async, [&] {
+            const bool submitted = finished.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
             gate.release();
-            return waited;
+            return submitted;
         });
-        PPExecutionResult result;
-        executor.batch_stream_processor_->fillExecutionResult(plan, {}, sampling, {}, result);
+        PPExecutionResult  result;
+        auto pending_result = executor.batch_stream_processor_->submitExecutionResult(plan, model_output, sampling, {});
+        executor.last_compute_done_.record(stream);
+        EXPECT_TRUE(pending_result.success.is_pinned());
+        EXPECT_TRUE(pending_result.result.new_token_ids.is_pinned());
+        if (!verify) {
+            const auto& requested = pending_result.result.request_outputs[0];
+            EXPECT_TRUE(requested.logits.is_pinned());
+            EXPECT_TRUE(requested.hidden_states.is_pinned());
+            EXPECT_TRUE(requested.cum_log_probs.is_pinned());
+        }
         const bool complete_on_return = completion.query();
         returned.set_value();
         EXPECT_TRUE(release.get());
-        EXPECT_TRUE(complete_on_return);
+        EXPECT_FALSE(complete_on_return);
+        executor.last_compute_done_.synchronize();
+        executor.batch_stream_processor_->finishExecutionResult(plan, pending_result);
+        result = std::move(pending_result.result);
         EXPECT_FALSE(gate.timedOut());
         EXPECT_TRUE(torch::equal(result.new_token_ids, verify ? expected_tokens : expected_tokens.narrow(1, 1, 1)));
         EXPECT_EQ(tensorToVector<int32_t>(result.new_token_lengths),
@@ -4437,18 +4713,28 @@ TEST_F(PPExecutorTest, FillResultWaitsForTargetOutputsWithoutDraft) {
         EXPECT_TRUE(result.request_errors[0].ok());
         EXPECT_TRUE(result.request_errors[1].ok());
         EXPECT_FALSE(result.propose_token_ids.defined());
+        if (!verify) {
+            const auto& requested = result.request_outputs[0];
+            EXPECT_TRUE(torch::equal(requested.logits, torch::full({1, 4}, 9.0f)));
+            EXPECT_TRUE(torch::equal(requested.hidden_states, torch::full({1, 3}, 3.0f)));
+            EXPECT_TRUE(torch::equal(requested.cum_log_probs, torch::full({1}, -2.0f)));
+            const auto& unrequested = result.request_outputs[1];
+            EXPECT_FALSE(unrequested.logits.defined());
+            EXPECT_FALSE(unrequested.hidden_states.defined());
+            EXPECT_FALSE(unrequested.cum_log_probs.defined());
+        }
     }
 }
 
-TEST_F(PPExecutorTest, FillResultWaitsForFakeAndMiddleWorkOnAnotherStream) {
+TEST_F(PPExecutorTest, ResultEventCoversFakeAndMiddleWorkOnAnotherStream) {
     for (int mode : {0, 1, 2}) {
         SCOPED_TRACE(mode);
-        auto params  = makeStageParams(2, SP_TYPE_MTP, 2);
-        auto propose = makeMtpProposeParams(params);
+        auto       params  = makeStageParams(2, SP_TYPE_MTP, 2);
+        auto       propose = makeMtpProposeParams(params);
         PPExecutor executor(params, nullptr, false, nullptr, nullptr, propose.get());
-        auto       plan     = mode == 2 ? makeChunkPlan(params, 0) : makeFakePlan(params, mode == 1);
-        auto       sampling = executor.sampleTokens(plan, {});
-        const auto producer = cuda_graph::graphGetStreamFromPool(false);
+        auto       plan       = mode == 2 ? makeChunkPlan(params, 0) : makeFakePlan(params, mode == 1);
+        auto       sampling   = executor.sampleTokens(plan, {});
+        const auto producer   = cuda_graph::graphGetStreamFromPool(false);
         auto       completion = cuda_graph::makeGraphEvent();
         completion.record(producer);
         producer.synchronize();
@@ -4458,16 +4744,21 @@ TEST_F(PPExecutorTest, FillResultWaitsForFakeAndMiddleWorkOnAnotherStream) {
         std::promise<void> returned;
         auto finished = returned.get_future();
         auto release = std::async(std::launch::async, [&] {
-            const bool waited = finished.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout;
+            const bool returned_early = finished.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
             gate.release();
-            return waited;
+            return returned_early;
         });
-        PPExecutionResult result;
-        executor.batch_stream_processor_->fillExecutionResult(plan, {}, sampling, {}, result);
-        const bool complete_on_return = completion.query();
+        const auto stream = cuda_graph::graphGetCurrentStream();
+        completion.block(stream);
+        auto pending = executor.batch_stream_processor_->submitExecutionResult(plan, {}, sampling, {});
+        executor.last_compute_done_.record(stream);
+        const bool complete_on_return = executor.last_compute_done_.query();
         returned.set_value();
         EXPECT_TRUE(release.get());
-        EXPECT_TRUE(complete_on_return);
+        EXPECT_FALSE(complete_on_return);
+        executor.last_compute_done_.synchronize();
+        executor.batch_stream_processor_->finishExecutionResult(plan, pending);
+        const auto& result = pending.result;
         EXPECT_FALSE(gate.timedOut());
         if (mode == 2) {
             EXPECT_FALSE(result.new_token_ids.defined());
@@ -4482,32 +4773,34 @@ TEST_F(PPExecutorTest, FillResultWaitsForFakeAndMiddleWorkOnAnotherStream) {
     }
 }
 
-TEST_F(PPExecutorTest, FillResultWaitsForLateDraftOutputsAfterTargetTransfer) {
+TEST_F(PPExecutorTest, ResultEventCoversDraftOutputsAfterAcceptedTokenTransfer) {
     for (bool verify : {false, true}) {
         SCOPED_TRACE(verify);
-        auto params = makeStageParams(2, SP_TYPE_MTP, 2);
+        auto params                    = makeStageParams(2, SP_TYPE_MTP, 2);
         params.pd_sep_config.role_type = verify ? RoleType::PDFUSION : RoleType::PREFILL;
-        auto propose = makeMtpProposeParams(params);
-        PPExecutor executor(params, nullptr, false, nullptr, nullptr, propose.get());
-        auto plan = makePlan(params, verify);
-        const auto stream = cuda_graph::graphGetCurrentStream();
+        auto             propose       = makeMtpProposeParams(params);
+        PPExecutor       executor(params, nullptr, false, nullptr, nullptr, propose.get());
+        auto             plan   = makePlan(params, verify);
+        const auto       stream = cuda_graph::graphGetCurrentStream();
         PPSamplingOutput sampling;
         sampling.request_errors.assign(2, ErrorInfo::OkStatus());
-        sampling.sampler_output.success = torch::ones({verify ? 6 : 2}, torch::TensorOptions(torch::kBool).device(torch::kCUDA));
+        sampling.sampler_output.success =
+            torch::ones({verify ? 6 : 2}, torch::TensorOptions(torch::kBool).device(torch::kCUDA));
         if (verify) {
-            sampling.verify_output.accept_tokens = intTensor({11, 12, 14, 21, 25, 0}).reshape({2, 3}).cuda();
-            sampling.verify_output.accept_len = intTensor({3, 2}).cuda();
+            sampling.verify_output.accept_tokens     = intTensor({11, 12, 14, 21, 25, 0}).reshape({2, 3}).cuda();
+            sampling.verify_output.accept_len        = intTensor({3, 2}).cuda();
             sampling.verify_output.accept_tokens_cpu = sampling.verify_output.accept_tokens.to(torch::kCPU, true);
-            sampling.verify_output.accept_len_cpu = sampling.verify_output.accept_len.to(torch::kCPU, true);
+            sampling.verify_output.accept_len_cpu    = sampling.verify_output.accept_len.to(torch::kCPU, true);
             sampling.verify_output.transfer_done_event->record(stream);
         } else {
             sampling.sampler_output.token_ids = intTensor({1, 7, 3, 8}).reshape({2, 2}).cuda();
         }
-        const int width = verify ? 2 : 1;
+        const int     width = verify ? 2 : 1;
         PPDraftOutput draft;
         draft.proposals.token_ids = torch::zeros({2, width}, torch::TensorOptions(torch::kInt32).device(torch::kCUDA));
         if (!verify) {
-            draft.proposals.all_probs = torch::zeros({2, 1, 64}, torch::TensorOptions(torch::kFloat32).device(torch::kCUDA));
+            draft.proposals.all_probs =
+                torch::zeros({2, 1, 64}, torch::TensorOptions(torch::kFloat32).device(torch::kCUDA));
             draft.hidden_states = torch::zeros({2, 4}, draft.proposals.all_probs.options());
         }
         /** Initialize kernels and events before blocking the stream to avoid CUDA lazy-init waits. */
@@ -4519,6 +4812,13 @@ TEST_F(PPExecutorTest, FillResultWaitsForLateDraftOutputsAfterTargetTransfer) {
         auto completion = cuda_graph::makeGraphEvent();
         completion.record(stream);
         stream.synchronize();
+        {
+            auto warm_result = executor.batch_stream_processor_->submitExecutionResult(plan, {}, sampling, draft);
+            stream.synchronize();
+        }
+        if (verify) {
+            ASSERT_TRUE(sampling.verify_output.transfer_done_event->query());
+        }
         CudaStreamGate gate(stream);
         ASSERT_TRUE(gate.waitUntilEntered());
         draft.proposals.token_ids.fill_(17);
@@ -4528,18 +4828,24 @@ TEST_F(PPExecutorTest, FillResultWaitsForLateDraftOutputsAfterTargetTransfer) {
         }
         completion.record(stream);
         std::promise<void> returned;
-        auto finished = returned.get_future();
-        auto release = std::async(std::launch::async, [&] {
-            const bool waited = finished.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout;
+        auto               finished = returned.get_future();
+        auto               release  = std::async(std::launch::async, [&] {
+            const bool submitted = finished.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
             gate.release();
-            return waited;
+            return submitted;
         });
-        PPExecutionResult result;
-        executor.batch_stream_processor_->fillExecutionResult(plan, {}, sampling, draft, result);
+        PPExecutionResult  result;
+        auto pending_result = executor.batch_stream_processor_->submitExecutionResult(plan, {}, sampling, draft);
+        executor.last_compute_done_.record(stream);
+        EXPECT_TRUE(pending_result.success.is_pinned());
+        EXPECT_TRUE(pending_result.result.new_token_ids.is_pinned());
         const bool complete_on_return = completion.query();
         returned.set_value();
         EXPECT_TRUE(release.get());
-        EXPECT_TRUE(complete_on_return);
+        EXPECT_FALSE(complete_on_return);
+        executor.last_compute_done_.synchronize();
+        executor.batch_stream_processor_->finishExecutionResult(plan, pending_result);
+        result = std::move(pending_result.result);
         EXPECT_FALSE(gate.timedOut());
         EXPECT_TRUE(torch::equal(result.propose_token_ids, torch::full({2, width}, 17, torch::kInt32)));
         EXPECT_EQ(tensorToVector<int32_t>(result.new_token_lengths),
@@ -4576,22 +4882,14 @@ TEST_F(PPExecutorTest, LastPrefillOnlyRunsNormalDraftWorkOnRealKvWithoutTargetSa
                     plan.model_input.kv_cache_block_id        = intTensor({5, 6, 7, 8}).reshape({1, 2, 2});
                     plan.model_input.kv_cache_kernel_block_id = plan.model_input.kv_cache_block_id.clone();
                     enqueuePlan(*wire, plan);
-                    auto* target             = installModel<RecordingDraftModel>(executor);
-                    int   publication_waits  = 0;
-                    target->wait_publication = [&] {
-                        ++publication_waits;
-                        return std::string();
-                    };
-                    auto* drafts = installDraftModel(executor, type, width, {}, [&] {
-                        ++publication_waits;
-                        return std::string();
-                    });
+                    auto* target = installModel<RecordingDraftModel>(executor);
+                    auto* drafts = installDraftModel(executor, type, width);
                     ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+                    executor.waitLastRun();
                     ASSERT_EQ(target->inputs.size(), 1u);
                     EXPECT_TRUE(target->inputs[0].skip_lm_head);
                     EXPECT_TRUE(executor.sampling_states_.empty());
                     EXPECT_TRUE(executor.dspark_q_.empty());
-                    EXPECT_EQ(publication_waits, 0);
                     ASSERT_EQ(wire->sent_tensors.size(), 2u);
                     const auto result = lastResult(*wire);
                     EXPECT_EQ(result.new_token_ids.sizes().vec(), (std::vector<int64_t>{2, 1}));
@@ -4668,22 +4966,8 @@ TEST_F(PPExecutorTest, LastPrefillProducesOnlyTheDraftWorkRequiredByItsRole) {
                 auto* recorded_target = target.get();
                 target->next_tokens   = {7, 8};
                 executor.setModel(std::move(target));
-                bool profiling                    = false;
-                int  target_waits                 = 0;
-                int  draft_waits                  = 0;
-                recorded_target->wait_publication = [&] {
-                    ++target_waits;
-                    return std::string();
-                };
-                auto* draft_inputs = installDraftModel(
-                    executor,
-                    type,
-                    width,
-                    [&] { EXPECT_TRUE(profiling); },
-                    [&] {
-                        ++draft_waits;
-                        return std::string();
-                    });
+                bool  profiling    = false;
+                auto* draft_inputs = installDraftModel(executor, type, width, [&] { EXPECT_TRUE(profiling); });
                 const int offset = type == SP_TYPE_EAGLE ? 17 : 0;
                 if (offset) {
                     auto mapping = (torch::arange(64, torch::TensorOptions(torch::kLong).device(torch::kCUDA)) + offset)
@@ -4694,19 +4978,18 @@ TEST_F(PPExecutorTest, LastPrefillProducesOnlyTheDraftWorkRequiredByItsRole) {
                 executor.profile_step_finish_ = [&] {
                     EXPECT_TRUE(profiling);
                     EXPECT_FALSE(draft_inputs->empty());
-                    EXPECT_EQ(wire->sent_tensors.size(), 2u);
+                    EXPECT_TRUE(wire->sent_tensors.empty());
                     profiling = false;
                 };
                 recorded_target->on_forward = [&] { EXPECT_TRUE(profiling); };
                 ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+                executor.waitLastRun();
                 EXPECT_FALSE(profiling);
                 ASSERT_EQ(wire->sent_tensors.size(), 2u);
                 const auto result = lastResult(*wire);
                 EXPECT_EQ(tensorToVector<int32_t>(result.new_token_ids), (std::vector<int32_t>{7, 8}));
                 EXPECT_EQ(tensorToVector<int32_t>(result.new_token_lengths), (std::vector<int32_t>{1, 1}));
                 const bool commit_only = type == SP_TYPE_DSPARK && role == RoleType::PREFILL;
-                EXPECT_EQ(target_waits, commit_only ? 1 : 0);
-                EXPECT_EQ(draft_waits, commit_only ? 1 : 0);
                 const int count = role == RoleType::PREFILL ? 1 : width;
                 ASSERT_EQ(draft_inputs->size(), type == SP_TYPE_DSPARK ? (commit_only ? 1u : 2u) : count);
                 const auto& first = draft_inputs->front();
@@ -4769,73 +5052,7 @@ TEST_F(PPExecutorTest, LastPrefillProducesOnlyTheDraftWorkRequiredByItsRole) {
     }
 }
 
-TEST_F(PPExecutorTest, LastDSparkPublicationWaitsBothWritersBeforeReturningResult) {
-    for (const std::string failure : {"", "target error", "draft error", "target throw", "draft throw"}) {
-        SCOPED_TRACE(failure);
-        auto params                    = makeStageParams(2, SP_TYPE_DSPARK);
-        params.pd_sep_config.role_type = RoleType::PREFILL;
-        auto       propose             = makeMtpProposeParams(params);
-        PPExecutor executor(params, nullptr, false, nullptr, nullptr, propose.get());
-        auto*      wire = attachTransport(executor);
-        enqueuePlan(*wire, makePlan(params));
-        std::vector<std::string> events;
-        auto                     first_state  = recordState(executor, 101);
-        auto                     second_state = recordState(executor, 202);
-        if (!failure.empty()) {
-            second_state->process_error = ErrorInfo(ErrorCode::UNKNOWN_ERROR, "earlier sampling error");
-        }
-        auto wait = [&](const std::string& name) -> std::string {
-            events.push_back(name + ".wait");
-            EXPECT_TRUE(wire->sent_tensors.empty());
-            EXPECT_TRUE(first_state->committed_tokens.empty());
-            EXPECT_TRUE(second_state->committed_tokens.empty());
-            if (failure == name + " throw") {
-                throw std::runtime_error(failure);
-            }
-            return failure == name + " error" ? failure : std::string();
-        };
-        auto target              = std::make_unique<RecordingDraftModel>();
-        target->on_forward       = [&] { events.push_back("target.forward"); };
-        target->wait_publication = [&] { return wait("target"); };
-        executor.setModel(std::move(target));
-        auto draft              = installDSparkModels(executor, 3);
-        draft->on_forward       = [&] { events.push_back("commit.forward"); };
-        draft->wait_publication = [&] { return wait("draft"); };
-        ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
-        EXPECT_EQ(events, (std::vector<std::string>{"target.forward", "commit.forward", "target.wait", "draft.wait"}));
-        ASSERT_EQ(draft->inputs.size(), 1u);
-        ASSERT_EQ(wire->sent_tensors.size(), 2u);
-        const auto result = lastResult(*wire);
-        EXPECT_FALSE(result.propose_token_ids.defined());
-        EXPECT_FALSE(result.propose_all_probs.defined());
-        ASSERT_EQ(result.request_errors.size(), 2u);
-        if (failure.empty()) {
-            EXPECT_TRUE(result.request_errors[0].ok());
-            EXPECT_TRUE(result.request_errors[1].ok());
-            EXPECT_EQ(first_state->committed_tokens.size(), 1u);
-            EXPECT_EQ(second_state->committed_tokens.size(), 1u);
-        } else {
-            EXPECT_EQ(result.request_errors[0].code(), ErrorCode::CACHE_STORE_STORE_FAILED);
-            EXPECT_EQ(result.request_errors[1].code(), ErrorCode::UNKNOWN_ERROR);
-            EXPECT_TRUE(first_state->committed_tokens.empty());
-            EXPECT_TRUE(second_state->committed_tokens.empty());
-            /** Consume the serialized result through the first-stage dispatcher contract. */
-            auto first  = makeStream(ResourceContext{}, params.model_config_, 101, {1, 2}, 0);
-            auto second = makeStream(ResourceContext{}, params.model_config_, 202, {3, 4, 5}, 0);
-            first->setPPInflight();
-            second->setPPInflight();
-            dispatchSubmittedResult(*executor.batch_stream_processor_, StreamGroups({first, second}), result);
-            EXPECT_TRUE(first->hasError());
-            EXPECT_TRUE(second->hasError());
-            EXPECT_EQ(first->seqLength(), 2);
-            EXPECT_EQ(second->seqLength(), 3);
-            EXPECT_FALSE(first->isPPInflight());
-            EXPECT_FALSE(second->isPPInflight());
-        }
-    }
-}
-
-TEST_F(PPExecutorTest, DSparkPublicationSkipsUpstreamFusedAndWarmupWork) {
+TEST_F(PPExecutorTest, DSparkPublicationDrainsUpstreamPrefillButSkipsFusedAndWarmupWork) {
     for (const auto& config : std::vector<std::pair<int, bool>>{{1, false}, {2, false}, {2, true}}) {
         const auto stage  = config.first;
         const auto warmup = config.second;
@@ -4844,9 +5061,10 @@ TEST_F(PPExecutorTest, DSparkPublicationSkipsUpstreamFusedAndWarmupWork) {
         params.pd_sep_config.role_type = stage == 2 && !warmup ? RoleType::PDFUSION : RoleType::PREFILL;
         auto       propose             = makeMtpProposeParams(params);
         PPExecutor executor(params, nullptr, warmup, nullptr, nullptr, propose.get());
-        auto*      wire          = attachTransport(executor);
-        int        waits         = 0;
-        auto       target        = std::make_unique<RecordingStageModel>(params.parallelism_config);
+        auto*      wire               = attachTransport(executor);
+        int        waits              = 0;
+        const bool tracks_publication = !warmup && stage == 1;
+        auto       target             = std::make_unique<RecordingStageModel>(params.parallelism_config);
         target->wait_publication = [&] {
             ++waits;
             return std::string();
@@ -4856,6 +5074,7 @@ TEST_F(PPExecutorTest, DSparkPublicationSkipsUpstreamFusedAndWarmupWork) {
             auto stream = makeStream(ResourceContext{}, params.model_config_, 101, {1, 2}, 1);
             stream->setIsFakeStream(true);
             ASSERT_TRUE(executor.process(ScheduleOutput{{stream}}).ok());
+            executor.waitLastRun();
             EXPECT_TRUE(wire->sent_tensors.empty());
         } else {
             auto plan = makePlan(params);
@@ -4868,15 +5087,18 @@ TEST_F(PPExecutorTest, DSparkPublicationSkipsUpstreamFusedAndWarmupWork) {
             }
             enqueuePlan(*wire, plan);
             ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+            executor.waitLastRun();
             EXPECT_FALSE(wire->sent_tensors.empty());
+            EXPECT_EQ(waits, tracks_publication ? 1 : 0);
+            enqueuePlan(*wire, makeShutdownPlan());
+            ASSERT_TRUE(executor.finish().ok());
         }
-        EXPECT_EQ(waits, 0);
+        EXPECT_EQ(waits, tracks_publication ? 2 : 0);
     }
 }
 
-TEST_F(PPExecutorTpTest, LastDSparkPublicationReducesPeerFailureAfterBothLocalWaits) {
+TEST_F(PPExecutorTpTest, LastDSparkPrefillDrainsPublicationAfterResultAndBeforeNextForward) {
     ReplayTpBroadcast broadcasts;
-    int               reductions = 0;
     for (int rank : {0, 1}) {
         SCOPED_TRACE(rank);
         if (rank != 0) {
@@ -4884,83 +5106,99 @@ TEST_F(PPExecutorTpTest, LastDSparkPublicationReducesPeerFailureAfterBothLocalWa
         }
         auto params                    = makeTpStageParams(2, rank, SP_TYPE_DSPARK);
         params.pd_sep_config.role_type = RoleType::PREFILL;
-        auto       propose             = makeMtpProposeParams(params);
+        auto               propose = makeMtpProposeParams(params);
+        ResultTaskGate     result_gate;
+        std::promise<void> first_drain;
         PPExecutor executor(params, nullptr, false, nullptr, nullptr, propose.get());
         auto*      wire = attachTransport(executor);
         enqueuePlan(*wire, makePlan(params), rank != 0);
-        int  waits               = 0;
-        auto target              = std::make_unique<RecordingDraftModel>();
-        target->wait_publication = [&]() -> std::string {
-            ++waits;
-            if (rank == 1) {
-                throw std::runtime_error("peer target publication failed");
+        size_t target_drained = 0;
+        size_t draft_drained  = 0;
+        auto   publication    = [&](size_t& drained, size_t forwards) {
+            if (drained == forwards) {
+                return std::string();
             }
-            return {};
+            if (target_drained == 0 && draft_drained == 0) {
+                first_drain.set_value();
+            }
+            {
+                std::lock_guard<std::mutex> lock(executor.result_send_mutex_);
+                EXPECT_FALSE(executor.result_send_task_.has_value());
+            }
+            EXPECT_EQ(forwards, drained + 1);
+            drained = forwards;
+            EXPECT_EQ(wire->receive_index.load(), wire->received_tensors.size());
+            return std::string("local publication failed");
         };
-        executor.setModel(std::move(target));
-        auto draft              = installDSparkModels(executor, 3);
-        draft->wait_publication = [&] {
-            ++waits;
-            return std::string();
-        };
-        broadcasts.reduce_status = [&](bool local_ok) {
-            ++reductions;
-            EXPECT_EQ(waits, 2);
-            EXPECT_EQ(local_ok, rank == 0);
-            EXPECT_TRUE(wire->sent_tensors.empty());
-            /** Replay the MIN result when this stage's TP peer failed publication. */
-            return false;
-        };
-        std::shared_ptr<RecordingLogitsProcessor> state;
+        auto* target             = installModel<RecordingDraftModel>(executor);
+        auto  draft              = installDSparkModels(executor, 3);
+        target->wait_publication = [&] { return publication(target_drained, target->inputs.size()); };
+        draft->wait_publication  = [&] { return publication(draft_drained, draft->inputs.size()); };
         if (rank == 0) {
-            state = recordState(executor, 101);
+            recordState(executor, 101)->on_update = [&] { result_gate.wait(); };
         }
         ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
-        EXPECT_EQ(waits, 2);
-        EXPECT_EQ(reductions, rank + 1);
+        EXPECT_EQ(target_drained, 0u);
+        EXPECT_EQ(draft_drained, 0u);
+        ASSERT_EQ(draft->inputs.size(), 1u);
+
+        auto next_plan                  = makePlan(params);
+        next_plan.finished_request_ids = {101, 202};
+        enqueuePlan(*wire, next_plan, rank != 0);
+        const auto expect_previous_publication_drained = [&] {
+            EXPECT_EQ(target_drained, 1u);
+            EXPECT_EQ(draft_drained, 1u);
+        };
+        target->on_forward = expect_previous_publication_drained;
+        draft->on_forward  = expect_previous_publication_drained;
         if (rank == 0) {
-            EXPECT_TRUE(state->committed_tokens.empty());
-            const auto result = lastResult(*wire);
+            const bool result_pending = result_gate.waitUntilEntered();
+            if (!result_pending) {
+                result_gate.release();
+            }
+            ASSERT_TRUE(result_pending);
+
+            std::promise<void> activation_received;
+            auto               activation_ready = activation_received.get_future();
+            auto               drain_started    = first_drain.get_future();
+            wire->on_receive                    = [&](const torch::Tensor& tensor) {
+                if (tensor.is_cuda()) {
+                    activation_received.set_value();
+                }
+            };
+            /** Hold the result to verify the next activation receive can proceed. */
+            auto release_result = std::async(std::launch::async, [&] {
+                const auto receive_status = activation_ready.wait_for(std::chrono::seconds(5));
+                const auto drain_status   = drain_started.wait_for(std::chrono::milliseconds(200));
+                result_gate.release();
+                return std::make_pair(receive_status, drain_status);
+            });
+            const auto next_status                    = executor.process(ScheduleOutput{});
+            const auto [receive_status, drain_status] = release_result.get();
+            wire->on_receive                          = {};
+            EXPECT_EQ(receive_status, std::future_status::ready);
+            EXPECT_EQ(drain_status, std::future_status::timeout);
+            EXPECT_FALSE(result_gate.timedOut());
+            ASSERT_TRUE(next_status.ok());
+        } else {
+            ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+        }
+        ASSERT_EQ(draft->inputs.size(), 2u);
+
+        enqueuePlan(*wire, makeShutdownPlan(), rank != 0);
+        ASSERT_TRUE(executor.finish().ok());
+        EXPECT_EQ(target_drained, 2u);
+        EXPECT_EQ(draft_drained, 2u);
+        if (rank == 0) {
+            ASSERT_EQ(wire->sent_tensors.size(), 4u);
+            const auto result = pp_serialization::deserializeExecutionResult(wire->sent_tensors[1]);
             ASSERT_EQ(result.request_errors.size(), 2u);
             for (const auto& error : result.request_errors) {
-                EXPECT_EQ(error.code(), ErrorCode::CACHE_STORE_STORE_FAILED);
+                EXPECT_TRUE(error.ok());
             }
-        } else {
-            EXPECT_TRUE(executor.sampling_states_.empty());
-            EXPECT_TRUE(wire->sent_tensors.empty());
-            EXPECT_EQ(broadcasts.position(), broadcasts.size());
         }
+        EXPECT_EQ(broadcasts.position(), broadcasts.size());
     }
-}
-
-TEST_F(PPExecutorTpTest, LastDSparkExceptionDrainsLocalWritersWithoutStatusReduction) {
-    ReplayTpBroadcast broadcasts;
-    auto              params         = makeTpStageParams(2, 0, SP_TYPE_DSPARK);
-    params.pd_sep_config.role_type   = RoleType::PREFILL;
-    auto                     propose = makeMtpProposeParams(params);
-    PPExecutor               executor(params, nullptr, false, nullptr, nullptr, propose.get());
-    auto*                    wire = attachTransport(executor);
-    std::vector<std::string> waits;
-    auto                     target = std::make_unique<RecordingDraftModel>();
-    target->wait_publication        = [&]() -> std::string {
-        waits.push_back("target");
-        throw std::runtime_error("target drain failed");
-    };
-    executor.setModel(std::move(target));
-    auto draft              = installDSparkModels(executor, 3);
-    draft->on_forward       = [] { throw std::runtime_error("commit forward failed"); };
-    draft->wait_publication = [&] {
-        waits.push_back("draft");
-        return std::string();
-    };
-    broadcasts.reduce_status = [](bool local_ok) {
-        ADD_FAILURE() << "unwinding must not enter a TP collective";
-        return local_ok;
-    };
-    enqueuePlan(*wire, makePlan(params));
-    EXPECT_THROW((void)executor.process(ScheduleOutput{}), std::runtime_error);
-    EXPECT_EQ(waits, (std::vector<std::string>{"target", "draft"}));
-    EXPECT_TRUE(wire->sent_tensors.empty());
 }
 
 TEST_F(PPExecutorTest, PrefillHandoffUsesExplicitDraftOutputWithoutMtpBuffer) {
@@ -4971,13 +5209,13 @@ TEST_F(PPExecutorTest, PrefillHandoffUsesExplicitDraftOutputWithoutMtpBuffer) {
     auto       draft         = std::make_unique<RecordingDraftModel>();
     draft->expose_mtp_hidden = false;
     executor.draft_model_    = std::move(draft);
-    auto              plan   = makePlan(params);
+    auto             plan    = makePlan(params);
     PPSamplingOutput sampling;
     sampling.sampler_output.token_ids = intTensor({7, 8}).reshape({2, 1});
     GptModelOutputs target_output;
     target_output.all_hidden_states = torch::full({5, 4}, -100.0f, torch::TensorOptions().device(torch::kCUDA));
-    const auto result = executor.runDraftStep(plan, target_output, sampling);
-    auto expected = torch::arange(20, torch::kFloat32)
+    const auto result               = executor.runDraftStep(plan, target_output, sampling);
+    auto       expected             = torch::arange(20, torch::kFloat32)
                         .reshape({5, 4})
                         .narrow(1, 0, 2)
                         .index_select(0, torch::tensor({1, 4}, torch::kLong));
@@ -5081,7 +5319,9 @@ TEST_F(PPExecutorTest, LastDSparkHistoryDeltasMatchFullHistoryAcrossAcceptedPref
         enqueuePlan(*delta_wire, plan);
         enqueuePlan(*full_wire, reference);
         ASSERT_TRUE(delta.process(ScheduleOutput{}).ok());
+        delta.waitLastRun();
         ASSERT_TRUE(full.process(ScheduleOutput{}).ok());
+        full.waitLastRun();
         const auto actual   = lastResult(*delta_wire);
         const auto expected = lastResult(*full_wire);
         EXPECT_EQ(tensorToVector<int32_t>(actual.new_token_lengths), accepted_lengths);
@@ -5138,6 +5378,7 @@ TEST_F(PPExecutorTest, LastDSparkPrefillQIsConsumedByNextVerification) {
     std::unordered_map<RequestId, int32_t> history_lengths;
     enqueuePlan(*wire, makePlan(params, false, false, history_lengths));
     ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+    executor.waitLastRun();
     const auto prefill = lastResult(*wire);
     ASSERT_EQ(executor.dspark_q_.size(), 2u);
     EXPECT_FALSE(prefill.propose_all_probs.defined());
@@ -5149,6 +5390,7 @@ TEST_F(PPExecutorTest, LastDSparkPrefillQIsConsumedByNextVerification) {
     draft->on_forward               = [&] { EXPECT_TRUE(executor.dspark_q_.empty()); };
     enqueuePlan(*wire, verify);
     ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+    executor.waitLastRun();
     const auto result = lastResult(*wire);
     EXPECT_TRUE(result.request_errors[0].ok());
     EXPECT_TRUE(result.request_errors[1].ok());
@@ -5189,6 +5431,7 @@ TEST_F(PPExecutorTest, LastDSparkConsumesOldQBeforeDraftAndDiscardsQAfterUpdateF
         };
         enqueuePlan(*wire, plan);
         ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+        executor.waitLastRun();
         const auto result = lastResult(*wire);
         EXPECT_EQ(result.request_errors[0].ToString(), failed->update_error->ToString());
         EXPECT_TRUE(result.request_errors[1].ok());
@@ -5206,6 +5449,7 @@ TEST_F(PPExecutorTest, LastDSparkConsumesOldQBeforeDraftAndDiscardsQAfterUpdateF
         cleanup.finished_request_ids = {101, 202, 303};
         enqueuePlan(*wire, cleanup);
         ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+        executor.waitLastRun();
         EXPECT_TRUE(executor.dspark_q_.empty());
         EXPECT_TRUE(executor.sampling_states_.empty());
 
@@ -5213,6 +5457,7 @@ TEST_F(PPExecutorTest, LastDSparkConsumesOldQBeforeDraftAndDiscardsQAfterUpdateF
         plan.model_input.combo_tokens.reshape({2, executor.propose_step_ + 1}).slice(1, 1).zero_();
         enqueuePlan(*wire, plan);
         ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+        executor.waitLastRun();
         const auto reused = lastResult(*wire);
         EXPECT_TRUE(reused.request_errors[0].ok());
         EXPECT_TRUE(reused.request_errors[1].ok());
@@ -5240,6 +5485,7 @@ TEST_F(PPExecutorTest, LastDSparkMissingQRetiresFailedRequestState) {
         auto draft          = installDSparkModels(executor, 3);
         enqueuePlan(*wire, plan);
         ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+        executor.waitLastRun();
         const auto result = lastResult(*wire);
         EXPECT_EQ(result.request_errors[0].hasError(), all_missing);
         EXPECT_TRUE(result.request_errors[1].hasError());
@@ -5287,6 +5533,8 @@ TEST_F(PPExecutorTest, LastDSparkHandoffVerifiesZeroCandidatesAndCachesNextQ) {
     auto* recorded_draft = draft.get();
 
     ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+
+    executor.waitLastRun();
     const auto result = lastResult(*wire);
     ASSERT_EQ(recorded_target->inputs.size(), 1u);
     EXPECT_TRUE(recorded_target->inputs[0].is_target_verify);
@@ -5354,6 +5602,8 @@ TEST_F(PPExecutorTest, LastDSparkMixedQVerifiesBeforeCommitAndFreshProposal) {
     enqueuePlan(*wire, plan);
 
     ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+
+    executor.waitLastRun();
     const auto result = lastResult(*wire);
     EXPECT_EQ(tensorToVector<int32_t>(result.new_token_lengths), (std::vector<int32_t>{4, 1}));
     EXPECT_EQ(tensorToVector<int32_t>(result.new_token_ids[0]), (std::vector<int32_t>{11, 12, 13, 43}));
@@ -5414,13 +5664,13 @@ TEST_F(PPExecutorTest, LastDSparkProposalUsesRequestSamplingMode) {
         auto                                   gathered = executor.batch_stream_processor_->gatherExecutionPlan(
             StreamGroups({first, second}), {}, false, history_lengths, holder);
         ASSERT_TRUE(gathered.ok()) << gathered.status().ToString();
-        auto& plan               = gathered.value();
+        auto&            plan = gathered.value();
         PPSamplingOutput sampling;
         sampling.verify_output.accept_tokens = intTensor({30, 31}).reshape({2, 1});
-        sampling.verify_output.accept_len = intTensor({1, 1});
+        sampling.verify_output.accept_len    = intTensor({1, 1});
         GptModelOutputs target_output;
-        target_output.all_hidden_states = hidden;
-        const auto result = executor.runDraftStep(plan, target_output, sampling);
+        target_output.all_hidden_states  = hidden;
+        const auto  result               = executor.runDraftStep(plan, target_output, sampling);
         const auto  q                    = torch::stack({executor.dspark_q_.at(101), executor.dspark_q_.at(202)});
         const float expected_temperature = do_sample && non_top1 ? .5f : 1.e-6f;
         const auto  expected_q = torch::softmax(logits / expected_temperature, -1).reshape({2, width, 64}).cpu();
@@ -5459,6 +5709,7 @@ TEST_F(PPExecutorTest, LastVerifyKeepsAcceptanceForDraftWhileCappingStateUpdates
             const size_t forwards     = type == SP_TYPE_DSPARK ? 2 : width;
             first->on_update          = [&] { EXPECT_EQ(draft_inputs->size(), forwards); };
             ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+            executor.waitLastRun();
             const auto result = lastResult(*wire);
             EXPECT_EQ(result.sample_input_us, 0);
             EXPECT_EQ(tensorToVector<int32_t>(result.new_token_lengths), (std::vector<int32_t>{1, width + 1}));
@@ -5511,11 +5762,13 @@ TEST_F(PPExecutorTest, LastVerifyKeepsAcceptanceForDraftWhileCappingStateUpdates
                 cleanup.finished_request_ids = {202};
                 enqueuePlan(*wire, cleanup);
                 ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+                executor.waitLastRun();
                 EXPECT_EQ(executor.dspark_q_.count(202), 0u);
                 EXPECT_EQ(executor.dspark_q_.count(101), 1u);
                 cleanup.finished_request_ids = {101};
                 enqueuePlan(*wire, cleanup);
                 ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+                executor.waitLastRun();
                 EXPECT_TRUE(executor.dspark_q_.empty());
                 EXPECT_EQ(draft_inputs->size(), forwards);
             }
@@ -5568,6 +5821,7 @@ TEST_F(PPExecutorTest, LastVerifyFailuresKeepDraftRowsForPartialAndWholeBatchErr
                 }
                 enqueuePlan(*wire, plan);
                 ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+                executor.waitLastRun();
                 ASSERT_EQ(wire->sent_tensors.size(), 2u);
                 const auto result = lastResult(*wire);
                 EXPECT_EQ(result.request_errors[0].hasError(), all_failed);
@@ -5601,18 +5855,15 @@ TEST_F(PPExecutorTest, LastOrdinaryFakeReturnsAResultButShutdownSkipsTargetAndDr
             SCOPED_TRACE(::testing::Message() << "type=" << type << ", decode=" << decode);
             auto       params  = makeStageParams(2, type);
             auto       propose = makeMtpProposeParams(params);
-            PPExecutor executor(params,
-                                nullptr,
-                                false,
-                                nullptr,
-                                nullptr,
-                                type == SP_TYPE_NONE ? nullptr : propose.get());
-            auto*      wire = attachTransport(executor);
-            auto       plan = makeFakePlan(params, decode);
+            PPExecutor executor(
+                params, nullptr, false, nullptr, nullptr, type == SP_TYPE_NONE ? nullptr : propose.get());
+            auto* wire = attachTransport(executor);
+            auto  plan = makeFakePlan(params, decode);
             enqueuePlan(*wire, plan);
             auto* recorded     = installModel<RecordingDraftModel>(executor);
             auto* draft_inputs = installDraftModel(executor, type, 3);
             ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+            executor.waitLastRun();
             ASSERT_EQ(wire->sent_tensors.size(), 2u);
             EXPECT_TRUE(executor.sampling_states_.empty());
             EXPECT_TRUE(executor.dspark_q_.empty());
@@ -5630,6 +5881,7 @@ TEST_F(PPExecutorTest, LastOrdinaryFakeReturnsAResultButShutdownSkipsTargetAndDr
 
             enqueuePlan(*wire, makeShutdownPlan());
             ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+            executor.waitLastRun();
             EXPECT_TRUE(executor.stopped_);
             EXPECT_EQ(recorded->inputs.size(), 1u);
             EXPECT_EQ(wire->sent_tensors.size(), 2u);
@@ -5668,6 +5920,7 @@ TEST_F(PPExecutorTest, LastVerifyIgnoresSamplerFailuresAfterTheRejectedPrefix) {
     executor.setModel(std::move(target));
     executor.draft_model_ = std::make_unique<RecordingDraftModel>();
     ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+    executor.waitLastRun();
     const auto result = lastResult(*wire);
     EXPECT_EQ(tensorToVector<int32_t>(result.new_token_lengths), (std::vector<int32_t>{4, 1}));
     EXPECT_TRUE(result.request_errors[0].ok());
@@ -5701,7 +5954,7 @@ TEST_F(PPExecutorTest, LastDraftForwardUsesDraftCacheStrides) {
         auto plan                              = makePlan(params);
         plan.model_input.kv_block_stride_bytes = 17;
         plan.model_input.kv_scale_stride_bytes = 19;
-        const auto        hidden = torch::zeros({5, 4}, torch::TensorOptions(torch::kFloat32).device(torch::kCUDA));
+        const auto       hidden = torch::zeros({5, 4}, torch::TensorOptions(torch::kFloat32).device(torch::kCUDA));
         PPSamplingOutput sampling;
         sampling.sampler_output.token_ids = intTensor({7, 8}).reshape({2, 1});
         GptModelOutputs target_output;
@@ -5752,14 +6005,14 @@ TEST_F(PPExecutorTest, LastDraftChainUsesTargetAndPreviousDraftHidden) {
         executor.position_id_len_factor_   = 1;
 
         PPExecutionPlan plan;
-        plan.model_input = target_input;
+        plan.model_input                    = target_input;
         plan.sampling_plan.sequence_lengths = intTensor({5, 8});
-        plan.draft_next_position_ids = intTensor({5, 8});
+        plan.draft_next_position_ids        = intTensor({5, 8});
         PPSamplingOutput sampling;
         sampling.sampler_output.token_ids = intTensor({1, 2, 4, 5}).reshape({2, 2}).cuda();
         GptModelOutputs target_output;
         target_output.all_hidden_states = target_hidden;
-        const auto draft_output = executor.runDraftStep(plan, target_output, sampling);
+        const auto draft_output         = executor.runDraftStep(plan, target_output, sampling);
         EXPECT_TRUE(draft_output.proposals.token_ids.is_cuda());
         const auto proposed = draft_output.proposals.token_ids.cpu();
         ASSERT_EQ(recorded->inputs.size(), 3u);
@@ -5833,16 +6086,16 @@ TEST_F(PPExecutorTpTest, LastDraftDecodeSynchronizesOnlyItsInitialInput) {
                                              .reshape({5, 4})
                                              .narrow(1, 0, hidden_width);
                     PPExecutionPlan plan;
-                    plan.model_input = input;
+                    plan.model_input             = input;
                     plan.draft_next_position_ids = intTensor({5, 105, 8, 108});
                     PPSamplingOutput sampling;
                     if (rank == 0) {
                         plan.sampling_plan.sequence_lengths = intTensor({5, 8});
-                        sampling.sampler_output.token_ids = intTensor({2, 5}).reshape({2, 1});
+                        sampling.sampler_output.token_ids   = intTensor({2, 5}).reshape({2, 1});
                     }
                     GptModelOutputs target_output;
                     target_output.all_hidden_states = target_hidden;
-                    const auto result = executor.runDraftStep(plan, target_output, sampling);
+                    const auto result               = executor.runDraftStep(plan, target_output, sampling);
 
                     ASSERT_EQ(recorded->inputs.size(), static_cast<size_t>(width));
                     ASSERT_EQ(forward_positions.size(), static_cast<size_t>(width));
@@ -5941,7 +6194,7 @@ TEST_F(PPExecutorTpTest, LastTpVerifySynchronizesAcceptedRowsAndKeepsPeersOutOfT
                 auto                target          = std::make_unique<RecordingCPTargetModel>(false, rank);
                 auto*               recorded_target = target.get();
                 target->next_tokens                 = {11, 40, 13, 14, 21, 22, 23, 24};
-                target->on_forward = [&] {
+                target->on_forward                  = [&] {
                     EXPECT_EQ(broadcasts.position(), 0u);
                     forward_positions.push_back(broadcasts.position());
                 };
@@ -5958,6 +6211,7 @@ TEST_F(PPExecutorTpTest, LastTpVerifySynchronizesAcceptedRowsAndKeepsPeersOutOfT
                     }
                 }
                 ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+                executor.waitLastRun();
                 ASSERT_EQ(recorded_target->inputs.size(), 1u);
                 EXPECT_TRUE(recorded_target->inputs[0].is_target_verify);
                 EXPECT_FALSE(recorded_target->inputs[0].pp_intermediates.empty());
@@ -6028,6 +6282,78 @@ TEST_F(PPExecutorTpTest, LastTpVerifySynchronizesAcceptedRowsAndKeepsPeersOutOfT
     }
 }
 
+TEST_F(PPExecutorTpTest, LastTpFixedVerifyKeepsAcceptedPositionsAcrossDraftSteps) {
+    autil::EnvGuard layout("RTP_LLM_PP_DRAFT_INPUT_LAYOUT", "fixed");
+    for (const auto type : {SP_TYPE_MTP, SP_TYPE_EAGLE}) {
+        SCOPED_TRACE(type);
+        ReplayTpBroadcast broadcasts;
+        torch::Tensor     accepted_tokens;
+        torch::Tensor     root_hidden;
+        for (const int rank : {0, 1}) {
+            SCOPED_TRACE(rank);
+            if (rank != 0) {
+                broadcasts.replay();
+            }
+            auto params                                               = makeTpStageParams(2, rank, type);
+            params.pd_sep_config.role_type                            = RoleType::DECODE;
+            params.model_config_.attn_config.rope_config.index_factor = 2;
+            auto       propose                                        = makeMtpProposeParams(params);
+            PPExecutor executor(params, nullptr, false, nullptr, nullptr, propose.get());
+            ASSERT_EQ(executor.draft_input_layout_, mtp::DraftInputLayout::FIXED_WIDTH);
+            auto       plan                     = makePlan(params, true);
+            const auto positions                = intTensor({2, 3, 4, 5, 3, 4, 5, 6});
+            plan.model_input.combo_position_ids = torch::stack({positions, positions + 100}, -1).flatten();
+            auto* wire = attachTransport(executor);
+            enqueuePlan(*wire, plan, rank != 0);
+
+            auto* target        = installModel<RecordingCPTargetModel>(executor, false, rank);
+            target->next_tokens = {11, 40, 13, 14, 21, 22, 23, 24};
+            std::vector<size_t> forward_positions;
+            auto* draft_inputs =
+                installDraftModel(executor, type, 3, [&] { forward_positions.push_back(broadcasts.position()); });
+            ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+            executor.waitLastRun();
+
+            if (rank == 0) {
+                ASSERT_EQ(wire->sent_tensors.size(), 2u);
+                const auto result = lastResult(*wire);
+                ASSERT_EQ(tensorToVector<int32_t>(result.new_token_lengths), (std::vector<int32_t>{2, 4}));
+                accepted_tokens = result.new_token_ids.flatten();
+                root_hidden     = target->hidden_buffer;
+            } else {
+                EXPECT_TRUE(wire->sent_tensors.empty());
+                EXPECT_TRUE(executor.sampling_states_.empty());
+                EXPECT_EQ(broadcasts.position(), broadcasts.size());
+            }
+
+            ASSERT_EQ(draft_inputs->size(), 3u);
+            ASSERT_EQ(forward_positions.size(), 3u);
+            // FIXED_WIDTH sync packs combo_tokens, last_hidden_states, and lm_output_indexes into one broadcast.
+            EXPECT_EQ(forward_positions[0], 1u);
+            EXPECT_GT(forward_positions[1], forward_positions[0]);
+            EXPECT_EQ(forward_positions[2], forward_positions[1]);
+            const auto& prefill = draft_inputs->front();
+            EXPECT_FALSE(prefill.is_target_verify);
+            EXPECT_TRUE(prefill.combo_tokens.is_cuda());
+            EXPECT_TRUE(torch::equal(prefill.combo_tokens.cpu(), accepted_tokens));
+            EXPECT_TRUE(torch::equal(prefill.last_hidden_states, root_hidden));
+            EXPECT_EQ(tensorToVector<int32_t>(prefill.input_lengths), (std::vector<int32_t>{4, 4}));
+            EXPECT_EQ(tensorToVector<int32_t>(prefill.lm_output_indexes), (std::vector<int32_t>{1, 7}));
+            for (int step = 1; step < 3; ++step) {
+                SCOPED_TRACE(step);
+                const auto& decode = draft_inputs->at(step);
+                EXPECT_EQ(tensorToVector<int32_t>(decode.combo_tokens),
+                          (std::vector<int32_t>{8 + 2 * step, 9 + 2 * step}));
+                EXPECT_TRUE(decode.sequence_lengths.is_cuda());
+                EXPECT_EQ(tensorToVector<int32_t>(decode.sequence_lengths), (std::vector<int32_t>{3 + step, 6 + step}));
+                EXPECT_TRUE(decode.combo_position_ids.is_cuda());
+                EXPECT_EQ(tensorToVector<int32_t>(decode.combo_position_ids),
+                          (std::vector<int32_t>{3 + step, 103 + step, 6 + step, 106 + step}));
+            }
+        }
+    }
+}
+
 TEST_F(PPExecutorTpTest, PrefillOnlyTpPeersFollowTheSameDraftScheduleAndKeepCpFeaturesLocal) {
     for (auto type : {SP_TYPE_MTP, SP_TYPE_DSPARK}) {
         for (bool cp : {false, true}) {
@@ -6064,6 +6390,7 @@ TEST_F(PPExecutorTpTest, PrefillOnlyTpPeersFollowTheSameDraftScheduleAndKeepCpFe
                     auto* target = installModel<RecordingCPTargetModel>(executor, cp, rank);
                     auto* drafts = installDraftModel(executor, type, 3);
                     ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+                    executor.waitLastRun();
                     ASSERT_EQ(target->inputs.size(), 1u);
                     EXPECT_TRUE(target->inputs[0].skip_lm_head);
                     const size_t count = dp == 1 ? 0 : cp ? 1 : type == SP_TYPE_DSPARK ? 2 : 3;
@@ -6134,7 +6461,8 @@ TEST_F(PPExecutorTpTest, LastCpPrefillPreservesGlobalInputsAndRetainsRankLocalHi
                     return local_ok;
                 };
                 ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
-                EXPECT_EQ(reductions, type == SP_TYPE_DSPARK && plan.model_input.pd_separation ? 1 : 0);
+                executor.waitLastRun();
+                EXPECT_EQ(reductions, 0);
                 ASSERT_EQ(draft_inputs->size(), 1u);
                 const auto& input = draft_inputs->front();
                 ASSERT_EQ(recorded_target->inputs.size(), 1u);
@@ -6185,9 +6513,9 @@ TEST_F(PPExecutorTest, LastChunkMatrixSamplesAndDraftsOnlyFinalRequests) {
     constexpr int width = 3;
     struct ChunkCase {
         SpeculativeType type;
-        RoleType role;
-        int dp;
-        int finals;
+        RoleType        role;
+        int             dp;
+        int             finals;
     };
     const ChunkCase cases[] = {
         {SP_TYPE_NONE, RoleType::PDFUSION, 1, 0},
@@ -6205,8 +6533,7 @@ TEST_F(PPExecutorTest, LastChunkMatrixSamplesAndDraftsOnlyFinalRequests) {
         {SP_TYPE_DSPARK, RoleType::PREFILL, 1, 1},
     };
     for (const auto& [type, role, dp, finals] : cases) {
-        SCOPED_TRACE(testing::Message() << "type=" << type << " role=" << role << " dp=" << dp
-                                        << " finals=" << finals);
+        SCOPED_TRACE(testing::Message() << "type=" << type << " role=" << role << " dp=" << dp << " finals=" << finals);
         auto params                       = makeStageParams(2, type, width);
         params.pd_sep_config.role_type    = role;
         params.parallelism_config.dp_size = dp;
@@ -6224,12 +6551,13 @@ TEST_F(PPExecutorTest, LastChunkMatrixSamplesAndDraftsOnlyFinalRequests) {
             plan.model_input.combo_position_ids = intTensor({4, 5, 8, 9});
             plan.draft_next_position_ids        = intTensor({6, 10});
         }
-        const auto original_tokens                = plan.model_input.combo_tokens.clone();
-        auto*      target                         = installModel<RecordingDraftModel>(executor);
-        target->next_tokens                       = {7, 8};
-        auto* drafts                              = installDraftModel(executor, type, width);
+        const auto original_tokens = plan.model_input.combo_tokens.clone();
+        auto*      target          = installModel<RecordingDraftModel>(executor);
+        target->next_tokens        = {7, 8};
+        auto* drafts               = installDraftModel(executor, type, width);
         enqueuePlan(*wire, plan);
         ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+        executor.waitLastRun();
         const auto result = lastResult(*wire);
         EXPECT_EQ(result.request_ids.numel(), 2);
         EXPECT_EQ(result.request_outputs.size(), 2u);
@@ -6255,12 +6583,11 @@ TEST_F(PPExecutorTest, LastChunkMatrixSamplesAndDraftsOnlyFinalRequests) {
         const size_t forwards    = !needs_chain ? 1 : type == SP_TYPE_DSPARK ? 2 : width;
         ASSERT_EQ(drafts->size(), forwards);
         EXPECT_EQ(drafts->front().input_lengths.numel(), 2);
-        EXPECT_TRUE(torch::equal(drafts->front().kv_cache_kernel_block_id.cpu(),
-                                 plan.model_input.kv_cache_kernel_block_id));
+        EXPECT_TRUE(
+            torch::equal(drafts->front().kv_cache_kernel_block_id.cpu(), plan.model_input.kv_cache_kernel_block_id));
         const auto first_tokens = tensorToVector<int32_t>(drafts->front().combo_tokens);
         if (type != SP_TYPE_DSPARK) {
-            EXPECT_EQ(first_tokens,
-                      (std::vector<int32_t>{2, finals > 0 ? 7 : 3, 12, 13}));
+            EXPECT_EQ(first_tokens, (std::vector<int32_t>{2, finals > 0 ? 7 : 3, 12, 13}));
         } else {
             EXPECT_EQ(first_tokens, tensorToVector<int32_t>(original_tokens));
         }
@@ -6289,8 +6616,9 @@ TEST_F(PPExecutorTest, LastChunkMatrixSamplesAndDraftsOnlyFinalRequests) {
             EXPECT_EQ(result.propose_token_ids.size(0), finals);
             if (type == SP_TYPE_MTP || type == SP_TYPE_EAGLE) {
                 const auto expected = intTensor({10, 12, 14, 11, 13, 15}).reshape({2, 3});
-                EXPECT_TRUE(torch::equal(result.propose_token_ids,
-                                         expected.narrow(0, 0, finals).narrow(1, 0, role == RoleType::PREFILL ? 1 : width)));
+                EXPECT_TRUE(
+                    torch::equal(result.propose_token_ids,
+                                 expected.narrow(0, 0, finals).narrow(1, 0, role == RoleType::PREFILL ? 1 : width)));
             }
         }
         if (role == RoleType::PREFILL && type != SP_TYPE_DSPARK && finals > 0) {
@@ -6303,9 +6631,9 @@ TEST_F(PPExecutorTest, LastChunkMatrixSamplesAndDraftsOnlyFinalRequests) {
 TEST_F(PPExecutorTest, PrefillOnlyChunksKeepCompletionRowsAndDpDraftAlignment) {
     struct ChunkCase {
         SpeculativeType type;
-        RoleType role;
-        int dp;
-        int finals;
+        RoleType        role;
+        int             dp;
+        int             finals;
     };
     const ChunkCase cases[] = {
         {SP_TYPE_NONE, RoleType::PDFUSION, 1, 0},
@@ -6320,8 +6648,7 @@ TEST_F(PPExecutorTest, PrefillOnlyChunksKeepCompletionRowsAndDpDraftAlignment) {
         {SP_TYPE_DSPARK, RoleType::PREFILL, 2, 1},
     };
     for (const auto& [type, role, dp, finals] : cases) {
-        SCOPED_TRACE(testing::Message()
-                     << "type=" << type << " role=" << role << " dp=" << dp << " finals=" << finals);
+        SCOPED_TRACE(testing::Message() << "type=" << type << " role=" << role << " dp=" << dp << " finals=" << finals);
         auto params                       = makeStageParams(2, type);
         params.pd_sep_config.role_type    = role;
         params.parallelism_config.dp_size = dp;
@@ -6336,6 +6663,7 @@ TEST_F(PPExecutorTest, PrefillOnlyChunksKeepCompletionRowsAndDpDraftAlignment) {
         auto* drafts = installDraftModel(executor, type, 3);
         enqueuePlan(*wire, plan);
         ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+        executor.waitLastRun();
         auto result = lastResult(*wire);
         EXPECT_EQ(result.request_ids.numel(), 2);
         EXPECT_EQ(result.new_token_lengths.defined(), finals > 0);
@@ -6346,10 +6674,7 @@ TEST_F(PPExecutorTest, PrefillOnlyChunksKeepCompletionRowsAndDpDraftAlignment) {
         }
         EXPECT_TRUE(executor.sampling_states_.empty());
         if (type != SP_TYPE_NONE) {
-            const size_t expected = dp == 1                   ? 0 :
-                                    role == RoleType::PREFILL ? 1 :
-                                    type == SP_TYPE_DSPARK    ? 2 :
-                                                                3;
+            const size_t expected = dp == 1 ? 0 : role == RoleType::PREFILL ? 1 : type == SP_TYPE_DSPARK ? 2 : 3;
             ASSERT_EQ(drafts->size(), expected);
             for (const auto& input : *drafts) {
                 EXPECT_FALSE(input.pd_separation);
@@ -6376,10 +6701,10 @@ TEST_F(PPExecutorTest, FirstChunkSnapshotSurvivesLaterSubmissionsAndFeedsMetrics
     EXPECT_EQ(stream->reuseLength(), 6);
     EXPECT_EQ(stream->pp_inflight_.load(), 2u);
     {
-        std::lock_guard<std::mutex> lock(executor.result_mutex_);
-        EXPECT_FALSE(executor.result_tasks_.empty());
-        if (!executor.result_tasks_.empty()) {
-            const auto& metrics = executor.result_tasks_.back().executor_collector;
+        std::lock_guard<std::mutex> lock(executor.result_recv_mutex_);
+        EXPECT_FALSE(executor.result_recv_tasks_.empty());
+        if (!executor.result_recv_tasks_.empty()) {
+            const auto& metrics = executor.result_recv_tasks_.back().executor_collector;
             EXPECT_EQ(metrics.max_seq_len, 7);
             EXPECT_EQ(metrics.max_seq_len_when_has_context, 7);
             EXPECT_EQ(metrics.execute_token_size, 4);
@@ -6417,7 +6742,7 @@ TEST_F(PPExecutorTest, ChunkMetricsCountCachedTokensOnlyOnce) {
         }
         PPExecutionResult result;
         result.request_errors.resize(1);
-        StreamGroups::TokenCountsByPriority counts;
+        StreamGroups::TokenCountsByPriority     counts;
         RtpLLMSpeculativeEngineMetricsCollector speculative;
         for (const auto& snapshot : snapshots) {
             executor.collectTokenCounts(snapshot, result, counts, speculative);
@@ -6458,7 +6783,7 @@ TEST_F(PPChunkLifecycleTest, CancelledOrExpiredMiddleChunksKeepKvUntilEveryReply
     for (const bool timeout : {false, true}) {
         SCOPED_TRACE(timeout);
         const auto free_blocks = resources_.cache_manager->freeBlocksNum();
-        auto stream = makeQueuedStream(timeout ? 202 : 101, 24);
+        auto       stream      = makeQueuedStream(timeout ? 202 : 101, 24);
         ASSERT_TRUE(scheduler_->enqueue(stream).ok());
         for (int round = 0; round < 2; ++round) {
             auto schedule = scheduler_->schedule();
@@ -6514,8 +6839,8 @@ TEST_F(PPChunkLifecycleTest, CancelledOrExpiredMiddleChunksKeepKvUntilEveryReply
 
 TEST_F(PPChunkLifecycleTest, CancelledPendingDecodeRetiresBeforeContextReplies) {
     const auto free_blocks = resources_.cache_manager->freeBlocksNum();
-    auto decode = makeQueuedStream(101, 2);
-    auto context = makeQueuedStream(202, 32);
+    auto       decode      = makeQueuedStream(101, 2);
+    auto       context     = makeQueuedStream(202, 32);
     ASSERT_TRUE(scheduler_->enqueue(decode).ok());
     ASSERT_TRUE(scheduler_->enqueue(context).ok());
     auto first = scheduler_->schedule();
@@ -6540,7 +6865,7 @@ TEST_F(PPChunkLifecycleTest, CancelledPendingDecodeRetiresBeforeContextReplies) 
     ASSERT_NO_FATAL_FAILURE(submit(*parked));
     ASSERT_EQ(scheduler_->pending_decode_streams_, (std::list<GenerateStreamPtr>{decode}));
     ASSERT_GT(decode->curBlocksNum(), 0u);
-    const auto decode_length = decode->seqLength();
+    const auto decode_length  = decode->seqLength();
     const auto context_blocks = context->curBlocksNum();
 
     decode->reportError(ErrorCode::CANCELLED, "cancel while decode is parked behind context");
@@ -6594,6 +6919,7 @@ TEST_F(PPExecutorTpTest, LastChunkTpPeersFollowRootCountsIncludingZeroFinals) {
                     installModel<RecordingDraftModel>(executor);
                     auto* drafts = installDraftModel(executor, type, 3);
                     ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+                    executor.waitLastRun();
                     ASSERT_EQ(drafts->size(), finals == 0 && dp == 1 ? 1u : type == SP_TYPE_DSPARK ? 2u : 3u);
                     if (type == SP_TYPE_MTP && finals == 0 && dp > 1) {
                         EXPECT_EQ(drafts->at(1).combo_tokens.item<int32_t>(), 10);
@@ -6619,7 +6945,7 @@ TEST_F(PPExecutorTpTest, LastChunkTpPeersFollowRootCountsIncludingZeroFinals) {
     }
 }
 
-TEST_F(PPExecutorTest, MiddleDSparkPublicationErrorsStillReturnCompletionForEveryChunk) {
+TEST_F(PPExecutorTest, MiddleDSparkCompletionDoesNotWaitForPublication) {
     auto params                    = makeStageParams(2, SP_TYPE_DSPARK);
     params.pd_sep_config.role_type = RoleType::PREFILL;
     auto       propose             = makeMtpProposeParams(params);
@@ -6629,28 +6955,72 @@ TEST_F(PPExecutorTest, MiddleDSparkPublicationErrorsStillReturnCompletionForEver
     auto*      target        = installModel<RecordingDraftModel>(executor);
     int        waits         = 0;
     target->wait_publication = [&] {
+        if (target->inputs.empty()) {
+            return std::string();
+        }
         ++waits;
-        EXPECT_TRUE(wire->sent_tensors.empty());
+        EXPECT_FALSE(wire->sent_tensors.empty());
         return std::string("test publication failure");
     };
     auto calls              = installDSparkModels(executor, 3);
     calls->wait_publication = [&] {
+        if (calls->inputs.empty()) {
+            return std::string();
+        }
         ++waits;
-        EXPECT_TRUE(wire->sent_tensors.empty());
+        EXPECT_FALSE(wire->sent_tensors.empty());
         return std::string();
     };
     enqueuePlan(*wire, plan);
     ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
-    EXPECT_EQ(waits, 2);
+    executor.waitLastRun();
+    EXPECT_EQ(waits, 0);
     EXPECT_EQ(calls->inputs.size(), 1u);
     const auto result = lastResult(*wire);
     EXPECT_FALSE(result.new_token_lengths.defined());
     ASSERT_EQ(result.request_errors.size(), 2u);
     for (const auto& error : result.request_errors) {
-        EXPECT_EQ(error.code(), ErrorCode::CACHE_STORE_STORE_FAILED);
+        EXPECT_TRUE(error.ok());
     }
     EXPECT_TRUE(executor.sampling_states_.empty());
     EXPECT_TRUE(executor.dspark_q_.empty());
+    executor.drainCacheStorePublication();
+    EXPECT_EQ(waits, 2);
+}
+
+TEST_F(PPExecutorTest, DSparkP2PPublicationDrainsBothWritersBeforeReturning) {
+    auto params                    = makeStageParams(2, SP_TYPE_DSPARK);
+    params.pd_sep_config.role_type = RoleType::PREFILL;
+    auto       propose             = makeMtpProposeParams(params);
+    auto       cache_config        = test::makeSimpleMhaCacheConfig(3, 16, 4, DataType::TYPE_FP16);
+    const auto draft_config        = test::makeSimpleMhaCacheConfig(1, 16, 4, DataType::TYPE_FP16);
+    cache_config.mtp_sub_configs.push_back(cache_config.mergeMTPModule(draft_config, 0, cache_config.layer_num));
+    cache_config.finalizeBlockNums(16, RuntimeConfig{});
+    auto cache = std::make_shared<KVCacheManager>(cache_config);
+    ASSERT_TRUE(cache->init());
+    ASSERT_EQ(cache->getMTPModuleCacheConfig(0).layer_num, 1u);
+    PPExecutor executor(params, cache, false, nullptr, nullptr, propose.get());
+    auto*      wire           = attachTransport(executor);
+    auto*      target         = installModel<RecordingDraftModel>(executor);
+    auto       draft          = installDSparkModels(executor, 3);
+    bool       target_drained = false;
+    bool       draft_drained  = false;
+    target->wait_publication  = [&] {
+        target_drained = !target->inputs.empty();
+        return std::string();
+    };
+    draft->wait_publication = [&] {
+        draft_drained = !draft->inputs.empty();
+        return std::string();
+    };
+    auto plan = makePlan(params);
+    ASSERT_TRUE(plan.model_input.pd_separation);
+    ASSERT_FALSE(plan.model_input.skip_lm_head);
+    enqueuePlan(*wire, plan);
+    ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
+    EXPECT_TRUE(target_drained);
+    EXPECT_TRUE(draft_drained);
+    executor.waitLastRun();
 }
 
 TEST_F(PPExecutorTpTest, LastCpChunkKeepsLocalFeaturesAndNarrowsOnlyTheHandoffRows) {
@@ -6667,11 +7037,11 @@ TEST_F(PPExecutorTpTest, LastCpChunkKeepsLocalFeaturesAndNarrowsOnlyTheHandoffRo
                 params.parallelism_config.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
                 auto       propose                                 = makeMtpProposeParams(params);
                 PPExecutor executor(params, nullptr, false, nullptr, nullptr, propose.get());
-                auto*      wire   = attachTransport(executor);
-                auto       plan   = makeChunkPlan(params, finals);
-                auto*      target = installModel<RecordingCPTargetModel>(executor, true, rank);
-                auto*      drafts = installDraftModel(executor, type, 3);
-                int reductions = 0;
+                auto*      wire          = attachTransport(executor);
+                auto       plan          = makeChunkPlan(params, finals);
+                auto*      target        = installModel<RecordingCPTargetModel>(executor, true, rank);
+                auto*      drafts        = installDraftModel(executor, type, 3);
+                int        reductions    = 0;
                 broadcasts.reduce_status = [&](bool local_ok) {
                     ++reductions;
                     EXPECT_TRUE(local_ok);
@@ -6679,7 +7049,8 @@ TEST_F(PPExecutorTpTest, LastCpChunkKeepsLocalFeaturesAndNarrowsOnlyTheHandoffRo
                 };
                 enqueuePlan(*wire, plan, rank != 0);
                 ASSERT_TRUE(executor.process(ScheduleOutput{}).ok());
-                EXPECT_EQ(reductions, type == SP_TYPE_DSPARK ? 1 : 0);
+                executor.waitLastRun();
+                EXPECT_EQ(reductions, 0);
                 ASSERT_EQ(drafts->size(), 1u);
                 EXPECT_TRUE(torch::equal(drafts->front().last_hidden_states, target->hidden_buffer));
                 EXPECT_TRUE(torch::equal(drafts->front().input_lengths.cpu(), plan.model_input.input_lengths));
@@ -6692,7 +7063,7 @@ TEST_F(PPExecutorTpTest, LastCpChunkKeepsLocalFeaturesAndNarrowsOnlyTheHandoffRo
                     }
                     if (type != SP_TYPE_DSPARK && finals > 0) {
                         ASSERT_TRUE(result.propose_hidden_states.defined());
-                        auto*      draft   = static_cast<RecordingDraftModel*>(executor.draft_model_.get());
+                        auto* draft = static_cast<RecordingDraftModel*>(executor.draft_model_.get());
                         EXPECT_EQ(draft->last_hidden_requests, (std::vector<int64_t>{2}));
                         EXPECT_TRUE(draft->hidden_requests.empty());
                         const auto indexes = drafts->front()
@@ -6721,16 +7092,16 @@ TEST_F(PPExecutorTest, ChunkDraftPreparationDoesNotMutateTheTargetSnapshot) {
         auto       plan                     = makeChunkPlan(params, finals);
         plan.model_input.combo_position_ids = intTensor({0, 1, 0, 1}).pin_memory();
         plan.draft_next_position_ids        = intTensor({2, 2});
-        const auto tokens                   = plan.model_input.combo_tokens.clone();
-        const auto positions                = plan.model_input.combo_position_ids.clone();
+        const auto       tokens             = plan.model_input.combo_tokens.clone();
+        const auto       positions          = plan.model_input.combo_position_ids.clone();
         PPSamplingOutput sampling;
         if (finals > 0) {
             sampling.sampler_output.token_ids = intTensor({99, 7}).reshape({1, 2}).cuda();
         }
-        auto* drafts = installDraftModel(executor, SP_TYPE_MTP, 3);
+        auto*           drafts = installDraftModel(executor, SP_TYPE_MTP, 3);
         GptModelOutputs target_output;
         target_output.all_hidden_states = torch::ones({4, 4}, torch::TensorOptions().device(torch::kCUDA));
-        const auto output = executor.runDraftStep(plan, target_output, sampling);
+        const auto output               = executor.runDraftStep(plan, target_output, sampling);
         EXPECT_TRUE(torch::equal(plan.model_input.combo_tokens, tokens));
         EXPECT_TRUE(torch::equal(plan.model_input.combo_position_ids, positions));
         ASSERT_EQ(drafts->size(), finals > 0 ? 3u : 1u);

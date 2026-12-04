@@ -1,6 +1,8 @@
+#include "rtp_llm/cpp/normal_engine/speculative/MtpBatchStreamProcessor.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpCompute.h"
 #include "rtp_llm/cpp/observability/ExecutionRecorder.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpExecutor.h"
+#include "rtp_llm/cpp/metrics/ServiceStatus.h"
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
 #include "rtp_llm/cpp/normal_engine/HiddenStateCapturePolicy.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
@@ -25,16 +27,22 @@
 #include "rtp_llm/cpp/models/logits_processor/LogitsProcessorFactory.h"
 #include "rtp_llm/cpp/models/logits_processor/TreeLogitsProcessor.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
+#include "rtp_llm/cpp/telemetry/TelemetryRuntime.h"
+#include <c10/core/InferenceMode.h>
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <exception>
 #include <sstream>
 #if USING_CUDA
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include "rtp_llm/models_py/bindings/cuda/kernels/mtp_target_verify_prepare.h"
 #endif
 #include "autil/TimeUtility.h"
+#include "autil/EnvUtil.h"
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <cstdlib>
 #include <memory>
@@ -44,7 +52,35 @@
 
 namespace rtp_llm {
 
-bool MtpExecutor::dsparkPrefillCPRoleIsValid(const PrefillCPConfig& prefill_cp_config, RoleType role_type) {
+bool pythonDraftSupportsMtpIndexerShare(const py::object& py_model) {
+    if (py_model.is_none()) {
+        return false;
+    }
+    py::gil_scoped_acquire gil;
+    try {
+        const auto has_callable = [&py_model](const char* name) {
+            return py::hasattr(py_model, name) && PyCallable_Check(py_model.attr(name).ptr()) != 0;
+        };
+        return has_callable("clone_for_cuda_graph") && has_callable("set_mtp_indexer_role")
+               && has_callable("load_mtp_indexer_topk") && has_callable("snapshot_mtp_indexer_topk");
+    } catch (const py::error_already_set& e) {
+        RTP_LLM_LOG_WARNING("failed to inspect Python draft MTP indexer sharing APIs: %s", e.what());
+        return false;
+    }
+}
+
+HiddenStateCaptureAdmissionResult MtpExecutor::tryReserveHiddenStateCapture(int64_t request_id, int64_t valid_tokens) {
+    if (!model_) {
+        return {ErrorCode::EXECUTION_EXCEPTION, "hidden-state capture target model is unavailable"};
+    }
+    return model_->tryReserveHiddenStateCapture(request_id, valid_tokens);
+}
+
+ServingDeviceHealthPtr MtpExecutor::servingDeviceHealth() const {
+    return model_ ? model_->servingDeviceHealth() : nullptr;
+}
+
+bool MtpExecutor::speculativePrefillCPRoleIsValid(const PrefillCPConfig& prefill_cp_config, RoleType role_type) {
     return !prefill_cp_config.is_enabled() || role_type == RoleType::PREFILL;
 }
 
@@ -60,12 +96,59 @@ int MtpExecutor::selectMtpPreviousSeqLenUpperBound(bool pending, int previous_ne
     return pending && previous_next_bound > 0 ? previous_next_bound : host_seq_len;
 }
 
+bool MtpExecutor::hasLinearCacheSnapshotCapacity(const std::list<GenerateStreamPtr>& streams,
+                                                 const CacheConfig&                  cache_config,
+                                                 int64_t                             physical_width,
+                                                 int64_t                             kernel_width,
+                                                 int64_t                             max_accept_length) {
+    const auto& groups = cache_config.topology().groups();
+    if (physical_width <= 0 || kernel_width <= 0 || max_accept_length <= 0) {
+        return false;
+    }
+    for (const auto& stream : streams) {
+        const bool    pending         = stream->hasPendingAsyncBookkeeping();
+        const auto    state           = stream->getMtpAsyncDeviceState();
+        const int64_t previous_length = selectMtpPreviousSeqLenUpperBound(
+            pending, state.next_seq_len_upper_bound, pending ? -1 : stream->seqLength());
+        if (previous_length <= 0 || stream->kvCache().batchSize() == 0) {
+            return false;
+        }
+        for (size_t group_id = 0; group_id < groups.size(); ++group_id) {
+            if (!cache_config.isLegacyLinearGroup(static_cast<int>(group_id))) {
+                continue;
+            }
+            const auto& group = groups[group_id];
+            // The rectangle includes padding from other groups/requests. Only
+            // this request's logical row is usable. Sparse checkpoint slots
+            // still count: the worker only swaps existing elements and the
+            // scheduler is the sole owner of vector-size changes.
+            const auto physical_size = stream->kvCache().blocks(0, group.tag).size();
+            const auto kernel_size   = stream->kvCache().kernelBlocks(0, group.tag).size();
+            const auto fits = [previous_length, max_accept_length](size_t span, size_t row_size, int64_t width) {
+                if (span == 0 || row_size > static_cast<uint64_t>(width)) {
+                    return false;
+                }
+                const uint64_t base = static_cast<uint64_t>(previous_length - 1) / span;
+                // For every actual length <= the published upper bound and
+                // accepted length <= max_accept_length, both swaps touch at
+                // most base + max_accept_length - 1. Subtraction avoids overflow.
+                return base < row_size && static_cast<uint64_t>(max_accept_length) <= row_size - base;
+            };
+            if (!fits(group.seqSizePerBlock(), physical_size, physical_width)
+                || !fits(group.kernelSeqSizePerBlock(), kernel_size, kernel_width)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 GptModelOutputs MtpExecutor::forwardModel(ModelBase* model, const GptModelInputs& inputs, ModelInputsModelRole role) {
     RTP_LLM_CHECK_WITH_INFO(model != nullptr, "model is null before forward");
     if (model_inputs_logger_) {
         model_inputs_logger_->log(inputs, role, model->model_id_);
     }
-    if (is_dspark_ && role != ModelInputsModelRole::TARGET && inputs.engram_token_windows.defined()) {
+    if (is_block_draft_ && role != ModelInputsModelRole::TARGET && inputs.engram_token_windows.defined()) {
         auto draft_inputs                 = inputs;
         draft_inputs.engram_token_windows = torch::Tensor();
         return model->forward(draft_inputs);
@@ -74,6 +157,33 @@ GptModelOutputs MtpExecutor::forwardModel(ModelBase* model, const GptModelInputs
 }
 
 namespace {
+
+std::vector<int64_t>
+collectMtpPrefillLogprobRows(const StreamGroups& stream_groups, int64_t positions_per_batch, int64_t logits_rows) {
+    RTP_LLM_CHECK(positions_per_batch > 0);
+    std::vector<int64_t> requested_rows;
+    requested_rows.reserve(logits_rows);
+
+    int64_t row_offset = 0;
+    for (const auto& stream : stream_groups.allStreams()) {
+        const int64_t row_count = static_cast<int64_t>(stream->nextBatchSize()) * positions_per_batch;
+        if (stream->shouldComputeLogprobs()) {
+            for (int64_t row = 0; row < row_count; ++row) {
+                requested_rows.push_back(row_offset + row);
+            }
+        }
+        row_offset += row_count;
+    }
+    RTP_LLM_CHECK_WITH_INFO(row_offset == logits_rows,
+                            "MTP logprob row layout mismatch: streams describe %ld rows, logits have %ld",
+                            row_offset,
+                            logits_rows);
+
+    // Unlike captureMtpTargetLogprobs's empty identity sentinel, this helper's
+    // empty result means that no prefill row belongs to content.  The caller
+    // skips target-logprob capture entirely in that case.
+    return requested_rows;
+}
 
 bool readEnvFlag(const char* env_name, const char* log_tag, const char* label, bool default_enabled = false) {
     const char* env = std::getenv(env_name);
@@ -124,40 +234,15 @@ bool hasSpecLogitsProcessor(const std::list<GenerateStreamPtr>& streams) {
     return false;
 }
 
-bool hasLinearCacheSnapshotCapacity(const std::list<GenerateStreamPtr>& streams,
-                                    int64_t                             table_width,
-                                    int                                 max_accept_length,
-                                    int                                 seq_size_per_block) {
-    if (table_width <= 0 || max_accept_length <= 0 || seq_size_per_block <= 0) {
-        return false;
+void recordSpecTensorUseOnCurrentStream(const torch::Tensor& tensor) {
+#if USING_CUDA
+    if (tensor.defined() && tensor.is_cuda()) {
+        c10::cuda::CUDACachingAllocator::recordStream(tensor.storage().data_ptr(),
+                                                      at::cuda::getCurrentCUDAStream(tensor.device().index()));
     }
-
-    const auto in_range = [table_width](int index) { return index >= 0 && index < table_width; };
-    for (const auto& stream : streams) {
-        // Snapshot publication normally happens after the narrow sampler join,
-        // so seqLength is exact here. If another commit is unexpectedly still
-        // pending, its upper bound does not identify the exact block offset;
-        // validating only that endpoint would miss a wrap-around swap for a
-        // shorter accepted length. Decline the optimization and let the next
-        // scheduler iteration join/regather instead.
-        if (stream->hasPendingAsyncBookkeeping()) {
-            return false;
-        }
-        const int previous_length = stream->seqLength();
-        if (previous_length <= 0) {
-            return false;
-        }
-
-        const int  current_cached = previous_length - 1;
-        const int  next_cached    = current_cached + max_accept_length;
-        const auto cached_swap    = getCachedTokenBlockSwapIdx(current_cached, next_cached, seq_size_per_block);
-        const auto final_swap     = getFinalTokenBlockSwapIdx(current_cached, next_cached, seq_size_per_block);
-        if (!in_range(cached_swap.first) || !in_range(cached_swap.second) || !in_range(final_swap.first)
-            || !in_range(final_swap.second)) {
-            return false;
-        }
-    }
-    return true;
+#else
+    (void)tensor;
+#endif
 }
 
 torch::Tensor toCudaWithHostHold(const torch::Tensor& tensor, TensorHolder& holder) {
@@ -186,60 +271,98 @@ torch::Tensor toCudaInt32WithHostHold(const torch::Tensor& tensor, TensorHolder&
     return tensor.to(cuda_i32, /*non_blocking=*/true);
 }
 
-speculative::SpeculativeSamplingParams gatherSpeculativeSamplingParams(const std::list<GenerateStreamPtr>& streams) {
-    speculative::SpeculativeSamplingParams params;
-    params.do_sample =
-        torch::empty({(int64_t)streams.size()}, torch::TensorOptions().dtype(torch::kBool).pinned_memory(true));
-    params.force_accept = torch::empty({(int64_t)streams.size()}, torch::kBool);
-    for (const auto& stream : streams) {
-        const auto row                            = params.generators.size();
-        params.do_sample.data_ptr<bool>()[row]    = stream->generateConfig()->stochastic();
-        params.force_accept.data_ptr<bool>()[row] = stream->forceSpAccept();
-        params.generators.push_back(stream->getGenerator());
+void applySpecLogitsAcceptLenCap(const SpecLogitsVerifyRunner::LaunchResult& verify_result,
+                                 const SamplerOutput&                        target_sampler_output,
+                                 speculative::SpeculativeSamplerOutput&      output,
+                                 int64_t                                     batch_size,
+                                 int64_t                                     propose_step) {
+    output.processor_errors = verify_result.processor_errors;
+    torch::Tensor cap_src   = verify_result.spec_cap_gpu;
+    if (!cap_src.defined() && verify_result.spec_cap_cpu.defined()) {
+        // Non-CUDA builds get no device mirror from the runner; upload the CPU
+        // cap so accept-len capping still applies (main parity).
+        cap_src = verify_result.spec_cap_cpu.to(output.accept_len.device());
     }
-    return params;
+    if (!cap_src.defined()) {
+        return;
+    }
+    RTP_LLM_CHECK_WITH_INFO(output.accept_len.defined() && output.accept_len.is_cuda(),
+                            "spec logits cap requires CUDA accept_len");
+
+    if (verify_result.ready_event) {
+        verify_result.ready_event->block(cuda_graph::graphGetCurrentStream());
+    }
+    recordSpecTensorUseOnCurrentStream(cap_src);
+    auto cap_gpu      = cap_src.to(output.accept_len.options());
+    auto cap_plus_one = cap_gpu + 1;
+    output.accept_len = torch::minimum(output.accept_len, cap_plus_one);
+
+    RTP_LLM_CHECK_WITH_INFO(output.accept_tokens.defined() && output.accept_tokens.is_cuda(),
+                            "spec logits cap requires CUDA accept_tokens");
+    RTP_LLM_CHECK_WITH_INFO(target_sampler_output.token_ids.defined(),
+                            "spec logits cap requires target sampler token_ids");
+    auto target_token_ids = target_sampler_output.token_ids;
+    if (!target_token_ids.is_cuda()) {
+        target_token_ids = target_token_ids.to(output.accept_tokens.device(), /*non_blocking=*/true);
+    }
+    const int64_t token_stride  = target_token_ids.size(1);
+    auto          target_tokens = target_token_ids.reshape({batch_size, propose_step + 1, token_stride})
+                             .select(2, token_stride - 1)
+                             .to(output.accept_tokens.options());
+    auto cap_index   = cap_src.to(torch::TensorOptions().device(output.accept_tokens.device()).dtype(torch::kLong));
+    auto replacement = target_tokens.gather(1, cap_index.unsqueeze(1));
+
+    auto cols = torch::arange(propose_step + 1,
+                              torch::TensorOptions().device(output.accept_tokens.device()).dtype(torch::kLong))
+                    .unsqueeze(0)
+                    .expand({batch_size, propose_step + 1});
+    auto replace_mask = (cap_gpu < propose_step).unsqueeze(1) & (output.accept_len > cap_gpu).unsqueeze(1)
+                        & (cols == cap_index.unsqueeze(1));
+    output.accept_tokens =
+        torch::where(replace_mask, replacement.expand({batch_size, propose_step + 1}), output.accept_tokens);
+
+    output.accept_tokens_cpu = output.accept_tokens.to(torch::kCPU, /*non_blocking=*/true);
+    output.accept_len_cpu    = output.accept_len.to(torch::kCPU, /*non_blocking=*/true);
+    if (output.graph_buffers) {
+        // Graph results originally transfer on their copy stream. This legacy
+        // cap path re-records the public event on the sampling stream; it does
+        // not prove completion of that original verified-length host view.
+        // Preserve known dense gamma, otherwise report unknown without a new
+        // transfer or synchronization. The cap never reduces target-verified L.
+        output.verified_draft_lengths_cpu = torch::Tensor();
+    }
+    output.transfer_done_event->record(cuda_graph::graphGetCurrentStream());
+    // The spec artifact is read by logits masking before sampling and by cap
+    // application here. Recording after cap keeps future artifact pools from
+    // reusing mask/cap storage before the sampler stream has consumed both.
+    if (verify_result.consumed_event) {
+        verify_result.consumed_event->record(cuda_graph::graphGetCurrentStream());
+    }
 }
 
-class SpeculativeTargetCommitGuard {
-public:
-    explicit SpeculativeTargetCommitGuard(ModelBase* model):
-        model_(model), armed_(model_ != nullptr && model_->hasSpeculativeTargetCommitHooks()) {}
-
-    ~SpeculativeTargetCommitGuard() {
-        if (!armed_) {
-            return;
-        }
-        try {
-            const std::string error = model_->finishSpeculativeTargetCommit(false);
-            if (!error.empty()) {
-                RTP_LLM_LOG_ERROR("failed to abort speculative target side-state transaction: %s", error.c_str());
-                std::terminate();
-            }
-        } catch (const std::exception& e) {
-            RTP_LLM_LOG_ERROR("failed to abort speculative target side-state transaction: %s", e.what());
-            std::terminate();
-        } catch (...) {
-            RTP_LLM_LOG_ERROR("failed to abort speculative target side-state transaction: unknown exception");
-            std::terminate();
-        }
-    }
-
-    void dismiss() {
-        armed_ = false;
-    }
-
-private:
-    ModelBase* model_ = nullptr;
-    bool       armed_ = false;
-};
+// `Tensor::narrow` is a composite: it dispatches through narrow -> slice ->
+// as_strided, so each per-stream view costs three dispatcher hops. The
+// dispatch-output loop builds one view per stream per device tensor, and at
+// bs32 the profile shows 162 views per step taking 474 us across those three
+// ops. Building the same view with a single as_strided dispatch preserves
+// sizes, strides, storage offset and aliasing exactly (checked against narrow
+// for 1-D, 2-D, 3-D, variable-length and non-contiguous bases) at a third of
+// the cost.
+torch::Tensor narrowView(const torch::Tensor& tensor, int64_t dim, int64_t start, int64_t length) {
+    auto sizes = tensor.sizes().vec();
+    sizes[dim] = length;
+    return tensor.as_strided(sizes, tensor.strides(), tensor.storage_offset() + start * tensor.stride(dim));
+}
 
 }  // namespace
 
-torch::Tensor MtpExecutor::snapshotMutableHostInputToCuda(const torch::Tensor& tensor, TensorHolder& holder) {
+torch::Tensor MtpExecutor::snapshotMutableHostInput(const torch::Tensor& tensor, TensorHolder& holder) {
     if (!tensor.defined() || tensor.is_cuda()) {
         return tensor;
     }
-    return toCudaWithHostHold(tensor.clone().pin_memory(), holder);
+    auto snapshot = tensor.clone().pin_memory();
+    holder.hold_host(snapshot);
+    return snapshot;
 }
 
 bool MtpExecutor::isTpRank0() const {
@@ -248,7 +371,7 @@ bool MtpExecutor::isTpRank0() const {
 
 bool MtpExecutor::finishDSparkPrefillCachePublication(const GptModelInputs&               model_input,
                                                       const std::list<GenerateStreamPtr>& streams) {
-    if (!is_dspark_ || model_input.warmup || !model_input.pd_separation) {
+    if (!is_block_draft_ || model_input.warmup || !model_input.pd_separation) {
         return true;
     }
 
@@ -348,86 +471,139 @@ void MtpExecutor::checkModelInputsOnCuda(const GptModelInputs& model_input, cons
 
 MtpExecutor::AcceptLenMetricsSnapshot MtpExecutor::consumePendingAcceptLenMetrics() {
     AcceptLenMetricsSnapshot snapshot;
-    if (!metrics_accept_len_sum_cpu_.defined()) {
-        return snapshot;
-    }
-
     RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(consume_accept_len_metrics)");
-    if (metrics_accept_len_ready_event_) {
-        // This waits for the previous decode step's tiny D2H only; the current
-        // step's accept_len is staged below and reported on the next iteration.
-        metrics_accept_len_ready_event_->synchronize();
-    }
-
-    snapshot.total_accept_len        = metrics_accept_len_sum_cpu_.item<int64_t>();
-    snapshot.total_stream_num        = metrics_accept_len_stream_num_;
-    snapshot.total_propose_token_num = metrics_accept_len_propose_token_num_;
-    if (metrics_accept_len_rows_cpu_.defined() && metrics_accept_len_rows_cpu_.numel() > 0) {
-        // Rebuild priority buckets from the staged per-stream rows. Every row is
-        // attributed to a bucket, so the bucket sums always equal the scalar
-        // total_accept_len computed from the same tensor.
-        const auto*   rows     = metrics_accept_len_rows_cpu_.data_ptr<int64_t>();
-        const int64_t num_rows = metrics_accept_len_rows_cpu_.numel();
-        for (int64_t i = 0; i < num_rows; ++i) {
-            int32_t priority = 0;
-            if (i < static_cast<int64_t>(metrics_accept_len_row_priorities_.size())) {
-                priority = metrics_accept_len_row_priorities_[i];
-            } else if (!metrics_accept_len_row_priorities_.empty()) {
-                priority = metrics_accept_len_row_priorities_.back();
-            }
-            snapshot.accept_len_by_priority[priority] += rows[i];
+    while (!pending_accept_len_metrics_.empty()) {
+        auto& pending = pending_accept_len_metrics_.front();
+        // Never wait on metrics from the host. Retain the entire round until
+        // its pinned payload is ready, including the budget frozen before proposal.
+        if (pending.ready_event && !pending.ready_event->query()) {
+            break;
         }
+        snapshot.total_accept_len += pending.accept_len_sum_cpu.item<int64_t>();
+        snapshot.total_stream_num += pending.total_stream_num;
+        snapshot.total_propose_token_num += pending.total_propose_token_num;
+        snapshot.total_verify_draft_token_num += pending.total_verify_draft_token_num;
+        if (pending.confidence_cpu.defined() && Logger::getEngineLogger().isLevelEnabled(alog::LOG_LEVEL_DEBUG)) {
+            const auto stats     = pending.confidence_cpu.accessor<float, 2>();
+            double     attempted = 0.0;
+            double     accepted  = 0.0;
+            for (int64_t step = 0; step < pending.confidence_cpu.size(0); ++step) {
+                const double count = stats[step][0];
+                attempted += count + stats[step][5];
+                accepted += stats[step][1];
+                RTP_LLM_LOG_DEBUG("[dspark-confidence] position=%ld attempted=%g accepted=%g mean_prediction=%g "
+                                  "mae=%g brier=%g invalid=%g",
+                                  step,
+                                  count,
+                                  static_cast<double>(stats[step][1]),
+                                  count ? stats[step][2] / count : 0.0,
+                                  count ? stats[step][3] / count : 0.0,
+                                  count ? stats[step][4] / count : 0.0,
+                                  static_cast<double>(stats[step][5]));
+            }
+            if (pending.confidence_lengths_cpu.defined()) {
+                const auto*          lengths = pending.confidence_lengths_cpu.data_ptr<int32_t>();
+                std::vector<int64_t> histogram(propose_step_ + 1, 0);
+                int64_t              capped_budget = 0;
+                for (int64_t row = 0; row < pending.confidence_lengths_cpu.numel(); ++row) {
+                    const auto length = std::clamp<int64_t>(lengths[row], 0, propose_step_);
+                    ++histogram[length];
+                    capped_budget += length;
+                }
+                std::ostringstream counts;
+                for (size_t length = 0; length < histogram.size(); ++length) {
+                    counts << (length ? "," : "") << length << ":" << histogram[length];
+                }
+                RTP_LLM_LOG_DEBUG("[dspark-confidence] generated=%ld capped_draft_budget=%ld attempted=%g "
+                                  "accepted_with_valid_prediction=%g valid_length_counts=%s",
+                                  pending.total_propose_token_num,
+                                  capped_budget,
+                                  attempted,
+                                  accepted,
+                                  counts.str().c_str());
+            }
+        }
+        if (pending.accept_len_rows_cpu.defined() && pending.accept_len_rows_cpu.numel() > 0) {
+            // Rebuild priority buckets from the staged per-stream rows. Every row is
+            // attributed to a bucket, so the bucket sums always equal the scalar
+            // total_accept_len computed from the same tensor.
+            const auto*   rows     = pending.accept_len_rows_cpu.data_ptr<int64_t>();
+            const int64_t num_rows = pending.accept_len_rows_cpu.numel();
+            for (int64_t i = 0; i < num_rows; ++i) {
+                int32_t priority = 0;
+                if (i < static_cast<int64_t>(pending.row_priorities.size())) {
+                    priority = pending.row_priorities[i];
+                } else if (!pending.row_priorities.empty()) {
+                    priority = pending.row_priorities.back();
+                }
+                snapshot.accept_len_by_priority[priority] += rows[i];
+            }
+        }
+        snapshot.valid = true;
+        pending_accept_len_metrics_.pop_front();
     }
-    snapshot.valid = true;
-
-    metrics_accept_len_sum_gpu_  = torch::Tensor();
-    metrics_accept_len_sum_cpu_  = torch::Tensor();
-    metrics_accept_len_rows_gpu_ = torch::Tensor();
-    metrics_accept_len_rows_cpu_ = torch::Tensor();
-    metrics_accept_len_row_priorities_.clear();
-    metrics_accept_len_ready_event_.reset();
-    metrics_accept_len_stream_num_        = 0;
-    metrics_accept_len_propose_token_num_ = 0;
     return snapshot;
 }
 
-void MtpExecutor::stageAcceptLenMetrics(const torch::Tensor& accept_len,
-                                        torch::Event&        accept_len_ready_event,
-                                        size_t               stream_count,
-                                        std::vector<int32_t> row_priorities) {
-    if (!accept_len.defined()) {
+void MtpExecutor::collectPendingDecodeMetrics(MtpMetricsCollector& metrics_collector) {
+    const auto snapshot = consumePendingAcceptLenMetrics();
+    if (!snapshot.valid) {
         return;
     }
+    auto& sp = metrics_collector.sp_engine_collector;
+    sp.total_accepted_token_num += snapshot.total_accept_len;
+    sp.total_stream_num += snapshot.total_stream_num;
+    sp.total_propose_token_num += snapshot.total_propose_token_num;
+    sp.total_verify_draft_token_num =
+        std::max<int64_t>(sp.total_verify_draft_token_num, 0) + snapshot.total_verify_draft_token_num;
+    sp.spec_steps = propose_step_;
+    metrics_collector.executor_collector.execute_token_size += snapshot.total_accept_len;
+    for (const auto& [priority, count] : snapshot.accept_len_by_priority) {
+        metrics_collector.accepted_token_num_by_priority[priority] += count;
+    }
+}
 
+bool MtpExecutor::stageAcceptLenMetrics(const torch::Tensor& accept_len,
+                                        torch::Event&        accept_len_ready_event,
+                                        size_t               stream_count,
+                                        std::vector<int32_t> row_priorities,
+                                        int64_t              verify_draft_token_num) {
+    if (!accept_len.defined() || stream_count == 0
+        || pending_accept_len_metrics_.size() >= kMaxPendingAcceptLenMetrics) {
+        return false;
+    }
     RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(stage_accept_len_metrics)");
-    metrics_accept_len_stream_num_        = static_cast<int64_t>(stream_count);
-    metrics_accept_len_propose_token_num_ = static_cast<int64_t>(stream_count * propose_step_);
-    metrics_accept_len_row_priorities_    = std::move(row_priorities);
+    auto& pending                   = pending_accept_len_metrics_.emplace_back();
+    pending.total_stream_num        = static_cast<int64_t>(stream_count);
+    pending.total_propose_token_num = static_cast<int64_t>(stream_count * propose_step_);
+    pending.total_verify_draft_token_num =
+        verify_draft_token_num >= 0 ? verify_draft_token_num : pending.total_propose_token_num;
+    pending.row_priorities = std::move(row_priorities);
 
     if (!accept_len.is_cuda()) {
-        metrics_accept_len_sum_gpu_  = torch::Tensor();
-        metrics_accept_len_sum_cpu_  = accept_len.to(torch::kInt64).sum().reshape({1}).pin_memory();
-        metrics_accept_len_rows_gpu_ = torch::Tensor();
-        metrics_accept_len_rows_cpu_ = accept_len.to(torch::kInt64).flatten().contiguous();
-        metrics_accept_len_ready_event_.reset();
-        return;
+        const auto accept_len_i64   = accept_len.to(torch::kInt64);
+        pending.accept_len_sum_cpu  = accept_len_i64.sum().reshape({1});
+        pending.accept_len_rows_cpu = accept_len_i64.flatten().clone();
+        return true;
     }
 
     cuda_graph::GraphStreamGuard stream_guard(cuda_graph::toGraphStream(collect_metrics_stream_));
     accept_len_ready_event.block(collect_metrics_stream_);
-    metrics_accept_len_sum_gpu_ = accept_len.to(torch::kInt64).sum().reshape({1});
-    metrics_accept_len_sum_cpu_ =
+    recordSpecTensorUseOnCurrentStream(accept_len);
+    const auto accept_len_i64  = accept_len.to(torch::kInt64);
+    pending.accept_len_sum_gpu = accept_len_i64.sum().reshape({1});
+    pending.accept_len_sum_cpu =
         torch::empty({1}, torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU).pinned_memory(true));
-    metrics_accept_len_sum_cpu_.copy_(metrics_accept_len_sum_gpu_, /*non_blocking=*/true);
-    // Stage the per-stream rows in the same tiny D2H window; consume-side
-    // priority bucketing keeps tagged TPS sums equal to the untagged total.
-    metrics_accept_len_rows_gpu_ = accept_len.to(torch::kInt64).flatten().contiguous();
-    metrics_accept_len_rows_cpu_ =
-        torch::empty({metrics_accept_len_rows_gpu_.numel()},
+    pending.accept_len_sum_cpu.copy_(pending.accept_len_sum_gpu, /*non_blocking=*/true);
+    // Per-stream rows use the same completion event as the sum and budget.
+    pending.accept_len_rows_gpu = accept_len_i64.flatten().contiguous();
+    pending.accept_len_rows_cpu =
+        torch::empty({pending.accept_len_rows_gpu.numel()},
                      torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU).pinned_memory(true));
-    metrics_accept_len_rows_cpu_.copy_(metrics_accept_len_rows_gpu_, /*non_blocking=*/true);
-    metrics_accept_len_ready_event_ = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
-    metrics_accept_len_ready_event_->record(collect_metrics_stream_);
+    pending.accept_len_rows_cpu.copy_(pending.accept_len_rows_gpu, /*non_blocking=*/true);
+    pending.ready_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+    pending.ready_event->record(collect_metrics_stream_);
+    return true;
 }
 void MtpExecutor::maybePrintModelInput(const GptModelInputs& model_input, const std::string& prefix) const {
     bool force = tp_rank_ == 0 && enable_detail_log_;
@@ -547,17 +723,17 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     cache_manager_(cache_manager),
     metrics_reporter_(params.metrics_reporter),
     tps_reporter_(MetricsLoopReporter<RtpLLMTokenPSMetrics, RtpLLMTokenPSMetricsCollector>(
-        params.parallelism_config.tp_rank == 0 && !warm_up ? metrics_reporter_ : nullptr)),
+        params.parallelism_config.tp_rank == 0 ? metrics_reporter_ : nullptr)),
     wall_tps_reporter_(WallClockMetricsLoopReporter<RtpLLMWallClockTokenPSMetrics, RtpLLMTokenPSMetricsCollector>(
-        params.parallelism_config.tp_rank == 0 && !warm_up ? metrics_reporter_ : nullptr)),
+        params.parallelism_config.tp_rank == 0 ? metrics_reporter_ : nullptr)),
     warm_up_(warm_up),
     role_type_(params.pd_sep_config.role_type),
     collect_metrics_stream_(cuda_graph::graphGetStreamFromPool(true)),
-    target_verify_prepare_runner_(cuda_graph::graphGetStreamFromPool(true)),
-    draft_prefill_prepare_runner_(cuda_graph::graphGetStreamFromPool(false)),
+    target_verify_prepare_runner_(cuda_graph::graphGetStreamFromPool(true), false),
+    draft_prefill_prepare_runner_(cuda_graph::graphGetStreamFromPool(false), false),
     spec_logits_verify_runner_(std::make_unique<SpecLogitsVerifyRunner>()),
-    spec_logits_verify_async_runner_(cuda_graph::graphGetStreamFromPool(true)),
-    spec_bookkeeping_runner_(cuda_graph::graphGetStreamFromPool(true)),
+    spec_logits_verify_async_runner_(cuda_graph::graphGetStreamFromPool(true), false),
+    spec_bookkeeping_runner_(cuda_graph::graphGetStreamFromPool(true), false),
     dspark_cache_store_sync_stream_(cuda_graph::graphGetStreamFromPool(true)) {
     /** Non-PP requires a local proposer; PPExecutor allows non-tail stages to run without one. */
     RTP_LLM_CHECK_WITH_INFO(propose_params != nullptr, "MtpExecutor requires local proposal parameters");
@@ -566,39 +742,105 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     propose_step_          = propose_params->gen_num_per_circle;
     RTP_LLM_CHECK_WITH_INFO(
         propose_step_ > 0, "speculative proposal width/gen_num_per_cycle must be positive, got %zu", propose_step_);
-    vocab_size_                 = params.model_config_.vocab_size;
-    draft_vocab_size_           = propose_params->getEngineInitParams().model_config_.vocab_size;
-    is_dspark_                  = propose_params->sp_type == SP_TYPE_DSPARK;
-    dspark_prefill_commit_only_ = is_dspark_ && role_type_ == RoleType::PREFILL;
+    vocab_size_                = params.model_config_.vocab_size;
+    draft_vocab_size_          = propose_params->getEngineInitParams().model_config_.vocab_size;
+    is_block_draft_            = isBlockDraftType(propose_params->sp_type);
+    is_dflash_                 = propose_params->sp_type == SP_TYPE_DFLASH;
+    const auto& draft_config   = propose_params->getEngineInitParams().model_config_;
+    const auto& draft_parallel = propose_params->getEngineInitParams().parallelism_config;
+    // Block drafts (DSpark/DFlash) run their own propose/commit blocks and do
+    // not share the target MTP indexer.
+    mtp_indexer_share_enabled_ =
+        !is_block_draft_ && !params.py_sp_model.is_none() && pythonDraftSupportsMtpIndexerShare(params.py_sp_model)
+        && params.hw_kernel_config.enable_cuda_graph && !params.parallelism_config.prefill_cp_config.is_enabled()
+        && !draft_parallel.prefill_cp_config.is_enabled() && draft_config.model_type == "glm_5_mtp"
+        && draft_config.attn_config.is_sparse && draft_config.num_layers == 1
+        && draft_config.attn_config.indexer_topk > 0 && propose_step_ >= 3;
+    mtp_indexer_topk_ = draft_config.attn_config.indexer_topk;
+    RTP_LLM_LOG_INFO("MTP index sharing enabled=%d topk=%ld", mtp_indexer_share_enabled_, mtp_indexer_topk_);
+
+    dspark_prefill_commit_only_    = is_block_draft_ && role_type_ == RoleType::PREFILL;
+    is_dspark_                     = propose_params->sp_type == SP_TYPE_DSPARK;
+    dspark_confidence_mode_        = params.sp_config.sp_dspark_confidence_mode;
+    dspark_confidence_temperature_ = params.sp_config.sp_dspark_confidence_temperature;
+    dspark_verify_budget_          = params.sp_config.sp_dspark_verify_budget;
+    RTP_LLM_CHECK_WITH_INFO(params.sp_config.sp_dspark_verify_mode == "dense"
+                                || params.sp_config.sp_dspark_verify_mode == "packed",
+                            "DSpARK verify mode must be dense or packed");
+    dspark_packed_verify_ = params.sp_config.sp_dspark_verify_mode == "packed";
+    RTP_LLM_CHECK_WITH_INFO(dspark_confidence_mode_ == "off" || dspark_confidence_mode_ == "observe"
+                                || dspark_confidence_mode_ == "bounded",
+                            "Invalid DSpARK confidence mode");
+    RTP_LLM_CHECK_WITH_INFO(dspark_confidence_mode_ == "off"
+                                || (is_dspark_ && params.model_config_.model_type == "deepseek_v41"),
+                            "DSpARK confidence requires the DeepSeek V4.1 target model");
+    RTP_LLM_CHECK_WITH_INFO(dspark_confidence_mode_ == "off" || params.sp_config.sp_dspark_sample_from_anchor,
+                            "DeepSeek V4.1 confidence requires sampling from anchor");
+    RTP_LLM_CHECK_WITH_INFO(std::isfinite(dspark_confidence_temperature_) && dspark_confidence_temperature_ > 0,
+                            "DSpARK confidence temperature must be positive and finite");
+    RTP_LLM_CHECK_WITH_INFO(dspark_verify_budget_ >= -1 && dspark_verify_budget_ <= static_cast<int64_t>(propose_step_),
+                            "DSpARK verify budget must be -1 or between 0 and gamma");
+    RTP_LLM_CHECK_WITH_INFO(dspark_confidence_mode_ == "bounded" || dspark_verify_budget_ == -1,
+                            "DSpARK verify budget requires bounded confidence mode");
+    RTP_LLM_CHECK_WITH_INFO(!dspark_packed_verify_
+                                || (is_dspark_ && params.model_config_.model_type == "deepseek_v41"
+                                    && role_type_ == RoleType::DECODE && params.parallelism_config.tp_size == 1
+                                    && dspark_confidence_mode_ == "bounded" && dspark_verify_budget_ >= 0),
+                            "Packed DSpARK verification requires DeepSeek V4.1 bounded decode, TP=1, "
+                            "and an explicit nonnegative verification budget");
+    RTP_LLM_CHECK_WITH_INFO(params.sp_config.sp_dspark_verify_budget_mode == "fixed"
+                                || params.sp_config.sp_dspark_verify_budget_mode == "adaptive",
+                            "DSpARK verification budget mode must be fixed or adaptive");
+    if (params.sp_config.sp_dspark_verify_budget_mode == "adaptive") {
+        RTP_LLM_CHECK_WITH_INFO(dspark_packed_verify_ && dspark_confidence_mode_ == "bounded"
+                                    && dspark_verify_budget_ >= 0,
+                                "Adaptive DSpARK budgets require bounded packed verification and a nonnegative "
+                                "cold-start budget");
+        dspark_adaptive_budget_ =
+            std::make_unique<speculative::DSparkAdaptiveBudget>(static_cast<int>(propose_step_), dspark_verify_budget_);
+    }
 
     RTP_LLM_LOG_INFO("[speculative decoding] vocab_size_ = %d, draft_vocab_size_ = %d", vocab_size_, draft_vocab_size_);
 
-    if (is_dspark_) {
-        RTP_LLM_CHECK_WITH_INFO(params.parallelism_config.role_type == role_type_,
-                                "DSpARK role mismatch between parallelism config (%d) and PD separation config (%d)",
-                                static_cast<int>(params.parallelism_config.role_type),
-                                static_cast<int>(role_type_));
+    if (is_dflash_) {
+        RTP_LLM_CHECK_WITH_INFO(role_type_ == RoleType::PDFUSION && params.parallelism_config.pp_size == 1
+                                    && params.parallelism_config.prefill_cp_config.method == CPRotateMethod::DISABLED,
+                                "DFlash currently requires a colocated engine, PP=1 and no prefill CP");
+        RTP_LLM_CHECK_WITH_INFO(draft_vocab_size_ == vocab_size_ && !params.sp_config.sp_dspark_sample_from_anchor,
+                                "DFlash requires the full target vocabulary and samples only mask positions");
+    }
+    if (is_block_draft_) {
+        RTP_LLM_CHECK_WITH_INFO(propose_step_ > 0, "block draft fixed proposal width must be positive");
+        RTP_LLM_CHECK_WITH_INFO(
+            params.parallelism_config.role_type == role_type_,
+            "block draft role mismatch between parallelism config (%d) and PD separation config (%d)",
+            static_cast<int>(params.parallelism_config.role_type),
+            static_cast<int>(role_type_));
         // DSpARK commit handles both replicated and byte-sharded prefill-CP
         // cache layouts after gathering the rank-local target features.
+        // (A fixed-gamma block draft cannot layer-micro-batch; main retired
+        // that switch surface entirely, so no guard is needed here.)
         RTP_LLM_CHECK_WITH_INFO(params.sp_config.sp_dspark_mask_token_id >= 0,
-                                "dspark requires sp_dspark_mask_token_id, got %ld",
+                                "block draft requires sp_dspark_mask_token_id, got %ld",
                                 params.sp_config.sp_dspark_mask_token_id);
-        // The draft rides the standard prefill-CP split for its commit calls.
-        // Its fixed-width decode-phase blocks (propose, tail commit) must stay
-        // unsplit, so an enabled split is only legal on a pure prefill role:
-        // colocated engines would CP-split the decode-phase blocks (and a
-        // sharded-CP ring would flip geometry between commit and propose),
-        // and a decode role with an enabled split method is a misconfiguration
-        // (decode roles describe imported CP layout via PREFILL_CP, which is
-        // not an enabled split).
-        RTP_LLM_CHECK_WITH_INFO(dsparkPrefillCPRoleIsValid(params.parallelism_config.prefill_cp_config, role_type_),
-                                "dspark with an enabled prefill-CP split requires the PREFILL role");
+    }
+
+    // Main renamed dsparkPrefillCPRoleIsValid to speculativePrefillCPRoleIsValid and
+    // extended the guard to GLM5; block drafts (DSpark/DFlash) keep the same
+    // prefill-only requirement for an enabled prefill-CP split.
+    if (is_block_draft_ || params.model_config_.model_type == "glm_5") {
+        // Decode/verify blocks are not CP prefill inputs. Reject a split-enabled
+        // colocated role before constructing graphs or accepting requests.
+        RTP_LLM_CHECK_WITH_INFO(
+            speculativePrefillCPRoleIsValid(params.parallelism_config.prefill_cp_config, role_type_),
+            "GLM5 MTP/block-draft with an enabled prefill-CP split requires the PREFILL role; "
+            "decode workers must use the PREFILL_CP layout-only method");
     }
 
     enable_detail_log_  = params.profiling_debug_logging_config.enable_detail_log;
     tp_rank_            = params.parallelism_config.tp_rank;
     parallelism_config_ = params.parallelism_config;
-    if (is_dspark_ && parallelism_config_.tp_size > 1) {
+    if (is_block_draft_ && parallelism_config_.tp_size > 1) {
         dspark_cache_store_status_ =
             torch::empty({1}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
     }
@@ -622,7 +864,7 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                          {"scope", std::string("mtp_executor")},
                                          {"sp_type", SpeculativeExecutionConfig::to_string(propose_params->sp_type)},
                                          {"propose_step", propose_step_},
-                                         {"is_dspark", is_dspark_},
+                                         {"is_dspark", is_block_draft_},
                                          {"draft_vocab_size", draft_vocab_size_},
                                          {"model_fingerprint", ExecutionRecorder::JsonValue()}};
         // Cache details are optional metadata; recording also supports executors without a cache manager.
@@ -645,29 +887,6 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                                 metrics_reporter_);
     }
 
-    if (params.eplb_config.enable_eplb() && params.model_config_.moe_style != 0) {
-        // use first moe layer weight as moe weight type
-        int         first_moe_layer = params.model_config_.moe_layer_index.front();
-        const auto& moe_kernel      = params.gpt_weights.layers[first_moe_layer].ffn_weights.moe_gate_weight->kernel;
-        auto        moe_weight_type = torchDTypeToDataType(moe_kernel.dtype());
-        bool        is_gated_activation = params.model_config_.isGatedActivation();
-        auto        moe_inter_size      = is_gated_activation ? moe_kernel.size(1) / 2 : moe_kernel.size(1);
-
-        expert_balancer_ =
-            std::make_shared<ExpertBalancer>(params.model_config_.expert_num,
-                                             params.eplb_config.phy_exp_num(params.model_config_.expert_num),
-                                             params.model_config_.num_layers,
-                                             moe_inter_size,
-                                             params.model_config_.hidden_size,
-                                             params.parallelism_config,
-                                             std::pair<int64_t, int64_t>{0, params.model_config_.num_layers},
-                                             params.py_eplb,
-                                             moe_weight_type,
-                                             params.model_config_.quant_algo,
-                                             metrics_reporter_,
-                                             params.eplb_config);
-    }
-
     const auto initial_sampler_batch_size =
         (propose_params->gen_num_per_circle + 1)
         * static_cast<size_t>(std::max(1, params.concurrency_config.concurrency_limit));
@@ -682,7 +901,6 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     }
 
     // Cache-backed target and draft geometry comes from their own resolved configs.
-    // Warmup has no CacheManager and retains the model configuration fallback.
     GroupedCacheLayerLayout target_cache_layer_layout;
     GroupedCacheLayerLayout draft_cache_layer_layout;
     if (cache_manager) {
@@ -707,9 +925,21 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
          std::nullopt,
          params.model_config_.hc_mult});
     model_init_params.metrics_reporter               = metrics_reporter_;
+    model_init_params.quant_algo                     = params.model_config_.quant_algo;
+    model_init_params.eplb_config                    = params.eplb_config;
     model_init_params.hidden_state_capture_layer_ids = selectHiddenStateCaptureLayerIds(
         HiddenStateCaptureModelRole::TARGET, role_type_, warm_up_, params.model_config_.hidden_state_capture_layer_ids);
     model_init_params.hidden_state_capture_dtype = params.model_config_.hidden_state_capture_dtype;
+    model_init_params.hidden_state_capture_max_inflight_samples =
+        params.model_config_.hidden_state_capture_max_inflight_samples;
+    model_init_params.hidden_state_capture_max_inflight_bytes =
+        params.model_config_.hidden_state_capture_max_inflight_bytes;
+    model_init_params.hidden_state_capture_max_inflight_tokens =
+        params.model_config_.hidden_state_capture_max_inflight_tokens;
+    model_init_params.hidden_state_capture_max_pending_batches =
+        params.model_config_.hidden_state_capture_max_pending_batches;
+    model_init_params.hidden_state_capture_poll_interval_ms =
+        params.model_config_.hidden_state_capture_poll_interval_ms;
 #if USING_CUDA || USING_ROCM
     const size_t max_reserved_step = params.sp_config.speculativeReserveStep();
     if (params.hw_kernel_config.enable_cuda_graph && model_init_params.kv_cache_layer_layout.has_value()) {
@@ -736,33 +966,26 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
             model_init_params, params.py_model, false, true, DSparkModelRole::NONE, true, dspark_prefill_commit_only_));
     }
 
-    // Reject the EPLB + speculative-target-hooks combination at startup
-    // instead of the first decode step: discovering it after weight loading
-    // wastes the whole bring-up.
-    const auto target_execution_status =
-        validateSpeculativeTargetExecutionPolicy(speculativeTargetTransactionsEnabled(), expert_balancer_ != nullptr);
-    if (!target_execution_status.ok()) {
-        RTP_LLM_FAIL("%s", target_execution_status.ToString().c_str());
-    }
-
-    // when warmup, cache manager maybe nullptr
     const auto& cache_config = cache_manager ? cache_manager->cacheConfig() : CacheConfig();
     is_linear_attention_model_ =
         cache_config.groupNums() > 0
         && std::any_of(cache_config.topology().groups().begin(),
                        cache_config.topology().groups().end(),
                        [](const GroupBase& group) { return group.policy.group_type == CacheGroupType::LINEAR; });
+    v41_async_cache_reservation_ = v41AsyncCacheReservationAllowed(
+        params.model_config_.model_type, role_type_, params.parallelism_config.tp_size, is_linear_attention_model_);
     batch_stream_processor_.reset(new MtpBatchStreamProcessor(params.model_config_,
                                                               params.pd_sep_config,
                                                               params.profiling_debug_logging_config,
                                                               cache_config,
                                                               params.sp_config,
-                                                              warm_up_));
+                                                              false,
+                                                              isTpRank0() && !warm_up_ ? metrics_reporter_ : nullptr));
 
     LogitsProcessorFactory::init(params.model_config_,
                                  params.grammar_config,
                                  params.sp_config.tree_decode_config,
-                                 params.parallelism_config.tp_rank == 0 && !warm_up_ ? metrics_reporter_ : nullptr);
+                                 params.parallelism_config.tp_rank == 0 ? metrics_reporter_ : nullptr);
     cudaProfilerBegin();
 
     for (auto& mtp_params : *propose_params->mtp_model_params_) {
@@ -786,10 +1009,11 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                 std::make_optional(0),
                                 mtp_params->model_config_.hc_mult});
         model_params.metrics_reporter = metrics_reporter_;
+        model_params.quant_algo       = mtp_params->model_config_.quant_algo;
         model_params.hidden_state_capture_layer_ids =
             selectHiddenStateCaptureLayerIds(HiddenStateCaptureModelRole::DRAFT,
                                              role_type_,
-                                             warm_up_,
+                                             false,
                                              mtp_params->model_config_.hidden_state_capture_layer_ids);
         model_params.hidden_state_capture_dtype = mtp_params->model_config_.hidden_state_capture_dtype;
 #if USING_CUDA || USING_ROCM
@@ -817,37 +1041,74 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
             // fixed-width decode proposal or tail commit. Capturing those
             // graphs there only consumes graph-pool memory and can turn CP-RR
             // startup into an avoidable OOM.
-            const bool draft_graph_allowed = dsparkDraftGraphAllowed(is_dspark_, role_type_);
+            const bool draft_graph_allowed = dsparkDraftGraphAllowed(is_block_draft_, role_type_);
             // PREFILL descriptors omit every proposal-only tensor, so do not
             // instantiate a PROPOSE wrapper for that graph.
             if (!dspark_prefill_commit_only_) {
-                draft_model_.reset(new PyWrappedModel(model_params,
-                                                      params.py_sp_model,
-                                                      false,
-                                                      false,
-                                                      is_dspark_ ? DSparkModelRole::PROPOSE : DSparkModelRole::NONE,
-                                                      draft_graph_allowed));
+                if (is_dspark_) {
+                    model_params.eplb_config = mtp_params->eplb_config;
+                }
+                draft_model_.reset(
+                    new PyWrappedModel(model_params,
+                                       params.py_sp_model,
+                                       false,
+                                       false,
+                                       is_block_draft_ ? DSparkModelRole::PROPOSE : DSparkModelRole::NONE,
+                                       draft_graph_allowed,
+                                       false,
+                                       /*enable_cache_store=*/true,
+                                       mtp_indexer_share_enabled_ ? MtpIndexerRole::REUSE : MtpIndexerRole::NORMAL));
             }
-            /** MTP separates prefill/decode graph shapes; DSpARK separates fixed PROPOSE/COMMIT entry points. */
-            if (enable_cuda_graph || is_dspark_) {
+            /** MTP separates prefill/decode graph shapes; DSpARK/DFlash block drafts separate fixed PROPOSE/COMMIT
+             * entry points. */
+            if (enable_cuda_graph || is_block_draft_) {
+                model_params.eplb_config = EPLBConfig{};
                 RTP_LLM_LOG_INFO("[speculative decoding] creating draft prefill model");
                 // Ordinary MTP captures a prefill graph. DSpARK keeps the same
                 // runtime slot but constructs a gamma+1 decode-graph commit wrapper.
+                py::object prefill_py_model = params.py_sp_model;
+                {
+                    py::gil_scoped_acquire gil;
+                    if (py::hasattr(prefill_py_model, "clone_for_cuda_graph")) {
+                        prefill_py_model = prefill_py_model.attr("clone_for_cuda_graph")();
+                    }
+                }
                 sp_prefill_draft_model_.reset(
                     new PyWrappedModel(model_params,
-                                       params.py_sp_model,
-                                       !is_dspark_,
+                                       prefill_py_model,
+                                       !is_block_draft_,
                                        false,
-                                       is_dspark_ ? DSparkModelRole::COMMIT : DSparkModelRole::NONE,
+                                       is_block_draft_ ? DSparkModelRole::COMMIT : DSparkModelRole::NONE,
                                        draft_graph_allowed,
-                                       dspark_prefill_commit_only_));
+                                       dspark_prefill_commit_only_,
+                                       /*enable_cache_store=*/true,
+                                       mtp_indexer_share_enabled_ ? MtpIndexerRole::SEED : MtpIndexerRole::NORMAL));
             }
+        }
+        if (mtp_indexer_share_enabled_) {
+            py::gil_scoped_acquire gil;
+            const bool             share_mega = params.moe_config.moe_strategy.rfind("mega_moe", 0) == 0
+                                    && params.parallelism_config.ep_size > 1
+                                    && params.parallelism_config.world_size > 1;
+            py::object seed_py_model =
+                share_mega ? params.py_sp_model.attr("clone_for_cuda_graph")(py::arg("share_mega_buf") = true) :
+                             params.py_sp_model.attr("clone_for_cuda_graph")();
+            seed_decode_draft_model_.reset(new PyWrappedModel(model_params,
+                                                              seed_py_model,
+                                                              false,
+                                                              false,
+                                                              DSparkModelRole::NONE,
+                                                              true,
+                                                              false,
+                                                              true,
+                                                              MtpIndexerRole::SEED));
         }
         break;  // NOTE: only support one mtp model now
     }
     const auto& draft_weights = propose_params->getEngineInitParams().gpt_weights;
     d2t_map_                  = draft_model_ ? draft_model_->weights_.d2t_map : draft_weights.d2t_map;
-    if (is_dspark_ && !dspark_prefill_commit_only_) {
+    RTP_LLM_CHECK_WITH_INFO(!is_dflash_ || !d2t_map_.defined(), "DFlash does not use a draft-to-target vocabulary map");
+    if (is_block_draft_ && !is_dflash_ && !dspark_prefill_commit_only_) {
         dspark_markov_w1_ = draft_weights.dspark_markov_w1;
         dspark_markov_w2_ = draft_weights.dspark_markov_w2;
         RTP_LLM_CHECK_WITH_INFO(dspark_markov_w1_.defined() && dspark_markov_w2_.defined(),
@@ -877,11 +1138,43 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                     d2t_min,
                                     d2t_max);
         }
+        if (dspark_confidence_mode_ != "off") {
+            dspark_confidence_head_ = draft_weights.dspark_confidence_head;
+            const int64_t expected_dim =
+                static_cast<int64_t>(params.model_config_.hidden_size) + dspark_markov_w1_.size(1);
+            RTP_LLM_CHECK_WITH_INFO(dspark_confidence_head_.defined() && dspark_confidence_head_.is_cuda()
+                                        && dspark_confidence_head_.dim() == 2 && dspark_confidence_head_.size(0) == 1
+                                        && dspark_confidence_head_.size(1) == expected_dim,
+                                    "DeepSeek V4.1 confidence requires weight [1, hidden+markov_rank=%ld]",
+                                    expected_dim);
+            RTP_LLM_CHECK_WITH_INFO(dspark_confidence_head_.scalar_type() == torch::kBFloat16
+                                        || dspark_confidence_head_.scalar_type() == torch::kFloat32,
+                                    "DSpARK confidence head weight must be BF16 or FP32");
+            dspark_confidence_head_ = dspark_confidence_head_.to(torch::kFloat32).contiguous();
+        }
     } else if (dspark_prefill_commit_only_) {
         RTP_LLM_LOG_INFO("[speculative decoding] DSpARK PREFILL commit-only worker: skipping proposal/Markov weights");
     }
     speculative_sampler_.reset(new speculative::SpeculativeSampler(d2t_map_, propose_step_));
-    if (!is_dspark_) {
+#if USING_CUDA
+    if (is_dspark_ && draft_model_) {
+        if (auto* model = dynamic_cast<PyWrappedModel*>(draft_model_.get())) {
+            speculative_sampler_->prepareDSparkDraftGraphs(model->proposalLogitsBuffer(),
+                                                           dspark_markov_w1_,
+                                                           dspark_markov_w2_,
+                                                           draft_vocab_size_,
+                                                           params.hw_kernel_config.decode_capture_batch_sizes);
+            if (model->proposalLogitsBuffer().defined()) {
+                auto sizes = params.hw_kernel_config.decode_capture_batch_sizes;
+                if (sizes.empty())
+                    sizes.push_back(model->proposalLogitsBuffer().size(0) / propose_step_);
+                speculative_sampler_->prepareRejectionGraphs(
+                    model->proposalLogitsBuffer().device(), vocab_size_, sizes);
+            }
+        }
+    }
+#endif
+    if (!is_block_draft_) {
         fast_topk_sampler_.reset(new speculative::FastTopKSampler(d2t_map_));
     }
 
@@ -910,6 +1203,14 @@ void MtpExecutor::collectPrefillMetrics(const StreamGroups&  stream_groups,
         tps_execute_time_us = model_forward_us;
     }
 
+    if (metrics_collector.frontend_prefill_step) {
+        metrics_collector.frontend_prefill_step->publish(
+            {static_cast<int64_t>(stream_groups.contextExecuteTokenSize()),
+             static_cast<int64_t>(stream_groups.contextExecuteTokenSizeWithCache()),
+             0,
+             tps_execute_time_us,
+             std::nullopt});
+    }
     tps_collector.addTokenSize(stream_groups.contextExecuteTokenSize(),
                                stream_groups.contextExecuteTokenSizeWithCache(),
                                0,
@@ -982,14 +1283,15 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
 
     RtpLLMExecutorMetricsCollector& executor_collector = metrics_collector.executor_collector;
 
-    StreamGroups    stream_groups(streams);
-    GptModelInputs  model_input;
-    GptModelOutputs model_output;
-    SamplerOutput   sampler_output;
-    GptModelOutputs draft_model_output;
-    SamplerOutput   draft_sampler_output;
-    torch::Tensor   draft_last_hidden_states;
-    const bool      cp_enabled = parallelism_config_.prefill_cp_config.is_enabled();
+    StreamGroups      stream_groups(streams);
+    GptModelInputs    model_input;
+    GptModelOutputs   model_output;
+    SamplerOutput     sampler_output;
+    GptModelOutputs   draft_model_output;
+    SamplerOutput     draft_sampler_output;
+    torch::Tensor     draft_last_hidden_states;
+    const bool        cp_enabled = parallelism_config_.prefill_cp_config.is_enabled();
+    MtpTargetLogprobs target_logprobs;
 
     // placeholder for some tensors
     torch::Tensor                      draft_probs;
@@ -1043,8 +1345,34 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
     beginProfiledWork();
     metrics_collector.not_skip = true;
 
-    mtp::DSparkCacheStoreDrainGuard cache_store_drain_guard{
-        is_dspark_ && !model_input.warmup && model_input.pd_separation, model_.get(), sp_prefill_draft_model_.get()};
+    // Every successful prefill exit, including target-only requests, must
+    // reserve its final frame before publishing the completed engine sample.
+    auto collect_prefill_metrics = [&] {
+        metrics_collector.frontend_prefill_step = std::make_unique<FrontendMetricsStep<GenerateStreamPtr>>(
+            stream_groups.allStreams(),
+            isKmonMetricReportingEnabled() && isTpRank0() && !warm_up_ && !model_input.is_fake_stream);
+        if (isKmonMetricReportingEnabled()
+            && (metrics_reporter_ || !metrics_collector.frontend_prefill_step->empty())) {
+            collectPrefillMetrics(stream_groups, metrics_collector, schedule_time_us, model_forward_us);
+        }
+    };
+    auto dispatch_prefill_only = [&] {
+        auto result = absl::OkStatus();
+        if (isTpRank0()) {
+            if (batch_record) {
+                batch_record->setStepDurationUs(autil::TimeUtility::currentTimeInMicroSeconds() - step_start_us);
+            }
+            reportHiddenStateCaptureError(streams, model_output.hidden_state_capture_error);
+            result = batch_stream_processor_->dispatchPrefillOnly(stream_groups);
+        }
+        metrics_collector.frontend_prefill_step.reset();
+        return result;
+    };
+
+    mtp::DSparkCacheStoreDrainGuard cache_store_drain_guard{is_block_draft_ && !model_input.warmup
+                                                                && model_input.pd_separation,
+                                                            model_.get(),
+                                                            sp_prefill_draft_model_.get()};
 
     // release model input before forward
     releaseAllModelBuffers();
@@ -1056,8 +1384,8 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         global_model_input = model_input;
     }
     if (cp_enabled && isTpRank0()) {
-        global_model_input.combo_tokens  = snapshotMutableHostInputToCuda(model_input.combo_tokens, buffer_holder_);
-        global_model_input.input_lengths = snapshotMutableHostInputToCuda(model_input.input_lengths, buffer_holder_);
+        global_model_input.combo_tokens  = snapshotMutableHostInput(model_input.combo_tokens, buffer_holder_);
+        global_model_input.input_lengths = snapshotMutableHostInput(model_input.input_lengths, buffer_holder_);
     }
 
     // target model prefill
@@ -1065,51 +1393,34 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         RTP_LLM_PROFILE_SCOPE("executor.mtp.prefill_step(target_model_forward)");
         maybePrintModelInput(model_input, "prefill target model");
         int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
-        model_output          = std::move(forwardModel(model_.get(), model_input, ModelInputsModelRole::TARGET));
+        if (telemetry::TelemetryRuntime::isActive()) {
+            const auto forward_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
+            for (const auto& stream : streams) {
+                if (stream->isContextStream()) {
+                    stream->recordPrefillForwardTime(forward_time_us);
+                }
+            }
+        }
+        model_output = std::move(forwardModel(model_.get(), model_input, ModelInputsModelRole::TARGET));
         mtp::maybeOverrideLastHiddenWithMtpBuffer(
             model_output, *model_, cp_enabled ? -1 : model_input.combo_tokens.numel());
         model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
-    // eplb
-    if (expert_balancer_) {
-        RTP_LLM_PROFILE_SCOPE("executor.mtp.prefill_step(eplb_step_forward)");
-        int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
-        expert_balancer_->stepForward(*model_, executor_collector);
-        executor_collector.eplb_step_latency_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
-    }
-
-    if (target_only && !is_dspark_ && canEarlyReturnTargetOnlyPrefill(parallelism_config_.dp_size)) {
-        if (metrics_reporter_) {
-            collectPrefillMetrics(stream_groups, metrics_collector, schedule_time_us, model_forward_us);
-        }
+    if (target_only && !is_block_draft_ && canEarlyReturnTargetOnlyPrefill(parallelism_config_.dp_size)) {
+        collect_prefill_metrics();
         cudaSyncAndCheck();
         releaseAllModelBuffers();
-        if (auto deferred_capture_error = model_->takeDeferredHiddenStateCaptureError();
-            deferred_capture_error.has_value()) {
-            for (const auto& stream : streams) {
-                if (!stream->hasError()) {
-                    stream->reportError(ErrorCode::EXECUTION_EXCEPTION, *deferred_capture_error);
-                }
-            }
-            return absl::OkStatus();
-        }
-        if (isTpRank0()) {
-            if (batch_record) {
-                batch_record->setStepDurationUs(autil::TimeUtility::currentTimeInMicroSeconds() - step_start_us);
-            }
-            return batch_stream_processor_->dispatchPrefillOnly(stream_groups);
-        }
-        return absl::OkStatus();
+        return dispatch_prefill_only();
     }
 
     // Prepare the draft prefill input on each TP root. Target-only MTP uses a
     // dummy sampled token solely to preserve the ordinary shifted draft shape;
     // DSpARK keeps its commit-only prompt geometry and never consumes it.
     if (isTpRank0()) {
-        bool update_draft_input = target_only && !is_dspark_;
+        bool update_draft_input = target_only && !is_block_draft_;
         if (target_only) {
-            if (!is_dspark_) {
+            if (!is_block_draft_) {
                 const auto batch_size = model_input.input_lengths.size(0);
                 sampler_output.token_ids =
                     torch::zeros({batch_size, 1}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU));
@@ -1117,12 +1428,25 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         } else {
             RTP_LLM_PROFILE_SCOPE("executor.mtp.prefill_step(target_model_sample)");
             if (!model_input.is_fake_stream) {
+                if (stream_groups.needReturnLogProbs()) {
+                    auto rows = collectMtpPrefillLogprobRows(stream_groups, 1, model_output.logits.size(0));
+                    if (!rows.empty()) {
+                        target_logprobs = computeMtpTargetLogprobs(model_output.logits,
+                                                                   maxMtpActiveContentTopLogprobs(stream_groups),
+                                                                   static_cast<int64_t>(vocab_size_),
+                                                                   rows);
+                    }
+                }
                 CHECK_AND_RETURN_REF(
                     sampler_input,
                     batch_stream_processor_->gatherSamplerInput(stream_groups, model_input, model_output));
                 holdSamplerInputHostBuffers(buffer_holder_, sampler_input);
-                sampler_output     = std::move(sampler_->forward(sampler_input));
-                update_draft_input = !is_dspark_;
+                sampler_output = std::move(sampler_->forward(sampler_input));
+                if (target_logprobs.defined()) {
+                    finalizeMtpTargetLogprobs(target_logprobs,
+                                              sampler_output.token_ids.select(1, sampler_output.token_ids.size(1) - 1));
+                }
+                update_draft_input = !is_block_draft_;
             }
         }
 
@@ -1131,7 +1455,7 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         if (cp_enabled) {
             model_input = std::move(global_model_input);
         }
-        if (!is_dspark_ && model_input.is_fake_stream && !target_only) {
+        if (!is_block_draft_ && model_input.is_fake_stream && !target_only) {
             model_input.last_hidden_states = model_output.all_hidden_states;
         }
         if (update_draft_input) {
@@ -1150,7 +1474,7 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         // CP and DSpARK target hidden states are rank-local. Do not broadcast
         // rank 0's copy; after syncing the remaining inputs, every rank binds
         // the normalized output produced by its own target forward.
-        if (cp_enabled || is_dspark_) {
+        if (cp_enabled || is_block_draft_) {
             model_input.last_hidden_states = torch::Tensor();
         }
         // Hidden-state capture belongs to the target prefill only. Clear it
@@ -1161,10 +1485,10 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         int64_t     start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
         const auto& mtp_cache_cfg = cache_manager_->getMTPModuleCacheConfig(0);
         mtp::applyCacheStrideToModelInput(model_input, mtp_cache_cfg);
-        if (cp_enabled || is_dspark_) {
+        if (cp_enabled || is_block_draft_) {
             model_input.last_hidden_states = model_output.all_hidden_states;
         }
-        if (is_dspark_) {
+        if (is_block_draft_) {
             batch_stream_processor_->validatePrefillDSparkCommitInput(model_input);
             // Seeding = commit only: prompt-suffix feature rows into the
             // draft feature KV (the call keeps the target's own
@@ -1189,57 +1513,44 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         return absl::OkStatus();
     }
 
-    // Do not consume the target publisher error until every required draft/FFN/DP
-    // alignment forward has completed. If alignment itself fails, the publisher's
-    // sticky fail-closed state preserves the capture error for the next request.
-    if (auto deferred_capture_error = model_->takeDeferredHiddenStateCaptureError();
-        deferred_capture_error.has_value()) {
-        if (metrics_reporter_) {
-            collectPrefillMetrics(stream_groups, metrics_collector, schedule_time_us, model_forward_us);
-        }
-        cudaSyncAndCheck();
-        releaseAllModelBuffers();
-        for (const auto& stream : streams) {
-            if (!stream->hasError()) {
-                stream->reportError(ErrorCode::EXECUTION_EXCEPTION, *deferred_capture_error);
-            }
-        }
-        return absl::OkStatus();
+    if (cache_manager_ && model_input.pd_separation && !model_input.warmup && !model_input.is_fake_stream
+        && !model_input.skip_lm_head) {
+        cache_manager_->finishP2PPublication(model_input.p2p_final_prefill,
+                                             model_input.request_pd_separation,
+                                             model_input.request_id,
+                                             model_input.request_deadline_ms,
+                                             model_input.p2p_deadline_clock_offset_ms);
     }
 
     if (target_only) {
-        if (metrics_reporter_) {
-            collectPrefillMetrics(stream_groups, metrics_collector, schedule_time_us, model_forward_us);
-        }
+        collect_prefill_metrics();
         cudaSyncAndCheck();
         releaseAllModelBuffers();
-        if (isTpRank0()) {
-            if (batch_record) {
-                batch_record->setStepDurationUs(autil::TimeUtility::currentTimeInMicroSeconds() - step_start_us);
-            }
-            return batch_stream_processor_->dispatchPrefillOnly(stream_groups);
-        }
-        return absl::OkStatus();
+        return dispatch_prefill_only();
     }
 
-    if (!isTpRank0() || warm_up_ || streams.size() == 0 || model_input.is_fake_stream) {
-        cudaSyncAndCheck();
+    if (warm_up_ || !isTpRank0() || streams.size() == 0 || model_input.is_fake_stream) {
+        if (warm_up_) {
+            cudaSyncAndCheck();
+        } else {
+            fenceModelBufferRelease();
+        }
         releaseAllModelBuffers();
         return absl::OkStatus();
     }
 
-    if (cp_enabled && !is_dspark_) {
+    if (cp_enabled && !is_block_draft_) {
         draft_last_hidden_states = draft_model_->getMtpLastHiddenStates(stream_groups.totalSamplerBatchSizeOut());
         RTP_LLM_CHECK_WITH_INFO(draft_last_hidden_states.defined() && draft_last_hidden_states.numel() > 0,
                                 "CP MTP draft last-hidden buffer must contain per-request rows");
-    } else if (!is_dspark_) {
+    } else if (!is_block_draft_) {
         mtp::maybeOverrideLastHiddenWithMtpBuffer(draft_model_output, *draft_model_);
     }
 
     // draft model sample
     {
         RTP_LLM_PROFILE_SCOPE("executor.mtp.prefill_step(draft_model_sample)");
-        if (is_dspark_) {
+        if (is_block_draft_) {
             // Seeding is commit-only: there is no proposal to sample. The
             // decode worker produces the first proposal at its round head.
         } else {
@@ -1249,10 +1560,8 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         }
     }
 
-    // collect metrics
-    if (metrics_reporter_) {
-        collectPrefillMetrics(stream_groups, metrics_collector, schedule_time_us, model_forward_us);
-    }
+    // Use the exact timing sample recorded by the engine TPS collector.
+    collect_prefill_metrics();
 
     // dispatch
     {
@@ -1264,8 +1573,10 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
             stream_groups,
             {std::move(model_output), std::move(sampler_output), std::move(batch_record)},
             {std::move(draft_model_output), std::move(draft_sampler_output)},
-            draft_last_hidden_states);
+            draft_last_hidden_states,
+            target_logprobs);
         RTP_LLM_LOG_DEBUG("dispatch done");
+        metrics_collector.frontend_prefill_step.reset();
 
         releaseAllModelBuffers();
 
@@ -1333,10 +1644,55 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
 +-------------------------------+
 */
 
+std::shared_ptr<RecordedBatch> MtpExecutor::buildSpVerifyRecord(int64_t record_id, const StreamGroups& groups) const {
+    auto& recorder = ExecutionRecorder::instance();
+    using Json     = ExecutionRecorder::Json;
+    // One row per request slot in updateStreams slice order (decode streams
+    // first, then context streams) so dispatch-side timing slices stay in
+    // bounds. Verify rows carry the engine-level verify width as q_len: the
+    // draft proposal loop stays invisible to replay, which only needs
+    // (kv_len, q_len, accept_len) to rebuild sequence advancement. Context
+    // streams riding a decode step (PD fusion) record immutable fields only;
+    // their slot lengths are unknown (omitted, not zero).
+    std::vector<Json> rows;
+    auto              append = [&](const auto& streams, const char* phase, bool sp_verify) {
+        for (const auto& stream : streams) {
+            const auto request = stream->recordedRequest();
+            // StreamGroups already validates one non-beam sequence for an active
+            // MTP cache snapshot. Avoid reading worker-owned token history via
+            // currentBatchSize() while the previous bookkeeping may still run.
+            const auto batch_size = stream->hasMtpCacheSnapshot() ? 1 : stream->currentBatchSize();
+            for (int i = 0; i < batch_size; ++i) {
+                Json row{{"phase", std::string(phase)}};
+                if (sp_verify)
+                    row["q_len"] = propose_step_ + 1;
+                else {
+                    row["input_len"] = stream->inputLength();
+                    row["reuse_len"] = stream->initialReuseLength();
+                }
+                if (request)
+                    row["request_id"] = "r" + std::to_string(request->id());
+                if (i != 0)
+                    row["sequence_id"] = i;
+                if (stream->isFakeStream())
+                    row["is_fake"] = true;
+                rows.push_back(std::move(row));
+            }
+        }
+    };
+    append(groups.decodeStreams(), "sp_verify", true);
+    append(groups.contextStreams(), "prefill", false);
+    // JSON numbers lose int64 precision in JavaScript and other double-based consumers.
+    Json record{{"schema_version", 1}, {"owner_id", recorder.owner()}, {"exec_id", std::to_string(record_id)}};
+    return std::make_shared<RecordedBatch>(recorder, std::move(record), std::move(rows));
+}
+
 absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams,
                                      MtpMetricsCollector&                metrics_collector) {
+    std::shared_ptr<MtpTargetLogprobs> early_target_logprobs_finalize_state;
     RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.mtp.decode_step(decode_stream_size=%zu)", streams.size());
 
+    const int64_t                   step_start_us      = autil::TimeUtility::currentTimeInMicroSeconds();
     RtpLLMExecutorMetricsCollector& executor_collector = metrics_collector.executor_collector;
 
     GptModelInputs  model_input;
@@ -1345,32 +1701,31 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
 
     SamplerOutput                         draft_sampler_output;
     speculative::SpeculativeSamplerOutput speculative_sampler_output;
+    MtpTargetLogprobs                     target_logprobs;
 
     // Placeholders shared across draftModelDecode and the post-rejection update.
-    torch::Tensor              draft_token_probs_d_t;
-    torch::Tensor              hidden_states_d_t;
-    torch::Tensor              draft_token_ids_t;
-    torch::Tensor              spec_token_ids_t;
-    std::vector<torch::Tensor> draft_probs_list;
-    torch::Event               accept_len_ready_event = cuda_graph::makeGraphEvent();
-    auto                       spec_logits_result     = std::make_shared<SpecLogitsVerifyRunner::LaunchResult>();
-    int64_t                    model_forward_us       = 0;
+    torch::Tensor                                  draft_token_probs_d_t;
+    torch::Tensor                                  hidden_states_d_t;
+    torch::Tensor                                  draft_token_ids_t;
+    torch::Tensor                                  spec_token_ids_t;
+    std::vector<torch::Tensor>                     draft_probs_list;
+    std::vector<GenerateStream::LinearReplayRound> replay_rounds;
+    torch::Event                                   accept_len_ready_event = cuda_graph::makeGraphEvent();
+    auto    spec_logits_result = std::make_shared<SpecLogitsVerifyRunner::LaunchResult>();
+    int64_t model_forward_us   = 0;
 
-    // Stream-async events are recorded on the main stream as soon as tensors
-    // become valid. rejection_event guards accept_len/tokens D2H; draft_event
-    // guards all_probs cloning. They stay null when stream-async is off.
+    // rejection_event guards accept_len/tokens D2H. draft_event guards the worker's
+    // sampler reads and also covers block-draft KV writes on the compute stream.
     std::shared_ptr<torch::Event> rejection_event;
     std::shared_ptr<torch::Event> draft_event;
     bool                          prev_bookkeeping_synced_for_spec_logits = false;
     bool                          spec_logits_async_launched              = false;
     bool                          spec_logits_processor_present           = false;
-    const int64_t                 step_start_us = autil::TimeUtility::currentTimeInMicroSeconds();
 
     // StreamGroups snapshots scheduling metadata. Wait for any mutable
     // bookkeeping/KV-swap state that has not yet reached a safe snapshot.
     waitPreviousBookkeepingBeforeStreamPreparation(streams);
     StreamGroups stream_groups(streams);
-
     // Phase-2 speculative recording: one record per decode step. The row
     // builder runs on this thread before the gather. The bookkeeping wait is
     // conditional: with a usable snapshot, the previous host update may still
@@ -1423,23 +1778,17 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
 
     // TODO(yinzhi): consider beam search & lora
 
-    // Transactional target side state cannot share the decode path with EPLB;
-    // validate before any rank starts forward work.
-    const auto target_execution_status =
-        validateSpeculativeTargetExecutionPolicy(speculativeTargetTransactionsEnabled(), expert_balancer_ != nullptr);
-    if (!target_execution_status.ok()) {
-        return target_execution_status;
-    }
+    DSparkRoundState         dspark_round_state;
+    DSparkPackedTargetLayout packed_target_layout;
+    DSparkVerifyPlan         dspark_verify_plan;
+    size_t                   batch_size = 0;
 
-    mtp::DSparkRoundState                     dspark_round_state;
-    size_t                                    batch_size = 0;
-
-    if (is_dspark_) {
+    if (is_block_draft_) {
         // Proposal and target verification are two model phases with different
         // token widths and cache roles. Keep the target gather output intact;
         // both inputs are derived from one immutable round state on rank 0.
-        // TP synchronization broadcasts numeric payloads in canonical tag
-        // order; every rank must retain its configured group identities.
+        // TP broadcasts numeric cache payloads, while group identities stay
+        // rank-local. Preserve each rank's gathered tags for the proposal too.
         GptModelInputs proposal_input = model_input;
         {
             RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(prepare_dspark_proposal_and_tp_sync)");
@@ -1454,7 +1803,6 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
             if (proposal_input.skip_run) {
                 return absl::OkStatus();
             }
-            beginProfiledWork();
             ensureModelInputsOnCuda(proposal_input, "decode.dspark_proposal_after_tp_sync");
         }
         batch_size = proposal_input.input_lengths.size(0);
@@ -1463,21 +1811,75 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         // preparation with the proposal graph. The prepare path expands the
         // synchronized proposal position bases to target-verify width locally.
         releaseAllModelBuffers();
-        launchTargetVerifyPrepareAsync(proposal_input, batch_size);
-        runDSparkProposal(proposal_input, stream_groups, dspark_round_state, draft_sampler_output, model_forward_us);
+        // Packed lengths are produced by this round's proposal. Preparing
+        // fixed-width metadata before they exist would bind the wrong request
+        // boundaries into both eager attention and graph replay.
+        if (!dspark_packed_verify_) {
+            launchTargetVerifyPrepareAsync(proposal_input, batch_size);
+        }
+        dspark_verify_plan = runDSparkProposal(
+            proposal_input, stream_groups, dspark_round_state, draft_sampler_output, model_forward_us);
 
         {
             RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(prepare_dspark_target_and_tp_sync)");
             if (isTpRank0()) {
-                batch_stream_processor_->prepareDSparkTargetVerifyModelInput(
-                    dspark_round_state, model_input, draft_sampler_output.token_ids, buffer_holder_);
-                draft_token_ids_t = model_input.combo_tokens.reshape(
-                    {static_cast<int64_t>(batch_size), static_cast<int64_t>(propose_step_ + 1)});
+                if (dspark_packed_verify_ && dspark_verify_plan.draft_budget >= 0
+                    && !draft_sampler_output.valid_draft_lengths.defined()) {
+                    packed_target_layout =
+                        prepareDSparkBoundedTargetVerifyModelInput(propose_step_,
+                                                                   dspark_round_state,
+                                                                   model_input,
+                                                                   draft_sampler_output.token_ids,
+                                                                   draft_sampler_output.confidence_rates,
+                                                                   dspark_verify_plan.stable_order,
+                                                                   dspark_verify_plan.draft_budget,
+                                                                   buffer_holder_,
+                                                                   draft_sampler_output.valid_draft_lengths,
+                                                                   &draft_sampler_output.token_ids,
+                                                                   dspark_verify_plan.capacity.has_value());
+                } else if (dspark_packed_verify_ && draft_sampler_output.valid_draft_lengths.defined()) {
+                    packed_target_layout =
+                        prepareDSparkPackedTargetVerifyModelInput(propose_step_,
+                                                                  dspark_round_state,
+                                                                  model_input,
+                                                                  draft_sampler_output.token_ids,
+                                                                  draft_sampler_output.valid_draft_lengths,
+                                                                  dspark_verify_plan.draft_budget,
+                                                                  buffer_holder_,
+                                                                  &draft_sampler_output.token_ids,
+                                                                  dspark_verify_plan.capacity.has_value());
+                } else {
+                    prepareDSparkTargetVerifyModelInput(propose_step_,
+                                                        dspark_round_state,
+                                                        model_input,
+                                                        draft_sampler_output.token_ids,
+                                                        buffer_holder_,
+                                                        &draft_sampler_output.token_ids);
+                }
+                model_input.is_packed_target_verify = packed_target_layout.packed_to_dense.defined();
+                if (dspark_verify_plan.capacity) {
+                    RTP_LLM_CHECK_WITH_INFO(
+                        model_input.is_packed_target_verify
+                            && model_input.input_lengths.numel() == dspark_verify_plan.capacity->real_batch
+                            && model_input.combo_tokens.numel() == dspark_verify_plan.capacity->query_rows,
+                        "DSpARK real target rows must match the plan frozen before proposal");
+                }
+                // Logits processors and rejection sampling retain the physical
+                // gamma stride. Only the model/feature-commit rows are packed.
+                draft_token_ids_t = packed_target_layout.dense_tokens.defined() ?
+                                        packed_target_layout.dense_tokens :
+                                        model_input.combo_tokens.reshape({static_cast<int64_t>(batch_size),
+                                                                          static_cast<int64_t>(propose_step_ + 1)});
                 ensureModelInputsOnCuda(model_input, "decode.prepare_dspark_target_verify");
             }
             mtp::applyCacheStrideToModelInput(model_input, cache_manager_->cacheConfig());
             tpSyncModelInputs(model_input, parallelism_config_);
             ensureModelInputsOnCuda(model_input, "decode.dspark_target_verify_after_tp_sync");
+        }
+        if (dspark_packed_verify_) {
+            // The proposal has now fixed the live request lengths. Preserve
+            // that immutable geometry while preparing on the auxiliary stream.
+            launchTargetVerifyPrepareAsync(model_input, batch_size, /*geometry_ready=*/true);
         }
     } else {
         {
@@ -1490,13 +1892,16 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                 } else {
                     batch_stream_processor_->prepareDecodeDraftModelInput(stream_groups, model_input, buffer_holder_);
                 }
+                if (cache_manager_) {
+                    RETURN_IF_STATUS_ERROR(batch_stream_processor_->gatherLinearReplayInputs(
+                        stream_groups, cache_manager_->cacheConfig(), model_input, buffer_holder_, replay_rounds));
+                }
                 ensureModelInputsOnCuda(model_input, "decode.prepare_decode_input");
             }
             tpSyncModelInputs(model_input, parallelism_config_);
             if (model_input.skip_run) {
                 return absl::OkStatus();
             }
-            beginProfiledWork();
             ensureModelInputsOnCuda(model_input, "decode.after_tp_sync");
         }
         batch_size = model_input.input_lengths.size(0);
@@ -1510,15 +1915,36 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         }
     }
 
+    const uint64_t writeback_step = cache_manager_ ? cache_manager_->beginWritebackStep() : 0;
     spec_logits_processor_present =
         isTpRank0() && !warm_up_ && !model_input.is_fake_stream && hasSpecLogitsProcessor(streams);
+
+    auto&      sp_metrics        = metrics_collector.sp_engine_collector;
+    const bool measure_main_wait = useStreamAsync() && isTpRank0() && !model_input.is_fake_stream;
+    if (measure_main_wait) {
+        sp_metrics.main_thread_wait_bookkeeping_us = 0;
+        sp_metrics.main_thread_wait_spec_verify_us = 0;
+    }
+    // These joins run on normal_engine_loop. Measure only its remaining host
+    // wait, not the worker's full task duration or CUDA stream completion.
+    auto sync_previous_bookkeeping = [&] {
+        const auto start = std::chrono::steady_clock::now();
+        spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
+        if (measure_main_wait) {
+            sp_metrics.main_thread_wait_bookkeeping_us +=
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+        }
+    };
+
+    auto draft_tokens_ready_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+    draft_tokens_ready_event->record(cuda_graph::graphGetCurrentStream());
 
     auto launch_spec_logits_verify_async = [&](torch::Tensor                 draft_tokens,
                                                std::shared_ptr<torch::Event> tokens_ready_event) {
         if (useStreamAsync() && useDropBroadSync()) {
             RTP_LLM_PROFILE_SCOPE_DYNAMIC(
                 "executor.mtp.decode_step(wait_prev_bookkeeping_pre_spec_logits,stream_count=%zu)", streams.size());
-            spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
+            sync_previous_bookkeeping();
             stream_groups                           = StreamGroups(streams);
             prev_bookkeeping_synced_for_spec_logits = true;
         }
@@ -1544,9 +1970,65 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         spec_logits_async_launched = true;
     };
 
-    // Both proposal implementations have now produced the same target-verify
-    // rows. Launch once here so spec-logits D2H/CPU work overlaps target verify.
-    auto launch_spec_logits_phase = [&]() {
+    // Launch draft-prefill prepare BEFORE target verify forward so it overlaps
+    // with target verify GPU work instead of running serially after it. Sync
+    // on this prepare happens just before draft_model_forward below.
+    // DSpARK commit reuses the verify token/length geometry verbatim. Only its
+    // rank-local feature tensor is bound after target forward, so attention
+    // preparation can overlap target verification just like ordinary MTP.
+    launchDraftPrefillPrepareAsync(model_input);
+
+    {
+        int64_t start_time_us      = autil::TimeUtility::currentTimeInMicroSeconds();
+        auto    run_target_forward = [&]() {
+            try {
+                model_output = runTargetVerifyForward(model_input, stream_groups);
+            } catch (...) {
+                recordLinearReplayLastUse(replay_rounds);
+                throw;
+            }
+            recordLinearReplayLastUse(replay_rounds);
+
+            if (!model_input.is_fake_stream && isTpRank0() && stream_groups.needReturnLogProbs()) {
+                target_logprobs = captureMtpDecodeTargetLogprobs(
+                    model_output.logits, stream_groups.maxTopLogProbs(), static_cast<int64_t>(vocab_size_));
+                if (packed_target_layout.packed_to_dense.defined()) {
+                    target_logprobs.packed_to_dense = packed_target_layout.packed_to_dense;
+                    target_logprobs.dense_row_count = static_cast<int64_t>(batch_size * (propose_step_ + 1));
+                }
+            }
+        };
+        if (is_dspark_ && isTpRank0()) {
+            // The owner freezes this round's total before proposal. A full-width
+            // fallback still verifies gamma drafts per request; tensor sizes are
+            // host metadata, so tracing never reads device lengths or waits on GPU.
+            const int64_t total_draft_budget = dspark_verify_plan.draft_budget >= 0 ?
+                                                   dspark_verify_plan.draft_budget :
+                                                   static_cast<int64_t>(batch_size * propose_step_);
+            RTP_LLM_PROFILE_SCOPE_DYNAMIC(
+                "executor.mtp.dspark_target_verify_budget(confidence_mode=%s,budget_mode=%s,"
+                "avg_draft_budget_per_request=%ld,total_draft_budget=%ld,batch=%zu,query_rows=%ld,packed=%d,fake=%d)",
+                dspark_confidence_mode_.c_str(),
+                dspark_adaptive_budget_ ? "adaptive" : "fixed",
+                batch_size ? total_draft_budget / static_cast<int64_t>(batch_size) : 0,
+                total_draft_budget,
+                batch_size,
+                model_input.combo_tokens.numel(),
+                model_input.is_packed_target_verify,
+                model_input.is_fake_stream);
+            run_target_forward();
+        } else {
+            run_target_forward();
+        }
+        mtp::maybeOverrideLastHiddenWithMtpBuffer(model_output, *model_, model_input.combo_tokens.numel());
+        model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
+    }
+
+    SamplerOutput sampler_output;
+    auto          run_sampling_and_cap = [&]() -> absl::Status {
+        // Submit target verify before waiting for previous bookkeeping in the launch
+        // helper. The earlier token-ready event lets spec-logits D2H/CPU work still
+        // overlap target GPU work that remains in flight.
         if (spec_logits_processor_present && propose_step_ > 1 && draft_token_ids_t.defined()) {
             RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(launch_spec_logits_verify_async)");
             const int64_t expected_verify_tokens =
@@ -1556,102 +2038,14 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                                     "spec logits verify tokens mismatch: got %ld, expected %ld",
                                     actual_verify_tokens,
                                     expected_verify_tokens);
-            auto draft_tokens_ready_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
-            draft_tokens_ready_event->record(cuda_graph::graphGetCurrentStream());
-            launch_spec_logits_verify_async(draft_token_ids_t, std::move(draft_tokens_ready_event));
-        }
-    };
-    if (speculativeTargetTransactionsEnabled()) {
-        absl::Status local_spec_logits_launch_status;
-        try {
-            launch_spec_logits_phase();
-        } catch (const std::exception& e) {
-            local_spec_logits_launch_status = absl::InternalError(std::string("spec-logits launch threw: ") + e.what());
-        } catch (...) {
-            local_spec_logits_launch_status = absl::InternalError("spec-logits launch threw an unknown exception");
-        }
-        auto global_spec_logits_launch_status =
-            rendezvousSpeculativeTargetPhaseStatus(local_spec_logits_launch_status, "spec-logits launch");
-        if (!global_spec_logits_launch_status.ok()) {
-            return global_spec_logits_launch_status;
-        }
-    } else {
-        // Preserve legacy exception/check behavior when the target has no
-        // transactional side state requiring a TP rendezvous.
-        launch_spec_logits_phase();
-    }
-
-    // Launch draft-prefill prepare BEFORE target verify forward so it overlaps
-    // with target verify GPU work instead of running serially after it. Sync
-    // on this prepare happens just before draft_model_forward below.
-    // DSpARK commit reuses the verify token/length geometry verbatim. Only its
-    // rank-local feature tensor is bound after target forward, so attention
-    // preparation can overlap target verification just like ordinary MTP.
-    launchDraftPrefillPrepareAsync(model_input);
-
-    SpeculativeTargetCommitGuard target_commit_guard(model_.get());
-
-    {
-        int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
-        if (speculativeTargetTransactionsEnabled()) {
-            std::string target_forward_error;
-            try {
-                model_output = runTargetVerifyForward(model_input, stream_groups);
-            } catch (const std::exception& e) {
-                target_forward_error = std::string("target verify forward threw: ") + e.what();
-            } catch (...) {
-                target_forward_error = "target verify forward threw an unknown exception";
-            }
-            if (!target_forward_error.empty()) {
-                // A rank-local exception may have escaped while another TP
-                // rank is still inside a model collective. Do not attempt a
-                // second collective here: abort local tentative state and
-                // fail-stop TP jobs so a partial forward cannot continue.
-                target_commit_guard.dismiss();
-                rollbackSpeculativeTargetStateBestEffort("target verify forward");
-                if (parallelism_config_.tp_size > 1) {
-                    RTP_LLM_LOG_ERROR("%s on TP rank %d; terminating to avoid a collective deadlock",
-                                      target_forward_error.c_str(),
-                                      tp_rank_);
-                    std::terminate();
-                }
-                return absl::InternalError(target_forward_error);
-            }
-        } else {
-            // Preserve legacy native-exception behavior for ordinary targets.
-            model_output = runTargetVerifyForward(model_input, stream_groups);
+            launch_spec_logits_verify_async(draft_token_ids_t, draft_tokens_ready_event);
         }
 
-        if (speculativeTargetTransactionsEnabled()) {
-            absl::Status local_hidden_override_status;
-            try {
-                mtp::maybeOverrideLastHiddenWithMtpBuffer(model_output, *model_, model_input.combo_tokens.numel());
-            } catch (const std::exception& e) {
-                local_hidden_override_status =
-                    absl::InternalError(std::string("post-target hidden override threw: ") + e.what());
-            } catch (...) {
-                local_hidden_override_status =
-                    absl::InternalError("post-target hidden override threw an unknown exception");
-            }
-            auto global_hidden_override_status =
-                rendezvousSpeculativeTargetPhaseStatus(local_hidden_override_status, "post-target hidden override");
-            if (!global_hidden_override_status.ok()) {
-                target_commit_guard.dismiss();
-                return global_hidden_override_status;
-            }
-        } else {
-            mtp::maybeOverrideLastHiddenWithMtpBuffer(model_output, *model_, model_input.combo_tokens.numel());
-        }
-        model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
-    }
-
-    SamplerOutput sampler_output;
-    auto          run_sampling_and_cap = [&]() -> absl::Status {
         // trick: update draft sampler output after spec decode to avoid kernel launch overhead
         if (isTpRank0()) {
             RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(update_draft_sampler_output)");
             if (!model_input.is_fake_stream) {
-                if (is_dspark_) {
+                if (is_block_draft_) {
                     // Round-head propose already populated draft_sampler_output, post process is not needed.
                 } else if (propose_step_ == 1) {
                     batch_stream_processor_->updateOneStepDraftSamplerOutput(
@@ -1672,7 +2066,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
             if (useStreamAsync() && useDropBroadSync()) {
                 RTP_LLM_PROFILE_SCOPE_DYNAMIC(
                     "executor.mtp.decode_step(wait_prev_bookkeeping_pre_spec_logits,stream_count=%zu)", streams.size());
-                spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
+                sync_previous_bookkeeping();
                 stream_groups                           = StreamGroups(streams);
                 prev_bookkeeping_synced_for_spec_logits = true;
             }
@@ -1687,7 +2081,13 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
 
         if (spec_logits_async_launched) {
             RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(wait_spec_logits_verify_async)");
+            const auto start = std::chrono::steady_clock::now();
             spec_logits_verify_async_runner_.sync(cuda_graph::graphGetCurrentStream());
+            if (measure_main_wait) {
+                sp_metrics.main_thread_wait_spec_verify_us =
+                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start)
+                        .count();
+            }
         }
         if (spec_logits_processor_present && !spec_logits_result->has_active_processor) {
             return absl::InternalError(
@@ -1695,24 +2095,18 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                          "disable MTP/async or implement spec verify for this processor");
         }
 
-        // Keep legacy EPLB ordering after draft/spec-logits preparation.
-        if (expert_balancer_) {
-            RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(eplb_step_forward)");
-            int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
-            expert_balancer_->stepForward(*model_, executor_collector);
-            executor_collector.eplb_step_latency_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
-        }
-
         if (isTpRank0()) {
             RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(rejection_sampling)");
 
             if (model_input.is_fake_stream) {
                 speculative_sampler_output.accept_len =
-                    torch::full({1},
-                                (int64_t)(propose_step_ + 1),
-                                torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+                    draft_sampler_output.valid_draft_lengths.defined() ?
+                                 draft_sampler_output.valid_draft_lengths + 1 :
+                                 torch::full({static_cast<int64_t>(batch_size)},
+                                    static_cast<int64_t>(propose_step_ + 1),
+                                    torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
                 speculative_sampler_output.accept_tokens =
-                    torch::zeros({1, (int64_t)(propose_step_ + 1)},
+                    torch::zeros({static_cast<int64_t>(batch_size), static_cast<int64_t>(propose_step_ + 1)},
                                  torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
             } else {
                 // gatherSpecSamplerInput reads host stream state updated by the previous
@@ -1721,71 +2115,60 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                 if (useStreamAsync() && useDropBroadSync() && !prev_bookkeeping_synced_for_spec_logits) {
                     RTP_LLM_PROFILE_SCOPE_DYNAMIC(
                         "executor.mtp.decode_step(wait_prev_bookkeeping_pre_sampler,stream_count=%zu)", streams.size());
-                    spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
+                    sync_previous_bookkeeping();
                     // Rebuild after waiting so cached maxSeqLen/batch sizes reflect
                     // the host stream state that sampler input is about to read.
                     stream_groups = StreamGroups(streams);
                 }
 
                 // target model sample
-                auto sampler_input_status = batch_stream_processor_->gatherSpecSamplerInput(
-                    stream_groups, model_output, *spec_logits_result, draft_sampler_output.token_ids);
-                if (!sampler_input_status.ok()) {
-                    return sampler_input_status.status();
+                CHECK_AND_RETURN_REF(
+                    sampler_input,
+                    batch_stream_processor_->gatherSpecSamplerInput(
+                        stream_groups, model_output, draft_sampler_output.token_ids, d2t_map_.defined()));
+                if (packed_target_layout.packed_to_dense.defined()) {
+                    sampler_input.row_mapping =
+                        SamplingRowMapping{packed_target_layout.packed_to_dense, packed_target_layout.dense_to_packed};
                 }
-                auto& sampler_input = sampler_input_status.value();
+                SpecLogitsVerifyRunner::applyMaskToLogits(sampler_input.logits,
+                                                          *spec_logits_result,
+                                                          sampler_input.vocab_size,
+                                                          packed_target_layout.dense_to_packed);
                 holdSamplerInputHostBuffers(buffer_holder_, sampler_input);
-                sampler_output           = std::move(sampler_->forward(sampler_input));
-                sampler_output.all_probs = sampler_output.all_probs.reshape(
-                    {(int64_t)batch_size, (int64_t)(propose_step_ + 1), (int64_t)vocab_size_});
+                sampler_output           = sampler_->forward(sampler_input);
+                sampler_output.all_probs = reshapeMtpTargetAllProbs(sampler_output.all_probs,
+                                                                    static_cast<int64_t>(batch_size),
+                                                                    static_cast<int64_t>(propose_step_ + 1),
+                                                                    sampler_output.all_probs.size(1));
+                if (sampler_output.all_probs_indices.defined()) {
+                    sampler_output.all_probs_indices =
+                        sampler_output.all_probs_indices.reshape(sampler_output.all_probs.sizes());
+                    if (d2t_map_.defined()) {
+                        // The legacy draft-to-target map may be non-injective.
+                        // Keep its existing dense probability contract.
+                        auto dense = torch::zeros({static_cast<int64_t>(batch_size),
+                                                   static_cast<int64_t>(propose_step_ + 1),
+                                                   sampler_input.logits.size(1)},
+                                                  sampler_output.all_probs.options());
+                        dense.scatter_(2, sampler_output.all_probs_indices.to(torch::kLong), sampler_output.all_probs);
+                        sampler_output.all_probs         = std::move(dense);
+                        sampler_output.all_probs_indices = torch::Tensor();
+                    }
+                }
 
                 // rejection sampling
-                auto params = gatherSpeculativeSamplingParams(streams);
-                mtp::runRejectionSampling(*speculative_sampler_,
-                                          params,
-                                          draft_sampler_output,
-                                          sampler_output,
-                                          *spec_logits_result,
-                                          speculative_sampler_output);
+                speculative_sampler_output =
+                    speculative_sampler_->forward(streams, draft_sampler_output, sampler_output);
+                applySpecLogitsAcceptLenCap(
+                    *spec_logits_result, sampler_output, speculative_sampler_output, batch_size, propose_step_);
             }
         }
         return absl::OkStatus();
     };
-
-    absl::Status local_sampling_status;
-    if (model_ != nullptr && model_->hasSpeculativeTargetCommitHooks()) {
-        try {
-            local_sampling_status = run_sampling_and_cap();
-        } catch (const std::exception& e) {
-            local_sampling_status = absl::InternalError(std::string("sampling/cap threw: ") + e.what());
-        } catch (...) {
-            local_sampling_status = absl::InternalError("sampling/cap threw an unknown exception");
-        }
-    } else {
-        // Preserve the legacy no-hook behavior: StatusOr failures are returned,
-        // while native exceptions still propagate to the executor boundary.
-        local_sampling_status = run_sampling_and_cap();
-    }
-    auto global_sampling_status = rendezvousSpeculativeTargetSamplingStatus(local_sampling_status);
-    if (!global_sampling_status.ok()) {
-        target_commit_guard.dismiss();
-        return global_sampling_status;
-    }
-
-    {
-        RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(commit_target_side_state)");
-        auto status = prepareAndCommitSpeculativeTargetState(
-            speculative_sampler_output.accept_len, batch_size, model_input.is_fake_stream);
-        if (!status.ok()) {
-            // The helper has already issued the rank-symmetric abort.
-            target_commit_guard.dismiss();
-            return status;
-        }
-        target_commit_guard.dismiss();
-    }
+    RETURN_IF_STATUS_ERROR(run_sampling_and_cap());
 
     if (isTpRank0()) {
-        if (is_dspark_) {
+        if (is_block_draft_) {
             // Target verify wrote its aux features into the shared MTP hidden
             // buffer inside the (possibly graphed) forward; replay does not
             // advance the Python-side row count, so pass the explicit verify
@@ -1796,11 +2179,11 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
             batch_stream_processor_->updateDecodePostDraftModelInput(
                 model_input, model_output, speculative_sampler_output, batch_size, hidden_states_d_t, buffer_holder_);
         }
-        if (metrics_reporter_) {
+        if (metrics_reporter_ || dspark_confidence_mode_ != "off") {
             accept_len_ready_event.record(cuda_graph::graphGetCurrentStream());
         }
     } else {
-        if (is_dspark_) {
+        if (is_block_draft_) {
             RTP_LLM_CHECK_WITH_INFO(model_output.all_hidden_states.defined(),
                                     "dspark target TP rank did not bind the MTP hidden buffer");
             batch_stream_processor_->updateDecodePostDSparkCommitInput(
@@ -1820,31 +2203,58 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         rejection_event->record(cuda_graph::graphGetCurrentStream());
     }
 
-    // The post-rejection input is final here: fork the draft-prefill prepare so
-    // its host work and mirror D2H waits overlap the post-rejection broadcast
-    // and the commit's GPU tail instead of serializing the step boundary. The
-    // runner joins below before runDraftPrefillForward; a worker failure
-    // surfaces at that sync, before the forward consumes the prepared state.
-    // The prepare reads only lengths/tables/metadata, all final at this point;
-    // the tensors the broadcast overwrites in place on non-root ranks are
-    // consumed inside the forward, after the join.
+    // When the broadcast changes only value tensors, the optional prepare
+    // can overlap it and join before the draft forward consumes the metadata.
     launchDraftPrefillPrepareAsync(model_input, /*post_rejection=*/true);
     broadcastPostRejectionInputs(model_input);
 
     draft_prefill_prepare_runner_.sync(cuda_graph::graphGetCurrentStream());
 
     {
+        // Sampling is complete; early finalization releases the raw target logits before the next round.
+        model_output.logits   = torch::Tensor();
         int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
         // DSpARK tail = commit only: dense verify rows into the draft
         // feature KV (incremental-prefill shape; output unused). The next
         // round's proposal is produced at the next round head, from this
         // freshly committed ring.
-        draft_prefill_model_output = runDraftPrefillForward(model_input);
+        if (!warm_up_ && useStreamAsync() && target_logprobs.retainsFullLmHeadStorage()) {
+            early_target_logprobs_finalize_state = launchEarlyMtpTargetLogprobsFinalize(
+                stream_groups, speculative_sampler_output, std::move(target_logprobs), rejection_event);
+            model_output.logits = torch::Tensor();
+        }
+        try {
+            draft_prefill_model_output = runDraftPrefillForward(model_input);
+        } catch (...) {
+            finishEarlyMtpTargetLogprobsFinalize(early_target_logprobs_finalize_state, target_logprobs);
+            throw;
+        }
+        finishEarlyMtpTargetLogprobsFinalize(early_target_logprobs_finalize_state, target_logprobs);
         model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
-    if (!isTpRank0() || warm_up_ || streams.size() == 0 || model_input.is_fake_stream) {
-        cudaSyncAndCheck();
+    std::shared_ptr<torch::Event> dspark_budget_finish;
+    if (dspark_verify_plan.start_event) {
+        // Device elapsed time includes proposal, packed target, sampling and
+        // feature commit, including their stream dependencies and launch gaps.
+        // Do not optimize using host enqueue time or target-only timings.
+        dspark_budget_finish = std::make_shared<torch::Event>(GRAPH_DEVICE_TYPE, c10::EventFlag::BACKEND_DEFAULT);
+        dspark_budget_finish->record(cuda_graph::graphGetCurrentStream());
+    }
+
+    if (warm_up_ || !isTpRank0() || streams.size() == 0 || model_input.is_fake_stream) {
+        if (warm_up_) {
+            cudaSyncAndCheck();
+        } else {
+            fenceModelBufferRelease();
+        }
+
+        if (writeback_step != 0) {
+            // Buffer release fences the previous round, not this round's KV writes.
+            auto ready = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+            ready->record(cuda_graph::graphGetCurrentStream());
+            cache_manager_->publishWritebackStep(writeback_step, ready);
+        }
         releaseAllModelBuffers();
         return absl::OkStatus();
     }
@@ -1853,7 +2263,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     SamplerOutput draft_prefill_sampler_output;
     {
         RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(draft_model_sample)");
-        if (is_dspark_) {
+        if (is_block_draft_) {
             // Tail is commit-only; the proposal lives and dies inside one
             // round, so no bookkeeping/PD channel carries it anymore.
         } else {
@@ -1863,84 +2273,82 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         }
     }
 
-    // Record after draft_model_sample so worker all_probs/token_ids reads wait
-    // on the earliest valid point, not metrics or dispatch slicing.
-    if (useStreamAsync()) {
+    // Record after the draft forward and sampling, before output dispatch can finish the request.
+    if (useStreamAsync() || is_block_draft_ || writeback_step != 0) {
         draft_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+        // Include asynchronous sampling results in the worker's final KV-use fence.
+        if (speculative_sampler_output.graph_buffers) {
+            speculative_sampler_output.transfer_done_event->block(cuda_graph::graphGetCurrentStream());
+        }
         draft_event->record(cuda_graph::graphGetCurrentStream());
     }
+    if (is_block_draft_ || writeback_step != 0) {
+        for (const auto& stream : streams) {
+            stream->setKVCacheWriteProgress(writeback_step, draft_event);
+        }
+    }
 
-    if (metrics_reporter_) {
-        collectDecodeMetrics(
-            stream_groups, accept_len_ready_event, speculative_sampler_output, metrics_collector, model_forward_us);
+    metrics_collector.frontend_decode_step = std::make_unique<FrontendMetricsStep<GenerateStreamPtr>>(
+        stream_groups.allStreams(), isKmonMetricReportingEnabled() && isTpRank0() && !warm_up_);
+    if ((isKmonMetricReportingEnabled() && (metrics_reporter_ || !metrics_collector.frontend_decode_step->empty()))
+        || dspark_confidence_mode_ != "off") {
+        torch::Tensor confidence_valid_lengths = draft_sampler_output.valid_draft_lengths;
+        if (draft_sampler_output.confidence_rates.defined() && spec_logits_result) {
+            confidence_valid_lengths = snapshotConfidenceValidLengths(confidence_valid_lengths,
+                                                                      *spec_logits_result,
+                                                                      draft_sampler_output.confidence_rates.device(),
+                                                                      accept_len_ready_event);
+        }
+        collectDecodeMetrics(stream_groups,
+                             accept_len_ready_event,
+                             speculative_sampler_output,
+                             metrics_collector,
+                             model_forward_us,
+                             draft_sampler_output.confidence_rates,
+                             confidence_valid_lengths,
+                             dspark_verify_plan.draft_budget);
     }
 
     if (batch_record) {
         batch_record->setStepDurationUs(autil::TimeUtility::currentTimeInMicroSeconds() - step_start_us);
     }
-    auto dispatch_result = dispatchDecodeOutput(stream_groups,
-                                                streams,
-                                                speculative_sampler_output,
-                                                model_input.combo_position_ids,
-                                                model_input.kv_cache_block_id,
-                                                model_input.kv_cache_kernel_block_id,
-                                                std::move(draft_prefill_model_output),
-                                                std::move(draft_prefill_sampler_output),
-                                                std::move(rejection_event),
-                                                std::move(draft_event),
-                                                std::move(batch_record));
+    torch::Tensor next_history;
+    auto          dispatch_result =
+        dispatchDecodeOutput(stream_groups,
+                             streams,
+                             speculative_sampler_output,
+                             std::move(target_logprobs),
+                             packed_target_layout.packed_to_dense.defined() ? packed_target_layout.dense_position_ids :
+                                                                              model_input.combo_position_ids,
+                             model_input.kv_cache_block_id,
+                             model_input.kv_cache_kernel_block_id,
+                             std::move(draft_prefill_model_output),
+                             std::move(draft_prefill_sampler_output),
+                             model_input.linear_replay,
+                             replay_rounds,
+                             std::move(rejection_event),
+                             std::move(draft_event),
+                             engram_anchor_windows,
+                             next_history,
+                             std::move(batch_record));
+    if (dispatch_result.ok() && dspark_budget_finish
+        && std::none_of(speculative_sampler_output.processor_errors.begin(),
+                        speculative_sampler_output.processor_errors.end(),
+                        [](const auto& error) { return error.has_value(); })) {
+        stageDSparkBudgetObservation(
+            dspark_verify_plan, draft_sampler_output.confidence_rates, std::move(dspark_budget_finish));
+    }
     if (dispatch_result.ok() && engram_anchor_windows.defined()) {
-        auto next_history = MtpBatchStreamProcessor::advanceEngramTokenWindows(
-            engram_anchor_windows, speculative_sampler_output.accept_tokens, speculative_sampler_output.accept_len);
+        if (!next_history.defined()) {
+            next_history = MtpBatchStreamProcessor::advanceEngramTokenWindows(
+                engram_anchor_windows, speculative_sampler_output.accept_tokens, speculative_sampler_output.accept_len);
+        }
         int64_t row = 0;
         for (const auto& stream : stream_groups.allStreams()) {
             stream->setEngramTokenWindowGpu(next_history.narrow(0, row++, 1));
         }
     }
     return dispatch_result;
-}
-
-std::shared_ptr<RecordedBatch> MtpExecutor::buildSpVerifyRecord(int64_t record_id, const StreamGroups& groups) const {
-    auto& recorder = ExecutionRecorder::instance();
-    using Json     = ExecutionRecorder::Json;
-    // One row per request slot in updateStreams slice order (decode streams
-    // first, then context streams) so dispatch-side timing slices stay in
-    // bounds. Verify rows carry the engine-level verify width as q_len: the
-    // draft proposal loop stays invisible to replay, which only needs
-    // (kv_len, q_len, accept_len) to rebuild sequence advancement. Context
-    // streams riding a decode step (PD fusion) record immutable fields only;
-    // their slot lengths are unknown (omitted, not zero).
-    std::vector<Json> rows;
-    auto              append = [&](const auto& streams, const char* phase, bool sp_verify) {
-        for (const auto& stream : streams) {
-            const auto request = stream->recordedRequest();
-            // StreamGroups already validates one non-beam sequence for an active
-            // MTP cache snapshot. Avoid reading worker-owned token history via
-            // currentBatchSize() while the previous bookkeeping may still run.
-            const auto batch_size = stream->hasMtpCacheSnapshot() ? 1 : stream->currentBatchSize();
-            for (int i = 0; i < batch_size; ++i) {
-                Json row{{"phase", std::string(phase)}};
-                if (sp_verify)
-                    row["q_len"] = propose_step_ + 1;
-                else {
-                    row["input_len"] = stream->inputLength();
-                    row["reuse_len"] = stream->initialReuseLength();
-                }
-                if (request)
-                    row["request_id"] = "r" + std::to_string(request->id());
-                if (i != 0)
-                    row["sequence_id"] = i;
-                if (stream->isFakeStream())
-                    row["is_fake"] = true;
-                rows.push_back(std::move(row));
-            }
-        }
-    };
-    append(groups.decodeStreams(), "sp_verify", true);
-    append(groups.contextStreams(), "prefill", false);
-    // JSON numbers lose int64 precision in JavaScript and other double-based consumers.
-    Json record{{"schema_version", 1}, {"owner_id", recorder.owner()}, {"exec_id", std::to_string(record_id)}};
-    return std::make_shared<RecordedBatch>(recorder, std::move(record), std::move(rows));
 }
 
 void MtpExecutor::waitPreviousBookkeepingBeforeStreamPreparation(const std::list<GenerateStreamPtr>& streams) {
@@ -1966,6 +2374,25 @@ void MtpExecutor::waitPreviousBookkeepingBeforeStreamPreparation(const std::list
     spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
 }
 
+bool MtpExecutor::v41AsyncCacheReservationAllowed(const std::string& model_type,
+                                                  RoleType           role_type,
+                                                  int                tp_size,
+                                                  bool               linear_attention) {
+    return model_type == "deepseek_v41" && role_type == RoleType::DECODE && tp_size == 1 && !linear_attention;
+}
+
+std::shared_ptr<torch::Event> MtpExecutor::bookkeepingReadyEvent(bool v41_async_reservation,
+                                                                 const std::shared_ptr<torch::Event>& transfer_event,
+                                                                 const std::shared_ptr<torch::Event>& draft_event) {
+    // The existing draft event is recorded on the same engine stream after
+    // accept D2H and the last KV-consuming commit. Reuse that later fence for
+    // the worker's existing single wait: publishing completion can then release
+    // a finished/cancelled stream without racing its final draft KV accesses.
+    RTP_LLM_CHECK_WITH_INFO(!v41_async_reservation || draft_event != nullptr,
+                            "V4.1 async cache reservation requires the final draft KV-use event");
+    return v41_async_reservation ? draft_event : transfer_event;
+}
+
 bool MtpExecutor::mustWaitBeforeStreamPreparation(bool stream_async,
                                                   bool drop_broad_sync,
                                                   bool linear_attention,
@@ -1973,18 +2400,22 @@ bool MtpExecutor::mustWaitBeforeStreamPreparation(bool stream_async,
     return stream_async && (!drop_broad_sync || (linear_attention && !cache_snapshot_ready));
 }
 
-void MtpExecutor::launchTargetVerifyPrepareAsync(const GptModelInputs& model_input, size_t batch_size) {
-    if (!useAsyncPrepare()) {
+void MtpExecutor::launchTargetVerifyPrepareAsync(const GptModelInputs& model_input,
+                                                 size_t                batch_size,
+                                                 bool                  geometry_ready) {
+    // Ordinary multi-step draft decode expands and broadcasts explicit target
+    // positions later. Let target forward prepare from those final inputs.
+    if (!useAsyncPrepare() || (!is_block_draft_ && propose_step_ > 1 && model_input.combo_position_ids.defined())) {
         return;
     }
     const auto& cache_cfg = cache_manager_->cacheConfig();
     // NOTE: combo_tokens never used in prepare stage, so it is safe to use shallow copy
     auto model_input_copy = model_input;
     mtp::applyCacheStrideToModelInput(model_input_copy, cache_cfg);
-    if (is_dspark_) {
+    if (is_block_draft_ && !geometry_ready) {
         batch_stream_processor_->expandDSparkTargetVerifyPositionIdsFromProposal(model_input_copy);
     }
-    {
+    if (!geometry_ready) {
         RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(prepare_target_verify_input)");
         const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
         // Async prepare only needs the token count for metadata/cudagraph sizing.
@@ -2063,17 +2494,24 @@ void MtpExecutor::launchTargetVerifyPrepareAsync(const GptModelInputs& model_inp
 }
 
 void MtpExecutor::launchDraftPrefillPrepareAsync(const GptModelInputs& model_input, bool post_rejection) {
+    if (mtp_indexer_share_enabled_) {
+        return;
+    }
+    // COMPACT draft lengths are finalized by rejection sampling and TP input
+    // sync. Draft forward prepares from the final inputs after both.
+    if (!is_block_draft_ && batch_stream_processor_->draftInputLayout() == mtp::DraftInputLayout::COMPACT) {
+        return;
+    }
     if (post_rejection) {
-        // The pre-rejection fork (non-hooks mode) already prepared this step;
+        // With async prepare enabled, the pre-rejection fork prepared this step.
         // AsyncRunner is single-slot, so a second launch would serialize on it.
         if (!useAsyncDraftPreparePostRejection() || useAsyncPrepare()) {
             return;
         }
         // The host pipeline's tpSyncModelInputs rewrites non-root input
         // metadata (lengths, tables) inside the broadcast step, so only the
-        // device-state pipeline — which broadcasts value tensors only — may
-        // fork the prepare before it. The host pipeline keeps the sync
-        // rebuild inside runDraftPrefillForward.
+        // device-state pipeline, which broadcasts value tensors only, may
+        // fork the prepare before it.
         if (!(useStreamAsync() || useAsyncDeviceState())) {
             return;
         }
@@ -2083,8 +2521,10 @@ void MtpExecutor::launchDraftPrefillPrepareAsync(const GptModelInputs& model_inp
     const auto& mtp_cache_cfg = cache_manager_->getMTPModuleCacheConfig(0);
     // AsyncRunner value-captures model_input on its own stream/thread, so later
     // main-stream mutations cannot affect draft prefill prepare.
-    auto* draft_prefill_model = sp_prefill_draft_model_ ? sp_prefill_draft_model_.get() : draft_model_.get();
-    auto  model_input_copy    = model_input;
+    auto* draft_prefill_model         = sp_prefill_draft_model_ ? sp_prefill_draft_model_.get() : draft_model_.get();
+    auto  model_input_copy            = model_input;
+    model_input_copy.is_target_verify = is_block_draft_;
+    model_input_copy.is_draft_extend  = !is_block_draft_;
     mtp::applyCacheStrideToModelInput(model_input_copy, mtp_cache_cfg);
     ensureModelInputsOnCuda(model_input_copy, "decode.draft_prefill_prepare");
     auto input_ready_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
@@ -2096,9 +2536,6 @@ void MtpExecutor::launchDraftPrefillPrepareAsync(const GptModelInputs& model_inp
             checkModelInputsOnCuda(model_input_copy, "decode.draft_prefill_prepare.forwarded");
             draft_prefill_model->prepareAttentionInputs(model_input_copy);
         });
-    if (post_rejection) {
-        draft_prefill_prepare_forked_ = true;
-    }
 }
 
 GptModelOutputs MtpExecutor::runTargetVerifyForward(GptModelInputs& model_input, const StreamGroups& stream_groups) {
@@ -2106,6 +2543,11 @@ GptModelOutputs MtpExecutor::runTargetVerifyForward(GptModelInputs& model_input,
     // Verify rows contain generated text, while the gathered decode mask still
     // has only one entry per request rather than gamma+1 entries.
     model_input.text_tokens_mask = torch::Tensor();
+    RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.mtp.target_geometry(packed=%d,batch=%ld,query_rows=%ld,fake=%d)",
+                                  model_input.is_packed_target_verify,
+                                  model_input.input_lengths.numel(),
+                                  model_input.combo_tokens.numel(),
+                                  model_input.is_fake_stream);
     maybePrintModelInput(model_input, "decode target model");
     model_input.is_target_verify = true;
     RTP_LLM_LOG_DEBUG(
@@ -2113,21 +2555,14 @@ GptModelOutputs MtpExecutor::runTargetVerifyForward(GptModelInputs& model_input,
         model_input.input_lengths.size(0),
         model_input.prefix_lengths.size(0),
         model_input.sequence_lengths.size(0));
-    const bool target_transactions_enabled = speculativeTargetTransactionsEnabled();
-    if (!target_transactions_enabled) {
-        target_verify_prepare_runner_.sync(cuda_graph::graphGetCurrentStream());
-    }
+    target_verify_prepare_runner_.sync(cuda_graph::graphGetCurrentStream());
 
     // Linear-attention page tables are gathered once at the round boundary.
     // Pending host swaps are represented by an immutable device snapshot, so
     // proposal and verify share one coherent table without joining the worker.
     if (is_linear_attention_model_) {
         RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(update_kv_cache_kernel_block_id)");
-        if (!target_transactions_enabled) {
-            // Focused refresh of device block tables and graph-held buffers,
-            // skipping unrelated prepareAttentionInputs work.
-            model_->updateKVCacheKernelBlockId(model_input);
-        }
+        model_->updateKVCacheKernelBlockId(model_input);
 
         // Optional pre-kernel safety check. It performs D2H and can hide the
         // async race being diagnosed, so keep it out of the default hot path.
@@ -2137,229 +2572,10 @@ GptModelOutputs MtpExecutor::runTargetVerifyForward(GptModelInputs& model_input,
     }
 
     ensureModelInputsOnCuda(model_input, "decode.target_verify_forward");
-    if (target_transactions_enabled) {
-        // Transactional target side state must observe the final verify
-        // geometry. Preparing here avoids stale metadata predicted before the
-        // draft forward and makes prepare failures part of the target-forward
-        // fail-stop boundary.
-        model_->prepareAttentionInputs(model_input);
-    }
     GptModelOutputs model_output = forwardModel(model_.get(), model_input, ModelInputsModelRole::TARGET);
     RTP_LLM_LOG_DEBUG("[MTP decode] target model verify forward end");
     model_input.is_target_verify = false;
     return model_output;
-}
-
-
-bool MtpExecutor::asyncPrepareAllowed(bool requested, bool target_commit_hooks) {
-    return requested && !target_commit_hooks;
-}
-
-absl::Status MtpExecutor::validateSpeculativeTargetExecutionPolicy(bool target_commit_hooks, bool eplb_enabled) {
-    if (target_commit_hooks && eplb_enabled) {
-        return absl::Status(absl::StatusCode::kFailedPrecondition,
-                            "speculative target commit hooks do not yet support EPLB");
-    }
-    return absl::OkStatus();
-}
-
-bool MtpExecutor::speculativeTargetTransactionsEnabled() const {
-    return model_ != nullptr && model_->hasSpeculativeTargetCommitHooks();
-}
-
-bool MtpExecutor::reduceSpeculativeTargetPrepareStatus(bool local_ok) {
-    if (speculative_target_status_reducer_for_test_) {
-        return speculative_target_status_reducer_for_test_(local_ok);
-    }
-    if (parallelism_config_.tp_size <= 1) {
-        return local_ok;
-    }
-    if (model_) {
-        const auto host_status = model_->reduceSpeculativeTargetPrepareStatus(local_ok);
-        if (host_status.has_value()) {
-            return *host_status;
-        }
-    }
-    // The status originates on the host. A model enabling transactions must
-    // provide a host control transport rather than draining the CUDA stream.
-    throw std::runtime_error("speculative target transactions require a CPU TP status reducer");
-}
-
-void MtpExecutor::rollbackSpeculativeTargetStateOrFailStop(const char* phase) {
-    std::string local_rollback_error;
-    try {
-        local_rollback_error = model_->finishSpeculativeTargetCommit(false);
-    } catch (const std::exception& e) {
-        local_rollback_error = std::string("rollback threw: ") + e.what();
-    } catch (...) {
-        local_rollback_error = "rollback threw an unknown exception";
-    }
-    const bool global_rollback_ok = reduceSpeculativeTargetPrepareStatus(local_rollback_error.empty());
-    if (!global_rollback_ok) {
-        RTP_LLM_LOG_ERROR("speculative target rollback after %s failed on at least one TP rank; local error: %s",
-                          phase,
-                          local_rollback_error.c_str());
-        // Persistent side state may now differ across ranks. Continuing would
-        // expose a partial commit to later decode cycles.
-        std::terminate();
-    }
-}
-
-void MtpExecutor::rollbackSpeculativeTargetStateBestEffort(const char* phase) noexcept {
-    try {
-        const auto error = model_->finishSpeculativeTargetCommit(false);
-        if (!error.empty()) {
-            RTP_LLM_LOG_ERROR("speculative target best-effort rollback after %s failed: %s", phase, error.c_str());
-        }
-    } catch (const std::exception& e) {
-        RTP_LLM_LOG_ERROR("speculative target best-effort rollback after %s threw: %s", phase, e.what());
-    } catch (...) {
-        RTP_LLM_LOG_ERROR("speculative target best-effort rollback after %s threw an unknown exception", phase);
-    }
-}
-
-absl::Status MtpExecutor::rendezvousSpeculativeTargetPhaseStatus(const absl::Status& local_status, const char* phase) {
-    if (!speculativeTargetTransactionsEnabled()) {
-        return local_status;
-    }
-    const bool global_phase_ok = reduceSpeculativeTargetPrepareStatus(local_status.ok());
-    if (global_phase_ok) {
-        return absl::OkStatus();
-    }
-    if (!local_status.ok()) {
-        RTP_LLM_LOG_ERROR(
-            "speculative target %s failed on TP rank %d: %s", phase, tp_rank_, local_status.ToString().c_str());
-    }
-    rollbackSpeculativeTargetStateOrFailStop(phase);
-    // Keep the externally visible status rank-symmetric; the failing rank's
-    // detailed cause is logged above.
-    return absl::InternalError(std::string("speculative target ") + phase + " failed on at least one TP rank");
-}
-
-absl::Status MtpExecutor::rendezvousSpeculativeTargetSamplingStatus(const absl::Status& local_status) {
-    return rendezvousSpeculativeTargetPhaseStatus(local_status, "sampling/cap");
-}
-
-absl::Status
-MtpExecutor::prepareAndCommitSpeculativeTargetState(torch::Tensor& accept_len, size_t batch_size, bool is_fake_stream) {
-    if (model_ == nullptr || !model_->hasSpeculativeTargetCommitHooks()) {
-        return absl::OkStatus();
-    }
-    if (is_fake_stream) {
-        // DP idle batches must run forward collectives, but their zero block
-        // tables name no persistent state. Release even graph-owned stages on
-        // every TP rank without preparing destination writes.
-        rollbackSpeculativeTargetStateOrFailStop("fake stream");
-        return absl::OkStatus();
-    }
-
-    const auto  cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
-    std::string local_validation_error;
-    try {
-        if (isTpRank0()) {
-            const bool valid = accept_len.defined() && accept_len.is_cuda() && accept_len.scalar_type() == torch::kInt32
-                               && accept_len.dim() == 1 && accept_len.numel() == static_cast<int64_t>(batch_size);
-            if (!valid) {
-                std::ostringstream message;
-                message << "requires CUDA int32 accept_len [B], got defined=" << accept_len.defined()
-                        << " cuda=" << (accept_len.defined() && accept_len.is_cuda())
-                        << " dtype=" << (accept_len.defined() ? static_cast<int>(accept_len.scalar_type()) : -1)
-                        << " dim=" << (accept_len.defined() ? accept_len.dim() : -1)
-                        << " numel=" << (accept_len.defined() ? accept_len.numel() : -1) << " batch=" << batch_size;
-                local_validation_error = message.str();
-            } else {
-                accept_len = accept_len.contiguous();
-            }
-        } else {
-            accept_len = torch::empty({static_cast<int64_t>(batch_size)}, cuda_i32);
-        }
-    } catch (const std::exception& e) {
-        local_validation_error = std::string("accept_len validation/allocation threw: ") + e.what();
-    } catch (...) {
-        local_validation_error = "accept_len validation/allocation threw an unknown exception";
-    }
-
-    // Rank 0 validates the sampler result while peers allocate receive
-    // storage. Every rank rendezvous here before any rank can enter broadcast.
-    const bool globally_valid = reduceSpeculativeTargetPrepareStatus(local_validation_error.empty());
-    if (!globally_valid) {
-        if (!local_validation_error.empty()) {
-            RTP_LLM_LOG_ERROR("speculative target accept_len validation failed on TP rank %d: %s",
-                              tp_rank_,
-                              local_validation_error.c_str());
-        }
-        rollbackSpeculativeTargetStateOrFailStop("accept_len validation");
-        return absl::InvalidArgumentError("speculative target accept_len validation failed on at least one TP rank");
-    }
-
-    // Rejection sampling and every logits-processor cap run only on TP rank 0.
-    // Publish that final device tensor before any rank chooses side-state
-    // candidates. The collective is ordered on the current CUDA stream after
-    // the cap kernels.
-    if (parallelism_config_.tp_size > 1) {
-        execBroadcast({{accept_len}, 0});
-    }
-
-    std::string local_error;
-    try {
-        local_error = model_->prepareSpeculativeTargetCommit(accept_len);
-    } catch (const std::exception& e) {
-        RTP_LLM_LOG_ERROR("speculative target commit prepare threw on TP rank %d: %s", tp_rank_, e.what());
-        local_error = std::string("prepare threw: ") + e.what();
-    } catch (...) {
-        RTP_LLM_LOG_ERROR("speculative target commit prepare threw on TP rank %d: unknown exception", tp_rank_);
-        local_error = "prepare threw an unknown exception";
-    }
-    // A local native-model exception must not skip the one status reduction
-    // that every TP rank enters for this verification step.
-    const bool global_ok = reduceSpeculativeTargetPrepareStatus(local_error.empty());
-    if (!global_ok) {
-        rollbackSpeculativeTargetStateOrFailStop("prepare");
-        std::string message = "speculative target side-state commit prepare failed on at least one TP rank";
-        if (!local_error.empty()) {
-            message += "; local error: " + local_error;
-        }
-        return absl::InternalError(message);
-    }
-
-    // Commit is tentative until every rank reports success. Implementations
-    // retain their originals so a peer failure can roll this rank back.
-    std::string local_commit_error;
-    try {
-        local_commit_error = model_->finishSpeculativeTargetCommit(true);
-    } catch (const std::exception& e) {
-        local_commit_error = std::string("commit threw: ") + e.what();
-    } catch (...) {
-        local_commit_error = "commit threw an unknown exception";
-    }
-    const bool global_commit_ok = reduceSpeculativeTargetPrepareStatus(local_commit_error.empty());
-    if (!global_commit_ok) {
-        rollbackSpeculativeTargetStateOrFailStop("commit");
-        std::string message = "speculative target side-state commit failed on at least one TP rank";
-        if (!local_commit_error.empty()) {
-            message += "; local error: " + local_commit_error;
-        }
-        return absl::InternalError(message);
-    }
-
-    std::string local_finalize_error;
-    try {
-        local_finalize_error = model_->finalizeSpeculativeTargetCommit();
-    } catch (const std::exception& e) {
-        local_finalize_error = std::string("finalize threw: ") + e.what();
-    } catch (...) {
-        local_finalize_error = "finalize threw an unknown exception";
-    }
-    const bool global_finalize_ok = reduceSpeculativeTargetPrepareStatus(local_finalize_error.empty());
-    if (!global_finalize_ok) {
-        RTP_LLM_LOG_ERROR("speculative target finalize failed on at least one TP rank; local error: %s",
-                          local_finalize_error.c_str());
-        // Commit was globally successful, so rollback is no longer legal;
-        // fail-stop all ranks after consensus instead of entering another
-        // transaction with an ambiguous retained undo log.
-        std::terminate();
-    }
-    return absl::OkStatus();
 }
 
 SpecLogitsVerifyRunner::LaunchResult
@@ -2439,16 +2655,16 @@ void MtpExecutor::debugCheckLinearBlockMapAtKernelRead(const GptModelInputs& mod
     std::ostringstream summary;
     summary << "[debug-target-verify] batch=" << batch << " sbp=" << sbp << " group_dim=" << group_dim
             << " batch_dim=" << batch_dim << " max_blocks=" << max_blocks;
+    auto stream_it = all_streams.begin();
     for (int b = 0; b < batch && b < batch_dim; ++b) {
         const int seq_len   = sl[b];
         const int read_off  = (seq_len - 2) / sbp;
         int64_t   stream_id = -1;
-        if (b < static_cast<int>(all_streams.size())) {
-            auto it = all_streams.begin();
-            std::advance(it, b);
-            if (*it) {
-                stream_id = (*it)->streamId();
+        if (stream_it != all_streams.end()) {
+            if (*stream_it) {
+                stream_id = (*stream_it)->streamId();
             }
+            ++stream_it;
         }
         for (int64_t g = 0; g < group_dim; ++g) {
             std::string row_dump;
@@ -2497,7 +2713,7 @@ void MtpExecutor::broadcastPostRejectionInputs(GptModelInputs& model_input) {
     RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(tp_sync_post_rejection)");
     const auto& mtp_cache_cfg = cache_manager_->getMTPModuleCacheConfig(0);
     /** DSpARK COMMIT reuses verify inputs and rank-local features. */
-    if (!is_dspark_) {
+    if (!is_block_draft_) {
         const auto layout = batch_stream_processor_->draftInputLayout();
         mtp::syncDraftPrefillAfterVerify(model_input, layout, parallelism_config_);
     }
@@ -2514,13 +2730,23 @@ GptModelOutputs MtpExecutor::runDSparkProposeForward(GptModelInputs& model_input
 
 SamplerOutput MtpExecutor::sampleDSparkDraft(const StreamGroups&  stream_groups,
                                              const torch::Tensor& base_logits,
-                                             const torch::Tensor& anchors) {
+                                             const torch::Tensor& anchors,
+                                             const torch::Tensor& confidence_hidden_logits) {
     RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(dspark_draft_sample)");
     const auto batch_size = static_cast<int64_t>(stream_groups.size());
     auto       temperature_cpu =
         torch::empty({batch_size}, torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(true));
-    auto*           temperatures         = temperature_cpu.data_ptr<float>();
-    int64_t         row                  = 0;
+    auto    top_k_cpu = torch::empty({batch_size}, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+    auto    top_p_cpu = torch::empty({batch_size}, torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(true));
+    auto*   temperatures                 = temperature_cpu.data_ptr<float>();
+    auto*   top_ks                       = top_k_cpu.data_ptr<int32_t>();
+    auto*   top_ps                       = top_p_cpu.data_ptr<float>();
+    int64_t row                          = 0;
+    bool    batch_all_greedy             = true;
+    bool    has_top_k                    = false;
+    bool    has_top_p                    = false;
+    int     joint_max_top_k              = 0;
+    bool    all_small_explicit_top_k     = true;
     constexpr float kMinDraftTemperature = 1.0e-6f;
     for (const auto& stream : stream_groups.allStreams()) {
         // DSpARK admission is configuration-defined. needTilingForSampling()
@@ -2537,76 +2763,329 @@ SamplerOutput MtpExecutor::sampleDSparkDraft(const StreamGroups&  stream_groups,
         }
         // Greedy requests (do_sample=false or top_k=1) take the target's argmax
         // and the rejection rule accepts a draft token only on exact match, so
-        // the draft q must collapse to the argmax one-hot as well; a stochastic
-        // q there tanks the acceptance rate. Only stochastic requests use the
-        // request temperature.
-        temperatures[row++] =
-            config->stochastic() ? std::max(config->temperature, kMinDraftTemperature) : kMinDraftTemperature;
+        // concentrate draft q near its maxima to improve acceptance. Tiny
+        // temperature can retain ties; all-greedy batches use first argmax.
+        // Only stochastic requests use the request temperature.
+        const bool stochastic = config->stochastic();
+        temperatures[row]     = stochastic ? std::max(config->temperature, kMinDraftTemperature) : kMinDraftTemperature;
+        top_ks[row]           = config->top_k > 0 ? config->top_k : 1 << 30;
+        top_ps[row]           = std::abs(config->top_p) < 1e-7f ? 1.0f : config->top_p;
+        has_top_k             = has_top_k || config->top_k > 0;
+        has_top_p             = has_top_p || std::abs(top_ps[row] - 1.0f) >= 1e-7f;
+        all_small_explicit_top_k = all_small_explicit_top_k && config->top_k >= 2 && config->top_k <= 512;
+        joint_max_top_k          = std::max(joint_max_top_k, config->top_k);
+        ++row;
+        batch_all_greedy = batch_all_greedy && !stochastic;
     }
     buffer_holder_.hold_host(temperature_cpu);
+    buffer_holder_.hold_host(top_k_cpu);
+    buffer_holder_.hold_host(top_p_cpu);
+    int        force_topk     = speculative::dsparkForceTopK();
+    const bool mixed_sampling = speculative::dsparkHasMixedSamplingParams(stream_groups.allStreams());
+    // Mixed requests use the fixed candidate cap, including explicit top-k
+    // above that cap. Pure explicit top-k keeps the full-vocabulary path.
+    const bool compact_pure_path  = !has_top_k;
+    const bool compact_mixed_path = mixed_sampling;
+    if (force_topk >= static_cast<int>(draft_vocab_size_) || d2t_map_.defined()
+        || (!compact_mixed_path && !compact_pure_path)) {
+        force_topk = 0;
+    }
+    if (force_topk > 0 && compact_mixed_path) {
+        for (int64_t i = 0; i < batch_size; ++i) {
+            top_ks[i] = std::min(top_ks[i], force_topk);
+        }
+    }
+    bool exact_joint_device = false;
+#if USING_CUDA
+    if (force_topk == 0 && has_top_k && has_top_p && all_small_explicit_top_k) {
+        const auto* properties = at::cuda::getDeviceProperties(base_logits.get_device());
+        exact_joint_device     = properties->major == 10 && (properties->minor == 0 || properties->minor == 3);
+    }
+#endif
     auto temperature = temperature_cpu.to(base_logits.device(), /*non_blocking=*/true);
+    auto top_k       = has_top_k ? top_k_cpu.to(base_logits.device(), /*non_blocking=*/true) : torch::Tensor();
+    auto top_p       = top_p_cpu.to(base_logits.device(), /*non_blocking=*/true);
     return speculative_sampler_->sampleDSparkDraft(
-        base_logits, anchors, temperature, dspark_markov_w1_, dspark_markov_w2_, draft_vocab_size_);
+        base_logits,
+        anchors,
+        temperature,
+        top_k,
+        top_p,
+        dspark_markov_w1_,
+        dspark_markov_w2_,
+        draft_vocab_size_,
+        batch_all_greedy,
+        force_topk,
+        force_topk == 0 && exact_joint_device && draft_vocab_size_ >= 512 && draft_vocab_size_ % 256 == 0 ?
+            joint_max_top_k :
+            0,
+        /*copy_token_ids=*/false,
+        confidence_hidden_logits,
+        confidence_hidden_logits.defined() ? dspark_confidence_head_ : torch::Tensor(),
+        dspark_confidence_temperature_);
 }
 
-void MtpExecutor::runDSparkProposal(GptModelInputs&              proposal_input,
-                                    const StreamGroups&          stream_groups,
-                                    const mtp::DSparkRoundState& round_state,
-                                    SamplerOutput&               draft_sampler_output,
-                                    int64_t&                     model_forward_us) {
+MtpExecutor::DSparkVerifyPlan MtpExecutor::prepareDSparkVerifyPlan(const StreamGroups& stream_groups) {
+    DSparkVerifyPlan plan;
+    if (dspark_confidence_mode_ != "bounded" || dspark_verify_budget_ < 0
+        || (!dspark_adaptive_budget_ && dspark_verify_budget_ == static_cast<int64_t>(propose_step_))
+        || stream_groups.size() == 0) {
+        return plan;
+    }
+    consumeDSparkBudgetObservations();
+    // Freeze the budget and identity order before any proposal draw.
+    //
+    // A seeded stream takes the same bounded budget as every other stream. The
+    // seed pins sampling, not the verification width: acceptance draws are
+    // keyed by (seed, absolute position) in SpeculativeSampler, so the budget
+    // cannot move a draw to a different position. Forcing such a batch to full
+    // width used to be the only way to keep a seed stable, and it also meant a
+    // single seeded request aborted the whole batch whenever the fixed budget
+    // bank had no full-width graph to replay.
+    std::vector<std::pair<int64_t, int64_t>> identities;
+    identities.reserve(stream_groups.size());
+    for (const auto& stream : stream_groups.allStreams()) {
+        identities.emplace_back(stream->streamId(), static_cast<int64_t>(identities.size()));
+        plan.request_ids.push_back(stream->streamId());
+    }
+    std::sort(identities.begin(), identities.end());
+    for (size_t i = 0; i < identities.size(); ++i) {
+        RTP_LLM_CHECK_WITH_INFO(i == 0 || identities[i - 1].first != identities[i].first,
+                                "bounded DSpARK requires unique active request identities");
+        plan.stable_order.push_back(identities[i].second);
+    }
+    RTP_LLM_CHECK_WITH_INFO(dspark_verify_budget_ <= static_cast<int64_t>(propose_step_),
+                            "DSpARK draft budget exceeds proposal width");
+    RTP_LLM_CHECK_WITH_INFO(static_cast<size_t>(stream_groups.size())
+                                <= static_cast<size_t>(std::numeric_limits<int64_t>::max()) / propose_step_,
+                            "DSpARK batch draft budget overflow");
+    plan.budget_per_request = static_cast<int>(dspark_verify_budget_);
+    if (dspark_adaptive_budget_) {
+        const auto decision     = dspark_adaptive_budget_->choose(plan.request_ids);
+        plan.budget_per_request = decision.budget_per_request;
+        if (dspark_last_budget_batch_ != static_cast<int64_t>(stream_groups.size())
+            || dspark_last_budget_ != plan.budget_per_request) {
+            RTP_LLM_LOG_INFO("[dspark-budget] batch=%zu gamma=%zu budget=%d draft_rows=%ld query_rows=%ld "
+                             "exploring=%d expected_tokens=%.4f estimated_round_ms=%.4f capture_budget=%ld",
+                             stream_groups.size(),
+                             propose_step_,
+                             plan.budget_per_request,
+                             decision.total_draft_budget,
+                             static_cast<int64_t>(stream_groups.size()) + decision.total_draft_budget,
+                             decision.exploring,
+                             decision.expected_tokens,
+                             decision.estimated_ms,
+                             dspark_verify_budget_);
+            dspark_last_budget_batch_ = stream_groups.size();
+            dspark_last_budget_       = plan.budget_per_request;
+        }
+    }
+    // Full-width decisions retain the original dense sampler/model path.
+    plan.draft_budget = plan.budget_per_request == static_cast<int64_t>(propose_step_) ?
+                            -1 :
+                            static_cast<int64_t>(stream_groups.size()) * plan.budget_per_request;
+    if (dspark_packed_verify_ && !dspark_adaptive_budget_) {
+        const auto target = model_->capturedDSparkCapacity(stream_groups.size());
+        const auto commit = sp_prefill_draft_model_ ?
+                                sp_prefill_draft_model_->capturedDSparkCapacity(stream_groups.size()) :
+                                std::nullopt;
+        if (target || commit) {
+            RTP_LLM_CHECK_WITH_INFO(target && commit && *target == *commit,
+                                    "DSpARK target/commit captured capacity must agree before proposal");
+            plan.capacity = makeDSparkCapacityPlan(*target, stream_groups.size(), propose_step_);
+            RTP_LLM_CHECK_WITH_INFO(plan.capacity.has_value(), "DSpARK captured capacity is invalid");
+            plan.draft_budget = plan.capacity->draftBudget();
+        }
+    }
+    return plan;
+}
+
+MtpExecutor::DSparkVerifyPlan MtpExecutor::runDSparkProposal(GptModelInputs&         proposal_input,
+                                                             const StreamGroups&     stream_groups,
+                                                             const DSparkRoundState& round_state,
+                                                             SamplerOutput&          draft_sampler_output,
+                                                             int64_t&                model_forward_us) {
     RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.mtp.dspark_model_decode(batch_size=%zu)",
                                   proposal_input.input_lengths.size(0));
 
+    auto verify_plan =
+        isTpRank0() && !proposal_input.is_fake_stream ? prepareDSparkVerifyPlan(stream_groups) : DSparkVerifyPlan{};
+    // An idle DP rank still participates in proposal/target/commit collectives.
+    // Give only a purely fake decode batch the captured packed geometry. Its
+    // lengths are fixed before proposal and do not depend on fake confidence;
+    // real requests keep their planner, including seeded ones.
+    const int64_t fake_draft_budget = [&]() -> int64_t {
+        if (!isTpRank0() || !dspark_packed_verify_ || dspark_confidence_mode_ != "bounded"
+            || role_type_ != RoleType::DECODE || !proposal_input.is_fake_stream || dspark_verify_budget_ < 0
+            || dspark_verify_budget_ >= static_cast<int64_t>(propose_step_)) {
+            return -1;
+        }
+        const auto streams = stream_groups.allStreams();
+        return !streams.empty()
+                       && std::all_of(
+                           streams.begin(), streams.end(), [](const auto& stream) { return stream->isFakeStream(); }) ?
+                   dspark_verify_budget_ :
+                   -1;
+    }();
+
     const auto& draft_cache_cfg = cache_manager_->getMTPModuleCacheConfig(0);
     mtp::applyCacheStrideToModelInput(proposal_input, draft_cache_cfg);
+    // Only real, unseeded adaptive rounds produce observations. Bound pending
+    // pinned buffers and use query() later instead of synchronizing this path.
+    if (dspark_adaptive_budget_ && verify_plan.budget_per_request >= 0 && dspark_budget_observations_.size() < 8) {
+        verify_plan.start_event = std::make_shared<torch::Event>(GRAPH_DEVICE_TYPE, c10::EventFlag::BACKEND_DEFAULT);
+        verify_plan.start_event->record(cuda_graph::graphGetCurrentStream());
+    }
     int64_t start_time_us  = autil::TimeUtility::currentTimeInMicroSeconds();
     auto    propose_output = runDSparkProposeForward(proposal_input);
     model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
 
     if (isTpRank0()) {
-        draft_sampler_output = sampleDSparkDraft(stream_groups, propose_output.logits, round_state.anchors);
+        RTP_LLM_CHECK_WITH_INFO(dspark_confidence_mode_ == "off"
+                                    || propose_output.dspark_confidence_hidden_logits.defined(),
+                                "enabled DSpark confidence requires proposal hidden logits");
+        draft_sampler_output = is_dflash_ ? speculative_sampler_->sampleDFlashDraft(
+                                                propose_output.logits, stream_groups.allStreams(), draft_vocab_size_) :
+                                            sampleDSparkDraft(stream_groups,
+                                                              propose_output.logits,
+                                                              round_state.anchors,
+                                                              dspark_confidence_mode_ != "off" ?
+                                                                  propose_output.dspark_confidence_hidden_logits :
+                                                                  torch::Tensor());
+        if (fake_draft_budget >= 0) {
+            verify_plan.draft_budget                 = proposal_input.input_lengths.size(0) * fake_draft_budget;
+            draft_sampler_output.valid_draft_lengths = torch::full({proposal_input.input_lengths.size(0)},
+                                                                   fake_draft_budget,
+                                                                   round_state.anchors.options().dtype(torch::kInt32));
+        } else if (verify_plan.draft_budget >= 0 && !dspark_packed_verify_) {
+            // Packed verification plans prefixes together with its final
+            // inputs in prepareDSparkBoundedTargetVerifyModelInput. The host
+            // budget and identity order were already frozen before sampling.
+            auto order_cpu = torch::tensor(verify_plan.stable_order, torch::kInt64).pin_memory();
+            buffer_holder_.hold_host(order_cpu);
+            auto order = order_cpu.to(draft_sampler_output.confidence_rates.device(), /*non_blocking=*/true);
+            draft_sampler_output.valid_draft_lengths = speculative::SpeculativeSampler::buildValidDraftLengths(
+                draft_sampler_output.confidence_rates, order, verify_plan.draft_budget);
+        }
     }
+    return verify_plan;
+}
+
+void MtpExecutor::consumeDSparkBudgetObservations() {
+    if (!dspark_adaptive_budget_) {
+        return;
+    }
+    while (!dspark_budget_observations_.empty()) {
+        auto& observation = dspark_budget_observations_.front();
+        if (!observation.ready_event->query()) {
+            break;
+        }
+        const double elapsed_ms = observation.start_event->elapsedTime(*observation.finish_event);
+        dspark_adaptive_budget_->observeCost(
+            observation.request_ids.size(), observation.budget_per_request, elapsed_ms);
+        std::vector<std::vector<float>> rates(observation.request_ids.size(), std::vector<float>(propose_step_));
+        const auto*                     values = observation.confidence_cpu.data_ptr<float>();
+        for (size_t row = 0; row < rates.size(); ++row) {
+            std::copy_n(values + row * propose_step_, propose_step_, rates[row].begin());
+        }
+        dspark_adaptive_budget_->observeConfidence(observation.request_ids, rates);
+        RTP_LLM_LOG_DEBUG("[dspark-budget] observed batch=%zu budget=%d round_ms=%.4f",
+                          observation.request_ids.size(),
+                          observation.budget_per_request,
+                          elapsed_ms);
+        dspark_budget_observations_.pop_front();
+    }
+}
+
+void MtpExecutor::stageDSparkBudgetObservation(const DSparkVerifyPlan&       plan,
+                                               const torch::Tensor&          confidence_rates,
+                                               std::shared_ptr<torch::Event> finish_event) {
+    RTP_LLM_CHECK_WITH_INFO(confidence_rates.defined() && confidence_rates.dim() == 2
+                                && confidence_rates.size(0) == static_cast<int64_t>(plan.request_ids.size())
+                                && confidence_rates.size(1) == static_cast<int64_t>(propose_step_)
+                                && confidence_rates.scalar_type() == torch::kFloat32,
+                            "Adaptive DSpARK observation requires per-request FP32 confidence rates");
+    cuda_graph::GraphStreamGuard stream_guard(cuda_graph::toGraphStream(collect_metrics_stream_));
+    finish_event->block(collect_metrics_stream_);
+    recordSpecTensorUseOnCurrentStream(confidence_rates);
+    auto cpu =
+        torch::empty(confidence_rates.sizes(), confidence_rates.options().device(torch::kCPU).pinned_memory(true));
+    cpu.copy_(confidence_rates, /*non_blocking=*/true);
+    auto ready = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+    ready->record(collect_metrics_stream_);
+    dspark_budget_observations_.push_back({plan.request_ids,
+                                           plan.budget_per_request,
+                                           std::move(cpu),
+                                           plan.start_event,
+                                           std::move(finish_event),
+                                           std::move(ready)});
 }
 
 GptModelOutputs MtpExecutor::runDraftPrefillForward(GptModelInputs& model_input) {
     RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(draft_model_forward)");
     maybePrintModelInput(model_input, "decode post draft model");
-    model_input.is_target_verify = is_dspark_;
+    model_input.is_target_verify = is_block_draft_;
+    // Tensor-only post-rejection broadcasts do not carry control flags. Set
+    // the phase on every TP rank, matching asynchronous preparation above.
+    model_input.is_draft_extend = !is_block_draft_;
     ensureModelInputsOnCuda(model_input, "decode.draft_prefill_forward");
     // Use sp_prefill_draft_model_ if CUDA graph is enabled, otherwise use draft_model_.
     auto* draft_prefill_model = sp_prefill_draft_model_ ? sp_prefill_draft_model_.get() : draft_model_.get();
     RTP_LLM_CHECK_WITH_INFO(draft_prefill_model != nullptr, "commit model is null before forward");
-    if (speculativeTargetTransactionsEnabled()) {
-        // Hooks mode disables the speculative early prepare. Rebuild draft
-        // prefill metadata from the post-rejection input immediately before
-        // the forward so no predicted lengths or late worker errors leak
-        // across the target transaction boundary. When the post-rejection
-        // fork already prepared this exact input on the runner, the rebuild
-        // would duplicate that work; the forked flag is consumed here so a
-        // throw between fork and forward falls back to the sync rebuild.
-        const bool prepare_forked = std::exchange(draft_prefill_prepare_forked_, false);
-        if (!prepare_forked) {
-            draft_prefill_model->prepareAttentionInputs(model_input);
-        }
-    }
     auto draft_prefill_model_output = draft_prefill_model->forward(model_input);
     // Ordinary MTP chains this output into the next autoregressive draft step.
-    if (!is_dspark_) {
+    if (!is_block_draft_) {
         mtp::maybeOverrideLastHiddenWithMtpBuffer(draft_prefill_model_output, *draft_prefill_model);
     }
+    if (mtp_indexer_share_enabled_) {
+        draft_prefill_model_output.mtp_indexer_topk =
+            draft_prefill_model->snapshotMtpIndexerTopk(model_input.input_lengths.size(0)).clone();
+    }
     return draft_prefill_model_output;
+}
+
+torch::Tensor MtpExecutor::snapshotConfidenceValidLengths(const torch::Tensor&                        draft_lengths,
+                                                          const SpecLogitsVerifyRunner::LaunchResult& verify_result,
+                                                          const c10::Device&                          device,
+                                                          torch::Event&                               ready_event) {
+    auto cap = verify_result.spec_cap_gpu.defined() ? verify_result.spec_cap_gpu : verify_result.spec_cap_cpu;
+    if (!cap.defined()) {
+        return draft_lengths;
+    }
+    if (verify_result.ready_event) {
+        verify_result.ready_event->block(cuda_graph::graphGetCurrentStream());
+    }
+    // The verifier reuses cap storage next round. Metrics run on a separate
+    // stream, so allocator recordStream alone cannot protect this pooled data.
+    // Own a round-local snapshot and extend the verifier's consumption event
+    // through the copy before allowing its scratch buffers to be overwritten.
+    if (cap.is_cuda()) {
+        recordSpecTensorUseOnCurrentStream(cap);
+        cap = cap.clone();
+    } else {
+        cap = snapshotMutableHostInput(cap, buffer_holder_).to(device, /*non_blocking=*/true);
+    }
+    if (verify_result.consumed_event) {
+        verify_result.consumed_event->record(cuda_graph::graphGetCurrentStream());
+    }
+    auto lengths = draft_lengths.defined() ? torch::minimum(draft_lengths, cap) : cap;
+    ready_event.record(cuda_graph::graphGetCurrentStream());
+    return lengths;
 }
 
 void MtpExecutor::collectDecodeMetrics(const StreamGroups&                          stream_groups,
                                        torch::Event&                                accept_len_ready_event,
                                        const speculative::SpeculativeSamplerOutput& speculative_sampler_output,
                                        MtpMetricsCollector&                         metrics_collector,
-                                       int64_t                                      model_forward_us) {
+                                       int64_t                                      model_forward_us,
+                                       const torch::Tensor&                         confidence_rates,
+                                       const torch::Tensor&                         confidence_valid_lengths,
+                                       int64_t                                      verify_draft_token_num) {
     RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(collect_metrics)");
     auto& executor_collector  = metrics_collector.executor_collector;
     auto& sp_engine_collector = metrics_collector.sp_engine_collector;
 
-    const auto accept_len_metrics = consumePendingAcceptLenMetrics();
+    collectPendingDecodeMetrics(metrics_collector);
     // Capture per-stream priorities in batch order so the staged accept_len
     // rows can be bucketed by priority when they are consumed next step.
     std::vector<int32_t> accept_len_row_priorities;
@@ -2614,63 +3093,182 @@ void MtpExecutor::collectDecodeMetrics(const StreamGroups&                      
     for (const auto& stream : stream_groups.allStreams()) {
         accept_len_row_priorities.push_back(stream->priority());
     }
-    stageAcceptLenMetrics(speculative_sampler_output.accept_len,
-                          accept_len_ready_event,
-                          stream_groups.size(),
-                          std::move(accept_len_row_priorities));
-    const int64_t total_accept_len         = accept_len_metrics.total_accept_len;
+    const bool staged = stageAcceptLenMetrics(speculative_sampler_output.accept_len,
+                                              accept_len_ready_event,
+                                              stream_groups.size(),
+                                              std::move(accept_len_row_priorities),
+                                              verify_draft_token_num);
+    if (stream_groups.size() > 0) {
+        const int64_t budget                           = verify_draft_token_num >= 0 ? verify_draft_token_num :
+                                                                                       static_cast<int64_t>(stream_groups.size() * propose_step_);
+        sp_engine_collector.verify_budget              = budget / static_cast<int64_t>(stream_groups.size());
+        sp_engine_collector.decided_draft_token_num    = budget;
+        sp_engine_collector.acceptance_metrics_dropped = !staged && speculative_sampler_output.accept_len.defined();
+    }
+    if (staged && confidence_rates.defined() && pending_accept_len_metrics_.back().ready_event) {
+        auto& pending = pending_accept_len_metrics_.back();
+        // Aggregate on the existing metrics stream. The next iteration reads
+        // this small pinned buffer after the same accept-length event; no
+        // blocking copy or .item() is added to the current decode path.
+        cuda_graph::GraphStreamGuard stream_guard(cuda_graph::toGraphStream(collect_metrics_stream_));
+        auto                         eligible_cpu = torch::empty({static_cast<int64_t>(stream_groups.size())},
+                                         torch::TensorOptions().dtype(torch::kBool).pinned_memory(true));
+        size_t                       row          = 0;
+        for (const auto& stream : stream_groups.allStreams()) {
+            const bool error = row < speculative_sampler_output.processor_errors.size()
+                               && speculative_sampler_output.processor_errors[row].has_value();
+            eligible_cpu.data_ptr<bool>()[row++] = !stream->forceSpAccept() && !error;
+        }
+        pending.host_inputs.push_back(eligible_cpu);
+        auto eligible      = eligible_cpu.to(confidence_rates.device(), /*non_blocking=*/true);
+        auto valid_lengths = confidence_valid_lengths;
+        if (valid_lengths.defined() && !valid_lengths.is_cuda()) {
+            auto lengths_cpu =
+                torch::empty(valid_lengths.sizes(), valid_lengths.options().dtype(torch::kInt32).pinned_memory(true));
+            lengths_cpu.copy_(valid_lengths);
+            pending.host_inputs.push_back(lengths_cpu);
+            valid_lengths = lengths_cpu.to(confidence_rates.device(), /*non_blocking=*/true);
+        }
+        if (!valid_lengths.defined()) {
+            valid_lengths = torch::full(
+                {confidence_rates.size(0)}, confidence_rates.size(1), confidence_rates.options().dtype(torch::kInt32));
+        }
+        recordSpecTensorUseOnCurrentStream(valid_lengths);
+        valid_lengths = valid_lengths.to(torch::kInt32);
+        recordSpecTensorUseOnCurrentStream(confidence_rates);
+        recordSpecTensorUseOnCurrentStream(speculative_sampler_output.accept_len);
+        recordSpecTensorUseOnCurrentStream(valid_lengths);
+        pending.confidence_gpu = speculative::SpeculativeSampler::buildConfidenceStats(
+            confidence_rates, speculative_sampler_output.accept_len, valid_lengths, eligible);
+        pending.confidence_cpu = torch::empty(pending.confidence_gpu.sizes(),
+                                              pending.confidence_gpu.options().device(torch::kCPU).pinned_memory(true));
+        pending.confidence_cpu.copy_(pending.confidence_gpu, /*non_blocking=*/true);
+        pending.confidence_lengths_cpu =
+            torch::empty(valid_lengths.sizes(), valid_lengths.options().device(torch::kCPU).pinned_memory(true));
+        pending.confidence_lengths_cpu.copy_(valid_lengths, /*non_blocking=*/true);
+        pending.ready_event->record(collect_metrics_stream_);
+    }
     executor_collector.generate_batch_size = stream_groups.totalModelBatchSize();
-    executor_collector.execute_token_size += total_accept_len;
-    executor_collector.max_seq_len = stream_groups.maxSeqLen();
+    executor_collector.max_seq_len         = stream_groups.maxSeqLen();
     executor_collector.model_forward_us += model_forward_us;
 
     executor_collector.context_batch_size_when_has_context = executor_collector.context_batch_size;
     executor_collector.execute_token_size_when_has_context = executor_collector.execute_token_size;
     executor_collector.max_seq_len_when_has_context        = executor_collector.max_seq_len;
+}
 
-    sp_engine_collector.total_accepted_token_num     = total_accept_len;
-    sp_engine_collector.total_stream_num             = accept_len_metrics.total_stream_num;
-    sp_engine_collector.total_propose_token_num      = accept_len_metrics.total_propose_token_num;
-    sp_engine_collector.spec_steps                   = propose_step_;
-    metrics_collector.accepted_token_num_by_priority = accept_len_metrics.accept_len_by_priority;
+std::shared_ptr<MtpTargetLogprobs> MtpExecutor::launchEarlyMtpTargetLogprobsFinalize(
+    const StreamGroups&                          stream_groups,
+    const speculative::SpeculativeSamplerOutput& speculative_sampler_output,
+    MtpTargetLogprobs                            target_logprobs,
+    std::shared_ptr<torch::Event>                rejection_event) {
+    RTP_LLM_CHECK(target_logprobs.retainsFullLmHeadStorage());
+
+    auto  state              = std::make_shared<MtpTargetLogprobs>(std::move(target_logprobs));
+    auto* processor          = batch_stream_processor_.get();
+    auto  stream_groups_copy = stream_groups;
+    auto  spec_decode_copy   = speculative_sampler_output;
+
+    spec_bookkeeping_runner_.launch([processor,
+                                     state,
+                                     stream_groups_copy = std::move(stream_groups_copy),
+                                     spec_decode_copy   = std::move(spec_decode_copy),
+                                     rejection_event    = std::move(rejection_event)]() mutable {
+        RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(early_target_logprobs_finalize_worker)");
+        if (rejection_event) {
+            rejection_event->block(cuda_graph::graphGetCurrentStream());
+        }
+        processor->finalizeDecodeTargetLogprobs(stream_groups_copy, spec_decode_copy, *state);
+
+        // Clearing raw_logits after enqueue is storage-safe via recordStream,
+        // but the caching allocator cannot reuse that full block until the
+        // recorded worker-stream use completes. Make completion part of this
+        // front task while the main thread executes draft-prefill forward.
+        cuda_graph::graphGetCurrentStream().synchronize();
+        RTP_LLM_CHECK(state->finalized());
+        RTP_LLM_CHECK(!state->retainsFullLmHeadStorage());
+    });
+    return state;
+}
+
+void MtpExecutor::finishEarlyMtpTargetLogprobsFinalize(std::shared_ptr<MtpTargetLogprobs>& early_finalize_state,
+                                                       MtpTargetLogprobs&                  target_logprobs) {
+    if (!early_finalize_state) {
+        return;
+    }
+
+    try {
+        RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(wait_early_target_logprobs_finalize)");
+        spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
+        RTP_LLM_CHECK(early_finalize_state->finalized());
+        RTP_LLM_CHECK(!early_finalize_state->retainsFullLmHeadStorage());
+        target_logprobs = std::move(*early_finalize_state);
+        early_finalize_state.reset();
+    } catch (...) {
+        // Do not let an exception leave the complete LM-head owner attached to
+        // a state object that outlives this decode step.
+        early_finalize_state.reset();
+        throw;
+    }
 }
 
 absl::Status MtpExecutor::dispatchDecodeOutput(const StreamGroups&                          stream_groups,
                                                const std::list<GenerateStreamPtr>&          streams,
                                                const speculative::SpeculativeSamplerOutput& speculative_sampler_output,
+                                               MtpTargetLogprobs                            target_logprobs,
                                                const torch::Tensor&                         verify_position_ids,
                                                const torch::Tensor&                         kv_cache_block_id,
                                                const torch::Tensor&                         kv_cache_kernel_block_id,
                                                GptModelOutputs                              draft_prefill_model_output,
-                                               SamplerOutput                  draft_prefill_sampler_output,
-                                               std::shared_ptr<torch::Event>  rejection_event,
-                                               std::shared_ptr<torch::Event>  draft_event,
-                                               std::shared_ptr<RecordedBatch> recorded_batch) {
+                                               SamplerOutput                            draft_prefill_sampler_output,
+                                               const std::optional<LinearReplayInputs>& linear_replay,
+                                               const std::vector<GenerateStream::LinearReplayRound>& replay_rounds,
+                                               std::shared_ptr<torch::Event>                         rejection_event,
+                                               std::shared_ptr<torch::Event>                         draft_event,
+                                               const torch::Tensor&                                  engram_anchor,
+                                               torch::Tensor&                                        engram_output,
+                                               std::shared_ptr<RecordedBatch>                        recorded_batch) {
     RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(dispatch_output)");
     absl::Status result;
     if (useStreamAsync()) {
         // Hand off to a worker that waits on main-stream rejection/draft events
-        // via cudaStreamWaitEvent; the main thread returns immediately. The
-        // recorded_batch shared_ptr travels with the merged output; the worker
-        // fills the timing fields in specUpdate and the destructor submits
-        // from whichever thread drops the last reference.
+        // via cudaStreamWaitEvent; the main thread returns immediately.
         result = dispatchDecodeAsync(
             stream_groups,
             speculative_sampler_output,
+            std::move(target_logprobs),
             verify_position_ids,
             kv_cache_block_id,
             kv_cache_kernel_block_id,
             {std::move(draft_prefill_model_output), std::move(draft_prefill_sampler_output), std::move(recorded_batch)},
+            linear_replay,
+            replay_rounds,
             std::move(rejection_event),
-            std::move(draft_event));
+            std::move(draft_event),
+            engram_anchor,
+            engram_output);
     } else {
         MergedOutput draft_prefill_output{
             std::move(draft_prefill_model_output), std::move(draft_prefill_sampler_output), std::move(recorded_batch)};
-        result =
-            batch_stream_processor_->dispatchDecode(stream_groups, speculative_sampler_output, draft_prefill_output);
+        result = batch_stream_processor_->dispatchDecode(
+            stream_groups, speculative_sampler_output, draft_prefill_output, std::move(target_logprobs));
+        if (result.ok() && linear_replay) {
+            publishLinearReplayWindows(
+                stream_groups, *linear_replay, replay_rounds, speculative_sampler_output.accept_len.clone());
+        }
         if (result.ok() && useAsyncDeviceState()) {
             publishSyncMtpDeviceState(
                 stream_groups, speculative_sampler_output, verify_position_ids, draft_prefill_output);
+        } else if (result.ok() && mtp_indexer_share_enabled_) {
+            // Indexer reuse is independent of asynchronous device bookkeeping.
+            const auto& topk = draft_prefill_output.model_output.mtp_indexer_topk;
+            int64_t     row  = 0;
+            for (const auto& stream : stream_groups.allStreams()) {
+                auto state                 = stream->getMtpAsyncDeviceState();
+                state.mtp_indexer_topk_gpu = topk.defined() ? topk.narrow(0, row, 1) : torch::Tensor();
+                stream->setMtpAsyncDeviceState(std::move(state));
+                ++row;
+            }
         }
     }
     return result;
@@ -2687,9 +3285,23 @@ void MtpExecutor::releaseAllModelBuffers() {
     if (draft_model_) {
         draft_model_->releaseBuffers();
     }
+    if (seed_decode_draft_model_)
+        seed_decode_draft_model_->releaseBuffers();
     if (sp_prefill_draft_model_) {
         sp_prefill_draft_model_->releaseBuffers();
     }
+}
+
+void MtpExecutor::fenceModelBufferRelease() {
+    // Serving: only the previous forward can still be reading the staging
+    // buffers that releaseAllModelBuffers() is about to advance. Wait on its
+    // event instead of the whole device, then record this step's forward so the
+    // next early-return step has something to wait on.
+    if (last_forward_event_) {
+        last_forward_event_->synchronize();
+    }
+    last_forward_event_ = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+    last_forward_event_->record(cuda_graph::graphGetCurrentStream());
 }
 
 void MtpExecutor::prepareStreams(const std::list<GenerateStreamPtr>& streams,
@@ -2735,19 +3347,15 @@ void MtpExecutor::prepareStreams(const std::list<GenerateStreamPtr>& streams,
             }
             if (!use_mtp_snapshot && stream->getSPOutputBuffer() == nullptr && stream->isPerfTest()) {
                 auto sp_output_buffer = makeFakeSPOutputBuffer(
-                    data_type_, mtp_input_hidden_size_, draft_vocab_size_, propose_step_, is_dspark_);
+                    data_type_, mtp_input_hidden_size_, draft_vocab_size_, propose_step_, is_block_draft_);
                 stream->setSPOutputBuffer(sp_output_buffer);
             }
             decode_streams.push_back(stream);
         }
 
-        // set base properties
-        if (!use_mtp_snapshot) {
-            stream->setReturnAllProbs(ReturnAllProbsMode::DEFAULT);
-        }
         if (!use_mtp_snapshot && stream->getSPOutputBuffer() == nullptr) {
             auto sp_output_buffer    = std::make_shared<SpeculativeExecutorStreamOutput>();
-            sp_output_buffer->tokens = torch::zeros({1, static_cast<int64_t>(is_dspark_ ? 1 : 2)}, torch::kInt32);
+            sp_output_buffer->tokens = torch::zeros({1, static_cast<int64_t>(is_block_draft_ ? 1 : 2)}, torch::kInt32);
 
             stream->setSPOutputBuffer(sp_output_buffer);
         }
@@ -2811,10 +3419,10 @@ absl::Status MtpExecutor::process(const ScheduleOutput& schedule_output, int64_t
         schedule_time_us = process_start_time_us;
     }
     MtpMetricsCollector metrics_collector;
-    auto                tps_active_guard =
-        tps_reporter_.makeActiveGuard(metrics_reporter_ && isTpRank0() && !warm_up_ && !streams.empty());
-    auto wall_tps_active_guard =
-        wall_tps_reporter_.makeActiveGuard(metrics_reporter_ && isTpRank0() && !warm_up_ && !streams.empty());
+    auto tps_active_guard      = tps_reporter_.makeActiveGuard(isKmonMetricReportingEnabled() && metrics_reporter_
+                                                          && isTpRank0() && !warm_up_ && !streams.empty());
+    auto wall_tps_active_guard = wall_tps_reporter_.makeActiveGuard(isKmonMetricReportingEnabled() && metrics_reporter_
+                                                                    && isTpRank0() && !warm_up_ && !streams.empty());
 
     std::list<GenerateStreamPtr> prefill_streams;
     std::list<GenerateStreamPtr> decode_streams;
@@ -2822,6 +3430,13 @@ absl::Status MtpExecutor::process(const ScheduleOutput& schedule_output, int64_t
     waitPreviousBookkeepingBeforeStreamPreparation(streams);
 
     // prepare streams
+    // The previous prepare task is joined before commit. Its existing stream
+    // can upload the next snapshot while the main stream finishes that round.
+    auto upload_stream = draft_prefill_prepare_runner_.stream();
+    if (upload_stream == static_cast<torch::Stream>(cuda_graph::graphGetCurrentStream())) {
+        upload_stream = target_verify_prepare_runner_.stream();
+    }
+    GenerateStream::flushMtpCacheSnapshotUploads(streams, upload_stream);
     prepareStreams(streams, prefill_streams, decode_streams);
 
     // step forward
@@ -2839,11 +3454,22 @@ absl::Status MtpExecutor::process(const ScheduleOutput& schedule_output, int64_t
         autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
 
     // report metrics
-    if (isTpRank0() && metrics_reporter_ && metrics_collector.not_skip) {
+    if (isKmonMetricReportingEnabled() && isTpRank0() && !warm_up_ && metrics_collector.not_skip
+        && (metrics_reporter_ || metrics_collector.frontend_decode_step)) {
         // decode metrics
         auto& tps_collector       = metrics_collector.tps_collector;
         auto& sp_engine_collector = metrics_collector.sp_engine_collector;
         auto  decode_time         = autil::TimeUtility::currentTimeInMicroSeconds() - schedule_time_us;
+        if (metrics_collector.frontend_decode_step) {
+            FrontendMetricUpdate update;
+            update.generate_tokens = sp_engine_collector.total_accepted_token_num;
+            update.execute_time_us = decode_time;
+            if (sp_engine_collector.total_propose_token_num > 0 && sp_engine_collector.total_stream_num > 0
+                && sp_engine_collector.total_accepted_token_num > 0) {
+                update.sp_tpot_us = sp_engine_collector.estimateTpotUs();
+            }
+            metrics_collector.frontend_decode_step->publish(update);
+        }
         if (sp_engine_collector.total_accepted_token_num) {
             tps_collector.addTokenSize(0,
                                        0,
@@ -2864,23 +3490,19 @@ absl::Status MtpExecutor::process(const ScheduleOutput& schedule_output, int64_t
             tps_collector.addTokenSizeByPriority(accepted_counts_by_priority, decode_time);
         }
 
-        RTP_LLM_PROFILE_SCOPE("executor.mtp.process(report_metrics)");
-        metrics_reporter_->report<RtpLLMExecutorMetrics, RtpLLMExecutorMetricsCollector>(
-            nullptr, &metrics_collector.executor_collector);
-        tps_reporter_.report(&metrics_collector.tps_collector);
-        wall_tps_reporter_.report(&metrics_collector.tps_collector);
-        metrics_reporter_->report<RtpLLMSpeculativeEngineMetrics, RtpLLMSpeculativeEngineMetricsCollector>(
-            nullptr, &metrics_collector.sp_engine_collector);
+        if (metrics_reporter_) {
+            RTP_LLM_PROFILE_SCOPE("executor.mtp.process(report_metrics)");
+            metrics_reporter_->report<RtpLLMExecutorMetrics, RtpLLMExecutorMetricsCollector>(
+                nullptr, &metrics_collector.executor_collector);
+            tps_reporter_.report(&metrics_collector.tps_collector);
+            wall_tps_reporter_.report(&metrics_collector.tps_collector);
+            metrics_reporter_->report<RtpLLMSpeculativeEngineMetrics, RtpLLMSpeculativeEngineMetricsCollector>(
+                nullptr, &metrics_collector.sp_engine_collector);
+        }
     }
 
+    metrics_collector.frontend_decode_step.reset();
     return absl::OkStatus();
-}
-
-bool MtpExecutor::updateEplbConfig(const EPLBConfig& config) {
-    if (expert_balancer_) {
-        return expert_balancer_->updateEplbConfig(config);
-    }
-    return true;
 }
 
 torch::Tensor MtpExecutor::gatherPreviousTargetTokens(const StreamGroups& stream_groups,
@@ -2984,6 +3606,49 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
         // model_input.combo_tokens assignments do not mutate this storage.
         pre_propose_token_t_raw = to_cuda_i32_flat(model_input.combo_tokens);
     }
+    const auto all_streams = stream_groups.allStreams();
+
+    // Seeds remain request-scoped and TP-local. Seed/reuse decode models share
+    // MegaMoE communication buffers, so DP peers can independently choose their
+    // indexer path while entering the same EP collective. TP peers still agree.
+    bool use_seed_graph = false;
+    if (mtp_indexer_share_enabled_) {
+        std::vector<torch::Tensor> seed_rows;
+        bool                       all_seeded = isTpRank0() && all_streams.size() == batch_size;
+        if (all_seeded) {
+            seed_rows.reserve(batch_size);
+            for (const auto& stream : all_streams) {
+                const auto& seed = stream->getMtpAsyncDeviceState().mtp_indexer_topk_gpu;
+                if (!seed.defined() || !seed.is_cuda() || seed.numel() != mtp_indexer_topk_) {
+                    all_seeded = false;
+                    break;
+                }
+                seed_rows.push_back(seed.reshape({1, mtp_indexer_topk_}));
+            }
+        }
+        // Keep graph selection on the host; TP=1 needs no tensor or collective.
+        use_seed_graph = !all_seeded;
+        if (parallelism_config_.tp_size > 1) {
+            auto seed_flag = torch::tensor({isTpRank0() && !all_seeded ? 1 : 0}, torch::kInt32);
+            execBroadcastCpu({{seed_flag}, 0});
+            use_seed_graph = seed_flag.item<int32_t>() != 0;
+        }
+
+        if (!use_seed_graph) {
+            torch::Tensor ordered_seed;
+            if (isTpRank0()) {
+                ordered_seed = torch::cat(seed_rows, 0).contiguous();
+            } else {
+                ordered_seed = torch::empty({static_cast<int64_t>(batch_size), mtp_indexer_topk_},
+                                            torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+            }
+            if (parallelism_config_.tp_size > 1) {
+                execBroadcast({{ordered_seed}, 0});
+            }
+            draft_model_->loadMtpIndexerTopk(ordered_seed);
+        }
+    }
+
     bool pre_target_from_device_state = false;
     auto pre_target_token_t           = gatherPreviousTargetTokens(
         stream_groups, batch_size, useStreamAsync() || useAsyncDeviceState(), pre_target_from_device_state);
@@ -2996,10 +3661,12 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
         RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.mtp.draft_model_decode(loop_iter=%zu)", i);
         RTP_LLM_LOG_DEBUG("[MTP draftDecode] loop step %zu/%zu start, batch_size %zu", i, decode_steps, batch_size);
         ensureModelInputsOnCuda(model_input, "draft_decode.loop_forward");
-        int64_t start_time_us             = autil::TimeUtility::currentTimeInMicroSeconds();
-        auto    draft_decode_model_output = forwardModel(draft_model_.get(), model_input, ModelInputsModelRole::DRAFT);
+        int64_t    start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
+        ModelBase* active_draft  = i == 0 && use_seed_graph ? seed_decode_draft_model_.get() : draft_model_.get();
+        RTP_LLM_CHECK(active_draft != nullptr);
+        auto draft_decode_model_output = forwardModel(active_draft, model_input, ModelInputsModelRole::DRAFT);
         model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
-        mtp::maybeOverrideLastHiddenWithMtpBuffer(draft_decode_model_output, *draft_model_);
+        mtp::maybeOverrideLastHiddenWithMtpBuffer(draft_decode_model_output, *active_draft);
         RTP_LLM_LOG_DEBUG("[MTP draftDecode] loop step %zu forward done", i);
 
         // sample
@@ -3019,11 +3686,8 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
 
         // update model input
         if (i + 1 < decode_steps) {
-            mtp::advanceDraftInput(model_input,
-                                   draft_decode_model_output.all_hidden_states,
-                                   draft_token_ids,
-                                   batch_stream_processor_->positionIdLenFactor(),
-                                   buffer_holder_);
+            batch_stream_processor_->updateDecodeDraftModelInput(
+                model_input, draft_decode_model_output, draft_token_ids, buffer_holder_);
         }
     }
 
@@ -3124,7 +3788,7 @@ bool MtpExecutor::useDropBroadSync() const {
 
 bool MtpExecutor::useAsyncPrepare() const {
     static const bool enabled = []() { return readEnvFlag("RTP_LLM_MTP_ASYNC_PREPARE", "async-prepare", "enabled"); }();
-    return asyncPrepareAllowed(enabled, speculativeTargetTransactionsEnabled());
+    return enabled;
 }
 
 bool MtpExecutor::useAsyncDraftPreparePostRejection() const {
@@ -3160,6 +3824,54 @@ torch::Tensor MtpExecutor::advanceDSparkPositionIds(const torch::Tensor& verify_
     auto verify_positions = verify_position_ids.reshape({batch_size, verify_width, position_factor});
     auto accept_offsets   = accept_len.to(torch::kInt32).reshape({batch_size, 1});
     return (verify_positions.select(1, 0) + accept_offsets).to(torch::kInt32).contiguous();
+}
+
+void MtpExecutor::recordLinearReplayLastUse(const std::vector<GenerateStream::LinearReplayRound>& rounds) {
+    if (rounds.empty()) {
+        return;
+    }
+    auto ready = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+    ready->record(cuda_graph::graphGetCurrentStream());
+    for (const auto& round : rounds) {
+        if (round.lease)
+            round.lease->recordLastUse(ready);
+        if (round.state_block_hold)
+            round.state_block_hold->recordLastUse(ready);
+        if (round.initial_state_hold)
+            round.initial_state_hold->recordLastUse(ready);
+        if (round.previous_window && round.previous_window->state_block_hold) {
+            round.previous_window->state_block_hold->recordLastUse(ready);
+        }
+    }
+}
+
+void MtpExecutor::publishLinearReplayWindows(const StreamGroups&                                   stream_groups,
+                                             const LinearReplayInputs&                             replay,
+                                             const std::vector<GenerateStream::LinearReplayRound>& rounds,
+                                             const torch::Tensor&                                  accept_lengths) {
+    const auto streams = stream_groups.allStreams();
+    RTP_LLM_CHECK_WITH_INFO(rounds.size() == streams.size(), "LINEAR replay round batch mismatch");
+    auto anchors           = replay.active_block_ids.clone();
+    auto processed_lengths = replay.anchor_processed_lengths.clone();
+    auto ready             = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+    ready->record(cuda_graph::graphGetCurrentStream());
+    int64_t row = 0;
+    for (const auto& stream : streams) {
+        const auto& round = rounds[static_cast<size_t>(row)];
+        if (round.lease) {
+            auto window                      = std::make_shared<GenerateStream::LinearReplayWindow>();
+            window->produced_steps           = static_cast<int32_t>(propose_step_ + 1);
+            window->produced_log_bank        = 1 - round.historyLogBank();
+            window->accept_len_gpu           = accept_lengths.narrow(0, row, 1);
+            window->anchor_block_ids_gpu     = anchors.narrow(1, row, 1);
+            window->anchor_processed_len_gpu = processed_lengths.narrow(0, row, 1);
+            window->lease                    = round.lease;
+            window->state_block_hold         = round.state_block_hold;
+            window->device_ready             = ready;
+            stream->publishLinearReplayWindow(std::move(window));
+        }
+        ++row;
+    }
 }
 
 void MtpExecutor::publishSyncMtpDeviceState(const StreamGroups&                          stream_groups,
@@ -3217,7 +3929,7 @@ void MtpExecutor::publishSyncMtpDeviceState(const StreamGroups&                 
     // Batch gather hidden states
     torch::Tensor last_hidden_all;
     const auto    stream_hidden_len = static_cast<int64_t>(propose_step_ + 1);
-    if (propose_step_ > 1 && !is_dspark_ && draft_all_hidden_full.defined()) {
+    if (propose_step_ > 1 && !is_block_draft_ && draft_all_hidden_full.defined()) {
         const auto hidden_size = draft_all_hidden_full.size(1);
         auto       hidden_3d   = draft_all_hidden_full.reshape({batch_size, stream_hidden_len, hidden_size});
         auto       accept_i32  = accept_len_all.to(torch::kInt32);
@@ -3232,9 +3944,10 @@ void MtpExecutor::publishSyncMtpDeviceState(const StreamGroups&                 
         draft_probs_all = draft_all_probs_full.clone();
     }
     auto next_position_ids_all =
-        is_dspark_ ? advanceDSparkPositionIds(
-                         verify_position_ids, accept_len_all, batch_size, static_cast<int64_t>(propose_step_ + 1)) :
-                     torch::Tensor();
+        is_block_draft_ ?
+            advanceDSparkPositionIds(
+                verify_position_ids, accept_len_all, batch_size, static_cast<int64_t>(propose_step_ + 1)) :
+            torch::Tensor();
 
     // Assign per-stream views
     int64_t probs_batch_off = 0;
@@ -3249,6 +3962,8 @@ void MtpExecutor::publishSyncMtpDeviceState(const StreamGroups&                 
         state.next_position_ids_gpu =
             next_position_ids_all.defined() ? next_position_ids_all.narrow(0, idx, 1) : torch::Tensor();
         state.last_hidden_states_gpu = last_hidden_all.defined() ? last_hidden_all.narrow(0, idx, 1) : torch::Tensor();
+        const auto& topk             = draft_prefill_output.model_output.mtp_indexer_topk;
+        state.mtp_indexer_topk_gpu   = topk.defined() ? topk.narrow(0, idx, 1) : torch::Tensor();
 
         const auto next_batch_size = stream->nextBatchSize();
         if (draft_probs_all.defined() && next_batch_size > 0) {
@@ -3266,15 +3981,22 @@ void MtpExecutor::publishSyncMtpDeviceState(const StreamGroups&                 
 
 absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&                          stream_groups,
                                               const speculative::SpeculativeSamplerOutput& spec_decode_output,
+                                              MtpTargetLogprobs                            target_logprobs,
                                               const torch::Tensor&                         verify_position_ids,
                                               const torch::Tensor&                         kv_cache_block_id,
                                               const torch::Tensor&                         kv_cache_kernel_block_id,
                                               MergedOutput                                 draft_prefill_output,
-                                              std::shared_ptr<torch::Event>                rejection_event,
-                                              std::shared_ptr<torch::Event>                draft_event) {
+                                              const std::optional<LinearReplayInputs>&     linear_replay,
+                                              const std::vector<GenerateStream::LinearReplayRound>& replay_rounds,
+                                              std::shared_ptr<torch::Event>                         rejection_event,
+                                              std::shared_ptr<torch::Event>                         draft_event,
+                                              const torch::Tensor&                                  engram_anchor,
+                                              torch::Tensor&                                        engram_output) {
     RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(dispatch_output_async)");
 
-    const auto& accept_len_gpu_all     = spec_decode_output.accept_len;
+    // The next verify may reuse the sampler's output storage. Replay windows
+    // must own this round's accepted length until their log is rebuilt.
+    auto accept_len_gpu_all = linear_replay ? spec_decode_output.accept_len.clone() : spec_decode_output.accept_len;
     const auto& accept_tokens_gpu_all  = spec_decode_output.accept_tokens;
     const auto& propose_tokens_gpu_all = draft_prefill_output.sampler_output.token_ids;
     const auto& draft_all_hidden_full  = draft_prefill_output.model_output.all_hidden_states;
@@ -3282,6 +4004,11 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
 
     auto       all_streams = stream_groups.allStreams();
     const auto batch_size  = static_cast<int64_t>(all_streams.size());
+    if (linear_replay) {
+        // Publish before launching host bookkeeping: the next round consumes
+        // this GPU state even when specUpdate has not advanced seqLength yet.
+        publishLinearReplayWindows(stream_groups, *linear_replay, replay_rounds, accept_len_gpu_all);
+    }
 
     // --- Batch-level ops ---
 
@@ -3292,31 +4019,83 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
     torch::Tensor next_seq_len_all;
     torch::Tensor hidden_idx_all;
     if (accept_len_gpu_all.defined() && batch_size > 0) {
-        // Build prev_seq_len per-stream: use device state when available,
-        // fall back to host seqLength for new streams without device state.
-        std::vector<torch::Tensor> prev_slices;
-        prev_slices.reserve(batch_size);
+        auto accept_len_i32 = accept_len_gpu_all.to(torch::kInt32);
+        next_seq_len_all    = torch::empty({batch_size}, cuda_i32);
+        hidden_idx_all      = torch::empty({batch_size}, cuda_i64);
+
+#if USING_CUDA
+        // Pass scalar sources in the launch arguments. This also batches fresh
+        // host rows without a separate blocking H2D for every new stream.
+        std::vector<MtpSequenceRow> sequence_rows;
+        sequence_rows.reserve(batch_size);
+        bool can_fuse_rows = accept_len_i32.is_cuda() && accept_len_i32.dim() == 1
+                             && accept_len_i32.numel() == batch_size && accept_len_i32.is_contiguous();
         for (const auto& stream : all_streams) {
-            const auto& gpu_val = stream->getNextSeqLenGpu();
+            if (!can_fuse_rows) {
+                break;
+            }
+            const auto gpu_val = stream->getNextSeqLenGpu();
             if (gpu_val.defined() && gpu_val.is_cuda()) {
-                prev_slices.push_back(gpu_val.reshape({1}));
+                if (gpu_val.scalar_type() != torch::kInt32 || gpu_val.numel() != 1
+                    || gpu_val.device() != accept_len_i32.device()) {
+                    can_fuse_rows = false;
+                    break;
+                }
+                buffer_holder_.hold(gpu_val);
+                recordSpecTensorUseOnCurrentStream(gpu_val);
+                sequence_rows.push_back({gpu_val.data_ptr<int32_t>(), 0});
             } else {
-                prev_slices.push_back(torch::tensor({static_cast<int32_t>(stream->seqLength())}, cuda_i32));
+                sequence_rows.push_back({nullptr, static_cast<int32_t>(stream->seqLength())});
             }
         }
-        prev_seq_len_all = torch::cat(prev_slices, 0);
+        if (can_fuse_rows) {
+            // Linear cache-table updates below still consume the exact previous
+            // lengths, so materialize them in the same kernel as next/hidden.
+            prev_seq_len_all = torch::empty({batch_size}, cuda_i32);
+            recordSpecTensorUseOnCurrentStream(accept_len_i32);
+            if (engram_anchor.defined() && engram_anchor.device() == accept_len_i32.device()
+                && engram_anchor.scalar_type() == torch::kInt32 && engram_anchor.dim() == 2
+                && engram_anchor.size(0) == batch_size && engram_anchor.size(1) == 4 && accept_tokens_gpu_all.defined()
+                && accept_tokens_gpu_all.device() == accept_len_i32.device()
+                && accept_tokens_gpu_all.scalar_type() == torch::kInt32 && accept_tokens_gpu_all.dim() == 2
+                && accept_tokens_gpu_all.size(0) == batch_size) {
+                engram_output = torch::empty({batch_size, 4}, engram_anchor.options());
+                recordSpecTensorUseOnCurrentStream(engram_anchor);
+                recordSpecTensorUseOnCurrentStream(accept_tokens_gpu_all);
+            }
+            invokeMtpDispatchStatePrepareRows(sequence_rows,
+                                              accept_len_i32,
+                                              prev_seq_len_all,
+                                              next_seq_len_all,
+                                              hidden_idx_all,
+                                              at::cuda::getCurrentCUDAStream().stream(),
+                                              engram_anchor,
+                                              accept_tokens_gpu_all,
+                                              engram_output);
+        } else {
+#endif
+            // Preserve the generic tensor path for unsupported source layouts or
+            // backends. CUDA int32 scalar state uses the fused path above.
+            std::vector<torch::Tensor> prev_slices;
+            prev_slices.reserve(batch_size);
+            for (const auto& stream : all_streams) {
+                const auto& gpu_val = stream->getNextSeqLenGpu();
+                if (gpu_val.defined() && gpu_val.is_cuda()) {
+                    prev_slices.push_back(gpu_val.reshape({1}));
+                } else {
+                    prev_slices.push_back(torch::tensor({static_cast<int32_t>(stream->seqLength())}, cuda_i32));
+                }
+            }
+            prev_seq_len_all = torch::cat(prev_slices, 0);
 
-        next_seq_len_all = torch::empty({batch_size}, cuda_i32);
-        hidden_idx_all   = torch::empty({batch_size}, cuda_i64);
-
-        auto accept_len_i32 = accept_len_gpu_all.to(torch::kInt32);
 #if USING_CUDA
-        invokeMtpDispatchStatePrepare(accept_len_i32,
-                                      prev_seq_len_all,
-                                      next_seq_len_all,
-                                      hidden_idx_all,
-                                      batch_size,
-                                      at::cuda::getCurrentCUDAStream().stream());
+            invokeMtpDispatchStatePrepare(accept_len_i32,
+                                          prev_seq_len_all,
+                                          next_seq_len_all,
+                                          hidden_idx_all,
+                                          batch_size,
+                                          at::cuda::getCurrentCUDAStream().stream());
+        }
 #else
         next_seq_len_all = prev_seq_len_all + accept_len_i32;
         hidden_idx_all   = (accept_len_i32.to(torch::kInt64) - 1);
@@ -3326,7 +4105,7 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
     // 2. Batch gather hidden states (1 gather op instead of N index_selects)
     torch::Tensor last_hidden_all;
     const auto    stream_hidden_len = static_cast<int64_t>(propose_step_ + 1);
-    if (propose_step_ > 1 && !is_dspark_ && draft_all_hidden_full.defined()) {
+    if (propose_step_ > 1 && !is_block_draft_ && draft_all_hidden_full.defined()) {
         const auto hidden_size  = draft_all_hidden_full.size(1);
         auto       hidden_3d    = draft_all_hidden_full.reshape({batch_size, stream_hidden_len, hidden_size});
         auto       idx_expanded = hidden_idx_all.reshape({batch_size, 1, 1}).expand({batch_size, 1, hidden_size});
@@ -3339,34 +4118,52 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
         draft_probs_all = draft_all_probs_full.clone();
     }
     auto next_position_ids_all =
-        is_dspark_ ? advanceDSparkPositionIds(
-                         verify_position_ids, accept_len_gpu_all, batch_size, static_cast<int64_t>(propose_step_ + 1)) :
-                     torch::Tensor();
+        is_block_draft_ ?
+            advanceDSparkPositionIds(
+                verify_position_ids, accept_len_gpu_all, batch_size, static_cast<int64_t>(propose_step_ + 1)) :
+            torch::Tensor();
 
     torch::Tensor next_kv_cache_block_id;
     torch::Tensor next_kv_cache_kernel_block_id;
-    if (is_linear_attention_model_ && useDeviceInput() && kv_cache_block_id.defined() && kv_cache_block_id.is_cuda()
-        && kv_cache_kernel_block_id.defined() && kv_cache_kernel_block_id.is_cuda()) {
+    if ((is_linear_attention_model_ || v41_async_cache_reservation_) && useDeviceInput() && kv_cache_block_id.defined()
+        && kv_cache_block_id.is_cuda() && kv_cache_kernel_block_id.defined() && kv_cache_kernel_block_id.is_cuda()) {
         RTP_LLM_CHECK_WITH_INFO(kv_cache_block_id.dim() == 3 && kv_cache_block_id.size(1) == batch_size,
                                 "MTP physical cache snapshot source must be [group,batch,blocks], batch=%ld",
                                 batch_size);
         RTP_LLM_CHECK_WITH_INFO(kv_cache_kernel_block_id.dim() == 3 && kv_cache_kernel_block_id.size(1) == batch_size,
                                 "MTP kernel cache snapshot source must be [group,batch,blocks], batch=%ld",
                                 batch_size);
-        std::vector<CacheGroupType> group_types;
-        const auto&                 cache_config = cache_manager_->cacheConfig();
-        group_types.reserve(cache_config.topology().groups().size());
-        for (const auto& group : cache_config.topology().groups()) {
-            group_types.push_back(group.policy.group_type);
+        const auto&          cache_config = cache_manager_->cacheConfig();
+        const auto&          groups       = cache_config.groups();
+        std::vector<bool>    state_block_groups;
+        std::vector<int64_t> physical_spans;
+        std::vector<int64_t> kernel_spans;
+        bool                 has_state_blocks = false;
+        state_block_groups.reserve(groups.size());
+        physical_spans.reserve(groups.size());
+        kernel_spans.reserve(groups.size());
+        for (size_t group_id = 0; group_id < groups.size(); ++group_id) {
+            const auto& group = groups[group_id];
+            const bool state_blocks = cache_config.isLegacyLinearGroup(static_cast<int>(group_id));
+            state_block_groups.push_back(state_blocks);
+            has_state_blocks |= state_blocks;
+            physical_spans.push_back(static_cast<int64_t>(group.seqSizePerBlock()));
+            kernel_spans.push_back(static_cast<int64_t>(group.kernelSeqSizePerBlock()));
         }
-        const auto block_size  = static_cast<int>(cache_config.seq_size_per_block);
-        const auto table_width = std::min(kv_cache_block_id.size(2), kv_cache_kernel_block_id.size(2));
-        if (hasLinearCacheSnapshotCapacity(all_streams, table_width, static_cast<int>(propose_step_ + 1), block_size)) {
+        RTP_LLM_CHECK_WITH_INFO(kv_cache_block_id.size(0) == static_cast<int64_t>(groups.size())
+                                    && kv_cache_kernel_block_id.size(0) == static_cast<int64_t>(groups.size()),
+                                "MTP cache snapshot group count must match cache topology");
+        if (!has_state_blocks
+            || hasLinearCacheSnapshotCapacity(all_streams,
+                                              cache_config,
+                                              kv_cache_block_id.size(2),
+                                              kv_cache_kernel_block_id.size(2),
+                                              static_cast<int64_t>(propose_step_) + 1)) {
             auto accept_i32        = accept_len_gpu_all.to(torch::kInt32);
             next_kv_cache_block_id = MtpBatchStreamProcessor::advanceLinearCacheBlockTable(
-                kv_cache_block_id, prev_seq_len_all, accept_i32, group_types, block_size);
+                kv_cache_block_id, prev_seq_len_all, accept_i32, state_block_groups, physical_spans);
             next_kv_cache_kernel_block_id = MtpBatchStreamProcessor::advanceLinearCacheBlockTable(
-                kv_cache_kernel_block_id, prev_seq_len_all, accept_i32, group_types, block_size);
+                kv_cache_kernel_block_id, prev_seq_len_all, accept_i32, state_block_groups, kernel_spans);
         } else {
             // This should coincide with an allocator boundary. Publishing no
             // snapshot makes the next scheduler iteration join bookkeeping and
@@ -3385,22 +4182,26 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
     int64_t idx             = 0;
     for (auto& stream : all_streams) {
         GenerateStream::MtpAsyncDeviceState state;
-        state.accept_len_gpu    = accept_len_gpu_all.narrow(0, idx, 1);
-        state.accept_tokens_gpu = accept_tokens_gpu_all.narrow(0, idx, 1);
+        state.accept_len_gpu    = narrowView(accept_len_gpu_all, 0, idx, 1);
+        state.accept_tokens_gpu = narrowView(accept_tokens_gpu_all, 0, idx, 1);
         state.propose_tokens_gpu =
-            propose_tokens_gpu_all.defined() ? propose_tokens_gpu_all.narrow(0, idx, 1) : torch::Tensor();
-        state.next_seq_len_gpu = next_seq_len_all.narrow(0, idx, 1);
+            propose_tokens_gpu_all.defined() ? narrowView(propose_tokens_gpu_all, 0, idx, 1) : torch::Tensor();
+        state.next_seq_len_gpu = narrowView(next_seq_len_all, 0, idx, 1);
         state.next_position_ids_gpu =
-            next_position_ids_all.defined() ? next_position_ids_all.narrow(0, idx, 1) : torch::Tensor();
+            next_position_ids_all.defined() ? narrowView(next_position_ids_all, 0, idx, 1) : torch::Tensor();
         state.next_kv_cache_block_id_gpu =
-            next_kv_cache_block_id.defined() ? next_kv_cache_block_id.narrow(1, idx, 1) : torch::Tensor();
-        state.next_kv_cache_kernel_block_id_gpu =
-            next_kv_cache_kernel_block_id.defined() ? next_kv_cache_kernel_block_id.narrow(1, idx, 1) : torch::Tensor();
-        state.last_hidden_states_gpu = last_hidden_all.defined() ? last_hidden_all.narrow(0, idx, 1) : torch::Tensor();
+            next_kv_cache_block_id.defined() ? narrowView(next_kv_cache_block_id, 1, idx, 1) : torch::Tensor();
+        state.next_kv_cache_kernel_block_id_gpu = next_kv_cache_kernel_block_id.defined() ?
+                                                      narrowView(next_kv_cache_kernel_block_id, 1, idx, 1) :
+                                                      torch::Tensor();
+        state.last_hidden_states_gpu =
+            last_hidden_all.defined() ? narrowView(last_hidden_all, 0, idx, 1) : torch::Tensor();
+        const auto& topk           = draft_prefill_output.model_output.mtp_indexer_topk;
+        state.mtp_indexer_topk_gpu = topk.defined() ? topk.narrow(0, idx, 1) : torch::Tensor();
 
         const auto next_batch_size = stream->nextBatchSize();
         if (draft_probs_all.defined() && next_batch_size > 0) {
-            state.draft_all_probs_gpu = draft_probs_all.narrow(0, probs_batch_off, next_batch_size);
+            state.draft_all_probs_gpu = narrowView(draft_probs_all, 0, probs_batch_off, next_batch_size);
         }
 
         const auto previous_state = stream->getMtpAsyncDeviceState();
@@ -3410,7 +4211,10 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
             selectMtpPreviousSeqLenUpperBound(pending, previous_state.next_seq_len_upper_bound, host_seq_len);
         RTP_LLM_CHECK_WITH_INFO(state.previous_seq_len_upper_bound > 0,
                                 "pending MTP bookkeeping requires a published sequence-length upper bound");
-        state.next_seq_len_upper_bound = state.previous_seq_len_upper_bound + static_cast<int>(propose_step_ + 1);
+        state.next_seq_len_upper_bound      = state.previous_seq_len_upper_bound + static_cast<int>(propose_step_ + 1);
+        state.allow_async_cache_reservation = v41_async_cache_reservation_ && useDeviceInput();
+        state.batch_cache_snapshot_upload   = state.allow_async_cache_reservation;
+        state.max_mtp_advance               = static_cast<int>(propose_step_ + 1);
         stream->setMtpAsyncDeviceState(std::move(state));
 
         probs_batch_off += next_batch_size;
@@ -3418,10 +4222,13 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
     }
 
     // --- Launch async worker (unchanged) ---
-    auto* processor          = batch_stream_processor_.get();
-    auto  spec_decode_copy   = spec_decode_output;
-    auto  draft_prefill_copy = std::move(draft_prefill_output);
-    auto  stream_groups_copy = stream_groups;
+    auto* processor                      = batch_stream_processor_.get();
+    auto  spec_decode_copy               = spec_decode_output;
+    spec_decode_copy.transfer_done_event = bookkeepingReadyEvent(
+        v41_async_cache_reservation_ && useDeviceInput(), spec_decode_output.transfer_done_event, draft_event);
+    auto target_logprobs_copy = std::move(target_logprobs);
+    auto draft_prefill_copy   = std::move(draft_prefill_output);
+    auto stream_groups_copy   = stream_groups;
 
     auto streams_for_inc = stream_groups_copy.allStreams();
     for (auto& s : streams_for_inc) {
@@ -3429,11 +4236,13 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
     }
 
     spec_bookkeeping_runner_.launch([processor,
-                                     stream_groups_copy = std::move(stream_groups_copy),
-                                     spec_decode_copy   = std::move(spec_decode_copy),
-                                     draft_prefill_copy = std::move(draft_prefill_copy),
+                                     stream_groups_copy   = std::move(stream_groups_copy),
+                                     spec_decode_copy     = std::move(spec_decode_copy),
+                                     target_logprobs_copy = std::move(target_logprobs_copy),
+                                     draft_prefill_copy   = std::move(draft_prefill_copy),
                                      rejection_event,
                                      draft_event]() mutable {
+        c10::InferenceMode inference_guard(true);
         RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(spec_bookkeeping_worker)");
 
         auto worker_streams = stream_groups_copy.allStreams();
@@ -3451,7 +4260,10 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
             draft_event->block(cuda_graph::graphGetCurrentStream());
         }
 
-        auto status = processor->dispatchDecode(stream_groups_copy, spec_decode_copy, draft_prefill_copy);
+        // Move into dispatch so the worker closure itself does not retain the
+        // full target tensor after selected-row statistics have been produced.
+        auto status = processor->dispatchDecode(
+            stream_groups_copy, spec_decode_copy, draft_prefill_copy, std::move(target_logprobs_copy));
         if (!status.ok()) {
             RTP_LLM_LOG_ERROR("[stream-async] dispatchDecode (worker) failed: %s", status.ToString().c_str());
         }

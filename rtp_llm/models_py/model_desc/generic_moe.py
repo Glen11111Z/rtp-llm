@@ -35,6 +35,7 @@ from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
 )
 from rtp_llm.ops import HWKernelConfig, MoeConfig, ParallelismConfig
 from rtp_llm.ops.compute_ops import LayerKVCache, PyModelInputs, PyModelOutputs
+from rtp_llm.models_py.utils.expert_load_monitor import ExpertLoadContext, expert_load_for_layer
 from rtp_llm.utils.model_weight import W
 
 logger = logging.getLogger(__name__)
@@ -55,8 +56,10 @@ class GenericMoeLayer(nn.Module):
         enable_cuda_graph: bool = False,
         hw_kernel_config: Optional["HWKernelConfig"] = None,
         linear_factory=None,
+        layer_id: int = -1,
     ):
         super().__init__()
+        self.layer_id = layer_id
         self.linear_factory = linear_factory or LinearFactory
         self.config = config
         self.parallelism_config = parallelism_config
@@ -75,6 +78,8 @@ class GenericMoeLayer(nn.Module):
         )
         self.select_topk = SelectTopk(config=config)
         if moe_config.fake_balance_expert:
+            if W.log2phy in weights:
+                raise ValueError("fake_balance_expert cannot be combined with EPLB")
             self.fake_balance_expert = FakeBalanceExpert(
                 expert_num=config.expert_num,
                 moe_k=config.moe_k,
@@ -84,17 +89,9 @@ class GenericMoeLayer(nn.Module):
             )
         else:
             self.fake_balance_expert = None
-        config_adapter = MoEConfigAdapter(
-            model_config=config,
-            parallelism_config=parallelism_config,
-            moe_config=moe_config,
-            quant_config=quant_config,
-            enable_cuda_graph=enable_cuda_graph,
+        self.fused_moe = self._create_fused_moe(
+            weights, moe_config, max_generate_batch_size, enable_cuda_graph
         )
-        config_adapter.has_shared_expert_gate = W.shared_expert_gate in weights
-        self.fused_moe = FusedMoeFactory().create_fused_moe(config_adapter, weights)
-        router = self.fused_moe.router
-        router_tp_size = router.tp_collective_size
 
         self.num_local_experts = self.num_experts // max(self.ep_size, 1)
         self.add_shared_expert = (
@@ -135,22 +132,47 @@ class GenericMoeLayer(nn.Module):
             self.shared_expert is not None
             and self.ffn_tp_size > 1
             and self.ep_size == 1
-            and self.ffn_tp_size == router_tp_size
+            and self._supports_unified_tp_allreduce()
+        )
+        logger.debug(
+            "MoE unified TP all-reduce %s (backend=%s, ffn_tp_size=%d, ep_size=%d)",
+            "enabled" if self.use_unified_tp_allreduce else "disabled",
+            type(self.fused_moe).__name__,
+            self.ffn_tp_size,
+            self.ep_size,
+        )
+        self.correction_bias = weights.get(W.e_score_correction_b)
+        self.group_topk = GroupTopK() if self.correction_bias is not None else None
+
+    def _create_fused_moe(
+        self,
+        weights: Dict[str, torch.Tensor],
+        moe_config: MoeConfig,
+        max_generate_batch_size: int,
+        enable_cuda_graph: bool,
+    ):
+        config_adapter = MoEConfigAdapter(
+            model_config=self.config,
+            parallelism_config=self.parallelism_config,
+            moe_config=moe_config,
+            quant_config=self.config.quant_config,
+            enable_cuda_graph=enable_cuda_graph,
+        )
+        config_adapter.layer_id = self.layer_id
+        config_adapter.has_shared_expert_gate = (
+            weights.get(W.shared_expert_gate) is not None
+        )
+        return FusedMoeFactory().create_fused_moe(config_adapter, weights)
+
+    def _supports_unified_tp_allreduce(self) -> bool:
+        router = self.fused_moe.router
+        return (
+            self.ffn_tp_size == router.tp_collective_size
             and router.supports_skip_tp_allreduce
         )
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                "GenericMoE unified TP all-reduce %s "
-                "(router=%s, ffn_tp_size=%d, router_tp_size=%d, ep_size=%d)",
-                "enabled" if self.use_unified_tp_allreduce else "disabled",
-                type(router).__name__,
-                self.ffn_tp_size,
-                router_tp_size,
-                self.ep_size,
-            )
 
-        # for group topk
-        self.correction_bias = weights.get(W.e_score_correction_b, None)
+    def _gate_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.gate(hidden_states)
 
     def _merge_shared_expert_output(
         self,
@@ -176,9 +198,9 @@ class GenericMoeLayer(nn.Module):
             return torch.sigmoid(gate_output) * shared_expert_output
         return shared_expert_output
 
-    def _forward_routed(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _route(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         num_tokens, _ = hidden_states.shape
-        router_logits = self.gate(hidden_states)
+        router_logits = self._gate_logits(hidden_states)
 
         topk_weights = torch.empty(
             (num_tokens, self.top_k),
@@ -194,23 +216,16 @@ class GenericMoeLayer(nn.Module):
         )
 
         if self.correction_bias is not None:
-            self.group_topk = GroupTopK()
-            self.renormalize = self.config.has_moe_norm
-            self.num_expert_group = self.config.moe_n_group
-
-            self.topk_group = self.config.moe_topk_group
-            self.n_routed_experts = self.config.expert_num  # config.n_routed_experts
-            self.routed_scaling_factor = self.config.routed_scaling_factor
             self.group_topk(
                 topk_weights=topk_weights,
                 topk_ids=topk_ids,
                 scores=router_logits,
                 correction_bias=self.correction_bias,
-                n_group=self.num_expert_group,
-                topk_group=self.topk_group,
+                n_group=self.config.moe_n_group,
+                topk_group=self.config.moe_topk_group,
                 topk=self.top_k,
-                renormalize=self.renormalize,
-                routed_scaling_factor=self.routed_scaling_factor,
+                renormalize=self.config.has_moe_norm,
+                routed_scaling_factor=self.config.routed_scaling_factor,
             )
         else:
             self.select_topk(router_logits, topk_ids, topk_weights)
@@ -218,6 +233,22 @@ class GenericMoeLayer(nn.Module):
         if self.fake_balance_expert is not None:
             self.fake_balance_expert(topk_ids, topk_weights)
 
+        return topk_ids, topk_weights
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        x_fp8: Optional[torch.Tensor] = None,
+        x_scale: Optional[torch.Tensor] = None,
+        expert_load: Optional[ExpertLoadContext] = None,
+    ) -> torch.Tensor:
+        experts_output = self._forward_routed(hidden_states, expert_load)
+        return self._add_shared_expert(hidden_states, experts_output, x_fp8, x_scale)
+
+    def _forward_routed(
+        self, hidden_states: torch.Tensor, expert_load: Optional[ExpertLoadContext] = None
+    ) -> torch.Tensor:
+        topk_ids, topk_weights = self._route(hidden_states)
         # In pure-TP mode both the routed experts and the shared expert produce
         # TP-partial outputs.  Reduce their sum once instead of reducing each
         # path separately.  This is especially important for decode, where the
@@ -229,17 +260,27 @@ class GenericMoeLayer(nn.Module):
             topk_ids=topk_ids,
             activation="SiGLU",
             skip_tp_allreduce=self.use_unified_tp_allreduce,
+            expert_load=expert_load,
         )
         return experts_output
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        experts_output = self._forward_routed(hidden_states)
+    def _add_shared_expert(
+        self,
+        hidden_states: torch.Tensor,
+        experts_output: torch.Tensor,
+        x_fp8: Optional[torch.Tensor] = None,
+        x_scale: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         if self.shared_expert is not None:
+            shared_kwargs = {}
+            if x_fp8 is not None and x_scale is not None:
+                shared_kwargs.update(x_fp8=x_fp8, x_scale=x_scale)
             shared_expert_output = self.shared_expert(
                 hidden_states,
                 skip_allreduce=(
                     self.use_ep_shared_allreduce or self.use_unified_tp_allreduce
                 ),
+                **shared_kwargs,
             )
             if self.use_unified_tp_allreduce:
                 # Both paths are still TP-partial.  The shared-expert gate is
@@ -343,6 +384,7 @@ class GenericMoeDecoderLayer(nn.Module):
                 max_generate_batch_size,
                 enable_cuda_graph=enable_cuda_graph,
                 hw_kernel_config=hw_kernel_config,
+                layer_id=layer_idx,
             )
 
         # 使用 RMSResNorm 来 fuse residual add 和 layernorm
@@ -359,6 +401,7 @@ class GenericMoeDecoderLayer(nn.Module):
         residual: torch.Tensor,
         fmha_impl: Any,
         kv_cache: Optional[LayerKVCache] | Mapping[str, Optional[LayerKVCache]] = None,
+        expert_load: Optional[ExpertLoadContext] = None,
     ) -> DecodeLayerOutput:
         hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
@@ -370,7 +413,10 @@ class GenericMoeDecoderLayer(nn.Module):
 
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
 
-        hidden_states = self.mlp(hidden_states)
+        if isinstance(self.mlp, GenericMoeLayer):
+            hidden_states = self.mlp(hidden_states, expert_load=expert_load)
+        else:
+            hidden_states = self.mlp(hidden_states)
 
         return DecodeLayerOutput(hidden_states, residual)
 
@@ -434,6 +480,13 @@ class GenericMoeModel(GptModelBase):
             self._capture_canonical_layer,
             self._capture_canonical_final,
         )
+
+    def get_eplb_layers(self):
+        return [
+            layer.mlp.fused_moe.eplb_layer
+            for layer in self.layers
+            if isinstance(layer.mlp, GenericMoeLayer)
+        ]
 
     def _capture_canonical_layer(
         self, hidden_states: torch.Tensor, residual: torch.Tensor | None
@@ -557,6 +610,7 @@ class GenericMoeModel(GptModelBase):
                 residual,
                 layer_fmha_impl,
                 kv_cache=layer_kv_cache,
+                expert_load=expert_load_for_layer(inputs.expert_token_counts, i),
             )
             hidden_states = output.hidden_states
             residual = output.residual

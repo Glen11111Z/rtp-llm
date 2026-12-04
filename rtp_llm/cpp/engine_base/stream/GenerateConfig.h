@@ -75,29 +75,36 @@ public:
 
     std::vector<int>              select_tokens_id;
     std::vector<std::string>      select_tokens_str;
-    int                           calculate_loss           = 0;
-    int                           hidden_states_cut_dim    = 0;
-    bool                          return_logits            = false;
-    bool                          return_prompt_logits     = false;
-    int                           prompt_logits_top_k      = 64;
-    int                           prompt_logits_start      = -1;
-    int                           prompt_logits_end        = -1;
-    bool                          return_target_logprob    = true;
-    bool                          return_cum_log_probs     = false;
-    bool                          return_incremental       = false;
-    bool                          return_hidden_states     = false;
-    bool                          return_all_hidden_states = false;
-    bool                          normalized_hidden_states = false;
-    bool                          return_output_ids        = false;
-    bool                          return_input_ids         = false;
-    bool                          is_streaming             = false;
-    int                           timeout_ms               = -1;
-    bool                          sp_edit                  = false;
-    bool                          force_disable_sp_run     = false;
-    bool                          force_sp_accept          = false;
-    ReturnAllProbsMode            return_all_probs         = ReturnAllProbsMode::NONE;
-    bool                          return_softmax_probs     = false;
-    bool                          aux_info                 = true;
+    int                           calculate_loss        = 0;
+    int                           hidden_states_cut_dim = 0;
+    bool                          return_logits         = false;
+    std::optional<int>            logits_index;
+    bool                          return_prompt_logits      = false;
+    int                           prompt_logits_top_k       = 64;
+    int                           prompt_logits_start       = -1;
+    int                           prompt_logits_end         = -1;
+    bool                          return_target_logprob     = true;
+    bool                          return_cum_log_probs      = false;
+    bool                          return_incremental        = false;
+    bool                          return_hidden_states      = false;
+    bool                          return_all_hidden_states  = false;
+    // Zero-token opt-in requires capture admission; positive generation and bare zero remain best-effort.
+    // Explicit prompt capture requires reuse_cache=false.
+    bool                          capture_hidden_states     = false;
+    bool                          normalized_hidden_states  = false;
+    bool                          return_output_ids         = false;
+    bool                          return_input_ids          = false;
+    bool                          is_streaming              = false;
+    bool                          frontend_metric_streaming = false;
+    int                           timeout_ms                = -1;
+    bool                          sp_edit                   = false;
+    bool                          force_disable_sp_run      = false;
+    bool                          force_sp_accept           = false;
+    ReturnAllProbsMode            return_all_probs          = ReturnAllProbsMode::NONE;
+    bool                          return_logprobs           = false;
+    int                           top_logprobs              = 0;
+    bool                          return_softmax_probs      = false;
+    bool                          aux_info                  = true;
     std::vector<std::vector<int>> stop_words_list;
     std::vector<std::string>      stop_words_str;
     bool                          print_stop_words = false;
@@ -113,8 +120,9 @@ public:
     int                max_thinking_tokens = 0;
     std::vector<int>   begin_think_token_ids;
     std::vector<int>   end_think_token_ids;
-    bool               gen_timeline = false;
-    int                profile_step = 3;
+    bool               gen_timeline  = false;
+    bool               profile_light = false;
+    int                profile_step  = 3;
     std::string        profile_trace_name;
     bool               ignore_eos          = false;
     bool               reuse_cache         = true;
@@ -122,6 +130,7 @@ public:
     bool               enable_memory_cache = true;
     bool               enable_disk_cache   = true;
     bool               enable_remote_cache = true;
+    std::optional<bool> enable_p2p_writeback;
     std::string        trace_id;
     std::optional<int> group_timeout;
     std::string        unique_key;
@@ -145,11 +154,33 @@ public:
         return max_new_tokens == 0;
     }
 
+    bool requiresHiddenStateCaptureAdmission() const {
+        return isPrefillOnly() && capture_hidden_states;
+    }
+
     void enforcePromptScoringConstraints() {
         max_new_tokens        = 1;
         is_streaming          = false;
         reuse_cache           = false;
         can_use_pd_separation = false;
+    }
+
+    void validateLogprobs() {
+        if (top_logprobs < 0 || top_logprobs > 20) {
+            throw std::invalid_argument("top_logprobs must be between 0 and 20");
+        }
+        if (!return_logprobs && top_logprobs > 0) {
+            throw std::invalid_argument("top_logprobs requires return_logprobs=true");
+        }
+        if (return_logprobs && (hasNumBeams() || num_return_sequences < 0 || num_return_sequences > 1)) {
+            throw std::invalid_argument("compact logprobs requires single-sequence generation");
+        }
+        if (return_logprobs && thinking_mode == ThinkingMode::ADAPTIVE) {
+            throw std::invalid_argument("compact logprobs requires a fixed thinking mode");
+        }
+        if (return_logprobs && isPrefillOnly()) {
+            throw std::invalid_argument("max_new_tokens == 0 does not support return_logprobs");
+        }
     }
 
     void validatePrefillOnly() {
@@ -187,6 +218,9 @@ public:
         }
         if (return_all_probs != ReturnAllProbsMode::NONE) {
             throw std::invalid_argument("max_new_tokens == 0 does not support return_all_probs");
+        }
+        if (return_logprobs) {
+            throw std::invalid_argument("max_new_tokens == 0 does not support return_logprobs");
         }
         if (return_cum_log_probs) {
             throw std::invalid_argument("max_new_tokens == 0 does not support return_cum_log_probs");
@@ -242,6 +276,9 @@ public:
         auto summarize_optional_string = [](const std::optional<std::string>& field) {
             return field.has_value() ? "len=" + std::to_string(field->size()) : std::string("<unset>");
         };
+        auto summarize_optional_bool = [](const std::optional<bool>& field) -> const char* {
+            return field.has_value() ? (*field ? "true" : "false") : "<unset>";
+        };
         std::stringstream debug_string;
         debug_string << "GenerateConfig {"
                      << "max_new_tokens:" << max_new_tokens << ", min_new_tokens:" << min_new_tokens
@@ -250,16 +287,18 @@ public:
                      << ", return_logits:" << return_logits << ", return_incremental: " << return_incremental
                      << ", return_hidden_states:" << return_hidden_states
                      << ", return_all_hidden_states:" << return_all_hidden_states
+                     << ", capture_hidden_states:" << capture_hidden_states
                      << ", hidden_states_cut_dim:" << hidden_states_cut_dim
                      << ", normalized_hidden_states:" << normalized_hidden_states
                      << ", return_output_ids:" << return_output_ids << ", return_input_ids:" << return_input_ids
-                     << ", is_streaming:" << is_streaming << ", timeout_ms:" << timeout_ms << ", top_k:" << top_k
-                     << ", top_p:" << top_p << ", force_disable_sp_run: " << force_disable_sp_run
-                     << ", force_sp_accept: " << force_sp_accept
+                     << ", is_streaming:" << is_streaming << ", frontend_metric_streaming:" << frontend_metric_streaming
+                     << ", timeout_ms:" << timeout_ms << ", top_k:" << top_k << ", top_p:" << top_p
+                     << ", force_disable_sp_run: " << force_disable_sp_run << ", force_sp_accept: " << force_sp_accept
                      << ", return_all_probs: " << static_cast<int>(return_all_probs)
                      << ", json_schema: " << summarize_optional_string(json_schema)
                      << ", regex: " << summarize_optional_string(regex) << ", ebnf: " << summarize_optional_string(ebnf)
                      << ", structural_tag: " << summarize_optional_string(structural_tag)
+                     << ", return_logprobs: " << return_logprobs << ", top_logprobs: " << top_logprobs
                      << ", stop_words_list:" << vectorsToString(stop_words_list)
                      << ", grammar_terminate_without_stop_token: " << grammar_terminate_without_stop_token
                      << ", can_use_pd_separation: " << can_use_pd_separation << ", pd_separation: " << pd_separation
@@ -267,10 +306,12 @@ public:
                      << ", max_thinking_tokens: " << max_thinking_tokens
                      << ", begin_think_token_ids: " << vectorToString(begin_think_token_ids)
                      << ", end_think_token_ids: " << vectorToString(end_think_token_ids)
-                     << ", gen_timeline: " << gen_timeline << ", profile_step: " << profile_step
-                     << ", reuse_cache: " << reuse_cache << ", enable_device_cache: " << enable_device_cache
+                     << ", gen_timeline: " << gen_timeline << ", profile_light: " << profile_light
+                     << ", profile_step: " << profile_step << ", reuse_cache: " << reuse_cache
+                     << ", enable_device_cache: " << enable_device_cache
                      << ", enable_memory_cache: " << enable_memory_cache << ", enable_disk_cache: " << enable_disk_cache
                      << ", enable_remote_cache: " << enable_remote_cache << ", unique_key: " << unique_key
+                     << ", enable_p2p_writeback: " << summarize_optional_bool(enable_p2p_writeback)
                      << ", combo_token_size: " << combo_token_size
                      << ", banned_combo_token_ids_size: " << banned_combo_token_ids.size()
                      << ", enable_cross_sequence_ban: " << enable_cross_sequence_ban
@@ -339,11 +380,15 @@ public:
         JSONIZE(return_incremental);
         JSONIZE(return_hidden_states);
         JSONIZE(return_all_hidden_states);
+        JSONIZE(capture_hidden_states);
         JSONIZE(hidden_states_cut_dim);
         JSONIZE(normalized_hidden_states);
         JSONIZE(return_output_ids);
         JSONIZE(return_input_ids);
         JSONIZE(is_streaming);
+        // Internal transport control: it is populated by QueryConverter from
+        // the private model-RPC field and must never be accepted from public
+        // JSON requests.
         JSONIZE(timeout_ms);
         JSONIZE(stop_words_list);
         JSONIZE(stop_words_str);
@@ -356,7 +401,7 @@ public:
         // first (new wire format); on parse failure, fall back to bool: true→DEFAULT,
         // false→NONE. Without this fallback an old bool payload raises
         // autil::legacy::ExceptionBase and the surrounding catch nulls the entire
-        // generate_config (see ApiDataType.cc).
+        // generate_config.
         int return_all_probs_int = static_cast<int>(return_all_probs);
         try {
             json.Jsonize("return_all_probs", return_all_probs_int, return_all_probs_int);
@@ -376,6 +421,8 @@ public:
                 // field absent or other parse error — keep prior value
             }
         }
+        JSONIZE(return_logprobs);
+        JSONIZE(top_logprobs);
         JSONIZE(sp_advice_prompt);
         JSONIZE(sp_advice_prompt_token_ids);
         JSONIZE(in_think_mode);
@@ -386,6 +433,7 @@ public:
         JSONIZE(begin_think_token_ids);
         JSONIZE(end_think_token_ids);
         JSONIZE(gen_timeline);
+        JSONIZE(profile_light);
         JSONIZE(profile_step);
         JSONIZE(profile_trace_name);
         JSONIZE(reuse_cache);
@@ -393,6 +441,7 @@ public:
         JSONIZE(enable_memory_cache);
         JSONIZE(enable_disk_cache);
         JSONIZE(enable_remote_cache);
+        JSONIZE_OPTIONAL(enable_p2p_writeback);
         JSONIZE(aux_info);
         JSONIZE_OPTIONAL(group_timeout);
         JSONIZE(unique_key);

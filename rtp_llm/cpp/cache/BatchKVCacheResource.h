@@ -9,9 +9,6 @@
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 
 namespace rtp_llm {
-class BatchKVCacheResource;
-using BatchKVCacheResourcePtr = std::shared_ptr<BatchKVCacheResource>;
-
 class BatchKVCacheResource {
 public:
     BatchKVCacheResource() {}
@@ -178,6 +175,7 @@ public:
     }
 
     void swap(BatchKVCacheResource& other) noexcept {
+        std::swap(writeback_alignment_tokens_, other.writeback_alignment_tokens_);
         batch_resource.swap(other.batch_resource);
         std::swap(cache_keys_initialized_, other.cache_keys_initialized_);
     }
@@ -193,7 +191,7 @@ public:
 
     // Copy only the first n_blocks of every batch's keys and block rows, leaving
     // this resource untouched. Used to publish a cacheable prefix snapshot.
-    BatchKVCacheResourcePtr prefixCopy(size_t n_blocks) const {
+    std::shared_ptr<BatchKVCacheResource> prefixCopy(size_t n_blocks) const {
         auto out = std::make_shared<BatchKVCacheResource>();
         out->batch_resource.reserve(batch_resource.size());
         for (const auto& resource : batch_resource) {
@@ -228,6 +226,16 @@ public:
         cache_keys_initialized_ = true;
     }
 
+    // Request-local retention only; does not change attention or transfer policy.
+    int writebackAlignmentTokens() const {
+        return writeback_alignment_tokens_;
+    }
+
+    void setWritebackAlignmentTokens(int tokens) {
+        RTP_LLM_CHECK(tokens >= 0);
+        writeback_alignment_tokens_ = tokens;
+    }
+
     bool lastBlockAligned() const {
         for (const auto& resource : batch_resource) {
             if (!resource.lastBlockAligned()) {
@@ -250,6 +258,9 @@ public:
 private:
     std::vector<KVCacheResource> batch_resource;  // [batch_size]
     bool                         cache_keys_initialized_{false};
+    int                          writeback_alignment_tokens_{0};
 };
+
+using BatchKVCacheResourcePtr = std::shared_ptr<BatchKVCacheResource>;
 
 }  // namespace rtp_llm

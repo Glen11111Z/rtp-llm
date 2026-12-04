@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     Dict,
@@ -26,6 +27,11 @@ from rtp_llm.models_py.modules.factory.fused_moe.defs.type import (
     ExecutorType,
     RouterType,
 )
+from rtp_llm.models_py.utils.expert_load_monitor import ExpertLoadContext
+
+if TYPE_CHECKING:
+    from rtp_llm.eplb.runtime import EplbLayer
+
 
 SKIP_TP_ALLREDUCE_ARG: Final[Literal["skip_tp_allreduce"]] = "skip_tp_allreduce"
 
@@ -67,6 +73,7 @@ class ExpertTokensMetadata:
     expected_m: Optional[int] = None
     expert_num_tokens: Optional[torch.Tensor] = None
     expert_num_tokens_cpu: Optional[Union[List[int], torch.Tensor]] = None
+    counts_are_padded: bool = False
 
 
 @dataclass
@@ -84,6 +91,7 @@ class ExpertForwardPayload:
     expert_ids_are_local: bool = False
     router_context: object | None = None
     gate_payload: Optional[ExpertGatePayload] = None
+    expert_load: Optional[ExpertLoadContext] = None
 
 
 @dataclass
@@ -237,6 +245,17 @@ class FusedMoeExpertExecutor(ABC):
         """
         pass
 
+    def get_eplb_weights(self) -> tuple[torch.Tensor, ...]:
+        """Return kernel tensors indexed by local physical expert in dim 0.
+
+        The tensors retain their storage throughout model execution, including
+        graph replay. Include every routed weight/scale representation read by
+        the backend; shared experts are outside this contract.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support EPLB weight migration"
+        )
+
     @property
     def topk_ids_dtype(self) -> torch.dtype:
         return torch.int64
@@ -268,12 +287,14 @@ class FusedMoe(torch.nn.Module):
         fused_experts: FusedMoeExpertExecutor,
         expert_num: int,
         strategy_name: str = "",
+        eplb_layer: Optional["EplbLayer"] = None,
     ):
         super().__init__()
         self.router = router
         self.fused_experts = fused_experts
         self.expert_num = expert_num
         self.strategy_name = strategy_name
+        self.eplb_layer = eplb_layer
 
     @property
     def includes_shared_expert(self) -> bool:
@@ -284,9 +305,51 @@ class FusedMoe(torch.nn.Module):
         return self.fused_experts.topk_ids_dtype
 
     @property
+    def supports_cuda_graph_clone(self) -> bool:
+        return callable(getattr(self.fused_experts, "clone_for_cuda_graph", None))
+
+    @property
+    def supports_prepacked_input(self) -> bool:
+        # Prepacked routing bypasses logical-to-physical expert translation.
+        return self.eplb_layer is None and callable(
+            getattr(self.fused_experts, "prepacked_input_views", None)
+        ) and callable(getattr(self.fused_experts, "forward_prepacked", None))
+
+    def clone_for_cuda_graph(self, *, share_mega_buf: bool = False) -> "FusedMoe":
+        if not self.supports_cuda_graph_clone:
+            raise RuntimeError(
+                f"{self.strategy_name} does not support graph workspace cloning"
+            )
+        return FusedMoe(
+            self.router,
+            self.fused_experts.clone_for_cuda_graph(share_mega_buf=share_mega_buf),
+            self.expert_num,
+            self.strategy_name,
+            eplb_layer=self.eplb_layer,
+        )
+
+    def prepacked_input_views(
+        self, tokens: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if not self.supports_prepacked_input:
+            raise RuntimeError(
+                f"{self.strategy_name} does not support prepacked inputs"
+            )
+        return self.fused_experts.prepacked_input_views(tokens)
+
+    def forward_prepacked(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if not self.supports_prepacked_input:
+            raise RuntimeError(
+                f"{self.strategy_name} does not support prepacked inputs"
+            )
+        return self.fused_experts.forward_prepacked(hidden_states)
+
+    @property
     def supports_gate_pack(self) -> bool:
         return bool(
-            self.router.supports_gate_pack and self.fused_experts.supports_gate_pack
+            self.eplb_layer is None
+            and self.router.supports_gate_pack
+            and self.fused_experts.supports_gate_pack
         )
 
     def forward_gate_pack(
@@ -300,6 +363,7 @@ class FusedMoe(torch.nn.Module):
         extra_expert_args: Optional[Dict[str, Any]] = None,
         extra_finalize_args: Optional[FinalizeArgs] = None,
         skip_tp_allreduce: bool = False,
+        expert_load: Optional[ExpertLoadContext] = None,
     ) -> torch.Tensor:
         self._validate_skip_tp_allreduce(skip_tp_allreduce)
         if not self.supports_gate_pack:
@@ -317,6 +381,7 @@ class FusedMoe(torch.nn.Module):
             extra_expert_args=extra_expert_args,
             extra_finalize_args=extra_finalize_args,
             skip_tp_allreduce=skip_tp_allreduce,
+            expert_load=expert_load,
         )
 
     def forward(
@@ -333,10 +398,13 @@ class FusedMoe(torch.nn.Module):
         extra_expert_args: Optional[Dict[str, Any]] = None,
         extra_finalize_args: Optional[FinalizeArgs] = None,
         skip_tp_allreduce: bool = False,
+        expert_load: Optional[ExpertLoadContext] = None,
     ) -> torch.Tensor:
 
         self._validate_skip_tp_allreduce(skip_tp_allreduce)
         a1 = hidden_states
+        if self.eplb_layer is not None:
+            topk_ids = self.eplb_layer.map_ids(topk_ids)
 
         expert_payload = self.router.prepare(
             a1,
@@ -360,6 +428,7 @@ class FusedMoe(torch.nn.Module):
             extra_expert_args=extra_expert_args,
             extra_finalize_args=extra_finalize_args,
             skip_tp_allreduce=skip_tp_allreduce,
+            expert_load=expert_load,
         )
 
     def _validate_skip_tp_allreduce(self, skip_tp_allreduce: bool) -> None:
@@ -373,7 +442,6 @@ class FusedMoe(torch.nn.Module):
         self,
         hidden_states: torch.Tensor,
         expert_payload: ExpertForwardPayload,
-        *,
         activation: str,
         expert_map: Optional[torch.Tensor],
         a2_scale: Optional[torch.Tensor],
@@ -381,8 +449,19 @@ class FusedMoe(torch.nn.Module):
         extra_expert_args: Optional[Dict[str, Any]],
         extra_finalize_args: Optional[FinalizeArgs],
         skip_tp_allreduce: bool,
+        expert_load: Optional[ExpertLoadContext],
     ) -> torch.Tensor:
         self._validate_skip_tp_allreduce(skip_tp_allreduce)
+        metadata = expert_payload.expert_tokens_meta
+        has_dispatch_counts = (
+            metadata is not None
+            and metadata.expert_num_tokens is not None
+            and not metadata.counts_are_padded
+        )
+        if expert_load is not None and has_dispatch_counts:
+            expert_load.expert_token_counts.add_(metadata.expert_num_tokens)
+            expert_load = None
+        expert_payload.expert_load = expert_load
 
         if (
             expert_payload.expert_x.numel() == 0

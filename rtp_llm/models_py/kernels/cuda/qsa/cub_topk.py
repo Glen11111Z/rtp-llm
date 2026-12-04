@@ -1,4 +1,4 @@
-"""Opt-in SM120 QSA TopK with native CUDA ordering and token expansion.
+"""SM120 QSA TopK with native CUDA ordering and token expansion.
 
 The model-local kernel uses NVIDIA CUB's installed stable block sort APIs. It does
 not vendor vLLM/CUB source. Stable uint32 keys retain the pinned Torch TopK
@@ -8,11 +8,12 @@ Compilation occurs during eager warmup; an unprimed CUDA graph falls back.
 
 import hashlib
 import logging
-import os
 import threading
 from pathlib import Path
 
 import torch
+
+from rtp_llm.utils.torch_extension_lock import locked_build_directory
 
 _TORCH_GIT = "70d99e998b4955e0049d13a98d77ae1b14db1f45"
 _MODULE = None
@@ -25,12 +26,9 @@ _CUDA_SOURCE = Path(__file__).with_name("topk.cuh").read_text()
 
 
 def is_supported(scores, lengths):
-    mode = os.getenv("RTP_QWEN4_TARGET_TOPK_IMPL", "native")
-    if mode not in ("native", "cub"):
-        raise ValueError("RTP_QWEN4_TARGET_TOPK_IMPL must be native or cub")
     decode = (
         scores.ndim == 2
-        and 1 <= scores.shape[0] <= (32768 if mode == "cub" else 32)
+        and 1 <= scores.shape[0] <= 32
         and (2047 <= scores.shape[1] <= 2176 or 4095 <= scores.shape[1] <= 4352)
     )
     large_prefill = (
@@ -77,7 +75,7 @@ def _load_module(device):
             if _BUILD_FAILED:
                 return None
             try:
-                from torch.utils.cpp_extension import load_inline
+                from torch.utils.cpp_extension import _get_build_directory, load_inline
 
                 flags = [
                     "-O3",
@@ -87,16 +85,25 @@ def _load_module(device):
                 identity = hashlib.sha256(
                     (_CUDA_SOURCE + _TORCH_GIT + repr(flags)).encode()
                 ).hexdigest()[:16]
-                _MODULE = load_inline(
-                    name="qwen4_qsa_topk_" + identity,
-                    cpp_sources="void qsa_cub_init(); void qsa_cub_topk(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, int64_t threads, bool finite_only, bool merge); void qsa_cub_topk_draft(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, torch::Tensor row_lengths, torch::Tensor cu);",
-                    cuda_sources=_CUDA_SOURCE,
-                    functions=["qsa_cub_init", "qsa_cub_topk", "qsa_cub_topk_draft"],
-                    extra_cflags=["-O2"],
-                    extra_cuda_cflags=flags,
-                    with_cuda=True,
-                    verbose=False,
-                )
+                name = "qwen4_qsa_topk_" + identity
+                with locked_build_directory(
+                    _get_build_directory(name, verbose=False)
+                ) as build_directory:
+                    _MODULE = load_inline(
+                        name=name,
+                        cpp_sources="void qsa_cub_init(); void qsa_cub_topk(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, int64_t threads, bool finite_only, bool merge); void qsa_cub_topk_draft(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, torch::Tensor row_lengths, torch::Tensor cu);",
+                        cuda_sources=_CUDA_SOURCE,
+                        functions=[
+                            "qsa_cub_init",
+                            "qsa_cub_topk",
+                            "qsa_cub_topk_draft",
+                        ],
+                        extra_cflags=["-O2"],
+                        extra_cuda_cflags=flags,
+                        with_cuda=True,
+                        verbose=False,
+                        build_directory=str(build_directory),
+                    )
                 _MODULE.qsa_cub_init()
                 _INITIALIZED_DEVICES.add(torch.cuda.current_device())
             except Exception:

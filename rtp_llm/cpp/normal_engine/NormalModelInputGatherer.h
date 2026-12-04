@@ -8,6 +8,7 @@
 #include "rtp_llm/cpp/cache/CacheGroupType.h"
 #include "rtp_llm/cpp/cache/Types.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
+#include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include "rtp_llm/models_py/bindings/core/OpData.h"
 #include "rtp_llm/cpp/engine_base/stream/StreamGroups.h"
 #include "rtp_llm/cpp/models/position_ids/PositionIdsGenerator.h"
@@ -26,7 +27,6 @@ struct NormalModelInputGathererConfig {
     PositionIdsStyle            mm_position_ids_style{};
     size_t                      position_id_len_factor{};
     RoleType                    role_type{};
-    bool                        decode_entrance{};
     size_t                      block_stride_bytes{};
     size_t                      scale_stride_bytes{};
     size_t                      seq_size_per_block{};
@@ -37,16 +37,24 @@ struct NormalModelInputGathererConfig {
     std::vector<CacheGroupType> kv_cache_group_types;
     std::vector<std::string>    kv_cache_group_tags;
     bool                        warm_up{};
+    bool                        enable_hidden_state_capture{};
     bool                        enable_detail_log{};
     bool                        enable_model_inputs_log{};
+    // Supplied only by the target TP0 executor, never by warmup/proposal workers.
+    kmonitor::MetricsReporterPtr capture_metrics_reporter;
 };
 
 class NormalModelInputGatherer {
 public:
     explicit NormalModelInputGatherer(const NormalModelInputGathererConfig& config);
 
-    absl::StatusOr<GptModelInputs>
-    gather(const StreamGroups& stream_groups, TensorHolder& host_holder, bool record_lengths = false) const;
+    // All-or-none batch plan. Empty means the caller must join bookkeeping
+    // before constructing StreamGroups or gathering from host stream state.
+    StreamGroups::NormalDeviceStates prepareDeviceStateInputs(const std::list<GenerateStreamPtr>& streams) const;
+
+    absl::StatusOr<GptModelInputs> gather(const StreamGroups& stream_groups, TensorHolder& host_holder,
+                                         bool record_lengths = false, bool defer_page_tables = false,
+                                         bool defer_token_metadata = false) const;
 
     // Build only the CUDA kv_cache_kernel_block_id tensor in group_tags row order.
     // Read-only over streams: no step(), no sibling kv_cache_block_id, no

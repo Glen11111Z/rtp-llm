@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <list>
+#include <set>
 
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateTypes.h"
@@ -25,6 +26,8 @@ public:
 
     ~FIFOScheduler() override;
 
+    absl::Status enqueue(const GenerateStreamPtr& stream) override;
+
     // Group-aware enqueue: streams enter the dedicated group queues and are
     // co-scheduled at an isolated execution boundary. Falls back to individual
     // FIFO admission when the group exceeds scheduler-wide limits.
@@ -43,6 +46,7 @@ public:
 private:
     using StreamGroup      = std::list<GenerateStreamPtr>;
     using StreamGroupQueue = std::list<StreamGroup>;
+    using CaptureSet       = std::set<GenerateStreamPtr>;
 
     // Which lane owns the currently running execution batch. Group batches are
     // isolated: ordinary streams must not join a group's boundary and vice versa.
@@ -52,15 +56,15 @@ private:
         GROUP,
     };
 
-    // Per-round admission accounting for admitWaitingStreams(). Only streams that actually
-    // made scheduling progress contribute, so a stream whose KV malloc failed and stayed
-    // WAITING does not consume this round's token budget.
+    // Resource admission counts streams that made progress, including cache loads.
+    // The uncached prefill quota separately counts only this round's executable streams.
     struct ScheduleRuntime {
         size_t admitted_stream_count                     = 0;
         size_t admitted_prefill_token_size_with_cache    = 0;
         size_t admitted_prefill_max_seq_len_with_cache   = 0;
         size_t admitted_prefill_sequence_count           = 0;
         size_t admitted_prefill_token_size_without_cache = 0;
+        size_t forward_prefill_token_size_without_cache  = 0;
         size_t newly_inited_kv_streams                   = 0;
     };
 
@@ -68,18 +72,19 @@ private:
         return "FIFOScheduler";
     }
     // Monotonic batch identity for intra-batch KV cache reuse. Streams admitted
-    // in the same scheduling round share one epoch; 0 means the feature is off.
+    // at the same execution boundary share one epoch; 0 means the feature is off.
     int64_t nextBatchEpoch() override;
     bool evaluateRunningMemory(const std::list<GenerateStreamPtr>& streams,
                                const GenerateStreamPtr&            new_stream) override;
     // Counter-based admission check used by admitWaitingStreams(). evaluateRunningMemory()
     // is the list-based FIFOSchedulerBase entry point and delegates here.
-    bool   evaluateRunningBatch(const ScheduleRuntime& schedule_runtime, const GenerateStreamPtr& new_stream) const;
+    bool evaluateRunningBatch(const ScheduleRuntime& schedule_runtime, const GenerateStreamPtr& new_stream) const;
     // Overload for group-queue admission: the admitted streams are tracked as a list
     // because ScheduleRuntime is not built in the group-queue path.
     bool   evaluateRunningBatch(const std::list<GenerateStreamPtr>& streams, const GenerateStreamPtr& new_stream) const;
     bool   fitsPrefillTokenLimits(size_t                   admitted_stream_count,
                                   size_t                   admitted_tokens,
+                                  size_t                   admitted_tokens_without_cache,
                                   size_t                   admitted_max_seq_len,
                                   size_t                   admitted_sequence_count,
                                   const GenerateStreamPtr& candidate) const;
@@ -101,10 +106,12 @@ private:
     void admitWaitingStreams(std::list<GenerateStreamPtr>&       waiting_streams,
                              const std::list<GenerateStreamPtr>& already_admitted_streams);
 
+    void retireQueuedCaptures();
     void cancelGroups(StreamGroupQueue& group_queue);
     void evaluateWaitingGroupQueue();
     void evaluateLoadingCacheGroupQueue();
     bool loadingGroupReady() const;
+    void updateCacheExposedWait();
     void advanceLoadingGroup(StreamGroup& group);
     void moveGroupToNewStreams(StreamGroup& group);
     void moveGroupToAllocatingGroup(StreamGroup& group);
@@ -122,18 +129,22 @@ private:
     StreamGroupQueue waiting_group_queue_;
     StreamGroupQueue loading_cache_group_queue_;
 
+    // Protected by lock_; includes prepared group members until their group is actually dispatched.
+    CaptureSet queued_captures_;
+
+    const size_t max_batch_kv_len_ = 0;
     // Context-parallel prefill can opt into single-request admission until
     // the model-side path supports per-request layouts.
     const bool cp_force_single_prefill_ = false;
-    // Soft per-round quota on the tokens that are actually recomputed (prefix-cache hits
-    // excluded). 0 disables it.
+    // Soft per-forward prefill quota, excluding reused prefixes and pending
+    // cache loads/waiters. CP padding is included. 0 disables it.
     const size_t max_batch_tokens_without_cache_ = 0;
     const size_t prefill_cp_size_                = 1;
 
     // Consumed (exchanged to 0) from the const fillExtraMetrics() reporting hook.
     mutable std::atomic<int64_t> pending_group_fallback_count_ = 0;
     std::atomic<int64_t>         batch_epoch_counter_{0};
-    bool                         enable_batch_cache_reuse_     = false;
+    const bool                   enable_batch_cache_reuse_     = false;
     AdmissionLane                active_admission_lane_        = AdmissionLane::NONE;
     bool                         prefer_group_next_            = false;
 

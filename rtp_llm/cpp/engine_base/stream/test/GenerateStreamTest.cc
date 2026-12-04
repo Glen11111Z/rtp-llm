@@ -3,15 +3,23 @@
 #include "autil/EnvUtil.h"
 
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
+#include "rtp_llm/cpp/cache/KVCacheHashUtil.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
+#include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
+#include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
+#include "rtp_llm/cpp/engine_base/grammar/XGrammarBackend.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/engine_base/stream/StreamGroups.h"
+#include "rtp_llm/cpp/models/logits_processor/GrammarLogitsProcessor.h"
+#include "rtp_llm/cpp/models/logits_processor/SpecLogitsProcessor.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/testing/TestBase.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/cpp/utils/Exception.h"
+#include "autil/EnvUtil.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -85,6 +93,13 @@ public:
     GenerateStreamPtr createContextStream(const std::vector<int>& input_ids,
                                           const ResourceContext&  resource_context = {}) {
         return createContextStreamImpl(input_ids, runtime_config_, resource_context, nullptr);
+    }
+
+    GenerateStreamPtr createContextStream(const std::vector<int>&         input_ids,
+                                          std::shared_ptr<GenerateConfig> generate_config,
+                                          int                             prefix_length = 0) {
+        return createContextStreamImpl(
+            input_ids, runtime_config_, ResourceContext{}, nullptr, std::move(generate_config), prefix_length);
     };
 
     void enableHiddenStateCapture() {
@@ -104,7 +119,7 @@ public:
         return createContextStreamImpl(input_ids, runtime_config, resource_context, configure);
     }
 
-    GenerateStreamPtr createComplexContextStream(std::vector<int> input_ids) {
+    GenerateStreamPtr createComplexContextStream(std::vector<int> input_ids, RoleType role = RoleType::PDFUSION) {
         autil::EnvGuard perf_scope("PERF_TEST", "1");
 
         auto cache_config  = init_config();
@@ -113,6 +128,7 @@ public:
         ResourceContext resource_context;
         resource_context.cache_manager = cache_manager;
         resource_context.reuse_cache   = true;
+        resource_context.role_type     = role;
 
         std::shared_ptr<GenerateInput>  generate_input(new GenerateInput());
         std::shared_ptr<GenerateConfig> generate_config(new GenerateConfig());
@@ -152,13 +168,28 @@ public:
         return stream_ptr;
     };
 
+    GenerateStreamPtr createMockStream(std::vector<int> input_ids, int64_t /*batch_padding*/) {
+        std::shared_ptr<GenerateInput>  generate_input(new GenerateInput());
+        std::shared_ptr<GenerateConfig> generate_config(new GenerateConfig());
+        ResourceContext                 resource_context;
+        generate_input->generate_config = generate_config;
+        generate_input->input_ids =
+            torch::tensor(std::vector<int32_t>(input_ids.begin(), input_ids.end()), torch::kInt32);
+        return std::make_shared<NormalGenerateStream>(
+            generate_input, model_config_, runtime_config_, resource_context, nullptr);
+    }
+
 private:
-    GenerateStreamPtr createContextStreamImpl(const std::vector<int>& input_ids,
-                                              const RuntimeConfig&    runtime_config,
-                                              const ResourceContext&  resource_context,
-                                              ChunkedInputConfigurer  configure) {
+    GenerateStreamPtr
+    createContextStreamImpl(const std::vector<int>&         input_ids,
+                            const RuntimeConfig&            runtime_config,
+                            const ResourceContext&          resource_context,
+                            ChunkedInputConfigurer          configure,
+                            std::shared_ptr<GenerateConfig> generate_config = std::make_shared<GenerateConfig>(),
+                            int                             prefix_length   = 0) {
         auto generate_input             = std::make_shared<GenerateInput>();
-        generate_input->generate_config = std::make_shared<GenerateConfig>();
+        generate_input->generate_config = std::move(generate_config);
+        generate_input->prefix_length   = prefix_length;
         generate_input->begin_time_us   = autil::TimeUtility::currentTimeInMicroSeconds();
         generate_input->input_ids =
             torch::tensor(std::vector<int32_t>(input_ids.begin(), input_ids.end()), torch::kInt32);
@@ -175,6 +206,27 @@ private:
 
 class GenerateStreamTest: public DeviceTestBase {
 protected:
+    std::shared_ptr<GrammarLogitsProcessor> makeTimeoutGrammarProcessor() {
+        std::vector<std::string> vocab;
+        for (int i = 0; i < 128; ++i) {
+            vocab.emplace_back(1, static_cast<char>(i));
+        }
+        xgrammar::TokenizerInfo tokenizer_info(vocab, xgrammar::VocabType::RAW, 128, std::vector<int32_t>{0});
+        GrammarConfig           config;
+        config.num_workers = 1;
+        auto backend       = XGrammarBackend::create(tokenizer_info.SerializeJSON(), config);
+        auto matcher       = backend->createMatcherFromKey({"regex", "a*"});
+        EXPECT_TRUE(matcher.ok()) << matcher.status().ToString();
+        if (!matcher.ok()) {
+            return nullptr;
+        }
+        auto processor = std::make_shared<GrammarLogitsProcessor>(matcher.value());
+        // The native startup boundary requires a positive budget; force only the
+        // test instance to count each synchronous update as slow without sleeping.
+        processor->update_timeout_ms_ = 0;
+        return processor;
+    }
+
     // Chunk windows are active only after the stream reaches RUNNING.
     static void markRunning(const GenerateStreamPtr& stream) {
         stream->generate_status_->status = StreamState::RUNNING;
@@ -210,6 +262,55 @@ protected:
         EXPECT_EQ(stream->seqLength(), original_seq_length);
         EXPECT_TRUE(stream->isContextStream());
     }
+
+    static GenerateStreamPtr createMtpCacheStream(
+        CacheConfig config, int seq_len, int reserve_step, int cp_size = 1, bool prepare_decode = true) {
+        auto manager = std::make_shared<KVCacheManager>(config);
+        EXPECT_TRUE(manager->init());
+        if (cp_size > 1) {
+            auto mapper              = std::make_shared<CPSlotMapper>(0, cp_size, config.seq_size_per_block);
+            manager->cp_slot_mapper_ = mapper;
+            manager->coordinator_manager_->setCPSlotMapper(mapper);
+        }
+        ResourceContext resource;
+        resource.cache_manager = manager;
+        resource.role_type     = RoleType::DECODE;
+        auto input             = std::make_shared<GenerateInput>();
+        input->input_ids       = torch::tensor(makeInputIds(seq_len), torch::kInt32);
+        input->generate_config = std::make_shared<GenerateConfig>();
+        input->begin_time_us   = autil::TimeUtility::currentTimeInMicroSeconds();
+        ModelConfig model;
+        model.max_seq_len                  = 256;
+        model.vocab_size                   = 1024;
+        model.attn_config.tokens_per_block = config.seq_size_per_block;
+        auto stream = std::make_shared<NormalGenerateStream>(input, model, RuntimeConfig{}, resource, nullptr);
+        stream->setReserveStep(reserve_step);
+        EXPECT_TRUE(stream->initKVBlock().ok());
+        if (prepare_decode) {
+            stream->setIsContextStream(false);
+            EXPECT_TRUE(stream->streamCacheResource().incrKVBlock().ok());
+        }
+        markRunning(stream);
+        return stream;
+    }
+
+    static torch::Tensor cacheTable(const GenerateStreamPtr& stream, bool kernel = false) {
+        const auto& resource = stream->kvCache();
+        const auto  tag      = resource.cacheResource().groupTags().front();
+        const auto& ids      = kernel ? resource.kernelBlocks(0, tag) : resource.blocks(0, tag);
+        return torch::tensor(ids, torch::kInt32).reshape({1, 1, static_cast<int64_t>(ids.size())});
+    }
+
+    static std::shared_ptr<void> pendingMtpCacheSnapshot(const GenerateStreamPtr& stream, int next_bound) {
+        GenerateStream::MtpAsyncDeviceState state;
+        state.next_kv_cache_block_id_gpu        = cacheTable(stream).to(torch::kCUDA);
+        state.next_kv_cache_kernel_block_id_gpu = cacheTable(stream, true).to(torch::kCUDA);
+        state.previous_seq_len_upper_bound      = stream->seqLength();
+        state.next_seq_len_upper_bound          = next_bound;
+        stream->setMtpAsyncDeviceState(std::move(state));
+        stream->incPendingAsyncBookkeeping();
+        return std::shared_ptr<void>(nullptr, [stream](void*) { stream->decPendingAsyncBookkeepingAndMaybeRelease(); });
+    }
 };
 
 class StreamCommitRecordingProcessor: public BaseLogitsProcessor {
@@ -232,6 +333,125 @@ public:
 
     std::vector<int32_t> committed_tokens;
 };
+
+TEST_F(GenerateStreamTest, CompactLogprobsAcceptDefaultAndExplicitSingleSequence) {
+    ModelConfig model_config;
+    model_config.max_seq_len = 8;
+    model_config.vocab_size  = 10;
+    RuntimeConfig   runtime_config;
+    ResourceContext resource_context;
+    resource_context.cache_manager = std::make_shared<KVCacheManager>(GenerateStreamBuilder().init_config());
+    resource_context.cache_manager->init();
+    for (const int sequences : {0, 1}) {
+        auto input                                   = std::make_shared<GenerateInput>();
+        input->input_ids                             = torch::tensor({2}, torch::kInt32);
+        input->generate_config                       = std::make_shared<GenerateConfig>();
+        input->generate_config->num_return_sequences = sequences;
+        input->generate_config->return_logprobs      = true;
+        input->generate_config->max_new_tokens       = 1;
+        auto stream =
+            std::make_shared<NormalGenerateStream>(input, model_config, runtime_config, resource_context, nullptr);
+        EXPECT_EQ(stream->maxBatchSize(), 1);
+        stream->generate_status_->status = StreamState::RUNNING;
+        stream->update({.new_tokens            = torch::tensor({{3}}, torch::kInt32),
+                        .num_new_tokens        = 1,
+                        .token_logprobs        = torch::tensor({{-0.25f}}),
+                        .top_logprob_token_ids = torch::empty({1, 1, 0}, torch::kInt32),
+                        .top_logprobs          = torch::empty({1, 1, 0}, torch::kFloat32)});
+        auto result = stream->nextOutput(100);
+        ASSERT_TRUE(result.ok());
+        const auto& output = result.value().generate_outputs.at(0);
+        ASSERT_TRUE(output.token_logprobs.has_value());
+        EXPECT_TRUE(torch::equal(output.token_logprobs.value(), torch::tensor({-0.25f})));
+    }
+}
+
+TEST_F(GenerateStreamTest, CompactLogprobsFollowAcceptedBatchTermination) {
+    for (const bool speculative : {false, true}) {
+        for (const bool thinking_prefix : {false, true}) {
+            for (const bool streaming : {false, true}) {
+                for (const std::string termination : {"eos", "stop", "max_tokens"}) {
+                    SCOPED_TRACE(::testing::Message()
+                                 << "speculative=" << speculative << " thinking_prefix=" << thinking_prefix
+                                 << " streaming=" << streaming << " termination=" << termination);
+                    ModelConfig model_config;
+                    model_config.max_seq_len                 = 32;
+                    model_config.vocab_size                  = 10;
+                    model_config.special_tokens.eos_token_id = termination == "eos" ? 6 : 9;
+                    RuntimeConfig   runtime_config;
+                    ResourceContext resource_context;
+                    resource_context.cache_manager =
+                        std::make_shared<KVCacheManager>(GenerateStreamBuilder().init_config());
+                    resource_context.cache_manager->init();
+                    auto input                 = std::make_shared<GenerateInput>();
+                    input->input_ids           = torch::tensor({2}, torch::kInt32);
+                    input->generate_config     = std::make_shared<GenerateConfig>();
+                    auto& config               = *input->generate_config;
+                    config.return_logprobs     = true;
+                    config.top_logprobs        = 1;
+                    config.is_streaming        = streaming;
+                    config.max_new_tokens      = termination == "max_tokens" ? 2 + int(thinking_prefix) : 12;
+                    config.in_think_mode       = thinking_prefix;
+                    config.end_think_token_ids = {4};
+                    if (termination == "stop") {
+                        config.stop_words_list = {{5, 6}};
+                    }
+                    auto stream = std::make_shared<NormalGenerateStream>(
+                        input, model_config, runtime_config, resource_context, nullptr);
+                    stream->generate_status_->status = StreamState::RUNNING;
+                    const auto tokens                = thinking_prefix ? torch::tensor({{4, 5, 6, 7}}, torch::kInt32) :
+                                                                         torch::tensor({{5, 6, 7}}, torch::kInt32);
+                    const auto logprobs              = torch::tensor({{-0.1f, -0.2f, -0.3f}}, torch::kFloat32);
+                    const auto top_ids               = torch::tensor({5, 6, 7}, torch::kInt32).reshape({1, 3, 1});
+                    if (speculative) {
+                        auto buffer    = std::make_shared<SpeculativeExecutorStreamOutput>();
+                        buffer->tokens = torch::zeros({1, 2}, torch::kInt32);
+                        stream->setSPOutputBuffer(buffer);
+                        StreamSpecUpdateInfo update_info{
+                            .new_tokens          = tokens,
+                            .num_new_tokens      = static_cast<int>(tokens.size(1)),
+                            .draft_tokens        = torch::Tensor(),
+                            .draft_hidden_states = torch::Tensor(),
+                            .draft_token_probs   = torch::Tensor(),
+                        };
+                        update_info.token_logprobs        = logprobs;
+                        update_info.top_logprob_token_ids = top_ids;
+                        update_info.top_logprobs          = logprobs.unsqueeze(2);
+                        update_info.logprobs_offset       = int(thinking_prefix);
+                        stream->specUpdate(update_info);
+                    } else {
+                        StreamUpdateInfo update_info{
+                            .new_tokens            = tokens,
+                            .num_new_tokens        = static_cast<int>(tokens.size(1)),
+                            .token_logprobs        = logprobs,
+                            .top_logprob_token_ids = top_ids,
+                            .top_logprobs          = logprobs.unsqueeze(2),
+                            .logprobs_offset       = int(thinking_prefix),
+                        };
+                        stream->update(update_info);
+                    }
+                    ASSERT_FALSE(stream->hasError());
+                    auto result = stream->nextOutput(100);
+                    ASSERT_TRUE(result.ok());
+                    const auto& output = result.value().generate_outputs.at(0);
+                    EXPECT_TRUE(output.finished);
+                    const auto expected_tokens = thinking_prefix ? torch::tensor({{4, 5, 6}}, torch::kInt32) :
+                                                                   torch::tensor({{5, 6}}, torch::kInt32);
+                    EXPECT_TRUE(torch::equal(output.output_ids, expected_tokens));
+                    EXPECT_EQ(stream->seqLength(), input->inputLength() + expected_tokens.size(1));
+                    EXPECT_EQ(output.logprobs_offset, int(thinking_prefix));
+                    ASSERT_EQ(output.logprobs_count, 2);
+                    ASSERT_TRUE(output.token_logprobs.has_value());
+                    ASSERT_TRUE(output.top_logprob_token_ids.has_value());
+                    ASSERT_TRUE(output.top_logprobs.has_value());
+                    EXPECT_TRUE(torch::equal(output.token_logprobs.value(), logprobs[0].narrow(0, 0, 2)));
+                    EXPECT_TRUE(torch::equal(output.top_logprob_token_ids.value(), top_ids[0].narrow(0, 0, 2)));
+                    EXPECT_TRUE(torch::equal(output.top_logprobs.value(), logprobs[0].narrow(0, 0, 2).unsqueeze(1)));
+                }
+            }
+        }
+    }
+}
 
 template<typename T>
 void waitForConsumer(std::future<T>& future, const std::shared_ptr<NormalGenerateStream>& stream) {
@@ -264,6 +484,117 @@ TEST_F(GenerateStreamTest, testConstruct) {
     auto stream2 = builder.createDecoderStream({1, 2, 3, 4, 5}, {1, 2, 3});
 }
 
+TEST_F(GenerateStreamTest, CacheExposedWaitIncludesRetriedLoadWindow) {
+    GenerateStreamBuilder builder;
+    auto                  stream = builder.createContextStream({1, 2, 3});
+    stream->recordLoadingCacheStartTime();
+    const auto first_start_us = autil::TimeUtility::currentTimeInMicroSeconds();
+    stream->startCacheExposedWait(first_start_us);
+    stream->endCacheExposedWait(first_start_us + 100);
+    stream->recordLoadingCacheDoneTime();
+    EXPECT_EQ(stream->getTimeInfo().cache_exposed_wait_us, 100);
+
+    // A retry enters LOADING_CACHE again after the first completion marker.
+    stream->startCacheExposedWait(autil::TimeUtility::currentTimeInMicroSeconds() - 1000);
+    stream->recordLoadingCacheDoneTime();
+    EXPECT_GE(stream->getTimeInfo().cache_exposed_wait_us, 1100);
+}
+
+TEST_F(GenerateStreamTest, PublishedVerifiedDraftCountsIgnoreFinishedRowsInSharedRound) {
+    autil::EnvGuard perf("PERF_TEST", "0");
+    auto            builder = GenerateStreamBuilder();
+    auto            make    = [&](int max_new_tokens) {
+        auto stream                              = builder.createContextStream({1, 2, 3});
+        stream->generateConfig()->max_new_tokens = max_new_tokens;
+        stream->generateConfig()->aux_info       = true;
+        stream->generateConfig()->is_streaming   = true;
+        stream->generate_status_->status.store(StreamState::RUNNING);
+        auto buffer    = std::make_shared<SpeculativeExecutorStreamOutput>();
+        buffer->tokens = torch::zeros({1, 1}, torch::kInt32);
+        stream->setSPOutputBuffer(buffer);
+        return stream;
+    };
+    auto finished = make(1);
+    auto live     = make(16);
+    auto commit   = [](const GenerateStreamPtr& stream, int64_t verified) {
+        StreamSpecUpdateInfo update{torch::tensor({{17}}, torch::kInt32), 1, torch::Tensor(), {}, {}};
+        update.speculative_propose_step = 5;
+        update.verified_draft_tokens    = verified;
+        stream->specUpdate(update);
+    };
+    EXPECT_EQ(finished->speculativeVerifiedDraftTokens(), 0);
+    commit(finished, 3);
+    commit(live, 3);
+    ASSERT_TRUE(finished->hasEvent(StreamEvents::GenerateDone));
+    finished->generate_status_->status.store(StreamState::FINISHED);
+    // The asynchronous next shared result contains both rows; only the live
+    // row publishes. Nominal 3*sum(R)=9 differs from actual published V=11.
+    commit(finished, 5);
+    commit(live, 5);
+    EXPECT_EQ(finished->spIterCount(), 1);
+    EXPECT_EQ(live->spIterCount(), 2);
+    EXPECT_EQ(finished->speculativeVerifiedDraftTokens(), 3);
+    EXPECT_EQ(live->speculativeVerifiedDraftTokens(), 8);
+    auto output = finished->nextOutput(1);
+    ASSERT_TRUE(output.ok());
+    EXPECT_EQ(output.value().generate_outputs[0].aux_info.speculative_verified_draft_tokens, 3);
+}
+
+TEST_F(GenerateStreamTest, PublishedVerifiedDraftCountsZeroAndUnknownAreSticky) {
+    autil::EnvGuard perf("PERF_TEST", "0");
+    auto            builder = GenerateStreamBuilder();
+    for (const auto& budgets : std::vector<std::vector<int64_t>>{{0, 2, 5}, {3, -1, 2}}) {
+        auto stream                              = builder.createContextStream({1, 2, 3});
+        stream->generateConfig()->max_new_tokens = 16;
+        auto buffer                              = std::make_shared<SpeculativeExecutorStreamOutput>();
+        buffer->tokens                           = torch::zeros({1, 1}, torch::kInt32);
+        stream->setSPOutputBuffer(buffer);
+        for (const auto budget : budgets) {
+            StreamSpecUpdateInfo update{torch::tensor({{17}}, torch::kInt32), 1, torch::Tensor(), {}, {}};
+            update.speculative_propose_step = 5;
+            update.verified_draft_tokens    = budget;
+            stream->specUpdate(update);
+            ASSERT_FALSE(stream->hasError()) << stream->statusInfo().ToString();
+        }
+        EXPECT_EQ(stream->spIterCount(), 3);
+        EXPECT_EQ(stream->speculativeVerifiedDraftTokens(), budgets[0] == 0 ? 7 : -1);
+        // An error packet is rejected at the same pre-publication guard as A/R.
+        StreamSpecUpdateInfo error{torch::tensor({{18}}, torch::kInt32), 1, torch::Tensor(), {}, {}};
+        error.speculative_propose_step = 5;
+        error.verified_draft_tokens    = 5;
+        error.error_info               = ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "deliberate update error");
+        stream->specUpdate(error);
+        EXPECT_EQ(stream->spIterCount(), 3);
+        EXPECT_EQ(stream->speculativeVerifiedDraftTokens(), budgets[0] == 0 ? 7 : -1);
+    }
+}
+
+TEST_F(GenerateStreamTest, PublishedVerifiedDraftCountPrecedesTerminalWindowClipping) {
+    autil::EnvGuard perf("PERF_TEST", "0");
+    auto            builder = GenerateStreamBuilder();
+    ResourceContext context;
+    context.cache_manager = std::make_shared<KVCacheManager>(builder.init_config());
+    ASSERT_TRUE(context.cache_manager->init());
+    auto stream                              = builder.createContextStream({1, 2, 3}, context);
+    stream->generateConfig()->max_new_tokens = 1;
+    stream->generateConfig()->aux_info       = true;
+    auto buffer                              = std::make_shared<SpeculativeExecutorStreamOutput>();
+    buffer->tokens                           = torch::zeros({1, 6}, torch::kInt32);
+    stream->setSPOutputBuffer(buffer);
+    StreamSpecUpdateInfo update{torch::tensor({{17, 18, 19, 20, 21, 22}}, torch::kInt32), 6, torch::Tensor(), {}, {}};
+    update.speculative_propose_step = 5;
+    update.accepted_draft_tokens    = 5;
+    update.verified_draft_tokens    = 5;
+    stream->specUpdate(update);
+    ASSERT_FALSE(stream->hasError()) << stream->statusInfo().ToString();
+    EXPECT_EQ(stream->outputTokenLen(), 1);
+    EXPECT_EQ(stream->spIterCount(), 1);
+    EXPECT_EQ(stream->speculativeVerifiedDraftTokens(), 5);
+    auto output = stream->nextOutput(1);
+    ASSERT_TRUE(output.ok());
+    EXPECT_EQ(output.value().generate_outputs[0].aux_info.speculative_verified_draft_tokens, 5);
+}
+
 TEST_F(GenerateStreamTest, generationPrefillCudaGraphReplayStatusIsReturnedInAuxInfo) {
     auto builder = GenerateStreamBuilder();
     auto stream  = std::dynamic_pointer_cast<NormalGenerateStream>(builder.createComplexContextStream({1, 2, 3}));
@@ -290,7 +621,7 @@ TEST_F(GenerateStreamTest, generationPrefillCudaGraphReplayStatusIsReturnedInAux
     stream->update(update_info);
     ASSERT_FALSE(stream->hasEvent(StreamEvents::GenerateDone));
 
-    auto output_result = stream->nextOutput();
+    auto output_result = stream->nextOutput(1000);
     ASSERT_TRUE(output_result.ok());
     ASSERT_EQ(output_result.value().generate_outputs.size(), 1);
     EXPECT_EQ(output_result.value().generate_outputs[0].aux_info.generation_prefill_cuda_graph_status, "replayed");
@@ -308,11 +639,276 @@ TEST_F(GenerateStreamTest, generationPrefillCudaGraphReplayStatusIsReturnedInAux
                                    torch::Tensor(),
                                    torch::Tensor()};
     stream->update(decode_update);
-    auto decode_output_result = stream->nextOutput();
+    auto decode_output_result = stream->nextOutput(1000);
     ASSERT_TRUE(decode_output_result.ok());
     ASSERT_EQ(decode_output_result.value().generate_outputs.size(), 1);
     EXPECT_EQ(decode_output_result.value().generate_outputs[0].aux_info.generation_prefill_cuda_graph_status,
               "replayed");
+}
+
+TEST_F(GenerateStreamTest, threeGrammarUpdateTimeoutsKeepDecodeOutputAndDisableOnlyGrammar) {
+    auto builder = GenerateStreamBuilder();
+    auto stream  = std::dynamic_pointer_cast<NormalGenerateStream>(builder.createContextStream({1, 2, 3}));
+    stream->generateConfig()->max_new_tokens = 8;
+    stream->generateConfig()->is_streaming   = true;
+    stream->generateConfig()->aux_info       = true;
+    stream->generate_status_->status.store(StreamState::RUNNING);
+    auto processor = makeTimeoutGrammarProcessor();
+    ASSERT_TRUE(processor);
+    stream->sampling_state_.logits_processors.push_back(processor);
+    EXPECT_FALSE(stream->xgrammarUpdateTimedOut());
+
+    for (int round = 0; round < 8; ++round) {
+        SCOPED_TRACE(round);
+        // A fast third commit resets the first two slow samples. The next
+        // three slow commits disable grammar; subsequent fast commits keep it off.
+        processor->update_timeout_ms_ = round == 2 || round >= 6 ? std::numeric_limits<int>::max() : 0;
+        SamplerInputs inputs;
+        inputs.logits = torch::zeros({1, 128}, torch::kFloat32);
+        ASSERT_FALSE(processor->process(inputs, 0, 1).has_value());
+        EXPECT_EQ(inputs.logits[0]['a'].item<float>(), 0.0f);
+        if (round < 6) {
+            EXPECT_LT(inputs.logits[0]['b'].item<float>(), -1e20f);
+        } else {
+            EXPECT_TRUE(torch::equal(inputs.logits, torch::zeros_like(inputs.logits)));
+        }
+        const int32_t token = round < 6 ? 'a' : 'b';
+        updateOneToken(stream, token);
+        ASSERT_FALSE(stream->hasError()) << stream->statusInfo().ToString();
+        EXPECT_FALSE(stream->hasEvent(StreamEvents::Error));
+        EXPECT_EQ(stream->xgrammarUpdateTimedOut(), round >= 5);
+        EXPECT_EQ(processor->updateTimedOut(), round >= 5);
+        EXPECT_EQ(stream->outputTokenLen(), round + 1);
+        EXPECT_EQ(processor->committedOutputLen(), round + 1);
+        EXPECT_TRUE(processor->isStateful());
+        EXPECT_FALSE(stream->validateLogitsProcessorState().has_value());
+        ASSERT_TRUE(stream->hasOutput());
+
+        auto output = stream->nextOutput(1);
+        ASSERT_TRUE(output.ok()) << output.status().ToString();
+        ASSERT_EQ(output.value().generate_outputs.size(), 1);
+        const auto& generated = output.value().generate_outputs[0];
+        EXPECT_TRUE(torch::equal(generated.output_ids, torch::full({1, 1}, token, torch::kInt32)));
+        EXPECT_EQ(generated.aux_info.xgrammar_update_timeout, round >= 5);
+        EXPECT_EQ(generated.finished, round == 7);
+        if (round == 1 || round == 4) {
+            // Empty updates at the stream/processor boundary neither add a
+            // sample nor erase the two pending slow commits.
+            for (const int budget : {0, std::numeric_limits<int>::max()}) {
+                processor->update_timeout_ms_ = budget;
+                ASSERT_FALSE(stream->updateLogitProcessorStatus(torch::empty({1, 0}, torch::kInt32), 0).has_value());
+                EXPECT_FALSE(stream->xgrammarUpdateTimedOut());
+                EXPECT_EQ(processor->committedOutputLen(), round + 1);
+            }
+        }
+    }
+    EXPECT_FALSE(stream->hasOutput());
+    auto finished = stream->nextOutput(1);
+    ASSERT_FALSE(finished.ok());
+    EXPECT_EQ(finished.status().code(), ErrorCode::FINISHED);
+}
+
+TEST_F(GenerateStreamTest, threeGrammarUpdateTimeoutsKeepMtpOutputIncludingMaxTokensBoundary) {
+    // Finish on the third slow commit or the following degraded commit,
+    // with both complete and truncated two-token MTP windows.
+    for (const int max_new_tokens : {5, 6, 7, 8}) {
+        SCOPED_TRACE(max_new_tokens);
+        auto builder = GenerateStreamBuilder();
+        // Successful multi-token commits consult the cache topology even when
+        // this MHA fixture has no linear-attention blocks to swap.
+        ResourceContext resource_context;
+        resource_context.cache_manager = std::make_shared<KVCacheManager>(builder.init_config());
+        ASSERT_TRUE(resource_context.cache_manager->init());
+        auto stream = std::dynamic_pointer_cast<NormalGenerateStream>(
+            builder.createContextStream({1, 2, 3}, resource_context));
+        ASSERT_EQ(stream->currentBatchSize(), 1);
+        stream->generateConfig()->max_new_tokens = max_new_tokens;
+        stream->generateConfig()->is_streaming   = max_new_tokens != 6;
+        stream->generateConfig()->aux_info       = true;
+        stream->generate_status_->status.store(StreamState::RUNNING);
+        auto processor = makeTimeoutGrammarProcessor();
+        ASSERT_TRUE(processor);
+        stream->sampling_state_.logits_processors.push_back(processor);
+        auto sp_output_buffer    = std::make_shared<SpeculativeExecutorStreamOutput>();
+        sp_output_buffer->tokens = torch::zeros({1, 2}, torch::kInt32);
+        stream->setSPOutputBuffer(sp_output_buffer);
+        EXPECT_FALSE(stream->xgrammarUpdateTimedOut());
+
+        for (int round = 0; round < (max_new_tokens + 1) / 2; ++round) {
+            SCOPED_TRACE(round);
+            const int32_t        token = round < 3 ? 'a' : 'b';
+            StreamSpecUpdateInfo update_info{
+                .new_tokens          = torch::full({1, 2}, token, torch::kInt32),
+                .num_new_tokens      = 2,
+                .draft_tokens        = torch::Tensor(),
+                .draft_hidden_states = torch::Tensor(),
+                .draft_token_probs   = torch::Tensor(),
+            };
+            stream->specUpdate(update_info);
+            ASSERT_FALSE(stream->hasError()) << stream->statusInfo().ToString();
+            EXPECT_FALSE(stream->hasEvent(StreamEvents::Error));
+            EXPECT_EQ(stream->xgrammarUpdateTimedOut(), round >= 2);
+            EXPECT_EQ(processor->updateTimedOut(), round >= 2);
+            const int committed = std::min((round + 1) * 2, max_new_tokens);
+            EXPECT_EQ(stream->outputTokenLen(), committed);
+            EXPECT_EQ(processor->committedOutputLen(), committed);
+            EXPECT_TRUE(processor->isStateful());
+            EXPECT_FALSE(stream->validateLogitsProcessorState().has_value());
+            EXPECT_EQ(sp_output_buffer->tokens[0][0].item<int32_t>(), token);
+
+            const bool finished = committed == max_new_tokens;
+            if (!stream->isStreaming() && !finished) {
+                EXPECT_FALSE(stream->hasOutput());
+                continue;
+            }
+            ASSERT_TRUE(stream->hasOutput());
+            auto output = stream->nextOutput(1);
+            ASSERT_TRUE(output.ok()) << output.status().ToString();
+            ASSERT_EQ(output.value().generate_outputs.size(), 1);
+            const auto& generated  = output.value().generate_outputs[0];
+            const int   output_len = stream->isStreaming() ? committed - round * 2 : max_new_tokens;
+            EXPECT_TRUE(torch::equal(generated.output_ids, torch::full({1, output_len}, token, torch::kInt32)));
+            EXPECT_EQ(generated.aux_info.xgrammar_update_timeout, round >= 2);
+            EXPECT_EQ(generated.finished, finished);
+        }
+        EXPECT_FALSE(stream->hasOutput());
+        auto finished = stream->nextOutput(1);
+        ASSERT_FALSE(finished.ok());
+        EXPECT_EQ(finished.status().code(), ErrorCode::FINISHED);
+    }
+}
+
+TEST_F(GenerateStreamTest, threeGrammarVerifyTimeoutsSurviveFastMtpCommitsAndReachAuxInfo) {
+    constexpr int   kStep   = 2;
+    constexpr int   kVocab  = 128;
+    constexpr int   kWords  = kVocab / 32;
+    auto            builder = GenerateStreamBuilder();
+    ResourceContext resource_context;
+    resource_context.cache_manager = std::make_shared<KVCacheManager>(builder.init_config());
+    ASSERT_TRUE(resource_context.cache_manager->init());
+    auto stream = std::dynamic_pointer_cast<NormalGenerateStream>(
+        builder.createContextStream({1, 2, 3}, resource_context));
+    ASSERT_EQ(stream->currentBatchSize(), 1);
+    stream->generateConfig()->max_new_tokens = 8;
+    stream->generateConfig()->is_streaming   = true;
+    stream->generateConfig()->aux_info       = true;
+    stream->generate_status_->status.store(StreamState::RUNNING);
+    auto processor = makeTimeoutGrammarProcessor();
+    ASSERT_TRUE(processor);
+    stream->sampling_state_.logits_processors.push_back(processor);
+    auto sp_output_buffer    = std::make_shared<SpeculativeExecutorStreamOutput>();
+    sp_output_buffer->tokens = torch::zeros({1, 2}, torch::kInt32);
+    stream->setSPOutputBuffer(sp_output_buffer);
+
+    for (int round = 0; round < 4; ++round) {
+        SCOPED_TRACE(round);
+        const int32_t                    draft[] = {'a', 'b'};
+        std::vector<int32_t>             mask((kStep + 1) * kWords, 0);
+        const SpecLogitsProcessorRequest request{draft, kStep, mask.data(), kWords, kVocab};
+        processor->update_timeout_ms_ = round < 3 ? 0 : std::numeric_limits<int>::max();
+        const auto cap                = processor->prepareSpeculative(request);
+        ASSERT_TRUE(cap.ok()) << cap.status().ToString();
+        EXPECT_EQ(cap.value(), round < 3 ? 1 : kStep);
+        EXPECT_EQ(processor->committedOutputLen(), round * kStep);
+        EXPECT_EQ(stream->outputTokenLen(), round * kStep);
+        EXPECT_EQ(stream->xgrammarUpdateTimedOut(), round >= 2);
+        if (round < 3) {
+            // Both rows preceding the rejected draft token retain the grammar.
+            for (int row = 0; row < 2; ++row) {
+                EXPECT_NE(static_cast<uint32_t>(mask[row * kWords + 'a' / 32]) & (1u << ('a' % 32)), 0u);
+                EXPECT_EQ(static_cast<uint32_t>(mask[row * kWords + 'b' / 32]) & (1u << ('b' % 32)), 0u);
+            }
+        } else {
+            // Only the next verification bypasses grammar, including the bonus row.
+            for (const auto word : mask) {
+                EXPECT_EQ(word, SpecLogitsProcessorRequest::kBitmaskAllowAll);
+            }
+        }
+
+        // These commits are always fast. They must not erase the independent
+        // verify streak. The third round keeps its computed result; b can first
+        // be produced by the following unconstrained verification.
+        processor->update_timeout_ms_ = std::numeric_limits<int>::max();
+        const auto accepted =
+            torch::tensor(std::vector<int32_t>{'a', round < 3 ? 'a' : 'b'}, torch::kInt32).reshape({1, kStep});
+        StreamSpecUpdateInfo update_info{
+            .new_tokens          = accepted,
+            .num_new_tokens      = kStep,
+            .draft_tokens        = torch::Tensor(),
+            .draft_hidden_states = torch::Tensor(),
+            .draft_token_probs   = torch::Tensor(),
+        };
+        stream->specUpdate(update_info);
+        ASSERT_FALSE(stream->hasError()) << stream->statusInfo().ToString();
+        EXPECT_EQ(processor->committedOutputLen(), (round + 1) * kStep);
+        EXPECT_TRUE(processor->isStateful());
+        EXPECT_EQ(stream->outputTokenLen(), (round + 1) * kStep);
+        EXPECT_FALSE(stream->validateLogitsProcessorState().has_value());
+        EXPECT_EQ(stream->xgrammarUpdateTimedOut(), round >= 2);
+        EXPECT_EQ(sp_output_buffer->tokens[0][0].item<int32_t>(), round < 3 ? 'a' : 'b');
+        ASSERT_TRUE(stream->hasOutput());
+        auto output = stream->nextOutput(1);
+        ASSERT_TRUE(output.ok()) << output.status().ToString();
+        ASSERT_EQ(output.value().generate_outputs.size(), 1);
+        const auto& generated = output.value().generate_outputs[0];
+        EXPECT_TRUE(torch::equal(generated.output_ids, accepted));
+        EXPECT_EQ(generated.aux_info.xgrammar_update_timeout, round >= 2);
+        EXPECT_EQ(generated.finished, round == 3);
+    }
+    auto finished = stream->nextOutput(1);
+    ASSERT_FALSE(finished.ok());
+    EXPECT_EQ(finished.status().code(), ErrorCode::FINISHED);
+}
+
+TEST_F(GenerateStreamTest, grammarRejectionOnThirdSlowCommitStillFailsWithoutPublishingOutput) {
+    for (const bool speculative : {false, true}) {
+        SCOPED_TRACE(speculative);
+        auto builder = GenerateStreamBuilder();
+        auto stream  = std::dynamic_pointer_cast<NormalGenerateStream>(builder.createContextStream({1, 2, 3}));
+        stream->generateConfig()->max_new_tokens = 5;
+        stream->generateConfig()->is_streaming   = true;
+        stream->generate_status_->status.store(StreamState::RUNNING);
+        auto processor = makeTimeoutGrammarProcessor();
+        ASSERT_TRUE(processor);
+        stream->sampling_state_.logits_processors.push_back(processor);
+        auto sp_output_buffer    = std::make_shared<SpeculativeExecutorStreamOutput>();
+        sp_output_buffer->tokens = torch::zeros({1, 2}, torch::kInt32);
+        stream->setSPOutputBuffer(sp_output_buffer);
+        for (int round = 0; round < 2; ++round) {
+            if (speculative) {
+                stream->specUpdate({.new_tokens     = torch::full({1, 1}, 'a', torch::kInt32),
+                                    .num_new_tokens = 1,
+                                    .draft_tokens   = torch::Tensor()});
+            } else {
+                updateOneToken(stream, 'a');
+            }
+            ASSERT_FALSE(stream->hasError());
+            ASSERT_TRUE(stream->nextOutput(1).ok());
+            EXPECT_FALSE(stream->xgrammarUpdateTimedOut());
+        }
+        if (speculative) {
+            // A valid prefix followed by a rejected token must roll back the
+            // whole commit, even when this would be the third slow update.
+            stream->specUpdate(
+                {.new_tokens     = torch::tensor(std::vector<int32_t>{'a', 'b'}, torch::kInt32).reshape({1, 2}),
+                 .num_new_tokens = 2,
+                 .draft_tokens   = torch::Tensor()});
+            EXPECT_EQ(sp_output_buffer->tokens[0][0].item<int32_t>(), 'a');
+        } else {
+            updateOneToken(stream, 'b');
+        }
+        ASSERT_TRUE(stream->hasError());
+        EXPECT_EQ(stream->statusInfo().code(), ErrorCode::GRAMMAR_PARSER_REJECTED_TOKEN);
+        EXPECT_TRUE(stream->hasEvent(StreamEvents::Error));
+        EXPECT_FALSE(stream->xgrammarUpdateTimedOut());
+        EXPECT_FALSE(processor->updateTimedOut());
+        EXPECT_TRUE(processor->isStateful());
+        EXPECT_EQ(processor->committedOutputLen(), 2);
+        EXPECT_FALSE(stream->hasOutput());
+        auto output = stream->nextOutput(1);
+        ASSERT_FALSE(output.ok());
+        EXPECT_EQ(output.status().code(), ErrorCode::GRAMMAR_PARSER_REJECTED_TOKEN);
+    }
 }
 
 TEST_F(GenerateStreamTest, mtpUpdateKeepsLastGpuProposalWhenNextProposalIsMissing) {
@@ -443,6 +1039,7 @@ TEST_F(GenerateStreamTest, prefillOnlyValidationRejectsUnsupportedConfigWithoutM
         {"variable_num_beams", +[](GenerateConfig& config) { config.variable_num_beams = {1}; }},
         {"num_return_sequences", +[](GenerateConfig& config) { config.num_return_sequences = 2; }},
         {"return_logits", +[](GenerateConfig& config) { config.return_logits = true; }},
+        {"return_logprobs", +[](GenerateConfig& config) { config.return_logprobs = true; }},
         {"calculate_loss", +[](GenerateConfig& config) { config.calculate_loss = 1; }},
         {"return_softmax_probs", +[](GenerateConfig& config) { config.return_softmax_probs = true; }},
         {"return_all_probs", +[](GenerateConfig& config) { config.return_all_probs = ReturnAllProbsMode::DEFAULT; }},
@@ -465,6 +1062,317 @@ TEST_F(GenerateStreamTest, prefillOnlyValidationRejectsUnsupportedConfigWithoutM
         }
         EXPECT_TRUE(config.reuse_cache);
     }
+}
+
+TEST_F(GenerateStreamTest, frontendMetricReservationDoesNotBlockOlderTokensOrDrainFutureSamples) {
+    auto config                                 = std::make_shared<GenerateConfig>();
+    config->frontend_metric_streaming           = true;
+    config->is_streaming                        = true;
+    config->ignore_eos                          = true;
+    config->max_new_tokens                      = 3;
+    auto                                 stream = GenerateStreamBuilder().createContextStream({1}, config);
+    const std::vector<GenerateStreamPtr> streams{stream};
+    {
+        FrontendMetricsStep<GenerateStreamPtr> first(streams);
+        stream->update({torch::tensor({{2}}, torch::kInt32), 1});
+        EXPECT_TRUE(first.publish({0, 0, 1, 100, 100.0}));
+    }
+    {
+        FrontendMetricsStep<GenerateStreamPtr> next(streams);
+        auto                                   output = stream->nextOutput(1);
+        ASSERT_TRUE(output.ok());
+        EXPECT_FALSE(output.value().generate_outputs[0].finished);
+        ASSERT_EQ(output.value().frontend_sp_tpot_samples.size(), 1);
+        EXPECT_DOUBLE_EQ(output.value().frontend_sp_tpot_samples[0].second, 100.0);
+        stream->update({torch::tensor({{3}}, torch::kInt32), 1});
+        EXPECT_TRUE(next.publish({0, 0, 1, 200, 200.0}));
+    }
+    auto next_output = stream->nextOutput(1);
+    ASSERT_TRUE(next_output.ok());
+    ASSERT_EQ(next_output.value().frontend_sp_tpot_samples.size(), 1);
+    EXPECT_EQ(next_output.value().frontend_sp_tpot_samples[0].first, 2);
+    EXPECT_EQ(next_output.value().frontend_generate_execute_time_us, 300);
+}
+
+TEST_F(GenerateStreamTest, frontendTerminalFrameIncludesCompletedCurrentStepSample) {
+    auto config                       = std::make_shared<GenerateConfig>();
+    config->frontend_metric_streaming = true;
+    config->ignore_eos                = true;
+    config->max_new_tokens            = 1;
+    auto stream                       = GenerateStreamBuilder().createContextStream({1}, config);
+    // Executors dispatch only RUNNING streams; GenerateDone remains pending
+    // until the scheduler commits it after this step.
+    stream->generate_status_->status.store(StreamState::RUNNING);
+    const std::vector<GenerateStreamPtr> streams{stream};
+    {
+        FrontendMetricsStep<GenerateStreamPtr> step(streams);
+        stream->update({torch::tensor({{2}}, torch::kInt32), 1});
+        EXPECT_EQ(stream->getStatus(), StreamState::RUNNING);
+        EXPECT_FALSE(stream->hasOutput());
+        auto pending = stream->nextOutput(1);
+        ASSERT_FALSE(pending.ok());
+        EXPECT_EQ(pending.status().code(), ErrorCode::OUTPUT_QUEUE_NO_UPDATE);
+        EXPECT_TRUE(step.publish({0, 0, 4, 100, 25.0}));
+    }
+    auto output = stream->nextOutput(1);
+    ASSERT_TRUE(output.ok());
+    EXPECT_TRUE(output.value().generate_outputs[0].finished);
+    EXPECT_EQ(output.value().frontend_generate_token_num, 4);
+    ASSERT_EQ(output.value().frontend_sp_tpot_samples.size(), 1);
+    EXPECT_DOUBLE_EQ(output.value().frontend_sp_tpot_samples[0].second, 25.0);
+    EXPECT_FALSE(stream->beginFrontendMetricsStep());
+}
+
+TEST_F(GenerateStreamTest, completedFrontendFrameWaitingForMetricsDoesNotTimeout) {
+    auto config                       = std::make_shared<GenerateConfig>();
+    config->frontend_metric_streaming = true;
+    config->ignore_eos                = true;
+    config->max_new_tokens            = 1;
+    config->timeout_ms                = 50;
+    auto stream                       = GenerateStreamBuilder().createContextStream({1}, config);
+    stream->generate_status_->status.store(StreamState::RUNNING);
+    const std::vector<GenerateStreamPtr> streams{stream};
+    {
+        FrontendMetricsStep<GenerateStreamPtr> step(streams);
+        stream->update({torch::tensor({{2}}, torch::kInt32), 1});
+        stream->resetBeginTime(autil::TimeUtility::currentTimeInMicroSeconds() - 100 * 1000);
+        EXPECT_FALSE(stream->checkTimeoutAndHasError());
+        auto pending = stream->nextOutput(1);
+        ASSERT_FALSE(pending.ok());
+        EXPECT_EQ(pending.status().code(), ErrorCode::OUTPUT_QUEUE_NO_UPDATE);
+        EXPECT_TRUE(stream->statusInfo().ok());
+        ASSERT_TRUE(step.publish({0, 0, 1, 100, 100.0}));
+    }
+    auto output = stream->nextOutput(1);
+    ASSERT_TRUE(output.ok());
+    EXPECT_TRUE(output.value().generate_outputs[0].finished);
+    EXPECT_EQ(output.value().frontend_generate_token_num, 1);
+    EXPECT_EQ(output.value().frontend_sp_tpot_samples.size(), 1);
+}
+
+TEST_F(GenerateStreamTest, frontendOlderMetricFrameDoesNotReleasePendingTerminal) {
+    auto config                       = std::make_shared<GenerateConfig>();
+    config->frontend_metric_streaming = true;
+    config->is_streaming              = false;
+    config->ignore_eos                = true;
+    config->max_new_tokens            = 2;
+    auto stream                       = GenerateStreamBuilder().createContextStream({1}, config);
+    stream->generate_status_->status.store(StreamState::RUNNING);
+    const std::vector<GenerateStreamPtr> streams{stream};
+    {
+        FrontendMetricsStep<GenerateStreamPtr> first(streams);
+        stream->update({torch::tensor({{2}}, torch::kInt32), 1});
+        ASSERT_TRUE(first.publish({0, 0, 1, 100, 100.0}));
+    }
+    {
+        FrontendMetricsStep<GenerateStreamPtr> last(streams);
+        stream->update({torch::tensor({{3}}, torch::kInt32), 1});
+        EXPECT_TRUE(stream->hasOutput());
+        auto previous = stream->nextOutput(1);
+        ASSERT_TRUE(previous.ok());
+        EXPECT_TRUE(previous.value().frontend_metric_only);
+        ASSERT_EQ(previous.value().generate_outputs.size(), 1);
+        EXPECT_FALSE(previous.value().generate_outputs[0].finished);
+        EXPECT_EQ(previous.value().frontend_generate_token_num, 1);
+        ASSERT_EQ(previous.value().frontend_sp_tpot_samples.size(), 1);
+        EXPECT_EQ(previous.value().frontend_sp_tpot_samples[0].first, 1);
+        EXPECT_DOUBLE_EQ(previous.value().frontend_sp_tpot_samples[0].second, 100.0);
+
+        EXPECT_FALSE(stream->hasOutput());
+        auto pending = stream->nextOutput(1);
+        ASSERT_FALSE(pending.ok());
+        EXPECT_EQ(pending.status().code(), ErrorCode::OUTPUT_QUEUE_NO_UPDATE);
+        ASSERT_TRUE(last.publish({0, 0, 4, 100, 25.0}));
+    }
+    auto terminal = stream->nextOutput(1);
+    ASSERT_TRUE(terminal.ok());
+    EXPECT_FALSE(terminal.value().frontend_metric_only);
+    ASSERT_EQ(terminal.value().generate_outputs.size(), 1);
+    EXPECT_TRUE(terminal.value().generate_outputs[0].finished);
+    EXPECT_EQ(terminal.value().frontend_generate_token_num, 5);
+    ASSERT_EQ(terminal.value().frontend_sp_tpot_samples.size(), 1);
+    EXPECT_EQ(terminal.value().frontend_sp_tpot_samples[0].first, 2);
+    EXPECT_DOUBLE_EQ(terminal.value().frontend_sp_tpot_samples[0].second, 25.0);
+    EXPECT_FALSE(stream->beginFrontendMetricsStep());
+}
+
+TEST_F(GenerateStreamTest, frontendMetricOwnerFallsBackAfterErrorAndKeepsFinishedCurrentOwner) {
+    auto config                                   = std::make_shared<GenerateConfig>();
+    config->frontend_metric_streaming             = true;
+    config->ignore_eos                            = true;
+    config->max_new_tokens                        = 1;
+    auto                                 failed   = GenerateStreamBuilder().createContextStream({1}, config);
+    auto                                 finished = GenerateStreamBuilder().createContextStream({1}, config);
+    const std::vector<GenerateStreamPtr> streams{failed, finished};
+    {
+        FrontendMetricsStep<GenerateStreamPtr> step(streams);
+        failed->reportError(ErrorCode::CANCELLED, "cancelled during executor step");
+        finished->update({torch::tensor({{2}}, torch::kInt32), 1});
+        auto cancelled = failed->nextOutput(1);
+        ASSERT_FALSE(cancelled.ok());
+        EXPECT_EQ(cancelled.status().code(), ErrorCode::CANCELLED);
+        EXPECT_TRUE(step.publish({0, 0, 7, 350, 50.0}));
+    }
+    auto output = finished->nextOutput(1);
+    ASSERT_TRUE(output.ok());
+    EXPECT_TRUE(output.value().generate_outputs[0].finished);
+    EXPECT_EQ(output.value().frontend_generate_token_num, 7);
+    ASSERT_EQ(output.value().frontend_sp_tpot_samples.size(), 1);
+    EXPECT_DOUBLE_EQ(output.value().frontend_sp_tpot_samples[0].second, 50.0);
+    EXPECT_FALSE(failed->beginFrontendMetricsStep());
+}
+
+TEST_F(GenerateStreamTest, frontendGenerateNumeratorSurvivesZeroExecutionTimeLikeEngineCollector) {
+    auto config                                 = std::make_shared<GenerateConfig>();
+    config->frontend_metric_streaming           = true;
+    config->ignore_eos                          = true;
+    config->max_new_tokens                      = 1;
+    auto                                 stream = GenerateStreamBuilder().createContextStream({1}, config);
+    const std::vector<GenerateStreamPtr> streams{stream};
+    {
+        FrontendMetricsStep<GenerateStreamPtr> step(streams);
+        stream->update({torch::tensor({{2}}, torch::kInt32), 1});
+        EXPECT_TRUE(step.publish({3, 4, 7, 0, std::nullopt}));
+    }
+    auto output = stream->nextOutput(1);
+    ASSERT_TRUE(output.ok());
+    EXPECT_EQ(output.value().frontend_generate_token_num, 7);
+    EXPECT_FALSE(output.value().frontend_context_token_num.has_value());
+    EXPECT_FALSE(output.value().frontend_context_token_num_with_cache.has_value());
+    EXPECT_FALSE(output.value().frontend_generate_execute_time_us.has_value());
+}
+
+TEST_F(GenerateStreamTest, frontendMetricReservationReleasesTerminalOnExecutorException) {
+    auto config                                 = std::make_shared<GenerateConfig>();
+    config->frontend_metric_streaming           = true;
+    config->ignore_eos                          = true;
+    config->max_new_tokens                      = 1;
+    auto                                 stream = GenerateStreamBuilder().createContextStream({1}, config);
+    const std::vector<GenerateStreamPtr> streams{stream};
+    try {
+        FrontendMetricsStep<GenerateStreamPtr> step(streams);
+        stream->update({torch::tensor({{2}}, torch::kInt32), 1});
+        throw std::runtime_error("executor failure");
+    } catch (const std::runtime_error&) {}
+    auto output = stream->nextOutput(1);
+    ASSERT_TRUE(output.ok());
+    EXPECT_TRUE(output.value().generate_outputs[0].finished);
+    EXPECT_TRUE(output.value().frontend_sp_tpot_samples.empty());
+}
+
+TEST_F(GenerateStreamTest, testFrontendMetricKeepsIndependentReturnSequenceLengthsWithoutChangingAuxInfo) {
+    auto config                       = std::make_shared<GenerateConfig>();
+    config->aux_info                  = true;
+    config->ignore_eos                = true;
+    config->is_streaming              = false;
+    config->frontend_metric_streaming = true;
+    config->num_return_sequences      = 2;
+    config->stop_words_list           = {{7}};
+    auto stream                       = GenerateStreamBuilder().createContextStream({1, 2}, config);
+
+    stream->update({torch::tensor({{7}, {8}}, torch::kInt32), 1});
+    auto metric_output = stream->nextOutput();
+    ASSERT_TRUE(metric_output.ok());
+    EXPECT_TRUE(metric_output.value().frontend_metric_only);
+    stream->update({torch::tensor({{0}, {7}}, torch::kInt32), 1});
+
+    auto output = stream->nextOutput();
+    ASSERT_TRUE(output.ok());
+    ASSERT_EQ(output.value().generate_outputs.size(), 2);
+    const auto& first  = output.value().generate_outputs[0];
+    const auto& second = output.value().generate_outputs[1];
+    EXPECT_TRUE(first.finished);
+    EXPECT_TRUE(second.finished);
+    EXPECT_EQ(first.aux_info.output_len, 2);
+    EXPECT_EQ(second.aux_info.output_len, 2);
+    ASSERT_TRUE(output.value().frontend_output_len.has_value());
+    EXPECT_EQ(output.value().frontend_output_len.value(), 3);
+}
+
+TEST_F(GenerateStreamTest, testFrontendFullInputLengthDoesNotChangePublicAuxInfo) {
+    auto config                       = std::make_shared<GenerateConfig>();
+    config->aux_info                  = true;
+    config->ignore_eos                = true;
+    config->frontend_metric_streaming = true;
+    config->max_new_tokens            = 1;
+    auto stream = GenerateStreamBuilder().createContextStream({10, 11, 12, 13}, config, /*prefix_length=*/2);
+
+    stream->update({torch::tensor({{20}}, torch::kInt32), 1});
+    auto output = stream->nextOutput();
+
+    ASSERT_TRUE(output.ok());
+    ASSERT_EQ(output.value().generate_outputs.size(), 1);
+    EXPECT_EQ(output.value().generate_outputs[0].aux_info.input_len, 2);
+    ASSERT_TRUE(output.value().frontend_input_len.has_value());
+    EXPECT_EQ(output.value().frontend_input_len.value(), 4);
+    ASSERT_TRUE(output.value().frontend_output_len.has_value());
+    EXPECT_EQ(output.value().frontend_output_len.value(), 1);
+}
+
+TEST_F(GenerateStreamTest, testFrontendContextCountersAccumulateOnStream) {
+    auto stream = GenerateStreamBuilder().createContextStream({1, 2, 3});
+
+    stream->addFrontendContextExecuteMetrics(
+        /*execute_time_us=*/25, /*context_token_num=*/2, /*context_token_num_with_cache=*/3);
+
+    EXPECT_EQ(stream->frontendContextTokenNum(), 2);
+    EXPECT_EQ(stream->frontendContextTokenNumWithCache(), 3);
+    EXPECT_EQ(stream->frontendContextExecuteTimeUs(), 25);
+    EXPECT_EQ(stream->frontendContextExecuteTimeWithCacheUs(), 25);
+}
+
+TEST_F(GenerateStreamTest, testSlowNonStreamingMetricConsumerDoesNotFillBusinessOutputQueue) {
+    constexpr int kOutputLength       = 1100;
+    auto          config              = std::make_shared<GenerateConfig>();
+    config->aux_info                  = true;
+    config->ignore_eos                = true;
+    config->is_streaming              = false;
+    config->frontend_metric_streaming = true;
+    config->max_new_tokens            = kOutputLength;
+    auto stream                       = GenerateStreamBuilder().createContextStream({1}, config);
+
+    for (int i = 0; i < kOutputLength; ++i) {
+        stream->addFrontendGenerateExecuteMetrics(/*execute_time_us=*/10, /*generate_token_num=*/1);
+        stream->update({torch::tensor({{2}}, torch::kInt32), 1});
+    }
+
+    ASSERT_FALSE(stream->hasError());
+    auto metric_output = stream->nextOutput();
+    ASSERT_TRUE(metric_output.ok());
+    EXPECT_TRUE(metric_output.value().frontend_metric_only);
+    // Output lengths belong to the coalesced nonterminal frame, while execution
+    // counters take the latest completed snapshot when the consumer reads it.
+    EXPECT_EQ(metric_output.value().frontend_output_len.value(), kOutputLength - 1);
+    EXPECT_EQ(metric_output.value().generate_outputs[0].aux_info.output_len, kOutputLength - 1);
+    EXPECT_EQ(metric_output.value().frontend_generate_token_num.value(), kOutputLength);
+
+    auto final_output = stream->nextOutput();
+    ASSERT_TRUE(final_output.ok());
+    EXPECT_FALSE(final_output.value().frontend_metric_only);
+    EXPECT_EQ(final_output.value().generate_outputs[0].aux_info.output_len, kOutputLength);
+    EXPECT_EQ(final_output.value().frontend_generate_token_num.value(), kOutputLength);
+    EXPECT_FALSE(stream->hasError());
+}
+
+TEST_F(GenerateStreamTest, testCancelledNonStreamingRequestPreservesTerminalErrorPrecedence) {
+    constexpr int kExecutedSteps      = 5;
+    auto          config              = std::make_shared<GenerateConfig>();
+    config->aux_info                  = true;
+    config->ignore_eos                = true;
+    config->is_streaming              = false;
+    config->frontend_metric_streaming = true;
+    config->max_new_tokens            = 100;
+    auto stream                       = GenerateStreamBuilder().createContextStream({1}, config);
+
+    for (int i = 0; i < kExecutedSteps; ++i) {
+        stream->addFrontendGenerateExecuteMetrics(/*execute_time_us=*/10, /*generate_token_num=*/1);
+        stream->update({torch::tensor({{2}}, torch::kInt32), 1});
+    }
+    stream->reportError(ErrorCode::CANCELLED, "cancelled by test");
+
+    auto output = stream->nextOutput();
+    ASSERT_FALSE(output.ok());
+    EXPECT_EQ(output.status().code(), ErrorCode::CANCELLED);
 }
 
 TEST_F(GenerateStreamTest, testGenerateStreamReuseCacheMethod) {
@@ -531,6 +1439,25 @@ TEST_F(GenerateStreamTest, outputPublishedBeforeConsumerWaitIsObserved) {
     auto result = stream->nextOutput(1);
     ASSERT_TRUE(result.ok());
     EXPECT_EQ(result.value().request_id, 321);
+}
+
+TEST_F(GenerateStreamTest, RejectedUnenqueuedStreamFinishesWithoutLosingOriginalError) {
+    GenerateStreamBuilder builder;
+    auto stream = builder.createContextStream({1, 2, 3});
+    ASSERT_EQ(stream->getStatus(), StreamState::WAITING);
+    stream->reportError(ErrorCode::INVALID_PARAMS, "rejected before enqueue");
+    ASSERT_TRUE(stream->finishWithoutGenerate());
+    EXPECT_EQ(stream->getStatus(), StreamState::FINISHED);
+    EXPECT_EQ(stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+    EXPECT_FALSE(stream->hasEvent(StreamEvents::GenerateDone));
+}
+
+TEST_F(GenerateStreamTest, UnenqueuedCompletionCannotFinishSchedulerOwnedRunningStream) {
+    GenerateStreamBuilder builder;
+    auto stream = builder.createContextStream({1, 2, 3});
+    stream->generate_status_->status.store(StreamState::RUNNING);
+    EXPECT_FALSE(stream->finishWithoutGenerate());
+    EXPECT_EQ(stream->getStatus(), StreamState::RUNNING);
 }
 
 TEST_F(GenerateStreamTest, pendingCompletionIsConsumerVisibleBeforeSchedulerCommit) {
@@ -692,7 +1619,7 @@ TEST_F(GenerateStreamTest, outputQueueCapacityReportsFullWithoutDeadlock) {
     EXPECT_EQ(stream->getStatus(), StreamState::WAITING);
 }
 
-TEST_F(GenerateStreamTest, consumerWaitWakesOnNeedRemoteGenerate) {
+TEST_F(GenerateStreamTest, consumerWaitWakesOnPrefillHandoffReady) {
     auto builder = GenerateStreamBuilder();
     auto stream  = std::dynamic_pointer_cast<NormalGenerateStream>(builder.createContextStream({1, 2, 3}));
 
@@ -703,7 +1630,7 @@ TEST_F(GenerateStreamTest, consumerWaitWakesOnNeedRemoteGenerate) {
         return stream->nextOutput();
     });
     consumer_ready.get();
-    stream->reportEvent(StreamEvents::NeedRemoteGenerate);
+    stream->reportEvent(StreamEvents::PrefillHandoffReady);
 
     waitForConsumer(consumer, stream);
     auto result = consumer.get();
@@ -712,9 +1639,69 @@ TEST_F(GenerateStreamTest, consumerWaitWakesOnNeedRemoteGenerate) {
     EXPECT_NE(stream->getStatus(), StreamState::FINISHED);
 }
 
+TEST_F(GenerateStreamTest, PDDecodePublishesHandoffOnceThenHonorsStreamingMode) {
+    autil::EnvGuard real_outputs("PERF_TEST", "0");
+    for (bool streaming : {false, true}) {
+        SCOPED_TRACE(streaming);
+        GenerateStreamBuilder builder;
+        auto stream = std::dynamic_pointer_cast<NormalGenerateStream>(
+            builder.createComplexContextStream({1, 2, 3}, RoleType::DECODE));
+        stream->generateConfig()->pd_separation = true;
+        stream->generateConfig()->is_streaming = streaming;
+        stream->generateConfig()->max_new_tokens = 3;
+        stream->generateConfig()->aux_info = true;
+        stream->generate_status_->status.store(StreamState::RUNNING);
+        const auto update = [&](int token, bool handoff) {
+            stream->step();
+            stream->update({.new_tokens = torch::full({2, 1}, token, torch::kInt32),
+                            .num_new_tokens = 1,
+                            .update_remote_generate = !handoff});
+        };
+        update(42, true);
+        ASSERT_TRUE(stream->hasOutput());
+        auto first = stream->nextOutput(1);
+        ASSERT_TRUE(first.ok());
+        ASSERT_EQ(first.value().generate_outputs.size(), 2u);
+        EXPECT_EQ(first.value().generate_outputs[0].aux_info.step_output_len, 1);
+        update(43, false);
+        EXPECT_EQ(stream->hasOutput(), streaming);
+        if (streaming) {
+            auto middle = stream->nextOutput(1);
+            ASSERT_TRUE(middle.ok());
+            EXPECT_EQ(middle.value().generate_outputs[0].aux_info.step_output_len, 1);
+        }
+        update(44, false);
+        auto last = stream->nextOutput(1);
+        ASSERT_TRUE(last.ok());
+        const auto& output = last.value().generate_outputs[0];
+        EXPECT_TRUE(output.finished);
+        EXPECT_EQ(output.aux_info.output_len, 3);
+        EXPECT_EQ(output.aux_info.step_output_len, streaming ? 1 : 2);
+        EXPECT_EQ(output.output_ids.size(1), streaming ? 1 : 2);
+        EXPECT_EQ(output.output_ids[0][output.output_ids.size(1) - 1].item<int32_t>(), 44);
+    }
+}
+
+TEST_F(GenerateStreamTest, PrefillMissingPromptLossDoesNotPublishHandoff) {
+    auto builder = GenerateStreamBuilder();
+    auto stream  = std::dynamic_pointer_cast<NormalGenerateStream>(
+        builder.createComplexContextStream({1, 2, 3}, RoleType::PREFILL));
+    stream->generateConfig()->num_return_sequences = 1;
+    stream->generateConfig()->pd_separation        = true;
+    stream->generateConfig()->calculate_loss       = 2;
+    stream->generate_status_->status.store(StreamState::RUNNING);
+
+    stream->update({.new_tokens = torch::tensor({{42}}, torch::kInt32), .num_new_tokens = 1});
+
+    EXPECT_FALSE(stream->hasEvent(StreamEvents::PrefillHandoffReady));
+    const auto result = stream->nextOutput(1);
+    ASSERT_FALSE(result.ok());
+    EXPECT_EQ(result.status().code(), ErrorCode::EXECUTION_EXCEPTION);
+}
+
 TEST_F(GenerateStreamTest, pdUpdatePublishesOutputBeforeRemoteHandoffCompletion) {
     auto builder = GenerateStreamBuilder();
-    auto stream  = std::dynamic_pointer_cast<NormalGenerateStream>(builder.createComplexContextStream({1, 2, 3}));
+    auto stream  = std::dynamic_pointer_cast<NormalGenerateStream>(builder.createComplexContextStream({1, 2, 3}, RoleType::PREFILL));
     stream->generateConfig()->num_return_sequences = 1;
     stream->generateConfig()->pd_separation        = true;
     stream->generate_status_->status.store(StreamState::RUNNING);
@@ -733,7 +1720,7 @@ TEST_F(GenerateStreamTest, pdUpdatePublishesOutputBeforeRemoteHandoffCompletion)
                     true,
                     false});
 
-    ASSERT_TRUE(stream->hasEvent(StreamEvents::NeedRemoteGenerate));
+    ASSERT_TRUE(stream->hasEvent(StreamEvents::PrefillHandoffReady));
     auto output_result = stream->nextOutput();
     ASSERT_TRUE(output_result.ok());
     ASSERT_EQ(output_result.value().generate_outputs.size(), 1);
@@ -872,7 +1859,7 @@ TEST_F(GenerateStreamTest, schedulerTimeoutDoesNotOverrideRemoteHandoff) {
     stream->generateConfig()->timeout_ms = 10;
     stream->resetBeginTime(autil::TimeUtility::currentTimeInMicroSeconds() - 20 * 1000);
 
-    stream->reportEvent(StreamEvents::NeedRemoteGenerate);
+    stream->reportEvent(StreamEvents::PrefillHandoffReady);
 
     EXPECT_FALSE(stream->checkTimeoutAndHasError());
     EXPECT_EQ(stream->moveToNext(), StreamState::WAITING);
@@ -1023,7 +2010,8 @@ TEST_F(GenerateStreamTest, speculativeCommitCrossesNextRoundLimitAndCapsProcesso
         EXPECT_EQ(stream->seqLength(), max_new_tokens == 2 ? 8 : 10);
         EXPECT_EQ(processor->committed_tokens,
                   max_new_tokens == 2 ? (std::vector<int32_t>{2, 3}) : (std::vector<int32_t>{2, 3, 4, 5}));
-        EXPECT_EQ(stream->getProposeToken(), (std::vector<int>{5, 6, 7, 8}));
+        EXPECT_EQ(stream->getProposeToken(),
+                  max_new_tokens == 2 ? (std::vector<int>{3, 6, 7, 8}) : (std::vector<int>{5, 6, 7, 8}));
         EXPECT_EQ(stream->speculativeAcceptedTokensPerPos(), (std::vector<int32_t>{1, 1, 1}));
         /** Linear KV swaps must follow the committed prefix after request truncation. */
         for (const auto& group : cache_config.topology().groups()) {
@@ -1233,6 +2221,220 @@ TEST_F(GenerateStreamTest, testMtpAsyncDeviceStateTracksRealAndUpperBoundSeqLen)
 
     ASSERT_EQ(stream->getMtpAsyncDeviceState().previous_seq_len_upper_bound, stream->seqLength());
     ASSERT_EQ(stream->getMtpAsyncDeviceState().next_seq_len_upper_bound, stream->seqLength() + 2);
+}
+
+TEST_F(GenerateStreamTest, MtpCacheReservationExtendsFullAndPageRRTablesWithoutJoiningWorker) {
+    for (const int cp_size : {1, 4}) {
+        SCOPED_TRACE(cp_size);
+        auto spec                       = test::makeResolvedMhaSpec(DataType::TYPE_FP16, 1, 2, 4);
+        spec->kernel_seq_size_per_block = 2;
+        auto config                     = test::makeSingleGroupCacheConfig(spec, CacheGroupType::FULL, 1, 32);
+        if (cp_size > 1) {
+            auto groups                      = config.groups();
+            groups.front().policy.cp_mapping = CpBlockMappingMode::BLOCK_ROUND_ROBIN;
+            config.setTopology(std::move(groups), config.topology().layers());
+            config.local_kv_cache_sharded = true;
+        }
+        auto       stream            = createMtpCacheStream(config, 5, 2, cp_size);
+        auto       pending           = pendingMtpCacheSnapshot(stream, 33);
+        const auto original          = stream->getMtpAsyncDeviceState();
+        const auto original_physical = original.next_kv_cache_block_id_gpu.cpu();
+        const auto original_kernel   = original.next_kv_cache_kernel_block_id_gpu.cpu();
+
+        ASSERT_TRUE(stream->prepareMtpCacheForNextStep());
+        EXPECT_TRUE(stream->hasPendingAsyncBookkeeping());
+        const auto next = stream->getMtpAsyncDeviceState();
+        EXPECT_EQ(next.epoch, original.epoch);
+        EXPECT_EQ(next.next_seq_len_upper_bound, 33);
+        EXPECT_EQ(stream->seqLength(), 5);
+        EXPECT_GT(next.next_kv_cache_block_id_gpu.size(2), original_physical.size(2));
+        EXPECT_EQ(next.next_kv_cache_kernel_block_id_gpu.size(2), 2 * next.next_kv_cache_block_id_gpu.size(2));
+        EXPECT_TRUE(torch::equal(next.next_kv_cache_block_id_gpu.cpu(), cacheTable(stream)));
+        EXPECT_TRUE(torch::equal(next.next_kv_cache_kernel_block_id_gpu.cpu(), cacheTable(stream, true)));
+        EXPECT_TRUE(torch::equal(original.next_kv_cache_block_id_gpu.cpu(), original_physical));
+        EXPECT_TRUE(torch::equal(original.next_kv_cache_kernel_block_id_gpu.cpu(), original_kernel));
+
+        // The same pending round already has capacity; avoid another allocation
+        // or snapshot replacement, including when Page-RR has fewer local pages.
+        ASSERT_TRUE(stream->prepareMtpCacheForNextStep());
+        EXPECT_EQ(stream->getMtpAsyncDeviceState().next_kv_cache_block_id_gpu.data_ptr(),
+                  next.next_kv_cache_block_id_gpu.data_ptr());
+    }
+}
+
+TEST_F(GenerateStreamTest, MtpCacheReservationPreservesLegacyLinearDevicePermutation) {
+    for (const bool host_commit_complete : {false, true}) {
+        SCOPED_TRACE(host_commit_complete);
+        auto       config   = test::makeSimpleLinearCacheConfig(1, 32, 4, DataType::TYPE_BF16, 1, 2);
+        auto       stream   = createMtpCacheStream(config, 5, 4);
+        auto&      resource = stream->kvCacheMutable();
+        const auto tag      = config.groupTags().front();
+        ASSERT_GE(resource.blocks(0, tag).size(), 3u);
+        ASSERT_GT(resource.blocks(0, tag)[1], 0);
+        ASSERT_GT(resource.blocks(0, tag)[2], 0);
+
+        // The device snapshot already represents accepted-slot permutation.
+        // Host bookkeeping can be either before or after the equivalent swap
+        // while its pending counter is still nonzero.
+        resource.swapBlocks(0, tag, 1, 2);
+        auto       pending  = pendingMtpCacheSnapshot(stream, 9);
+        const auto original = stream->getMtpAsyncDeviceState();
+        if (!host_commit_complete) {
+            resource.swapBlocks(0, tag, 1, 2);
+        }
+        ASSERT_TRUE(stream->prepareMtpCacheForNextStep());
+        EXPECT_TRUE(stream->hasPendingAsyncBookkeeping());
+        const auto next = stream->getMtpAsyncDeviceState();
+        EXPECT_EQ(next.epoch, original.epoch);
+        // Nine tokens at four tokens per block, plus three proposal slots.
+        ASSERT_EQ(next.next_kv_cache_block_id_gpu.size(2), 6);
+        EXPECT_FALSE(isNullBlockIdx(resource.blocks(0, tag).back()));
+        EXPECT_TRUE(
+            torch::equal(next.next_kv_cache_block_id_gpu.narrow(2, 0, original.next_kv_cache_block_id_gpu.size(2)),
+                         original.next_kv_cache_block_id_gpu));
+        EXPECT_TRUE(torch::equal(
+            next.next_kv_cache_kernel_block_id_gpu.narrow(2, 0, original.next_kv_cache_kernel_block_id_gpu.size(2)),
+            original.next_kv_cache_kernel_block_id_gpu));
+        if (!host_commit_complete) {
+            resource.swapBlocks(0, tag, 1, 2);
+        }
+        EXPECT_TRUE(torch::equal(next.next_kv_cache_block_id_gpu.cpu(), cacheTable(stream)));
+        EXPECT_TRUE(torch::equal(next.next_kv_cache_kernel_block_id_gpu.cpu(), cacheTable(stream, true)));
+    }
+}
+
+TEST_F(GenerateStreamTest, MtpCacheReservationExtendsLinearReplayWithoutInvalidatingItsAnchor) {
+    auto config          = test::makeSimpleLinearCacheConfig(1, 32, 4, DataType::TYPE_BF16, 1, 2);
+    config.linear_replay = LinearReplayPlan::create({0}, 1, 4, {1, 2}, {1, 2}, false, DataType::TYPE_BF16, 1);
+    auto stream          = createMtpCacheStream(config, 4, 4);
+    ASSERT_TRUE(stream->stream_cache_resource_->prepareLinearReplayResources().ok());
+    const auto round = stream->prepareLinearReplayRound();
+    ASSERT_TRUE(round.ok());
+    ASSERT_NE(round->initial_state_hold, nullptr);
+    const auto anchor  = cacheTable(stream);
+    // Synchronous admission may already own proposal slots. Cross the actual
+    // snapshot extent to exercise an asynchronous extension rather than a hit.
+    const int  next_bound = static_cast<int>((anchor.size(2) + 1) * config.seq_size_per_block);
+    auto       pending    = pendingMtpCacheSnapshot(stream, next_bound);
+    const auto epoch   = stream->getMtpAsyncDeviceState().epoch;
+
+    ASSERT_TRUE(stream->prepareMtpCacheForNextStep());
+    EXPECT_TRUE(stream->hasPendingAsyncBookkeeping());
+    const auto next = stream->getMtpAsyncDeviceState();
+    EXPECT_EQ(next.epoch, epoch);
+    EXPECT_GT(next.next_kv_cache_block_id_gpu.size(2), anchor.size(2));
+    EXPECT_TRUE(torch::equal(next.next_kv_cache_block_id_gpu.cpu(), cacheTable(stream)));
+    EXPECT_TRUE(torch::equal(next.next_kv_cache_kernel_block_id_gpu.cpu(), cacheTable(stream, true)));
+    EXPECT_EQ(stream->stream_cache_resource_->linearReplayLease(), round->lease);
+    EXPECT_EQ(cacheTable(stream)[0][0][0].item<int32_t>(), anchor[0][0][0].item<int32_t>());
+}
+
+TEST_F(GenerateStreamTest, ReplayPdTailPreparationMatchesCapacityCheck) {
+    constexpr int block_tokens = 64;
+    constexpr int host_length  = 180;
+    constexpr int next_bound   = 188;  // MTP gamma=3: host + 2 * (gamma + 1), still in the same state page.
+    for (const int reserve_step : {0, 4}) {
+        SCOPED_TRACE(reserve_step);
+        auto config          = test::makeSimpleLinearCacheConfig(1, 32, block_tokens, DataType::TYPE_BF16, 1, 2);
+        config.linear_replay = LinearReplayPlan::create({0}, 1, 4, {1, 2}, {1, 2}, false, DataType::TYPE_BF16, 1);
+        auto       stream    = createMtpCacheStream(config, host_length, reserve_step, 1, /*prepare_decode=*/false);
+        auto&      resource  = stream->streamCacheResource();
+        auto&      blocks    = stream->kvCacheMutable();
+        const auto tag       = config.groupTags().front();
+        const auto manager   = resource.resourceContext().cache_manager;
+        const auto pool      = manager->coordinator_manager_->groupBlockPools().front();
+        ASSERT_TRUE(stream->isContextStream());
+        ASSERT_EQ(blocks.blocks(0, tag).size(), 3u);
+        // PD transfers only the LINEAR group's last state page. Preserve that
+        // canonical state and remove the earlier request refs as the handoff does.
+        const auto anchor = blocks.blocks(0, tag)[2];
+        for (size_t position = 0; position < 2; ++position) {
+            const auto block = blocks.blocks(0, tag)[position];
+            if (!isNullBlockIdx(block)) {
+                pool->decRef(block);
+                blocks.mutableBlockIds(0, tag).remove({position});
+            }
+        }
+        ASSERT_TRUE(isNullBlockIdx(blocks.blocks(0, tag)[1]));
+        ASSERT_TRUE(resource.prepareLinearReplayResources().ok());
+        ASSERT_EQ(resource.linearReplayLease(), nullptr) << "context preparation must still take its early return";
+        stream->setIsContextStream(false);
+        ASSERT_TRUE(resource.incrKVBlock().ok());
+        const size_t expected_slots = 3 + (reserve_step == 0 ? 0 : reserve_step - 1);
+        EXPECT_EQ(blocks.blocks(0, tag).size(), expected_slots) << "ordinary proposal capacity must be retained";
+        EXPECT_EQ(blocks.blocks(0, tag)[2], anchor);
+        EXPECT_EQ(resource.singleBatchNeedBlocks(next_bound, reserve_step), 0);
+
+        auto pending = pendingMtpCacheSnapshot(stream, next_bound);
+        for (int iteration = 0; iteration < 3; ++iteration) {
+            SCOPED_TRACE(iteration);
+            const auto before = stream->getMtpAsyncDeviceState();
+            ASSERT_TRUE(stream->prepareMtpCacheForNextStep());
+            EXPECT_EQ(resource.singleBatchNeedBlocks(next_bound, reserve_step), 0)
+                << "a successful reserve must satisfy the following capacity check";
+            stream->generate_status_->handleRunning();
+            const auto after = stream->getMtpAsyncDeviceState();
+            EXPECT_TRUE(GenerateStream::hasMtpCacheSnapshot(after));
+            if (!GenerateStream::hasMtpCacheSnapshot(after)) {
+                break;
+            }
+            EXPECT_EQ(after.epoch, before.epoch);
+            EXPECT_EQ(after.next_kv_cache_block_id_gpu.data_ptr(), before.next_kv_cache_block_id_gpu.data_ptr());
+            EXPECT_TRUE(stream->hasPendingAsyncBookkeeping());
+        }
+    }
+}
+
+TEST_F(GenerateStreamTest, MtpCacheReservationJoinsBeforePublishingBackfilledLegacySlots) {
+    auto       config   = test::makeSimpleLinearCacheConfig(1, 32, 4, DataType::TYPE_BF16, 1, 2);
+    auto       stream   = createMtpCacheStream(config, 5, 4);
+    auto&      resource = stream->kvCacheMutable();
+    const auto tag      = config.groupTags().front();
+    const auto pool     = stream->stream_cache_resource_->resourceContext()
+                          .cache_manager->coordinator_manager_->groupBlockPools()
+                          .front();
+    // Make an old sparse slot that the larger accepted-length bound requires.
+    // Its device location differs because an accepted-slot swap is pending.
+    pool->decRef(resource.blocks(0, tag)[2]);
+    resource.mutableBlockIds(0, tag).remove({2});
+    resource.swapBlocks(0, tag, 1, 2);
+    auto pending = pendingMtpCacheSnapshot(stream, 9);
+    resource.swapBlocks(0, tag, 1, 2);
+    const auto original = stream->getMtpAsyncDeviceState();
+
+    EXPECT_FALSE(stream->prepareMtpCacheForNextStep());
+    EXPECT_TRUE(stream->hasPendingAsyncBookkeeping());
+    EXPECT_GT(resource.blocks(0, tag)[2], 0);
+    const auto unchanged = stream->getMtpAsyncDeviceState();
+    EXPECT_EQ(unchanged.epoch, original.epoch);
+    EXPECT_EQ(unchanged.next_kv_cache_block_id_gpu.data_ptr(), original.next_kv_cache_block_id_gpu.data_ptr());
+    EXPECT_EQ(unchanged.next_kv_cache_kernel_block_id_gpu.data_ptr(),
+              original.next_kv_cache_kernel_block_id_gpu.data_ptr());
+
+    // The existing joined path invalidates both snapshots and regathers the
+    // authoritative host table, rather than applying a second GPU permutation.
+    resource.swapBlocks(0, tag, 1, 2);
+    pending.reset();
+    EXPECT_EQ(stream->moveToNext(), StreamState::RUNNING);
+    EXPECT_FALSE(stream->hasMtpCacheSnapshot());
+}
+
+TEST_F(GenerateStreamTest, MtpCacheReservationDoesNotJoinNormalDecodeButRequiresCompleteMtpSnapshot) {
+    GenerateStreamBuilder builder;
+    auto                  stream = builder.createDecoderStream({1, 2, 3}, {4});
+    markRunning(stream);
+    stream->incPendingAsyncBookkeeping();
+    auto pending =
+        std::shared_ptr<void>(nullptr, [stream](void*) { stream->decPendingAsyncBookkeepingAndMaybeRelease(); });
+    GenerateStream::NormalAsyncDeviceState normal;
+    normal.next_real_seq_len = stream->seqLength() + 1;
+    stream->setNormalAsyncDeviceState(std::move(normal));
+    EXPECT_TRUE(stream->prepareMtpCacheForNextStep());
+    stream->setMtpAsyncDeviceState({});
+    EXPECT_FALSE(stream->prepareMtpCacheForNextStep());
+    EXPECT_TRUE(stream->hasPendingAsyncBookkeeping());
+    pending.reset();
+    EXPECT_TRUE(stream->prepareMtpCacheForNextStep());
 }
 
 TEST_F(GenerateStreamTest, testMtpAsyncDeviceStatePublishesCoherentConcurrentSnapshots) {
@@ -1458,7 +2660,7 @@ TEST_F(GenerateStreamTest, timeInfoPublishesFirstTokenAndGenerateDoneOnlyAfterCo
     EXPECT_EQ(invalid_info.first_token_time_us, 0);
     EXPECT_FALSE(invalid_info.generation_done);
 
-    auto valid                             = builder.createComplexContextStream({1, 2, 3});
+    auto valid                             = builder.createComplexContextStream({1, 2, 3}, RoleType::PREFILL);
     valid->generateConfig()->pd_separation = true;
     valid->reportEvent(StreamEvents::CanRun);
     ASSERT_EQ(valid->moveToNext(), StreamState::RUNNING);
@@ -1495,10 +2697,8 @@ TEST_F(GenerateStreamTest, timeInfoFirstTokenRtStaysFrozenAcrossBeginReset) {
     // Before the later reset, the frozen latency equals the naive subtraction.
     EXPECT_EQ(committed.first_token_rt_us, committed.first_token_time_us - committed.begin_time_us);
 
-    // Decode stamps a new (later) begin AFTER the first token has committed
-    // (DecodeRpcServer::update precedes resetBeginTime). A read-time recompute
-    // would go negative; clamping it to 0 would hide the real latency. The
-    // frozen firstTokenLatencyUs() must survive the reset unchanged.
+    // A scheduler can reset the begin time after the first token commits.
+    // The reported latency must retain the value captured at commit.
     const auto later_begin_us = committed.first_token_time_us + 100000;
     stream->resetBeginTime(later_begin_us);
 
@@ -1539,7 +2739,7 @@ TEST_F(GenerateStreamTest, firstTokenNotCommittedWhenMaxTokenTruncatesNewTokensT
 
 TEST_F(GenerateStreamTest, timeInfoSnapshotIsCoherentDuringLifecyclePublication) {
     auto builder                            = GenerateStreamBuilder();
-    auto stream                             = builder.createComplexContextStream({1, 2, 3});
+    auto stream                             = builder.createComplexContextStream({1, 2, 3}, RoleType::PREFILL);
     stream->generateConfig()->pd_separation = true;
 
     std::atomic<bool>  start{false};
@@ -1715,6 +2915,42 @@ TEST_F(GenerateStreamTest, testUnchunkedPrefillTokenCountsIncludeCache) {
     }
 }
 
+TEST_F(GenerateStreamTest, frontendMetricsAccumulateAcrossChunkedPrefillWithoutPublishingTokens) {
+    auto stream = GenerateStreamBuilder().createChunkedContextStream(
+        makeInputIds(10), RoleType::PREFILL, 8, [](GenerateInput&, GenerateConfig& config) {
+            config.frontend_metric_streaming = true;
+            config.ignore_eos                = true;
+            config.max_new_tokens            = 1;
+        });
+    markRunning(stream);
+    const std::vector<GenerateStreamPtr> streams{stream};
+    {
+        FrontendMetricsStep<GenerateStreamPtr> step(streams);
+        updateOneToken(stream, 101);
+        EXPECT_TRUE(stream->isContextStream());
+        EXPECT_TRUE(step.publish({8, 8, 0, 100, std::nullopt}));
+    }
+    auto middle = stream->nextOutput(1);
+    ASSERT_TRUE(middle.ok());
+    EXPECT_TRUE(middle.value().frontend_metric_only);
+    EXPECT_EQ(middle.value().frontend_input_len, 10);
+    EXPECT_EQ(middle.value().frontend_output_len, 0);
+    EXPECT_EQ(middle.value().frontend_context_token_num, 8);
+    {
+        FrontendMetricsStep<GenerateStreamPtr> step(streams);
+        updateOneToken(stream, 101);
+        EXPECT_TRUE(step.publish({2, 2, 0, 50, std::nullopt}));
+        EXPECT_FALSE(stream->hasOutput());
+    }
+    auto final = stream->nextOutput(1);
+    ASSERT_TRUE(final.ok());
+    EXPECT_FALSE(final.value().frontend_metric_only);
+    EXPECT_EQ(final.value().frontend_context_token_num, 10);
+    EXPECT_EQ(final.value().frontend_context_execute_time_us, 150);
+    EXPECT_EQ(final.value().frontend_output_len, 1);
+    EXPECT_TRUE(final.value().generate_outputs[0].finished);
+}
+
 TEST_F(GenerateStreamTest, testChunkedPrefillMiddleChunkPropagatesWorkerError) {
     auto             stream                = createRunningMiddleChunk();
     const int        original_reuse_length = stream->reuseLength();
@@ -1753,6 +2989,133 @@ TEST_F(GenerateStreamTest, testChunkedPrefillSpecUpdateMiddleChunkDiscards) {
     expectChunkWindow(stream, /*prefix=*/8, /*length=*/2, /*is_last=*/true);
 }
 
+TEST_F(GenerateStreamTest, testHiddenStateCaptureRequiresFullPromptWithoutCacheReuse) {
+    GenerateStreamBuilder builder;
+    builder.enableHiddenStateCapture();
+    struct TestCase {
+        const char* name;
+        RoleType    role;
+        int         max_new_tokens;
+        bool        capture_hidden_states;
+        bool        reuse_cache;
+        bool        expected_full_context;
+        bool        expected_candidate;
+    };
+    const TestCase cases[] = {
+        {"generation-default", RoleType::PDFUSION, 1, false, true, false, false},
+        {"generation-no-reuse-without-capture", RoleType::PREFILL, 1, false, false, false, false},
+        {"generation-opt-in", RoleType::PDFUSION, 1, true, false, true, true},
+        {"prefill-generation-opt-in", RoleType::PREFILL, 1, true, false, true, true},
+        {"generation-reuse-conflict", RoleType::PREFILL, 1, true, true, false, false},
+        {"zero-token-legacy", RoleType::PREFILL, 0, false, true, true, true},
+        {"pdfusion-zero-token-legacy", RoleType::PDFUSION, 0, false, true, true, true},
+        {"zero-token-explicit-capture", RoleType::PREFILL, 0, true, false, true, true},
+        {"zero-token-explicit-reuse-conflict", RoleType::PREFILL, 0, true, true, true, false},
+        {"decode-opt-in", RoleType::DECODE, 1, true, false, false, false},
+        {"vit-opt-in", RoleType::VIT, 1, true, false, false, false},
+        {"frontend-opt-in", RoleType::FRONTEND, 1, true, false, false, false},
+    };
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.name);
+        auto stream = builder.createChunkedContextStream({1, 2}, test_case.role, /*chunk_size=*/0);
+        ASSERT_FALSE(stream->generateConfig()->capture_hidden_states);
+        stream->generateConfig()->max_new_tokens        = test_case.max_new_tokens;
+        stream->generateConfig()->capture_hidden_states = test_case.capture_hidden_states;
+        stream->generateConfig()->reuse_cache           = test_case.reuse_cache;
+        ASSERT_FALSE(stream->hasError());
+        EXPECT_EQ(stream->requiresFullContextForHiddenStateCapture(), test_case.expected_full_context);
+        EXPECT_EQ(stream->isHiddenStateCaptureCandidate(), test_case.expected_candidate);
+        ASSERT_FALSE(stream->hasHiddenStateCaptureReservation());
+        auto& resource                 = stream->streamCacheResource();
+        auto& deployment               = resource.resource_context_;
+        deployment.reuse_cache         = true;
+        deployment.enable_device_cache = true;
+        deployment.enable_memory_cache = true;
+        deployment.enable_disk_cache   = true;
+        deployment.enable_remote_cache = true;
+        for (const bool ignore_request_switches : {false, true}) {
+            SCOPED_TRACE(ignore_request_switches);
+            deployment.ignore_request_cache_switches = ignore_request_switches;
+            const bool expected_reuse                = test_case.max_new_tokens != 0
+                                                       && (ignore_request_switches || test_case.reuse_cache);
+            EXPECT_EQ(resource.reuseCache(), expected_reuse);
+            EXPECT_EQ(resource.enableCacheLookup(), expected_reuse);
+            EXPECT_EQ(resource.insertTarget(), expected_reuse ? Tier::DEVICE : Tier::NONE);
+        }
+        EXPECT_EQ(stream->generateConfig()->isPrefillOnly(), test_case.max_new_tokens == 0);
+        if (test_case.expected_candidate) {
+            stream->setHiddenStateCaptureReservation(std::make_shared<HiddenStateCaptureReservation>([]() noexcept {}));
+            EXPECT_FALSE(resource.reuseCache());
+            EXPECT_FALSE(resource.enableCacheLookup());
+            EXPECT_EQ(resource.insertTarget(), Tier::NONE);
+            stream->setReuseLength(1);
+            EXPECT_FALSE(stream->isHiddenStateCaptureCandidate());
+            stream->setReuseLength(0);
+            EXPECT_TRUE(stream->isHiddenStateCaptureCandidate());
+            stream->setIsContextStream(false);
+            EXPECT_FALSE(stream->isHiddenStateCaptureCandidate());
+            stream->setIsContextStream(true);
+            EXPECT_TRUE(stream->isHiddenStateCaptureCandidate());
+            stream->step();
+            EXPECT_FALSE(stream->isHiddenStateCaptureCandidate());
+        }
+    }
+}
+
+TEST_F(GenerateStreamTest, testLastWorkerReleaseCancelsCaptureAfterCallerDropsStream) {
+    GenerateStreamBuilder         builder;
+    auto                          stream      = builder.createContextStream({1, 2});
+    std::weak_ptr<GenerateStream> weak_stream = stream;
+    std::promise<void>            worker_ready;
+    std::promise<void>            release_worker;
+    std::promise<void>            callback_entered;
+    std::promise<void>            release_callback;
+    auto                          worker_ready_future     = worker_ready.get_future();
+    auto                          callback_entered_future = callback_entered.get_future();
+    auto                          release_callback_future = release_callback.get_future();
+    std::atomic<int>              cancellation_count{0};
+    std::atomic<bool>             callback_resumed{false};
+    std::thread::id               cancellation_thread;
+    auto                          reservation = std::make_shared<HiddenStateCaptureReservation>([&]() noexcept {
+        ++cancellation_count;
+        cancellation_thread = std::this_thread::get_id();
+        callback_entered.set_value();
+        callback_resumed = release_callback_future.wait_for(std::chrono::seconds(30)) == std::future_status::ready;
+    });
+    stream->setHiddenStateCaptureReservation(reservation);
+    stream->incPendingAsyncBookkeeping();
+    stream->markDeferredRelease();
+    std::thread worker([stream, &worker_ready, ready = release_worker.get_future()]() mutable {
+        worker_ready.set_value();
+        ready.wait();
+        stream->decPendingAsyncBookkeepingAndMaybeRelease();
+        EXPECT_FALSE(stream->hasPendingAsyncBookkeeping());
+        EXPECT_FALSE(stream->isDeferredReleasePending());
+    });
+    const auto  worker_id = worker.get_id();
+    EXPECT_EQ(worker_ready_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    stream.reset();
+    EXPECT_FALSE(weak_stream.expired());
+    release_worker.set_value();
+    const auto entered = callback_entered_future.wait_for(std::chrono::seconds(5));
+    EXPECT_EQ(entered, std::future_status::ready);
+
+    // cancel() must release the token lock before invoking the callback: a
+    // second caller can finish while the worker callback is still blocked.
+    auto repeated_cancel = std::async(std::launch::async, [reservation] { reservation->cancel(); });
+    EXPECT_EQ(repeated_cancel.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    release_callback.set_value();
+    worker.join();
+    repeated_cancel.get();
+    EXPECT_TRUE(callback_resumed.load());
+    EXPECT_EQ(cancellation_count.load(), 1);
+    EXPECT_EQ(cancellation_thread, worker_id);
+    EXPECT_FALSE(reservation->active());
+    EXPECT_TRUE(weak_stream.expired());
+    reservation.reset();
+    EXPECT_EQ(cancellation_count.load(), 1);
+}
+
 TEST_F(GenerateStreamTest, testChunkedPrefillActivationGates) {
     GenerateStreamBuilder builder;
     const auto            input_ids = makeInputIds(9);
@@ -1785,11 +3148,21 @@ TEST_F(GenerateStreamTest, testChunkedPrefillActivationGates) {
             input_ids, role, /*chunk_size=*/8, [](GenerateInput&, GenerateConfig& config) {
                 config.max_new_tokens = 0;
             });
-        EXPECT_TRUE(capture_prefill_only->hasError());
-        EXPECT_EQ(capture_prefill_only->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+        EXPECT_FALSE(capture_prefill_only->hasError());
         EXPECT_EQ(capture_prefill_only->curBlocksNum(), 0);
-        EXPECT_FALSE(capture_prefill_only->chunkedPrefillEnabled());
-        EXPECT_EQ(capture_prefill_only->stopReason(), "chunked prefill incompatible: hidden_state_capture");
+        EXPECT_TRUE(capture_prefill_only->chunkedPrefillEnabled());
+        EXPECT_FALSE(capture_prefill_only->isHiddenStateCaptureCandidate());
+
+        auto capture_generation = capture_builder.createChunkedContextStream(
+            input_ids, role, /*chunk_size=*/8, [](GenerateInput&, GenerateConfig& config) {
+                config.max_new_tokens        = 1;
+                config.capture_hidden_states = true;
+                config.reuse_cache           = false;
+            });
+        EXPECT_FALSE(capture_generation->hasError());
+        EXPECT_EQ(capture_generation->curBlocksNum(), 0);
+        EXPECT_TRUE(capture_generation->chunkedPrefillEnabled());
+        EXPECT_FALSE(capture_generation->isHiddenStateCaptureCandidate());
     }
 
     auto non_chunked_prefill_only = capture_builder.createChunkedContextStream(
@@ -1798,6 +3171,7 @@ TEST_F(GenerateStreamTest, testChunkedPrefillActivationGates) {
         });
     EXPECT_FALSE(non_chunked_prefill_only->hasError());
     EXPECT_FALSE(non_chunked_prefill_only->chunkedPrefillEnabled());
+    EXPECT_TRUE(non_chunked_prefill_only->isHiddenStateCaptureCandidate());
 
     auto fake_prefill_only = capture_builder.createChunkedContextStream(
         input_ids, RoleType::PREFILL, /*chunk_size=*/8, [](GenerateInput& input, GenerateConfig& config) {
@@ -1884,6 +3258,7 @@ void publishTerminalTestOutput(const std::shared_ptr<NormalGenerateStream>& stre
 TEST_F(GenerateStreamTest, terminalSnapshotOwnsSuffixScoresAndMetadataAfterStreamDestruction) {
     auto stream = makeTerminalTestStream();
     auto scores = torch::tensor({-1.0f, -2.0f});
+    stream->speculative_verified_draft_tokens_ = 7;
     publishTerminalTestOutput(stream, scores);
     ASSERT_TRUE(stream->hasOutput());
     ASSERT_TRUE(stream->generate_outputs_.front().generate_outputs.empty());
@@ -1898,6 +3273,7 @@ TEST_F(GenerateStreamTest, terminalSnapshotOwnsSuffixScoresAndMetadataAfterStrea
     EXPECT_EQ(snapshot->aux_info.input_len, 3);
     EXPECT_EQ(snapshot->aux_info.output_len, 2);
     EXPECT_EQ(snapshot->aux_info.step_output_len, 2);
+    EXPECT_EQ(snapshot->aux_info.speculative_verified_draft_tokens, 7);
     // Force alias mutation to prove no subsequent stream/sampler state is read.
     stream->completeTokenIds().fill_(99);
     scores.fill_(-99.0f);
@@ -2050,6 +3426,27 @@ TEST_F(GenerateStreamTest, terminalSnapshotRetainsCompatibilityForStreamingAndOp
             EXPECT_EQ(result.value().generate_outputs.size(), 2);
         }
     }
+}
+
+TEST_F(GenerateStreamTest, P2PRequestDeadlineDoesNotRestartWithStreamBeginTime) {
+    auto builder = GenerateStreamBuilder();
+    auto stream  = builder.createMockStream({1, 2, 3}, 1001);
+    const int64_t deadline_ms = autil::TimeUtility::currentTimeInMicroSeconds() / 1000 + 1000;
+    stream->generate_input_->request_deadline_ms = deadline_ms;
+    stream->resetBeginTime((deadline_ms + 5000) * 1000);
+    EXPECT_EQ(stream->deadlineMs(), deadline_ms);
+}
+
+TEST_F(GenerateStreamTest, importedPrefillMetricsAddToLocalCountersBeforeFirstOutput) {
+    auto config                       = std::make_shared<GenerateConfig>();
+    config->frontend_metric_streaming = true;
+    auto stream                       = GenerateStreamBuilder().createContextStream({1}, config);
+    stream->addFrontendContextExecuteMetrics(7, 3, 5);
+    stream->mergePrefillFrontendContextMetrics(13, 17, 19, 23);
+    EXPECT_EQ(stream->frontendContextTokenNum(), 16);
+    EXPECT_EQ(stream->frontendContextTokenNumWithCache(), 22);
+    EXPECT_EQ(stream->frontendContextExecuteTimeUs(), 26);
+    EXPECT_EQ(stream->frontendContextExecuteTimeWithCacheUs(), 30);
 }
 
 }  // namespace rtp_llm

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <cstdint>
@@ -23,16 +24,23 @@ namespace telemetry {
 // One coherent GenerateStream progress snapshot plus the handler's absolute
 // synthesis endpoint. All timestamps are epoch microseconds.
 struct PhaseTiming {
-    int64_t     begin_time_us           = 0;
-    bool        running_started         = false;
-    int64_t     running_started_time_us = 0;
-    bool        first_token_committed   = false;
-    int64_t     first_token_time_us     = 0;
-    bool        generation_done         = false;
-    int64_t     generation_done_time_us = 0;
-    int64_t     synthesis_end_time_us   = 0;
-    int64_t     request_id              = -1;  // <0 = unknown (attribute skipped)
-    const char* error_type              = nullptr;
+    int64_t     begin_time_us               = 0;
+    bool        running_started             = false;
+    int64_t     running_started_time_us     = 0;
+    bool        first_token_committed       = false;
+    int64_t     first_token_time_us         = 0;
+    bool        generation_done             = false;
+    int64_t     generation_done_time_us     = 0;
+    int64_t     synthesis_end_time_us       = 0;
+    int64_t     request_id                  = -1;  // <0 = unknown (attribute skipped)
+    int64_t     scheduler_enqueue_time_us   = 0;
+    int64_t     can_run_time_us             = 0;
+    int64_t     kv_ready_time_us            = 0;
+    int64_t     prefill_previous_release_us = 0;
+    int64_t     prefill_dispatch_time_us    = 0;
+    int64_t     prefill_forward_time_us     = 0;
+    int64_t     cache_exposed_wait_us       = 0;
+    const char* error_type                  = nullptr;
 };
 
 // Deployment role determines which child spans are synthesized:
@@ -243,6 +251,68 @@ inline void synthesizePhaseSpans(const opentelemetry::nostd::shared_ptr<opentele
     const int64_t end   = timing.synthesis_end_time_us;
     if (begin <= 0 || end <= begin) {
         return;
+    }
+
+    if (role != PhaseRole::Decode && timing.cache_exposed_wait_us > 0) {
+        try {
+            parent_span->SetAttribute(kAttrRtpLlmPrefillCacheExposedWaitUs, timing.cache_exposed_wait_us);
+        } catch (...) {}
+    }
+    // Enqueue-to-CanRun is independently valid even if later engine milestones
+    // are missing. Keep the observable queue time instead of dropping all phases.
+    if (role != PhaseRole::Decode) {
+        const auto enqueue       = timing.scheduler_enqueue_time_us;
+        const auto can_run       = timing.can_run_time_us;
+        const auto kv_ready      = timing.kv_ready_time_us;
+        const auto running       = timing.running_started_time_us;
+        const auto dispatch      = timing.prefill_dispatch_time_us;
+        const auto forward       = timing.prefill_forward_time_us;
+        const bool queue_valid   = enqueue >= begin && enqueue <= can_run && can_run <= end;
+        const bool running_valid = timing.running_started && can_run <= running && running <= end;
+        const bool forward_valid =
+            forward > 0 && forward <= end && running_valid && running <= dispatch && dispatch <= forward;
+        const bool cache_valid = can_run <= kv_ready && kv_ready <= dispatch;
+        const bool release_valid =
+            timing.prefill_previous_release_us == 0 || timing.prefill_previous_release_us <= dispatch;
+        try {
+            if (queue_valid) {
+                parent_span->SetAttribute(kAttrRtpLlmPrefillAdmissionQueueWaitUs, can_run - enqueue);
+                detail::synthesizeChildSpan(
+                    parent_span, "prefill_admission_queue", enqueue, can_run - enqueue, timing.request_id, nullptr);
+                if (timing.cache_exposed_wait_us == 0 && timing.running_started) {
+                    parent_span->SetAttribute(kAttrRtpLlmPrefillCacheExposedWaitUs, int64_t{0});
+                }
+            }
+            if (queue_valid && forward_valid && cache_valid && release_valid) {
+                const auto release = std::max(kv_ready, timing.prefill_previous_release_us);
+                parent_span->SetAttribute(kAttrRtpLlmPrefillKvCacheAcquireWallUs, kv_ready - can_run);
+                parent_span->SetAttribute(kAttrRtpLlmPrefillEarlyBatchPrepareWallUs, int64_t{0});
+                parent_span->SetAttribute(kAttrRtpLlmPrefillPreviousBatchWaitUs, release - kv_ready);
+                parent_span->SetAttribute(kAttrRtpLlmPrefillFinalPrepareWallUs, forward - release);
+                detail::synthesizeChildSpan(
+                    parent_span, "prefill_kv_cache_acquire", can_run, kv_ready - can_run, timing.request_id, nullptr);
+                detail::synthesizeChildSpan(parent_span,
+                                            "prefill_previous_batch_wait",
+                                            kv_ready,
+                                            release - kv_ready,
+                                            timing.request_id,
+                                            nullptr);
+                detail::synthesizeChildSpan(
+                    parent_span, "prefill_final_prepare", release, forward - release, timing.request_id, nullptr);
+            } else if (request_ok && timing.generation_done) {
+                const char* reason = !queue_valid            ? "queue_order_invalid" :
+                                     !timing.running_started ? "running_missing" :
+                                     !running_valid          ? "running_order_invalid" :
+                                     forward <= 0            ? "forward_missing" :
+                                     forward > end           ? "forward_after_synthesis_end" :
+                                     dispatch <= 0           ? "dispatch_missing" :
+                                     dispatch < running      ? "dispatch_before_running" :
+                                     dispatch > forward      ? "dispatch_after_forward" :
+                                     !cache_valid            ? "kv_ready_order_invalid" :
+                                                               "previous_release_after_dispatch";
+                parent_span->SetAttribute(kAttrRtpLlmPrefillTimingError, reason);
+            }
+        } catch (...) {}
     }
 
     constexpr auto kError = opentelemetry::trace::StatusCode::kError;

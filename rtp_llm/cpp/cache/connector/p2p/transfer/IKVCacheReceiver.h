@@ -23,6 +23,9 @@ public:
     /// @brief 是否成功（done() == true 时有效）
     virtual bool success() const = 0;
 
+    // Zero means no successful physical completion timestamp is available.
+    virtual int64_t physicalCompletionTimeUs() const { return 0; }
+
     /// @brief 主动取消该任务
     virtual void cancel() = 0;
 
@@ -64,6 +67,7 @@ using RecvRequestPtr = std::shared_ptr<RecvRequest>;
 class IKVCacheReceiver {
 public:
     virtual ~IKVCacheReceiver() = default;
+    virtual void stopMetricsReporter() {}
 
     /// @brief 注册内存到 RDMA MR（建议在 recv 之前对所有 buffer 调用）
     virtual bool regMem(const BlockInfo& block_info, uint64_t aligned_size = 0) = 0;

@@ -38,3 +38,74 @@ py_test(
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
 )
+
+py_test(
+    name = "test_qwen3_dflash",
+    srcs = ["test_qwen3_dflash.py"],
+    deps = [
+        "//rtp_llm:async_model",
+        "//rtp_llm:models",
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    ],
+    # The module imports librtp_compute_ops (via rtp_llm.ops.compute_ops and
+    # the DFlash triton wrappers), which fails at import time on the default
+    # CPU worker pool; pin to the same GPU pool as test_qwen3_dspark so the
+    # target's cases are reachable there instead of failing the whole target
+    # (and the test gate) on CPU lanes.
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "test_qwen3_dflash_weights",
+    srcs = ["test_qwen3_dflash_weights.py"],
+    deps = [
+        "//rtp_llm:async_model",
+        "//rtp_llm:models",
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    ],
+)
+
+py_test(
+    name = "test_qwen3_dspark_config",
+    srcs = ["test_qwen3_dspark_config.py"],
+    deps = [
+        "//rtp_llm:async_model",
+        "//rtp_llm:models",
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    ],
+)
+
+py_test(
+    name = "test_qwen3_dspark_weights",
+    srcs = ["test_qwen3_dspark_weights.py"],
+    deps = [
+        "//rtp_llm:async_model",
+        "//rtp_llm:models",
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    ],
+)
+
+py_test(
+    name = "test_boundary_prepare",
+    srcs = ["test_boundary_prepare.py"],
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    target_compatible_with = _DSV4_CUDA13_ONLY,
+    exec_properties = select({
+        "@//:using_cuda13_x86": {"gpu": "L20_CU13", "gpu_count": "1"},
+        "@//:using_cuda13_arm": {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+        "//conditions:default": {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    }),
+)
+
+py_test(
+    name = "test_boundary_compatibility",
+    srcs = ["test_boundary_compatibility.py"],
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    target_compatible_with = _DSV4_CUDA13_ONLY,
+    exec_properties = select({
+        "@//:using_cuda13_x86": {"gpu": "L20_CU13", "gpu_count": "2"},
+        "@//:using_cuda13_arm": {"gpu": "SM100_ARM_CU13", "gpu_count": "2"},
+        "//conditions:default": {"gpu": "SM100_ARM_CU13", "gpu_count": "2"},
+    }),
+)

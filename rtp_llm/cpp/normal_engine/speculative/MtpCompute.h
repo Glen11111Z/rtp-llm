@@ -49,6 +49,9 @@ enum class DraftInputLayout {
 /** Fixed-width inputs avoid host synchronization on accept_len in device-state mode. */
 DraftInputLayout selectDraftInputLayout(bool device_state_enabled);
 
+/** Target work may still read prefill inputs while sampling is pending; build shift-and-append tokens on CUDA
+ * in separate storage and replace positions without modifying their source aliases.
+ * Leave input_lengths and prefix_lengths on their original devices; host-only position assembly stays pinned. */
 void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
                                            const torch::Tensor& target_hidden_states,
                                            const torch::Tensor& sampled_token_ids,
@@ -75,15 +78,17 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
  * COMPACT syncs shapes and data because compaction changes input sizes.
  * FIXED_WIDTH broadcasts only tokens, hidden states and output indexes into matching CUDA buffers;
  * the remaining input fields must already agree across ranks. */
+void execPackedCudaBroadcast(const std::vector<torch::Tensor*>& tensors, int root, int tp_rank);
+
 void syncDraftPrefillAfterVerify(GptModelInputs&          draft_input,
                                  DraftInputLayout         layout,
                                  const ParallelismConfig& parallelism_config);
 
+/** Advance lengths and positions out of place to preserve tensors shared with the previous input.
+ * Keep their devices unchanged and CPU positions pinned; the caller handles transfers. */
 void advanceDraftInput(GptModelInputs&      draft_input,
                        const torch::Tensor& draft_hidden_states,
-                       const torch::Tensor& draft_token_ids,
-                       size_t               position_id_len_factor,
-                       TensorHolder&        host_holder);
+                       const torch::Tensor& draft_token_ids);
 
 /** Immutable state shared by proposal construction, sampling and target verification in one DSpARK round.
  * anchors [batch]: each request's newest committed token.
@@ -97,12 +102,15 @@ struct DSparkRoundState {
     torch::Tensor committed_ends;
     torch::Tensor position_bases;
     torch::Tensor engram_windows;
+    // Optional round-owned tokens from the fused CUDA round-head kernel.
+    torch::Tensor proposal_tokens;
 };
 
 struct DSparkProposeInputBuffers {
     torch::Tensor combo_tokens;
     torch::Tensor input_lengths;
     torch::Tensor lm_output_indexes;
+    int64_t       query_width = 0;
 };
 
 void prepareDSparkProposeInput(GptModelInputs&            draft_input,

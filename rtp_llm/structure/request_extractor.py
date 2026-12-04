@@ -3,7 +3,12 @@ import logging
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
-from rtp_llm.config.generate_config import GenerateConfig, RequestFormat, RoleAddr
+from rtp_llm.config.generate_config import (
+    INTERNAL_GENERATE_CONFIG_FIELDS,
+    GenerateConfig,
+    RequestFormat,
+    RoleAddr,
+)
 from rtp_llm.structure.request_constants import request_id_field_name
 
 
@@ -48,16 +53,29 @@ class RequestExtractor:
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         field_names = GenerateConfig.model_fields
         config_values = {
-            key: value for key, value in values.items() if key in field_names
+            key: value
+            for key, value in values.items()
+            if key in field_names and key not in INTERNAL_GENERATE_CONFIG_FIELDS
         }
         remain_values = {
-            key: value for key, value in values.items() if key not in field_names
+            key: value
+            for key, value in values.items()
+            if key not in field_names and key not in INTERNAL_GENERATE_CONFIG_FIELDS
         }
         return config_values, remain_values
 
     def _format_generate_config(
         self, kwargs: Dict[str, Any]
     ) -> Tuple[GenerateConfig, Dict[str, Any]]:
+        try:
+            GenerateConfig._reject_export_hidden_states(kwargs)
+            for key in ("generate_config", "generation_config"):
+                if key in kwargs:
+                    GenerateConfig._reject_export_hidden_states(kwargs[key])
+        except ValueError as e:
+            raise FtRuntimeException(
+                ExceptionType.ERROR_GENERATE_CONFIG_FORMAT, str(e)
+            ) from e
         config_json = kwargs.pop("generate_config", kwargs.pop("generation_config", {}))
         nested_config, remain_config_json = self._partition_generate_config_fields(
             config_json

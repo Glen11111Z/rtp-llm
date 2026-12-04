@@ -35,6 +35,9 @@ FIFOSchedulerBase::FIFOSchedulerBase(const RuntimeConfig&                   runt
     max_seq_len_(model_config.max_seq_len),
     max_batch_tokens_size_(runtime_config.fifo_scheduler_config.max_batch_tokens_size),
     max_generate_batch_size_(runtime_config.max_generate_batch_size),
+    force_single_prefill_((parallelism_config.prefill_cp_config.is_enabled()
+                           && runtime_config.fifo_scheduler_config.cp_force_single_prefill)
+                          || runtime_config.fifo_scheduler_config.force_single_prefill),
     max_inited_kv_cache_streams_(
         std::max<int64_t>(runtime_config.fifo_scheduler_config.max_inited_kv_cache_streams, 0)),
     prefill_chunk_size_(runtime_config.fifo_scheduler_config.prefill_chunk_size),
@@ -78,6 +81,15 @@ bool FIFOSchedulerBase::refreshAndReapTerminalStreams(std::list<GenerateStreamPt
         reaped = true;
     }
     return reaped;
+}
+
+absl::Status FIFOSchedulerBase::requestStop() {
+    {
+        lock_guard<mutex> lock(lock_);
+        stop_ = true;
+    }
+    cond_.notify_all();
+    return absl::OkStatus();
 }
 
 absl::Status FIFOSchedulerBase::stop() {
@@ -351,26 +363,25 @@ std::unordered_set<GenerateStream*> FIFOSchedulerBase::evaluateWaitingStreams(li
     const size_t inited_kv_streams         = max_inited_kv_cache_streams_ > 0 ? countInitedKVCacheStreams() : 0;
     size_t       admitted_new_init_streams = 0;
 
-    bool has_scheduling_type     = false;
-    bool scheduling_prefill_only = false;
+    GenerateStreamPtr scheduling_stream;
     // Existing streams that will be returned this round define its execution mode. PDFusion prefill
     // rounds exclude held running decodes; new_streams_ remains relevant for state-machine promotions.
     const auto set_scheduling_type = [&](const std::list<GenerateStreamPtr>& streams) {
-        if (!has_scheduling_type && !streams.empty()) {
-            has_scheduling_type     = true;
-            scheduling_prefill_only = isPrefillOnly(streams.front());
+        if (!scheduling_stream && !streams.empty()) {
+            scheduling_stream = streams.front();
         }
     };
     if (include_running_mode) {
         set_scheduling_type(running_streams_);
     }
     set_scheduling_type(new_streams_);
+    // One batch identity per admission pass: every stream newly admitted by
+    // this call can reuse KV blocks registered by its round siblings.
     const int64_t batch_epoch = nextBatchEpoch();
     for (auto it = waiting_streams.begin(); it != waiting_streams.end();) {
         auto& stream = *it;
 
-        const bool prefill_only = isPrefillOnly(stream);
-        if (has_scheduling_type && scheduling_prefill_only != prefill_only) {
+        if (scheduling_stream && !areStreamsBatchCompatible(scheduling_stream, stream)) {
             ++it;
             continue;
         }
@@ -386,16 +397,15 @@ std::unordered_set<GenerateStream*> FIFOSchedulerBase::evaluateWaitingStreams(li
         // Capacity checks must still run for the current scheduling round.
         if (!stream->hasError() && evaluateRunningMemory(admitted_streams, stream)) {
             if (!stream->hasEvent(StreamEvents::CanRun)) {
-                // Only first-time admissions join a batch epoch; a stream that
+                // Only first-time admissions join this batch epoch; a stream that
                 // already carries CanRun keeps the identity it was admitted with.
                 stream->setBatchEpoch(batch_epoch);
                 stream->reportEvent(StreamEvents::CanRun);
             }
             admitted_streams.push_back(stream);
             admitted_stream_ptrs.insert(stream.get());
-            if (!has_scheduling_type) {
-                has_scheduling_type     = true;
-                scheduling_prefill_only = prefill_only;
+            if (!scheduling_stream) {
+                scheduling_stream = stream;
             }
             if (max_inited_kv_cache_streams_ > 0 && !already_inited_kv) {
                 ++admitted_new_init_streams;

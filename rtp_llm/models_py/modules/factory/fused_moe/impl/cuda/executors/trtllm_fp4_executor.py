@@ -3,6 +3,7 @@ from typing import Any, Dict, Optional
 import torch
 from flashinfer import ActivationType, fp4_quantize
 from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
+from flashinfer.fused_moe.core import get_trtllm_moe_sm100_module
 from flashinfer.utils import device_support_pdl
 
 from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
@@ -76,6 +77,17 @@ class TrtllmFp4Executor(FusedMoeExpertExecutor):
         self.global_num_experts = config.expert_num
         self._enable_pdl = device_support_pdl(self.w1.device)
 
+        # Build before the first DeepEP dispatch. Cold compilation between
+        # dispatch and combine can exceed the peer's GPU communication timeout.
+        # FlashInfer caches the module, so subsequent layers reuse it.
+        get_trtllm_moe_sm100_module()
+        if config.ep_size > 1:
+            # DeepEP peers belong to this PP stage. Other stages may own a
+            # different number of MoE layers and must not join this barrier.
+            from rtp_llm.models_py.distributed import collective_torch
+
+            collective_torch.barrier(collective_torch.Group.STAGE)
+
     @property
     def local_num_experts(self) -> int:
         assert self.w1 is not None
@@ -102,6 +114,9 @@ class TrtllmFp4Executor(FusedMoeExpertExecutor):
     ) -> CombineForwardPayload:
         topk_ids = payload.expert_topk_ids
         topk_weights = payload.expert_topk_weights
+        expert_load = payload.expert_load
+        if expert_load is not None:
+            expert_load.record_ids(topk_ids)
 
         topk = topk_ids.size(-1)
 

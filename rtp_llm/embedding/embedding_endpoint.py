@@ -75,6 +75,17 @@ class EmbeddingEndpoint(object):
             options=self.options, cleanup_interval=60
         )
 
+    async def health_check(self) -> bool:
+        """Liveness probe for the embedding backend over gRPC."""
+        try:
+            channel = await self._channel_pool.get(self.address)
+            stub = pb2_grpc.EmbeddingRpcServiceStub(channel)
+            await stub.health(pb2.EmbeddingHealthRequestPB(request_id=0), timeout=3)
+            return True
+        except Exception as e:
+            logging.warning("embedding backend health check failed: %s", e)
+            return False
+
     async def start_profile(self, req: Any) -> Dict[str, Any]:
         try:
             if isinstance(req, str):
@@ -84,6 +95,7 @@ class EmbeddingEndpoint(object):
                 trace_name=str(req.get("trace_name", "")),
                 start_step=int(req.get("start_step", 0)),
                 num_steps=int(req.get("num_steps", 0)),
+                profile_light=req["profile_light"] if "profile_light" in req else False,
                 enable_all_rank=self._as_bool(
                     req.get("enable_all_rank", req.get("all_tp", False))
                 ),
@@ -146,6 +158,11 @@ class EmbeddingEndpoint(object):
             "gen_timeline": EmbeddingEndpoint._as_bool(
                 config.get("gen_timeline", False)
             ),
+            "profile_light": (
+                EmbeddingEndpoint._as_bool(config["profile_light"])
+                if "profile_light" in config
+                else False
+            ),
             "profile_step": as_int(config.get("profile_step", 1)),
             "profile_trace_name": re.sub(
                 r"[^A-Za-z0-9_-]", "", str(config.get("profile_trace_name", ""))
@@ -205,6 +222,11 @@ class EmbeddingEndpoint(object):
             multimodal_features=multimodal_features,
             vit_role_addr=vit_role_addr,
             gen_timeline=profile_config.get("gen_timeline", False),
+            profile_light=(
+                profile_config["profile_light"]
+                if "profile_light" in profile_config
+                else False
+            ),
             profile_step=profile_config.get("profile_step", 1),
             profile_trace_name=profile_config.get("profile_trace_name", ""),
         )

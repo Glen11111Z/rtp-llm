@@ -5,7 +5,9 @@
 #include <memory>
 #include <stdexcept>
 #include <unistd.h>
+#include <thread>
 #include <c10/core/InferenceMode.h>
+#include "autil/EnvUtil.h"
 #include "autil/Scope.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateTypes.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
@@ -13,12 +15,18 @@
 #include "rtp_llm/cpp/utils/TorchCudaOom.h"
 #include "rtp_llm/cpp/normal_engine/NormalEngine.h"
 #include "rtp_llm/cpp/model_rpc/LocalRpcServer.h"
+#include "rtp_llm/cpp/model_rpc/PDCancelRegistry.h"
+#include "rtp_llm/cpp/model_rpc/PDRequestUtils.h"
+#include "rtp_llm/cpp/model_rpc/RpcTimeoutUtils.h"
 #include "rtp_llm/cpp/multimodal_processor/MMProcessorConfig.h"
+#include "rtp_llm/cpp/model_rpc/BatchStreamOutputCollector.h"
 #include "rtp_llm/cpp/model_rpc/QueryConverter.h"
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.pb.h"
 #include "rtp_llm/cpp/config/EplbConfig.h"
 #include "rtp_llm/cpp/config/RoleTypes.h"
+#include "rtp_llm/cpp/cache/CacheGroupType.h"
 #include "rtp_llm/cpp/cache/Types.h"
+#include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorMetrics.h"
 #include "rtp_llm/cpp/telemetry/PhaseSpanSynthesizer.h"
 
 using namespace std;
@@ -88,14 +96,15 @@ startBatchItemSpan(const GenerateInputPB&                                       
 
 void recordBatchItemCompletion(telemetry::GrpcStatusSpanGuard&        guard,
                                const std::shared_ptr<GenerateStream>& stream,
+                               const GenerateInput&                   input,
                                bool                                   request_ok,
                                const char*                            error_type) {
     if (!guard.valid()) {
         return;
     }
-    const auto             time_info = stream->getTimeInfo();
+    const auto             time_info = stream ? stream->getTimeInfo() : GenerateStream::TimeInfo{};
     telemetry::PhaseTiming timing;
-    timing.begin_time_us           = time_info.begin_time_us;
+    timing.begin_time_us           = stream ? time_info.begin_time_us : input.begin_time_us;
     timing.running_started         = time_info.running_started;
     timing.running_started_time_us = time_info.running_started_time_us;
     timing.first_token_committed   = time_info.first_token_committed;
@@ -103,9 +112,9 @@ void recordBatchItemCompletion(telemetry::GrpcStatusSpanGuard&        guard,
     timing.generation_done         = time_info.generation_done;
     timing.generation_done_time_us = time_info.generation_done_time_us;
     timing.synthesis_end_time_us   = currentTimeUs();
-    timing.request_id              = stream->streamId();
+    timing.request_id              = stream ? stream->streamId() : input.request_id;
     timing.error_type              = error_type;
-    if (request_ok && time_info.generation_done) {
+    if (stream && request_ok && time_info.generation_done) {
         const auto sequence_count =
             stream->hasNumBeams() ? std::max(stream->numReturnSequences(), 1) : stream->currentBatchSize();
         telemetry::setUsageTokenAttributes(
@@ -186,7 +195,7 @@ public:
             try {
                 if (stream->getStatus() == StreamState::FINISHED || stream->hasError()
                     || stream->hasEvent(StreamEvents::GenerateDone)
-                    || stream->hasEvent(StreamEvents::NeedRemoteGenerate)) {
+                    || stream->hasEvent(StreamEvents::PrefillHandoffReady)) {
                     continue;
                 }
                 stream->reportError(ErrorCode::CANCELLED, "batch generate call exited before all streams finished");
@@ -262,14 +271,6 @@ grpc::Status LocalRpcServer::init(const EngineInitParams&                       
     }
     RTP_LLM_LOG_INFO("LocalRpcServer aux_string %s", maga_init_params_.misc_config.aux_string.c_str());
     propose_maga_init_params_ = propose_params.get();
-    if (maga_init_params_.parallelism_config.tp_rank == 0
-        && !maga_init_params_.runtime_config.worker_grpc_addrs.empty()) {
-        tp_broadcaster_ = std::make_shared<BroadcastManager>(maga_init_params_.runtime_config.worker_grpc_addrs);
-        if (!tp_broadcaster_->init()) {
-            RTP_LLM_LOG_WARNING("failed to init TP broadcaster");
-            tp_broadcaster_.reset();
-        }
-    }
 
     const auto mm_decision = resolveAndLogMMProcessorKind(maga_init_params.model_config_.mm_model_config.is_multimodal,
                                                           maga_init_params.vit_config.vit_separation,
@@ -306,18 +307,58 @@ grpc::Status LocalRpcServer::init(const EngineInitParams&                       
     return grpc::Status::OK;
 }
 
+void LocalRpcServer::updateRuntimeEndpoints(const RuntimeConfig& runtime_config) {
+    if (services_started_) {
+        RTP_LLM_FAIL("runtime endpoints can only be updated before services start");
+    }
+    engine_->resourceContext().cache_manager->updateRuntimeEndpoints(
+        runtime_config, autil::EnvUtil::getEnv("RequestedIP", ""));
+    maga_init_params_.runtime_config.worker_addrs      = runtime_config.worker_addrs;
+    maga_init_params_.runtime_config.worker_grpc_addrs = runtime_config.worker_grpc_addrs;
+}
+
+void LocalRpcServer::startServices() {
+    if (services_started_) {
+        return;
+    }
+    // Open the multimodal RDMA reader before starting the engine loop.
+    if (mm_processor_) {
+        mm_processor_->startTransport();
+    }
+    RTP_LLM_CHECK_WITH_INFO(engine_ != nullptr, "RPC engine is missing");
+    THROW_IF_STATUS_ERROR(engine_->startLoop());
+    if (maga_init_params_.parallelism_config.tp_rank == 0
+        && !maga_init_params_.runtime_config.worker_grpc_addrs.empty()) {
+        tp_broadcaster_ = std::make_shared<BroadcastManager>(maga_init_params_.runtime_config.worker_grpc_addrs);
+        if (!tp_broadcaster_->init()) {
+            RTP_LLM_LOG_WARNING("failed to init TP broadcaster");
+            tp_broadcaster_.reset();
+        }
+    }
+    services_started_ = true;
+}
+
 grpc::Status LocalRpcServer::serializeErrorMsg(const string& request_key, ErrorInfo error_info) {
     return serializeErrorMsg(request_key, RequestInfo(), error_info);
 }
 
 grpc::Status
 LocalRpcServer::serializeErrorMsg(const string& request_key, const RequestInfo& request_info, ErrorInfo error_info) {
-    const auto& error_msg       = error_info.ToString();
-    const auto  request_log_tag = formatRequestLogTag(request_key, request_info);
-    RTP_LLM_LOG_WARNING("%s, error code [%s], error message [%s]",
+    const auto error_msg   = error_info.ToString();
+    auto       log_message = error_msg;
+    const auto role        = maga_init_params_.pd_sep_config.role_type;
+    if (role == RoleType::PREFILL || role == RoleType::DECODE) {
+        log_message = "reporter_role=" + roleTypeToString(role) + " stage=rpc_response request_key=" + request_key
+                      + " tp_rank=" + std::to_string(maga_init_params_.parallelism_config.tp_rank)
+                      + (request_info.request_id.empty() ? "" : " source_request_id=" + request_info.request_id)
+                      + (request_info.trace_id.empty() ? "" : " trace_id=" + request_info.trace_id) + ": " + error_msg;
+    }
+    const auto request_log_tag = formatRequestLogTag(request_key, request_info);
+    RTP_LLM_LOG_WARNING("%s, error_code=%d error_name=%s error_message=[%s]",
                         request_log_tag.c_str(),
+                        static_cast<int>(error_info.code()),
                         ErrorCodeToString(error_info.code()).c_str(),
-                        error_msg.c_str());
+                        log_message.c_str());
     auto           grpc_error_code = transErrorCodeToGrpc(error_info.code());
     ErrorDetailsPB error_details;
     error_details.set_error_code(static_cast<int>(error_info.code()));
@@ -331,12 +372,30 @@ LocalRpcServer::serializeErrorMsg(const string& request_key, const RequestInfo& 
     }
 }
 
-grpc::Status LocalRpcServer::pollStreamOutput(grpc::ServerContext*             context,
-                                              const string&                    request_key,
-                                              WriterInterface*                 writer,
-                                              std::shared_ptr<GenerateStream>& stream) {
+grpc::Status LocalRpcServer::pollStreamOutput(grpc::ServerContext*                         context,
+                                              const string&                                request_key,
+                                              WriterInterface*                             writer,
+                                              std::shared_ptr<GenerateStream>&             stream,
+                                              const std::function<FirstError::Snapshot()>& check_remote) {
     RTP_LLM_PROFILE_FUNCTION();
+    // Observe local and remote failures before waiting for another token.
+    // Decode replays the Prefill token into its queue even for non-streaming
+    // requests. Collect these internal blocks into one RPC output while retaining
+    // optional first-token tensors; streaming and other roles keep block semantics.
+    const bool  pd_decode             = stream->queryPdSep() && stream->resourceContext().role_type == RoleType::DECODE;
+    const bool  collect_pd_output     = pd_decode && !stream->isStreaming();
+    const bool  measure_token_output  = pd_decode && stream->isStreaming() && metrics_reporter_;
+    int64_t     first_token_write_us  = 0;
+    bool        second_token_reported = false;
+    const auto& config                = *stream->generateConfig();
+    BatchStreamOutputCollector complete_output(config.aux_info ? config.logits_index : std::nullopt);
     while (true) {
+        auto remote_error = check_remote ? check_remote() : FirstError::Snapshot{};
+        auto first        = FirstError::earlier(stream->firstError(), remote_error);
+        if (first.error.hasError()) {
+            stream->reportError(first.error.code(), first.error.ToString());
+            return serializeErrorMsg(request_key, stream->generateInput()->request_info, first.error);
+        }
         const auto result = stream->nextOutputForRpc(kRpcOutputWaitTimeoutMs);
         if (isCancelled(context)) {
             stream->reportError(ErrorCode::CANCELLED, "request cancelled by user");
@@ -347,33 +406,104 @@ grpc::Status LocalRpcServer::pollStreamOutput(grpc::ServerContext*             c
             if (result.status().code() == ErrorCode::OUTPUT_QUEUE_NO_UPDATE) {
                 continue;
             }
-            if (result.status().code() != ErrorCode::FINISHED) {
-                return serializeErrorMsg(request_key, stream->generateInput()->request_info, result.status());
-            } else {
+            if (result.status().code() == ErrorCode::FINISHED) {
+                if (collect_pd_output) {
+                    return serializeErrorMsg(request_key,
+                                             stream->generateInput()->request_info,
+                                             ErrorInfo(ErrorCode::UNKNOWN_ERROR,
+                                                       "non-streaming PD request finished without terminal output"));
+                }
                 break;
             }
+            return serializeErrorMsg(request_key, stream->generateInput()->request_info, result.status());
+        }
+        auto       output          = result.value();
+        const bool terminal_output = !output.generate_outputs.empty()
+                                     && std::all_of(output.generate_outputs.begin(),
+                                                    output.generate_outputs.end(),
+                                                    [](const auto& item) { return item.finished; });
+        if (collect_pd_output && !output.frontend_metric_only) {
+            const auto status = complete_output.add(std::move(output));
+            if (!status.ok()) {
+                stream->reportError(status.code(), status.ToString());
+                return serializeErrorMsg(request_key, stream->generateInput()->request_info, status);
+            }
+            if (!terminal_output) {
+                continue;
+            }
+            output = complete_output.finish();
         }
         RTP_LLM_LOG_DEBUG("request [%s] generate next output success", request_key.c_str());
         GenerateOutputsPB outputs_pb;
 
         QueryConverter::transResponse(&outputs_pb,
-                                      &(result.value()),
+                                      &output,
                                       stream->generateConfig()->aux_info,
                                       maga_init_params_.misc_config.aux_string,
                                       stream->specialTokens().eos_token_id);
+        updateAuxInfo(outputs_pb, stream);
         // Packaging runs without the stream lock and can overlap cancellation.
         // Recheck before handing a completed terminal response to the transport.
         if (isCancelled(context)) {
             stream->reportError(ErrorCode::CANCELLED, "request cancelled by user");
             return grpc::Status(grpc::StatusCode::CANCELLED, "request cancelled by user");
         }
+        int64_t output_len = 0;
+        if (measure_token_output && !second_token_reported && !output.frontend_metric_only) {
+            for (const auto& item : output.generate_outputs) {
+                if (item.output_ids.defined() && item.output_ids.numel() > 0) {
+                    output_len = std::max<int64_t>(output_len, item.aux_info.output_len);
+                }
+            }
+        }
+        // Measure the start of the write carrying the token, and only report accepted writes.
+        const auto write_time_us = output_len > 0 ? currentTimeUs() : 0;
         if (!writer->Write(outputs_pb)) {
             stream->reportError(ErrorCode::CANCELLED, "write outputs pb failed");
             RTP_LLM_LOG_WARNING("request [%s] write outputs pb failed", request_key.c_str());
             // WriterInterface uses false to signal that its downstream consumer has closed or cancelled.
             return grpc::Status(grpc::StatusCode::CANCELLED, "request output consumer closed");
         }
-        if (stream->hasEvent(StreamEvents::NeedRemoteGenerate)) {
+        if (write_time_us > 0) {
+            if (first_token_write_us == 0) {
+                first_token_write_us = write_time_us;
+            }
+            if (output_len >= 2) {
+                second_token_reported = true;
+                P2PConnectorMetricsCollector collector;
+                collector.decode_first_to_second_token_output_us = write_time_us - first_token_write_us;
+                const auto handoff_ready_us                      = stream->p2pHandoffReadyTimeUs();
+                if (handoff_ready_us > 0) {
+                    collector.decode_handoff_ready_to_second_token_output_us = write_time_us - handoff_ready_us;
+                }
+                metrics_reporter_->report<P2PConnectorMetrics, P2PConnectorMetricsCollector>(nullptr, &collector);
+            }
+        }
+        if (!output.frontend_metric_only && stream->hasEvent(StreamEvents::PrefillHandoffReady)) {
+            if (stream->queryPdSep() && stream->resourceContext().role_type == RoleType::PREFILL) {
+                while (!isCancelled(context) && stream->getStatus() != StreamState::FINISHED) {
+                    if (stream->checkTimeoutAndHasError()) {
+                        return serializeErrorMsg(request_key, stream->statusInfo());
+                    }
+                    if (stream->deadlineMs() <= currentTimeMs()) {
+                        stream->reportError(ErrorCode::GENERATE_TIMEOUT,
+                                            "Prefill handoff completion deadline exceeded");
+                        return serializeErrorMsg(request_key, stream->statusInfo());
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                if (isCancelled(context)) {
+                    stream->reportError(ErrorCode::CANCELLED, "request cancelled by user");
+                    RTP_LLM_LOG_WARNING("request [%s] cancelled by user during Prefill completion wait",
+                                        request_key.c_str());
+                    return serializeErrorMsg(request_key, stream->statusInfo());
+                }
+            }
+            break;
+        }
+        if ((collect_pd_output && !output.frontend_metric_only) || (check_remote && terminal_output)) {
+            // StartLoad already delivered the handoff. The companion Prefill
+            // RPC may still be draining its own output and cleanup.
             break;
         }
     }
@@ -382,40 +512,83 @@ grpc::Status LocalRpcServer::pollStreamOutput(grpc::ServerContext*             c
     return grpc::Status::OK;
 }
 
-ErrorInfo LocalRpcServer::updateMultimodalFeaturesWithTrace(
-    std::shared_ptr<GenerateInput>&                                     input,
-    const opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>& parent_span,
-    grpc::ServerContext*                                                server_context) {
-    if (!telemetry::TelemetryRuntime::isActive() || parent_span == nullptr || !input->multimodal_inputs
-        || input->multimodal_inputs->empty()) {
-        return mm_processor_->updateMultimodalFeatures(input, server_context);
+grpc::Status LocalRpcServer::pollBatchStreamOutput(grpc::ServerContext*                                  context,
+                                                   const std::vector<GenerateStreamPtr>&                 streams,
+                                                   BatchGenerateOutputsPB*                               response,
+                                                   const std::function<void(int64_t, const ErrorInfo&)>& fail_item) {
+    std::vector<BatchStreamOutputCollector> collectors;
+    collectors.reserve(streams.size());
+    for (const auto& stream : streams) {
+        collectors.emplace_back(stream && stream->generateConfig()->aux_info ? stream->generateConfig()->logits_index :
+                                                                               std::nullopt);
     }
+    std::vector<bool> settled(streams.size(), false);
+    while (true) {
+        if (context && context->IsCancelled()) {
+            return grpcStatusFromErrorInfo({ErrorCode::CANCELLED, "BatchGenerateCall cancelled"});
+        }
+        bool all_finished = true;
+        bool progress     = false;
+        for (size_t i = 0; i < streams.size(); ++i) {
+            auto stream = streams[i];
+            if (!stream || settled[i])
+                continue;
 
-    opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> span;
-    try {
-        opentelemetry::trace::StartSpanOptions options;
-        options.parent = parent_span->GetContext();
-        options.kind   = opentelemetry::trace::SpanKind::kInternal;
-        span           = telemetry::TelemetryRuntime::tracer()->StartSpan("rtp_llm.vit", options);
-    } catch (...) {}
-    grpc::Status                   status;
-    telemetry::GrpcStatusSpanGuard guard(span, &status, telemetry::SpanStatusSemantics::Logical);
-    try {
-        guard.setAttribute(telemetry::kAttrRequestId, std::to_string(input->request_id));
-    } catch (...) {}
+            const auto fail = [&](const ErrorInfo& error) {
+                fail_item(stream->generateInput()->request_id, error);
+                settled[i] = true;
+            };
+            if (stream->hasError()) {
+                fail(stream->statusInfo());
+                continue;
+            }
 
-    // Include preprocessing, embedding transport and token expansion in one operation.
-    auto result = mm_processor_->updateMultimodalFeatures(input, server_context);
-    if (!result.ok()) {
-        status = grpc::Status(grpc::StatusCode::INTERNAL, "");
-        try {
-            const auto reason = ErrorCodeToString(result.code());
-            guard.setLogicalErrorType(reason);
-            guard.setAttribute(telemetry::kAttrRtpLlmErrorCode, static_cast<int64_t>(result.code()));
-            guard.setAttribute(telemetry::kAttrRtpLlmErrorReason, reason);
-        } catch (...) {}
+            bool terminal_output = false;
+            if (stream->hasOutput()) {
+                auto output = stream->nextOutput();
+                if (!output.ok() && output.status().code() != ErrorCode::FINISHED) {
+                    fail(output.status());
+                    continue;
+                }
+                if (output.ok()) {
+                    const auto& rows = output.value().generate_outputs;
+                    terminal_output  = !rows.empty() && std::all_of(rows.begin(), rows.end(), [](const auto& row) {
+                        return row.finished;
+                    });
+                    auto status      = collectors[i].add(std::move(output.value()));
+                    if (!status.ok()) {
+                        fail(status);
+                        continue;
+                    }
+                    progress = true;
+                }
+            }
+            if (terminal_output
+                || (stream->isFinished() && !stream->hasOutput() && !stream->hasPendingFrontendMetrics())) {
+                if (!terminal_output) {
+                    fail({ErrorCode::EXECUTION_EXCEPTION, "batch item completed without terminal output"});
+                    continue;
+                }
+                auto  output = collectors[i].finish();
+                auto* pb     = response->mutable_results(static_cast<int>(i))->mutable_final_output();
+                QueryConverter::transResponse(pb,
+                                              &output,
+                                              stream->generateConfig()->aux_info,
+                                              maga_init_params_.misc_config.aux_string,
+                                              stream->specialTokens().eos_token_id);
+                updateAuxInfo(*pb, stream);
+                settled[i] = true;
+            } else if (stream->deadlineMs() <= currentTimeMs()) {
+                fail({ErrorCode::GENERATE_TIMEOUT, "batch item deadline exceeded"});
+            } else {
+                all_finished = false;
+            }
+        }
+        if (all_finished)
+            return grpc::Status::OK;
+        if (!progress)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return result;
 }
 
 ErrorInfo LocalRpcServer::prepareInput(const GenerateInputPB&                                              input_pb,
@@ -424,7 +597,7 @@ ErrorInfo LocalRpcServer::prepareInput(const GenerateInputPB&                   
                                        grpc::ServerContext* server_context) {
     output.reset();
     try {
-        output = QueryConverter::transQuery(&input_pb);
+        output                 = QueryConverter::transQuery(&input_pb);
         const auto& model_type = maga_init_params_.model_config_.model_type;
         if ((model_type == "qwen4_exp" || model_type == "qwen4_exp_mtp") && output->v41_inputs) {
             return ErrorInfo(ErrorCode::MM_WRONG_FORMAT_ERROR,
@@ -432,7 +605,7 @@ ErrorInfo LocalRpcServer::prepareInput(const GenerateInputPB&                   
         }
         if (mm_processor_ != nullptr && (output->multimodal_inputs || output->v41_inputs)) {
             RTP_LLM_PROFILE_SCOPE("rpc.mm_update_features");
-            auto mm_res = updateMultimodalFeaturesWithTrace(output, parent_span, server_context);
+            auto mm_res = updateMultimodalFeaturesWithTrace(*mm_processor_, output, parent_span, server_context);
             if (!mm_res.ok()) {
                 return mm_res;
             }
@@ -451,11 +624,13 @@ ErrorInfo LocalRpcServer::collectStreamOutput(grpc::ServerContext*              
                                               std::shared_ptr<GenerateStream>&      stream,
                                               const std::shared_ptr<GenerateInput>& input,
                                               GenerateOutputs&                      last_outputs) {
+    std::vector<std::pair<uint64_t, double>> frontend_sp_tpot_samples;
     while (true) {
         const auto output_result = stream->nextOutputForRpc(kRpcOutputWaitTimeoutMs);
         if (isCancelled(context)) {
-            stream->reportError(ErrorCode::CANCELLED, "request cancelled by client");
-            return ErrorInfo(ErrorCode::CANCELLED, "request cancelled by client");
+            const ErrorInfo cancellation(ErrorCode::CANCELLED, "request cancelled by client");
+            stream->reportError(cancellation.code(), cancellation.ToString());
+            return cancellation;
         }
         if (!output_result.ok()) {
             if (output_result.status().code() == ErrorCode::OUTPUT_QUEUE_NO_UPDATE) {
@@ -466,14 +641,28 @@ ErrorInfo LocalRpcServer::collectStreamOutput(grpc::ServerContext*              
             }
             break;
         }
-        last_outputs = output_result.value();
+        const auto& output = output_result.value();
+        frontend_sp_tpot_samples.insert(frontend_sp_tpot_samples.end(),
+                                        output.frontend_sp_tpot_samples.begin(),
+                                        output.frontend_sp_tpot_samples.end());
+        if (!output.frontend_metric_only) {
+            last_outputs = output;
+        }
     }
+    last_outputs.frontend_sp_tpot_samples = std::move(frontend_sp_tpot_samples);
     return ErrorInfo::OkStatus();
 }
 
 grpc::Status LocalRpcServer::GenerateStreamCall(grpc::ServerContext*                   context,
                                                 const GenerateInputPB*                 request,
-                                                grpc::ServerWriter<GenerateOutputsPB>* writer) try {
+                                                grpc::ServerWriter<GenerateOutputsPB>* writer) {
+    return generateLocalStream(context, request, writer, nullptr);
+}
+
+grpc::Status LocalRpcServer::generateLocalStream(grpc::ServerContext*   context,
+                                                 const GenerateInputPB* request,
+                                                 WriterInterface*       writer,
+                                                 PDCancelRegistry*      cancel_registry) try {
     RTP_LLM_PROFILE_SCOPE("rpc.generate_stream_call");
     c10::InferenceMode inference_guard(true);
     AtomicGuard        request_guard(onflight_requests_);
@@ -482,7 +671,9 @@ grpc::Status LocalRpcServer::GenerateStreamCall(grpc::ServerContext*            
     }
     auto request_id = request->request_id();
     RTP_LLM_LOG_DEBUG("receive request %ld", request_id);
-    auto generate_context =
+    PDCancelRegistry::Handle                   cancel_handle;
+    std::optional<PDCancelRegistry::CallGuard> cancel_guard;
+    auto                                       generate_context =
         GenerateContext(request_id, request->generate_config().timeout_ms(), context, metrics_reporter_, meta_);
     generate_context.onflight_requests    = &onflight_requests_;
     const int         uncaught_exceptions = std::uncaught_exceptions();
@@ -502,44 +693,20 @@ grpc::Status LocalRpcServer::GenerateStreamCall(grpc::ServerContext*            
         generate_context.trace_span_guard->setAttribute(telemetry::kAttrRequestId, std::to_string(request_id));
     }
     telemetry::PhaseSpanSynthesisScope phase_span_scope([&generate_context](bool exception_unwinding) {
-        if (!generate_context.trace_span_guard || !generate_context.trace_span_guard->valid()) {
-            return;
-        }
-        auto& stream = generate_context.getStream();
-        if (!stream) {
-            return;
-        }
-        const auto             time_info = stream->getTimeInfo();
-        telemetry::PhaseTiming phase_timing;
-        phase_timing.begin_time_us           = time_info.begin_time_us;
-        phase_timing.running_started         = time_info.running_started;
-        phase_timing.running_started_time_us = time_info.running_started_time_us;
-        phase_timing.first_token_committed   = time_info.first_token_committed;
-        phase_timing.first_token_time_us     = time_info.first_token_time_us;
-        phase_timing.generation_done         = time_info.generation_done;
-        phase_timing.generation_done_time_us = time_info.generation_done_time_us;
-        phase_timing.synthesis_end_time_us   = currentTimeUs();
-        phase_timing.request_id              = generate_context.request_id;
-        const bool request_ok                = generate_context.error_status.ok() && !exception_unwinding;
-        if (request_ok && time_info.generation_done) {
-            // Beam rows are an internal search width; Fusion exposes one primary
-            // sequence (the remaining candidates live in beam_responses). Only
-            // ordinary multi-return requests aggregate all active rows.
-            const auto returned_sequence_count =
-                stream->hasNumBeams() ? std::max(stream->numReturnSequences(), 1) : stream->currentBatchSize();
-            telemetry::setUsageTokenAttributes(*generate_context.trace_span_guard,
-                                               (int64_t)stream->inputLength(),
-                                               (int64_t)(stream->outputTokenLen() * returned_sequence_count));
-        }
-        phase_timing.error_type = request_ok ?
-                                      nullptr :
-                                      (!generate_context.error_status.ok() ?
-                                           telemetry::grpcStatusCodeName(generate_context.error_status.error_code()) :
-                                           "Exception");
-        telemetry::synthesizePhaseSpans(
-            generate_context.trace_span_guard->sharedSpan(), phase_timing, telemetry::PhaseRole::Fusion, request_ok);
+        generate_context.synthesizeTracePhases(telemetry::PhaseRole::Fusion, exception_unwinding);
     });
-    std::shared_ptr<GenerateInput>     input;
+    if (cancel_registry) {
+        const auto timeout_ms = normalizeRpcTimeoutMs(request->generate_config().timeout_ms(),
+                                                      maga_init_params_.pd_sep_config.max_rpc_timeout_ms);
+        // A fallback has no P2P handoff key. Admission still fences a Cancel that arrived first.
+        const auto admission = cancel_registry->admit(*request, "", "", currentTimeMs() + timeout_ms, cancel_handle);
+        if (!admission.ok()) {
+            generate_context.recordRpcFailure(admission);
+            return generate_context.error_status;
+        }
+        cancel_guard.emplace(*cancel_registry, cancel_handle);
+    }
+    std::shared_ptr<GenerateInput> input;
     {
         auto mm_res = prepareInput(*request,
                                    input,
@@ -556,6 +723,9 @@ grpc::Status LocalRpcServer::GenerateStreamCall(grpc::ServerContext*            
     if (input) {
         generate_context.request_info = input->request_info;
     }
+    if (cancel_handle && cancel_handle->canceled.load()) {
+        generate_context.recordRpcFailure(cancel_handle->cancel_reason);
+    }
     CHECK_ERROR_STATUS(generate_context);
     if (writer == nullptr) {
         generate_context.error_info = ErrorInfo(ErrorCode::INVALID_PARAMS, "generate response writer must not be null");
@@ -570,8 +740,24 @@ grpc::Status LocalRpcServer::GenerateStreamCall(grpc::ServerContext*            
     RTP_LLM_LOG_DEBUG("request [%ld] trans to stream success", request_id);
     {
         RTP_LLM_PROFILE_SCOPE("rpc.enqueue_engine");
-        generate_context.setStream(engine_->enqueue(input));
+        if (cancel_handle) {
+            auto stream = engine_->makeStream(input);
+            generate_context.setStream(stream);
+            cancel_registry->attach(cancel_handle, stream);
+            if (stream->hasError()) {
+                stream->finishWithoutGenerate();
+            } else {
+                engine_->enqueue(stream);
+            }
+        } else {
+            generate_context.setStream(engine_->enqueue(input));
+        }
     }
+    if (generate_context.getStream()->hasError()) {
+        generate_context.error_status =
+            serializeErrorMsg(generate_context.request_key, generate_context.getStream()->statusInfo());
+    }
+    CHECK_ERROR_STATUS(generate_context);
 
     RTP_LLM_LOG_DEBUG("request [%ld] enqueue success", request_id);
 
@@ -596,6 +782,13 @@ grpc::Status LocalRpcServer::GenerateStreamCall(grpc::ServerContext*            
 grpc::Status LocalRpcServer::BatchGenerateCall(grpc::ServerContext*        context,
                                                const BatchGenerateInputPB* request,
                                                BatchGenerateOutputsPB*     response) {
+    return generateLocalBatch(context, request, response, nullptr);
+}
+
+grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        context,
+                                                const BatchGenerateInputPB* request,
+                                                BatchGenerateOutputsPB*     response,
+                                                PDCancelRegistry*           cancel_registry) {
     grpc::Status rpc_status = grpc::Status::OK;
     auto         rpc_span =
         telemetry::startRpcServerSpan("rtp_llm.batch_generate_call", context, false, "RpcService/BatchGenerateCall");
@@ -663,8 +856,21 @@ grpc::Status LocalRpcServer::BatchGenerateCall(grpc::ServerContext*        conte
             // Observation must not replace a business error with a transport error.
         }
     };
-    std::vector<GenerateStreamPtr> streams;
-    BatchStreamCleanupGuard        stream_cleanup_guard(streams);
+    std::vector<GenerateStreamPtr>        streams;
+    std::vector<PDCancelRegistry::Handle> cancel_handles;
+    // Destroy after the stream cleanup guard, including exception/early-return paths.
+    autil::ScopeGuard       cancel_completion([&] {
+        if (!cancel_registry)
+            return;
+        for (size_t i = 0; i < cancel_handles.size(); ++i) {
+            if (!cancel_handles[i])
+                continue;
+            if (i < streams.size() && streams[i])
+                meta_->dequeue(cancel_handles[i]->identity.request_id, streams[i]);
+            cancel_registry->finishLocal(cancel_handles[i]);
+        }
+    });
+    BatchStreamCleanupGuard stream_cleanup_guard(streams);
 
     try {
         RTP_LLM_PROFILE_SCOPE("rpc.batch_generate_call");
@@ -723,38 +929,66 @@ grpc::Status LocalRpcServer::BatchGenerateCall(grpc::ServerContext*        conte
             return grpc::Status::OK;
         }
 
-        const auto  enqueue_result    = engine_->enqueueMultiple(inputs);
-        const auto& enqueue_successes = enqueue_result.first;
-        streams                       = enqueue_result.second;
-        if (enqueue_successes.size() != inputs.size() || streams.size() != inputs.size()) {
-            throw std::runtime_error("enqueueMultiple result size mismatch: input=" + std::to_string(inputs.size())
-                                     + " status=" + std::to_string(enqueue_successes.size())
-                                     + " stream=" + std::to_string(streams.size()));
+        // Admit each request before enqueue so an early Cancel is a fence, not
+        // a successful no-op. Rejected/canceled items must not abort their siblings.
+        cancel_handles.resize(batch_size);
+        std::vector<ErrorInfo>                      admission_errors(batch_size, ErrorInfo::OkStatus());
+        std::vector<std::shared_ptr<GenerateInput>> active_inputs;
+        std::vector<size_t>                         active_indices;
+        streams.resize(batch_size);
+        std::vector<bool> enqueue_successes(batch_size, false);
+        for (int i = 0; i < batch_size; ++i) {
+            if (cancel_registry) {
+                const auto timeout = normalizeRpcTimeoutMs(request->inputs(i).generate_config().timeout_ms(),
+                                                           maga_init_params_.pd_sep_config.max_rpc_timeout_ms);
+                admission_errors[i] =
+                    cancel_registry->admit(request->inputs(i), "", "", currentTimeMs() + timeout, cancel_handles[i]);
+            }
+            if (admission_errors[i].ok()) {
+                active_inputs.push_back(inputs[i]);
+                active_indices.push_back(i);
+            }
+        }
+        if (!active_inputs.empty()) {
+            auto enqueue_result = engine_->enqueueMultiple(active_inputs);
+            if (enqueue_result.first.size() != active_inputs.size()
+                || enqueue_result.second.size() != active_inputs.size()) {
+                BatchStreamCleanupGuard invalid_enqueue_cleanup(enqueue_result.second);
+                throw std::runtime_error("enqueueMultiple result size mismatch");
+            }
+            for (size_t j = 0; j < active_indices.size(); ++j) {
+                const auto i         = active_indices[j];
+                enqueue_successes[i] = enqueue_result.first[j];
+                streams[i]           = enqueue_result.second[j];
+                if (cancel_handles[i] && streams[i]) {
+                    meta_->enqueue(cancel_handles[i]->identity, streams[i]);
+                    cancel_registry->attach(cancel_handles[i], streams[i]);
+                }
+            }
         }
 
         // collectStreamOutput is currently SERIAL: streams[0] must finish before streams[1] is drained.
         // For batch decode this is bounded (all streams advance together), but TODO: parallelize for
         // mixed-length batches.
         for (int i = 0; i < (int)streams.size(); i++) {
-            if (!streams[i]) {
+            if (admission_errors[i].ok() && !streams[i]) {
                 throw std::runtime_error("enqueueMultiple returned a null stream at index " + std::to_string(i));
             }
             auto* result = response->add_results();
             if (!enqueue_successes[i]) {
-                const auto code =
-                    streams[i]->hasError() ? streams[i]->statusInfo().code() : ErrorCode::EXECUTION_EXCEPTION;
-                mark_item_error(i, code, "Batch enqueue was rejected", "BusinessError");
-                auto* error_info = result->mutable_error_info();
-                if (streams[i]->hasError()) {
-                    const auto stream_error = streams[i]->statusInfo();
-                    error_info->set_error_code(transErrorCodeToRPC(stream_error.code()));
-                    error_info->set_error_message(stream_error.ToString());
-                } else {
-                    error_info->set_error_code(transErrorCodeToRPC(ErrorCode::EXECUTION_EXCEPTION));
-                    error_info->set_error_message("enqueueMultiple rejected input at index " + std::to_string(i));
+                auto error = admission_errors[i].ok() ? streams[i]->statusInfo() : admission_errors[i];
+                if (error.ok()) {
+                    error = {ErrorCode::EXECUTION_EXCEPTION,
+                             "enqueueMultiple rejected input at index " + std::to_string(i)};
                 }
+                const char* error_type =
+                    !streams[i] && error.code() == ErrorCode::CANCELLED ? "Cancelled" : "BusinessError";
+                mark_item_error(i, error.code(), "Batch enqueue was rejected", error_type);
+                auto* error_info = result->mutable_error_info();
+                error_info->set_error_code(transErrorCodeToRPC(error.code()));
+                error_info->set_error_message(error.ToString());
                 stream_cleanup_guard.markHandled(static_cast<size_t>(i));
-                recordBatchItemCompletion(item_guard(i), streams[i], false, "BusinessError");
+                recordBatchItemCompletion(item_guard(i), streams[i], *inputs[i], false, error_type);
                 continue;
             }
 
@@ -776,7 +1010,7 @@ grpc::Status LocalRpcServer::BatchGenerateCall(grpc::ServerContext*        conte
                                               maga_init_params_.misc_config.aux_string,
                                               streams[i]->specialTokens().eos_token_id);
             }
-            recordBatchItemCompletion(item_guard(i), streams[i], err.ok(), error_type);
+            recordBatchItemCompletion(item_guard(i), streams[i], *inputs[i], err.ok(), error_type);
         }
 
         stream_cleanup_guard.dismiss();
@@ -821,6 +1055,12 @@ LocalRpcServer::GetCacheStatus(grpc::ServerContext* context, const CacheVersionP
     RTP_LLM_LOG_DEBUG("receive cacheStatus rpc request from client: %s, request cache version: [%d]",
                       context->peer().c_str(),
                       request->latest_cache_version());
+    if (engine_) {
+        const auto health = engine_->checkHealth();
+        if (!health.ok()) {
+            return grpc::Status(grpc::StatusCode::UNAVAILABLE, health.ToString());
+        }
+    }
     KVCacheInfo cache_status = getCacheStatusInfo(request->latest_cache_version(), request->need_cache_keys());
     response->set_available_kv_cache(cache_status.available_kv_cache);
     response->set_total_kv_cache(cache_status.total_kv_cache);
@@ -906,10 +1146,43 @@ grpc::Status LocalRpcServer::GetWorkerStatus(grpc::ServerContext*   context,
     response->set_precision(status_info.precision);
     response->set_dp_rank(status_info.dp_rank);
     response->set_max_seq_len(maga_init_params_.model_config_.max_seq_len);
-    response->set_max_batch_tokens_size(maga_init_params_.runtime_config.fifo_scheduler_config.max_batch_tokens_size);
-    auto kv_info = engine_->getCacheStatusInfo(-1, false);
+    const auto& runtime_config = maga_init_params_.runtime_config;
+    const auto& fifo_config    = runtime_config.fifo_scheduler_config;
+    auto        batch_tokens   = fifo_config.max_batch_tokens_size;
+    const bool  uses_fifo =
+        maga_init_params_.parallelism_config.pp_size <= 1 && !runtime_config.use_batch_decode_scheduler
+        && !(maga_init_params_.pd_sep_config.role_type == RoleType::PDFUSION
+             && parsePDFusionSchedulerMode(fifo_config.pdfusion_scheduler_mode) == PDFusionSchedulerMode::RATIO);
+    if (uses_fifo && fifo_config.max_batch_kv_len > 0) {
+        // Legacy planners have one compute cap and use a full-prompt rectangle.
+        // Bounding it by both FIFO sums is conservative; physical KV stays separate
+        // so an oversized head request can still run alone. Negative T becomes
+        // an unsigned limit in FIFO; zero T permits only the singleton fast path.
+        batch_tokens = batch_tokens < 0 ? fifo_config.max_batch_kv_len :
+                                          std::max<int64_t>(1, std::min(batch_tokens, fifo_config.max_batch_kv_len));
+    }
+    response->set_max_batch_tokens_size(batch_tokens);
+    auto kv_info = status_info.alive ? engine_->getCacheStatusInfo(-1, false) : KVCacheInfo{};
     response->set_available_kv_cache(kv_info.available_kv_cache);
     response->set_total_kv_cache(kv_info.total_kv_cache);
+    auto       group_mode    = KV_CACHE_GROUP_MODE_UNSPECIFIED;
+    const auto cache_manager = engine_->getCacheManager();
+    if (cache_manager && cache_manager->cacheConfig().groupNums() > 0) {
+        for (const auto& group : cache_manager->cacheConfig().topology().groups()) {
+            // Match the HBM publisher's eligibility, including its exact tag exclusions.
+            if (!cacheGroupPublishesEvents(group.policy)
+                || group.policy.memory_placement != CacheMemoryPlacement::DEVICE || group.tag == "csa_state"
+                || group.tag == "swa_kv") {
+                continue;
+            }
+            if (group.policy.group_type == CacheGroupType::LINEAR) {
+                group_mode = KV_CACHE_GROUP_MODE_WITH_MAMBA;
+                break;
+            }
+            group_mode = KV_CACHE_GROUP_MODE_FULL_ATTENTION_ONLY;
+        }
+    }
+    response->set_kv_cache_group_mode(group_mode);
     reportWorkerStatusTime(request_begin_time_us, request_after_ws_time_us);
     return grpc::Status::OK;
 }
@@ -923,7 +1196,7 @@ WorkerStatusInfo LocalRpcServer::getWorkerStatusInfo(int64_t latest_finished_ver
     status_info.dp_rank                 = maga_init_params_.parallelism_config.dp_rank;
     status_info.status_version          = currentTimeUs();
     status_info.latest_finished_version = status_info.engine_schedule_info.latest_finished_version;
-    status_info.alive                   = true;
+    status_info.alive                   = !engine_ || engine_->checkHealth().ok();
     auto quant_method                   = maga_init_params_.model_config_.quant_algo.getQuantMethod();
 
     switch (quant_method) {
@@ -990,8 +1263,9 @@ grpc::Status LocalRpcServer::UpdateSchedulerInfo(grpc::ServerContext*           
                                                  const UpdateSchedulerInfoRequestPB* request,
                                                  EmptyPB*                            response) {
     const std::string scheduler_info = request->scheduler_info();
-    engine_->getScheduler().updateSchedulerInfo(scheduler_info);
-    return grpc::Status::OK;
+    const auto        status         = engine_->getScheduler().updateSchedulerInfo(scheduler_info);
+    return status.ok() ? grpc::Status::OK :
+                         grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, std::string(status.message()));
 }
 
 grpc::Status
@@ -1024,27 +1298,44 @@ LocalRpcServer::StartProfile(grpc::ServerContext* context, const StartProfileReq
                      request->num_steps(),
                      int(request->enable_all_rank()));
     if (!request->enable_all_rank()) {
-        engine_->startTimelineProfiling(request->trace_name(), request->start_step(), request->num_steps());
+        engine_->startTimelineProfiling(
+            request->trace_name(), request->start_step(), request->num_steps(), request->profile_light());
         return grpc::Status::OK;
     }
     if (maga_init_params_.parallelism_config.tp_rank != 0) {
         return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
                             "enable_all_rank start_profile must be sent to tp_rank 0");
     }
-    if (!tp_broadcaster_) {
-        if (maga_init_params_.parallelism_config.tp_size <= 1) {
-            RTP_LLM_LOG_INFO("start_profile enable_all_rank with tp_size=1, fallback to local start");
-            engine_->startTimelineProfiling(request->trace_name(), request->start_step(), request->num_steps());
-            return grpc::Status::OK;
-        }
-        return grpc::Status(grpc::StatusCode::INTERNAL, "tp broadcaster unavailable for enable_all_rank start_profile");
+    const auto& worker_addrs = maga_init_params_.runtime_config.shutdown_worker_grpc_addrs;
+    const auto  world_size   = maga_init_params_.parallelism_config.world_size;
+    if (worker_addrs.empty() && world_size == 1) {
+        engine_->startTimelineProfiling(
+            request->trace_name(), request->start_step(), request->num_steps(), request->profile_light());
+        return grpc::Status::OK;
+    }
+    if (worker_addrs.size() != size_t(world_size)) {
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
+                            "enable_all_rank start_profile requires all world worker addresses: expected "
+                                + std::to_string(world_size) + ", got " + std::to_string(worker_addrs.size()));
     }
 
-    std::vector<StartProfileInternalRequestPB> requests(tp_broadcaster_->workerNum());
+    // Reuse the RPC pool and completion thread across profiling requests.
+    std::call_once(world_broadcaster_init_, [this] {
+        auto broadcaster = std::make_unique<BroadcastManager>(maga_init_params_.runtime_config.shutdown_worker_grpc_addrs);
+        if (broadcaster->init()) {
+            world_broadcaster_ = std::move(broadcaster);
+        }
+    });
+    if (!world_broadcaster_) {
+        return grpc::Status(grpc::StatusCode::INTERNAL, "failed to initialize world profiler broadcaster");
+    }
+
+    std::vector<StartProfileInternalRequestPB> requests(world_broadcaster_->workerNum());
     for (auto& internal_request : requests) {
         internal_request.set_trace_name(request->trace_name());
         internal_request.set_start_step(request->start_step());
         internal_request.set_num_steps(request->num_steps());
+        internal_request.set_profile_light(request->profile_light());
     }
     auto rpc_call = [](const std::shared_ptr<RpcService::Stub>&    stub,
                        const std::shared_ptr<grpc::ClientContext>& context,
@@ -1052,14 +1343,16 @@ LocalRpcServer::StartProfile(grpc::ServerContext* context, const StartProfileReq
                        grpc::CompletionQueue*                      completion_queue) {
         return stub->AsyncStartProfileInternal(context.get(), internal_request, completion_queue);
     };
-    auto broadcast_result =
-        tp_broadcaster_->broadcast<StartProfileInternalRequestPB, EmptyPB>(requests, /*timeout_ms=*/3000, rpc_call);
+    auto broadcast_result = world_broadcaster_->broadcast<StartProfileInternalRequestPB, EmptyPB>(
+        requests, /*timeout_ms=*/3000, rpc_call, std::nullopt, "profiling", /*fatal_on_error=*/false);
     if (!broadcast_result) {
-        return grpc::Status(grpc::StatusCode::INTERNAL, "failed to broadcast start_profile_internal to tp group");
+        return grpc::Status(grpc::StatusCode::INTERNAL, "failed to broadcast start_profile_internal to world group");
     }
-    broadcast_result->waitDone();
+    broadcast_result->waitDone(/*timeout_ms=*/0, /*fatal_on_error=*/false);
     if (!broadcast_result->success()) {
-        return grpc::Status(grpc::StatusCode::INTERNAL, "broadcast start_profile_internal to tp group failed");
+        return grpc::Status(
+            broadcast_result->deadlineExceeded() ? grpc::StatusCode::DEADLINE_EXCEEDED : grpc::StatusCode::INTERNAL,
+            "broadcast start_profile_internal to world group failed: " + broadcast_result->failureSummary());
     }
     return grpc::Status::OK;
 }
@@ -1072,7 +1365,8 @@ grpc::Status LocalRpcServer::StartProfileInternal(grpc::ServerContext*          
                      context->peer().c_str(),
                      request->start_step(),
                      request->num_steps());
-    engine_->startTimelineProfiling(request->trace_name(), request->start_step(), request->num_steps());
+    engine_->startTimelineProfiling(
+        request->trace_name(), request->start_step(), request->num_steps(), request->profile_light());
     return grpc::Status::OK;
 }
 
@@ -1303,30 +1597,14 @@ grpc::Status LocalRpcServer::DumpTorchAllocatorInternal(grpc::ServerContext*    
 grpc::Status
 LocalRpcServer::CheckHealth(grpc::ServerContext* context, const EmptyPB* request, CheckHealthResponsePB* response) {
     RTP_LLM_LOG_DEBUG("receive cacheStatus rpc request from client: %s", context->peer().c_str());
-    response->set_health("OK");
-    return grpc::Status::OK;
-}
-
-grpc::Status LocalRpcServer::UpdateEplbConfig(grpc::ServerContext*             context,
-                                              const UpdateEplbConfigRequestPB* request,
-                                              EmptyPB*                         response) {
-    RTP_LLM_LOG_DEBUG("receive cacheStatus rpc request from client: %s", context->peer().c_str());
-    const string mode_str = request->mode();
-    EPLBConfig   config;
-    if (mode_str == "EPLB" || mode_str == "eplb") {
-        config.eplb_mode = EplbMode::EPLB;
-    } else if (mode_str == "STATS" || mode_str == "stats") {
-        config.eplb_mode = EplbMode::STATS;
-    } else if (mode_str == "NONE" || mode_str == "none") {
-        config.eplb_mode = EplbMode::NONE;
-    } else if (mode_str == "ALL" || mode_str == "all") {
-        config.eplb_mode = EplbMode::ALL;
-    } else {
-        RTP_LLM_LOG_WARNING("set eplb mode failed, unknown mode : %s", mode_str.c_str());
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Invalid eplb mode");
+    if (engine_) {
+        const auto health = engine_->checkHealth();
+        if (!health.ok()) {
+            response->set_health("UNHEALTHY");
+            return grpc::Status(grpc::StatusCode::UNAVAILABLE, health.ToString());
+        }
     }
-    config.eplb_update_time = request->update_time();
-    engine_->updateEplbConfig(config);
+    response->set_health("OK");
     return grpc::Status::OK;
 }
 
@@ -1351,27 +1629,90 @@ void LocalRpcServer::reportCacheStatusTime(int64_t request_begin_time_us) {
 ::grpc::Status LocalRpcServer::ExecuteFunction(::grpc::ServerContext*     context,
                                                const ::FunctionRequestPB* request,
                                                ::FunctionResponsePB*      response) {
+    const auto failure_status = [&](grpc::StatusCode status_code, const std::string& message) {
+        if (!request->has_p2p_request()) {
+            return grpc::Status(status_code, message);
+        }
+        const auto& p2p_request = request->p2p_request();
+        ErrorInfo   error(status_code == grpc::StatusCode::CANCELLED ?
+                            ErrorCode::CANCELLED :
+                            ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
+                        message);
+        if (response->has_p2p_response() && response->p2p_response().error_code() != ErrorCodePB::NONE_ERROR) {
+            error = ErrorInfo(transRPCErrorCode(response->p2p_response().error_code()),
+                              response->p2p_response().error_message());
+        }
+        const std::string detail =
+            "reporter_role=" + roleTypeToString(maga_init_params_.pd_sep_config.role_type)
+            + " stage=ExecuteFunction tp_rank=" + std::to_string(maga_init_params_.parallelism_config.tp_rank)
+            + " request_id=" + std::to_string(p2p_request.request_id()) + " unique_key=" + p2p_request.unique_key()
+            + " type=" + std::to_string(p2p_request.type()) + ": " + error.ToString();
+        RTP_LLM_LOG_WARNING("P2P ExecuteFunction rejected, request_id=%ld unique_key=%s type=%d peer=%s "
+                            "grpc_code=%d error_code=%d error_name=%s error=%s",
+                            p2p_request.request_id(),
+                            p2p_request.unique_key().c_str(),
+                            static_cast<int>(p2p_request.type()),
+                            context->peer().c_str(),
+                            static_cast<int>(status_code),
+                            static_cast<int>(error.code()),
+                            ErrorCodeToString(error.code()).c_str(),
+                            detail.c_str());
+        ErrorDetailsPB details;
+        details.set_error_code(static_cast<int>(error.code()));
+        details.set_error_message(detail);
+        // Preserve the existing transport status and failure path; carry the worker cause in details.
+        return grpc::Status(status_code, detail, details.SerializeAsString());
+    };
     RTP_LLM_LOG_DEBUG("receive execute function request from client: %s, request: [%s]",
                       context->peer().c_str(),
                       request->DebugString().c_str());
     if (context->IsCancelled()) {
         RTP_LLM_LOG_WARNING("execute function failed, request is cancelled");
-        return grpc::Status(grpc::StatusCode::CANCELLED, "request is cancelled");
+        return failure_status(grpc::StatusCode::CANCELLED, "request is cancelled");
     }
     if (!engine_) {
         RTP_LLM_LOG_WARNING("execute function failed, engine is null");
-        return grpc::Status(grpc::StatusCode::INTERNAL, "engine is null");
+        return failure_status(grpc::StatusCode::INTERNAL, "engine is null");
     }
 
     auto cache_manager = engine_->getCacheManager();
     if (!cache_manager) {
         RTP_LLM_LOG_WARNING("execute function failed, cache manager is null");
-        return grpc::Status(grpc::StatusCode::INTERNAL, "cache manager is null");
+        return failure_status(grpc::StatusCode::INTERNAL, "cache manager is null");
+    }
+    FunctionRequestPB bounded_request;
+    if (request->has_remote_request()
+        && (request->remote_request().op() == REMOTE_OPERATION_READ
+            || request->remote_request().op() == REMOTE_OPERATION_WRITE)) {
+        if (request->remote_request().timeout_ms() <= 0) {
+            return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "remote task budget must be positive");
+        }
+        const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      context->deadline() - std::chrono::system_clock::now())
+                                      .count();
+        if (remaining_ms <= 0) {
+            return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "remote task expired before execution");
+        }
+        bounded_request.CopyFrom(*request);
+        bounded_request.mutable_remote_request()->set_timeout_ms(
+            std::min<int64_t>(request->remote_request().timeout_ms(), remaining_ms));
+        request = &bounded_request;
     }
     if (!cache_manager->executeFunction(*request, *response)) {
-        RTP_LLM_LOG_WARNING("execute function failed, request: [%s]", request->DebugString().c_str());
-        const std::string error_msg = "execute function failed, request: [" + request->DebugString() + "]";
-        return grpc::Status(grpc::StatusCode::INTERNAL, error_msg);
+        std::string request_case;
+        if (request->has_mem_request()) {
+            request_case = "mem_request";
+        } else if (request->has_remote_request()) {
+            request_case = "remote_request(trace_id=" + request->remote_request().trace_id() + ")";
+        } else if (request->has_p2p_request()) {
+            request_case = "p2p_request";
+        } else {
+            request_case = "unknown";
+        }
+        RTP_LLM_LOG_WARNING(
+            "execute function failed, peer: %s, request_case: %s", context->peer().c_str(), request_case.c_str());
+        const std::string error_msg = "execute function failed, request_case: " + request_case;
+        return failure_status(grpc::StatusCode::INTERNAL, error_msg);
     }
     return grpc::Status::OK;
 }

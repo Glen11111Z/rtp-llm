@@ -3,8 +3,9 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
-#include <iostream>
+#include <functional>
 #include <memory>
+#include <iostream>
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -30,13 +31,20 @@
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 
 namespace rtp_llm {
+class PDCancelRegistry;
+
 class LocalRpcServer {
 public:
     LocalRpcServer() {}
     virtual ~LocalRpcServer() {}
+    // Prepare engine state. The request loop and RPC transports start later.
     virtual grpc::Status init(const EngineInitParams&                                maga_init_params,
                               std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
                               py::object                                             mm_process_engine);
+
+    // Start services after the startup barrier and before binding model RPC.
+    virtual void startServices();
+    virtual void updateRuntimeEndpoints(const RuntimeConfig& runtime_config);
 
     grpc::Status
     GetWorkerStatus(grpc::ServerContext* context, const ::StatusVersionPB* request, ::WorkerStatusPB* response);
@@ -56,15 +64,14 @@ public:
 
     grpc::Status UpdateWeights(grpc::ServerContext* context, const UpdateWeightsRequestPB* request, EmptyPB* response);
 
-    grpc::Status
-    UpdateEplbConfig(grpc::ServerContext* context, const UpdateEplbConfigRequestPB* request, EmptyPB* response);
-
     grpc::Status SetPause(grpc::ServerContext* context, const EmptyPB* request, EmptyPB* response);
 
     grpc::Status SetRestart(grpc::ServerContext* context, const EmptyPB* request, EmptyPB* response);
 
     grpc::Status SetLogLevel(grpc::ServerContext* context, const SetLogLevelRequestPB* request, EmptyPB* response);
 
+    // enable_all_rank fans out from any TP leader to every worker in the world.
+    // Workers count steps locally; RPC completion is not a step barrier.
     grpc::Status StartProfile(grpc::ServerContext* context, const StartProfileRequestPB* request, EmptyPB* response);
 
     grpc::Status
@@ -85,21 +92,24 @@ public:
 
     WorkerStatusInfo getWorkerStatusInfo(int64_t latest_finished_version);
 
-    std::shared_ptr<EngineBase> getEngine() const {
-        return engine_;
-    }
-    std::shared_ptr<MultimodalProcessor> getMultimodalProcessor() const {
-        return mm_processor_;
-    }
-
     int64_t tpSize() const {
         return maga_init_params_.parallelism_config.tp_size;
     }
 
+    std::shared_ptr<KVCacheManager> getCacheManager() const {
+        return engine_ ? engine_->getCacheManager() : nullptr;
+    }
+
     virtual size_t onflightRequestNum();
 
-    void stop() {
-        (void)engine_->stop();
+    virtual void stop() {
+        if (engine_) {
+            (void)engine_->stop();
+        }
+    }
+
+    std::shared_ptr<EngineBase> getEngine() const {
+        return engine_;
     }
 
     virtual EngineScheduleInfo getEngineScheduleInfo(int64_t latest_finised_version);
@@ -115,6 +125,16 @@ public:
     typedef grpc::internal::WriterInterface<GenerateOutputsPB> WriterInterface;
 
 protected:
+    grpc::Status generateLocalBatch(grpc::ServerContext*        context,
+                                    const BatchGenerateInputPB* request,
+                                    BatchGenerateOutputsPB*     response,
+                                    PDCancelRegistry*           cancel_registry);
+
+    grpc::Status generateLocalStream(grpc::ServerContext*   context,
+                                     const GenerateInputPB* request,
+                                     WriterInterface*       writer,
+                                     PDCancelRegistry*      cancel_registry);
+
     virtual bool isCancelled(grpc::ServerContext* context) const {
         return context && context->IsCancelled();
     }
@@ -122,20 +142,23 @@ protected:
     grpc::Status serializeErrorMsg(const std::string& request_key, ErrorInfo error_info);
     grpc::Status
     serializeErrorMsg(const std::string& request_key, const RequestInfo& request_info, ErrorInfo error_info);
-    grpc::Status pollStreamOutput(grpc::ServerContext*             context,
-                                  const std::string&               request_key,
-                                  WriterInterface*                 writer,
-                                  std::shared_ptr<GenerateStream>& stream);
+    grpc::Status pollStreamOutput(grpc::ServerContext*                         context,
+                                  const std::string&                           request_key,
+                                  WriterInterface*                             writer,
+                                  std::shared_ptr<GenerateStream>&             stream,
+                                  const std::function<FirstError::Snapshot()>& check_remote = {});
+    // Preserve input order and settle each admitted stream independently.
+    grpc::Status pollBatchStreamOutput(grpc::ServerContext* context,
+                                       const std::vector<GenerateStreamPtr>& streams,
+                                       BatchGenerateOutputsPB* response,
+                                       const std::function<void(int64_t, const ErrorInfo&)>& fail_item);
+    virtual void updateAuxInfo(GenerateOutputsPB& outputs_pb, std::shared_ptr<GenerateStream>& stream) {}
 
     // Shared helpers for single and batch paths
     ErrorInfo prepareInput(const GenerateInputPB&                                              input_pb,
                            std::shared_ptr<GenerateInput>&                                     output,
                            const opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>& parent_span = {},
                            grpc::ServerContext* server_context                                             = nullptr);
-    ErrorInfo
-                 updateMultimodalFeaturesWithTrace(std::shared_ptr<GenerateInput>&                                     input,
-                                                   const opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>& parent_span,
-                                                   grpc::ServerContext* server_context = nullptr);
     ErrorInfo    collectStreamOutput(grpc::ServerContext*                  context,
                                      std::shared_ptr<GenerateStream>&      stream,
                                      const std::shared_ptr<GenerateInput>& input,
@@ -165,6 +188,8 @@ protected:
     std::shared_ptr<RpcServerRuntimeMeta> meta_;
     py::object                            weight_manager_;
     std::shared_ptr<BroadcastManager>     tp_broadcaster_;
+    std::once_flag                        world_broadcaster_init_;
+    std::unique_ptr<BroadcastManager>     world_broadcaster_;
     bool                                  torch_allocator_dump_enabled_{false};
     std::string                           torch_allocator_dump_auth_token_;
     double                                torch_allocator_dump_cooldown_seconds_{60.0};
@@ -177,6 +202,7 @@ protected:
     std::chrono::steady_clock::time_point torch_allocator_dump_last_completed_at_;
     std::unordered_set<std::string>       torch_allocator_dump_ids_;
     std::deque<std::string>               torch_allocator_dump_id_order_;
+    bool                                  services_started_{false};
 };
 
 }  // namespace rtp_llm

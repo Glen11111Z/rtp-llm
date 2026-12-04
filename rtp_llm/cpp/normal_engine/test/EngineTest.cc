@@ -1,11 +1,29 @@
+#include "kmonitor/client/core/MetricsRecord.h"
+#include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
+#include "rtp_llm/cpp/metrics/ServiceStatus.h"
+#include "c10/util/Exception.h"
 #include "c10/util/intrusive_ptr.h"
+#include "autil/TimeUtility.h"
+#include "autil/EnvUtil.h"
 #include "torch/all.h"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <exception>
+#include <future>
 #include <limits>
+#include <new>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #define private public
 #include "rtp_llm/cpp/normal_engine/NormalEngine.h"
+#include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
 #undef private
 
 #include "rtp_llm/models_py/bindings/core/Types.h"
@@ -19,12 +37,16 @@
 #include "rtp_llm/cpp/engine_base/schedulers/PPScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
 #include "rtp_llm/cpp/normal_engine/test/MockEngine.h"
+#include "rtp_llm/cpp/telemetry/PhaseSpanSynthesizer.h"
+#include "rtp_llm/cpp/telemetry/TelemetryRuntime.h"
+#include "opentelemetry/exporters/memory/in_memory_span_exporter_factory.h"
 #include "gmock/gmock-actions.h"
 #include "gmock/gmock-function-mocker.h"
 #include "gtest/gtest.h"
 #include <limits>
 #include <memory>
 #include <pybind11/embed.h>
+#include <set>
 
 namespace py = pybind11;
 
@@ -35,7 +57,77 @@ namespace rtp_llm {
 
 class NormalEngineTest: public DeviceTestBase {
 public:
+    struct ScopedServingMetrics {
+        ScopedServingMetrics() {
+            startKmonServiceStatus(nullptr);
+            setKmonServiceServing(true);
+        }
+        ~ScopedServingMetrics() {
+            stopKmonServiceStatus();
+        }
+    };
+
+    static double captureMetricValue(const kmonitor::MetricsReporterPtr& reporter, kmonitor::MutableMetric* metric) {
+        auto  tags  = kmonTagsWithServiceStatus(&reporter->getTags());
+        auto* value = metric->DeclareMetric(&tags);
+        if (!value) {
+            ADD_FAILURE() << "failed to declare capture metric";
+            return 0;
+        }
+        kmonitor::MetricsRecord record(nullptr, nullptr, 0);
+        value->Snapshot(&record, 1000);
+        metric->UndeclareMetric(value);
+        if (record.Values().empty()) {
+            return 0;
+        }
+        EXPECT_EQ(record.Values().size(), 1u);
+        return std::stod(record.Values().front()->Value());
+    }
 };
+
+TEST_F(NormalEngineTest, StopRetainsScheduledResourcesUntilForwardFinishes) {
+    autil::EnvGuard async("RTP_LLM_STREAM_ASYNC", "0");
+    ModelConfig     model_config;
+    RuntimeConfig   runtime_config;
+    KVCacheConfig   kv_cache_config;
+    auto            params = createEngineInitParams(CustomConfig{}, model_config, runtime_config, kv_cache_config);
+    params.runtime_config.warm_up = false;
+    std::promise<void> entered, resume;
+    auto               entered_future  = entered.get_future();
+    auto               resume_future   = resume.get_future();
+    NormalExecutor::test_model_factory = [&](const GptModelInitParams&) {
+        return std::make_unique<MockModel>(model_config.vocab_size, [&](const GptModelInputs&) {
+            entered.set_value();
+            EXPECT_EQ(resume_future.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+        });
+    };
+    struct FactoryResetGuard {
+        ~FactoryResetGuard() {
+            NormalExecutor::test_model_factory = nullptr;
+        }
+    } factory_reset;
+    auto engine                            = std::make_shared<NormalEngine>(params, nullptr);
+    ASSERT_TRUE(engine->startLoop().ok());
+    auto input                             = std::make_shared<GenerateInput>();
+    input->input_ids                       = torch::tensor({1, 2}, torch::kInt32);
+    input->generate_config                 = std::make_shared<GenerateConfig>();
+    input->generate_config->max_new_tokens = 4;
+    auto stream                            = engine->enqueue(input);
+    ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    auto  stopped             = std::async(std::launch::async, [&] { return engine->stop(); });
+    auto* scheduler           = static_cast<FIFOScheduler*>(engine->scheduler_.get());
+    bool  released_in_forward = false;
+    {
+        std::unique_lock<std::mutex> lock(scheduler->lock_);
+        EXPECT_TRUE(scheduler->cond_.wait_for(lock, std::chrono::seconds(5), [&] { return scheduler->stop_.load(); }));
+        released_in_forward = stream->streamCacheResource().isResourceReleased();
+    }
+    resume.set_value();
+    ASSERT_EQ(stopped.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    EXPECT_TRUE(stopped.get().ok());
+    EXPECT_FALSE(released_in_forward);
+    EXPECT_TRUE(stream->streamCacheResource().isResourceReleased());
+}
 
 namespace {
 
@@ -219,6 +311,33 @@ TEST_F(NormalEngineTest, testExecutorDecodesCopyRowsUsingPayloadTags) {
         EXPECT_TRUE(second_src.cpu().eq(22).all().item<bool>());
         EXPECT_TRUE(first_dst.cpu().eq(33).all().item<bool>());
         EXPECT_TRUE(second_dst.cpu().eq(invalid_row ? 44 : 22).all().item<bool>());
+    }
+}
+
+
+TEST_F(NormalEngineTest, testEnqueueMultiplePreservesSpeculativeReserve) {
+    auto engine = createMockEngine(CustomConfig{});
+    // Exercise admission without model execution racing the assertions.
+    ASSERT_TRUE(engine->stop().ok());
+    for (const int reserve : {3, 9}) {
+        engine->reserve_step_ = reserve;
+        std::vector<std::shared_ptr<GenerateInput>> inputs;
+        for (int i = 0; i < 2; ++i) {
+            auto input = std::make_shared<GenerateInput>();
+            input->request_id = i;
+            input->input_ids = torch::tensor({1, 2}, torch::kInt32);
+            input->generate_config = std::make_shared<GenerateConfig>();
+            input->generate_config->max_new_tokens = 2;
+            inputs.push_back(input);
+        }
+        const auto [accepted, streams] = engine->enqueueMultiple(inputs);
+        ASSERT_EQ(streams.size(), inputs.size());
+        ASSERT_EQ(accepted.size(), inputs.size());
+        for (size_t i = 0; i < streams.size(); ++i) {
+            EXPECT_TRUE(accepted[i]);
+            EXPECT_EQ(streams[i]->reserveStep(), reserve);
+            EXPECT_EQ(streams[i]->getCompleteTokenIds()->totalSeqLength(), streams[i]->seqLength() + reserve);
+        }
     }
 }
 
@@ -574,6 +693,696 @@ TEST_F(NormalEngineTest, testMakeStreamReservesKVBeforeEnqueue) {
     }
 }
 
+TEST_F(NormalEngineTest, ServingDeviceFailureRejectsEveryAdmissionPath) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    engine->parallelism_config.pp_size = 2;
+    // Exercise both the early construction gate and the late scheduling gate.
+    for (const int path : {0, 1, 2, 3, 4}) {
+        SCOPED_TRACE(path);
+        auto health = std::make_shared<ServingDeviceHealth>();
+        engine->serving_device_health_ = health;
+        auto query = std::make_shared<GenerateInput>();
+        query->request_id = 202;
+        query->input_ids = torch::tensor({3, 4}, torch::kInt32);
+        query->generate_config = std::make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens = 1;
+        auto prepared = engine->makeStream(query);
+        ASSERT_FALSE(prepared->hasError());
+        ASSERT_TRUE(engine->checkHealth().ok());
+        int cancellations = 0;
+        prepared->setHiddenStateCaptureReservation(std::make_shared<HiddenStateCaptureReservation>(
+            [&cancellations]() noexcept { ++cancellations; }));
+        ASSERT_TRUE(health->observeRuntimeResult(
+            {DeviceRuntimeDomain::CUDA, 700, 0, DeviceRuntimeOperation::EVENT_WAIT}));
+        // Error-only construction must not initialize this request seed on GPU.
+        query->generate_config->random_seed = 123;
+        // Device failure takes precedence over PP logprobs for fresh and prepared streams.
+        query->generate_config->return_logprobs = (path == 0 || path == 2);
+        GenerateStreamPtr rejected;
+        if (path == 0) {
+            rejected = engine->makeStream(query);
+        } else if (path == 1) {
+            rejected = engine->enqueue(query);
+        } else if (path == 2) {
+            engine->enqueue(prepared);
+            rejected = prepared;
+            EXPECT_EQ(cancellations, 1);
+            EXPECT_TRUE(rejected->isFinished());
+        } else if (path == 4) {
+            auto batch = engine->batchEnqueue({prepared});
+            ASSERT_EQ(batch, (std::vector<GenerateStreamPtr>{prepared}));
+            rejected = batch.front();
+            EXPECT_EQ(cancellations, 1);
+        } else {
+            auto batch = engine->enqueueMultiple({query});
+            ASSERT_EQ(batch.first.size(), 1);
+            EXPECT_FALSE(batch.first[0]);
+            rejected = batch.second[0];
+        }
+        ASSERT_TRUE(rejected);
+        EXPECT_EQ(rejected->statusInfo().code(), ErrorCode::EXECUTION_EXCEPTION);
+        EXPECT_FALSE(rejected->getGenerator().defined());
+        EXPECT_FALSE(rejected->hasHiddenStateCaptureReservation());
+        EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+        prepared->cancelHiddenStateCapture();
+        EXPECT_EQ(cancellations, 1);
+        ASSERT_TRUE(engine->stop().ok());
+        EXPECT_EQ(engine->checkHealth().code(), ErrorCode::EXECUTION_EXCEPTION);
+    }
+}
+
+TEST_F(NormalEngineTest, CaptureEligibilityMetricsRequireConfiguredRequestedOwner) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    ScopedServingMetrics serving_metrics;
+    engine->executor_.reset();
+    struct Case {
+        const char* name;
+        bool configured;
+        bool requested;
+        int tp_rank;
+        bool fake;
+        bool chunked;
+        RoleType role;
+        int config_skips;
+        int unavailable_skips;
+    };
+    for (const auto& test_case : {
+             Case{"stopped", true, true, 0, false, false, RoleType::PDFUSION, 0, 1},
+             Case{"chunked", true, true, 0, false, true, RoleType::PDFUSION, 1, 0},
+             Case{"unconfigured", false, true, 0, false, false, RoleType::PDFUSION, 0, 0},
+             Case{"ordinary", true, false, 0, false, false, RoleType::PDFUSION, 0, 0},
+             Case{"non-owner", true, true, 1, false, true, RoleType::PDFUSION, 0, 0},
+             Case{"fake", true, true, 0, true, true, RoleType::PDFUSION, 0, 0},
+             Case{"decode", true, true, 0, false, true, RoleType::DECODE, 0, 0}}) {
+        SCOPED_TRACE(test_case.name);
+        auto reporter = std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags{});
+        engine->metrics_reporter_ = reporter;
+        engine->model_config_.hidden_state_capture_layer_ids = test_case.configured ? std::vector<int64_t>{0} :
+                                                                                     std::vector<int64_t>{};
+        engine->parallelism_config.tp_rank = test_case.tp_rank;
+        engine->pd_sep_config.role_type = test_case.role;
+        engine->runtime_config.fifo_scheduler_config.prefill_chunk_size = test_case.chunked ? 1 : 0;
+        auto query = std::make_shared<GenerateInput>();
+        query->input_ids = torch::tensor({1, 2}, torch::kInt32);
+        query->fake_query = test_case.fake;
+        query->generate_config = std::make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens = 1;
+        query->generate_config->capture_hidden_states = test_case.requested;
+        query->generate_config->reuse_cache = false;
+        auto stream = engine->makeStream(query);
+        ASSERT_FALSE(stream->hasError());
+        auto* metrics = reporter->getMetricsGroup<RtpLLMHiddenStateCaptureMetrics>();
+        EXPECT_EQ(captureMetricValue(reporter, metrics->eligibility_skip_qps_metric),
+                  test_case.config_skips + test_case.unavailable_skips);
+        EXPECT_EQ(captureMetricValue(reporter, metrics->skip_config_qps_metric), test_case.config_skips);
+        EXPECT_EQ(captureMetricValue(reporter, metrics->skip_unavailable_qps_metric), test_case.unavailable_skips);
+        EXPECT_EQ(captureMetricValue(reporter, metrics->admission_rejected_qps_metric), 0);
+    }
+}
+
+TEST_F(NormalEngineTest, testCaptureAdmissionAndEnqueueCancellationUseRequestAndGlobalGates) {
+    using Code = ErrorCode;
+    class RecordingExecutor: public Executor {
+    public:
+        absl::Status process(const ScheduleOutput& schedule_output, int64_t) override {
+            const auto& streams = schedule_output.streams;
+            ADD_FAILURE() << "the engine loop must remain stopped for admission-only tests; streams=" << streams.size();
+            return absl::InternalError("unexpected model execution");
+        }
+
+        HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t request_id, int64_t tokens) override {
+            reserve_calls.emplace_back(request_id, tokens);
+            if (reserve_error) {
+                std::rethrow_exception(reserve_error);
+            }
+            if (admission_code != Code::NONE_ERROR) {
+                return {admission_code, "typed admission rejection"};
+            }
+            if (request_id == backpressured_request_id) {
+                return {Code::HIDDEN_STATE_CAPTURE_BACKPRESSURE, "typed admission rejection"};
+            }
+            return std::exchange(next_reservation, {});
+        }
+
+        HiddenStateCaptureReservationPtr         next_reservation;
+        std::vector<std::pair<int64_t, int64_t>> reserve_calls;
+        std::exception_ptr                     reserve_error;
+        Code                                     admission_code = Code::NONE_ERROR;
+        int64_t                                  backpressured_request_id = -1;
+    };
+    enum class Rejection {
+        NONE,
+        EXISTING_ERROR,
+        SCHEDULER_LENGTH
+    };
+    enum class AdmissionException {
+        NONE,
+        BAD_ALLOC,
+        GPU_OOM
+    };
+    struct TestCase {
+        const char* name;
+        bool        global_capture;
+        int         max_new_tokens;
+        bool        capture_hidden_states;
+        bool        reuse_cache;
+        bool        offer_reservation;
+        bool        expect_reserve_call;
+        Code               admission_code          = Code::NONE_ERROR;
+        Code               expected_creation_error = Code::NONE_ERROR;
+        std::exception_ptr reserve_error = {};
+        AdmissionException expected_exception      = AdmissionException::NONE;
+        Rejection          rejection               = Rejection::NONE;
+    };
+    const auto     runtime_error = std::make_exception_ptr(std::runtime_error("capture temporarily unavailable"));
+    const auto     bad_alloc     = std::make_exception_ptr(std::bad_alloc());
+    const auto     gpu_oom       = [] {
+        try {
+            C10_THROW_ERROR(OutOfMemoryError, "injected capture allocator failure");
+        } catch (const c10::OutOfMemoryError&) {
+            return std::current_exception();
+        }
+    }();
+    const auto     ok            = Code::NONE_ERROR;
+    const auto     busy          = Code::HIDDEN_STATE_CAPTURE_BACKPRESSURE;
+    const TestCase cases[]       = {
+        {"global-off", false, 1, true, false, true, false},
+        {"generation-default", true, 1, false, true, true, false},
+        {"generation-opt-in", true, 1, true, false, true, true},
+        {"generation-reuse-conflict", true, 1, true, true, true, false},
+        {"zero-token-legacy", true, 0, false, true, true, true},
+        {"strict-accepted", true, 0, true, false, true, true},
+        {"strict-reuse-conflict", true, 0, true, true, false, false, ok, Code::INVALID_PARAMS},
+        {"strict-unconfigured", false, 0, true, false, false, false, ok, Code::EXECUTION_EXCEPTION},
+        {"strict-backpressure", true, 0, true, false, false, true, busy, busy},
+        {"strict-too-large", true, 0, true, false, false, true, Code::INVALID_PARAMS, Code::INVALID_PARAMS},
+        {"strict-unavailable", true, 0, true, false, false, true, Code::EXECUTION_EXCEPTION, Code::EXECUTION_EXCEPTION},
+        {"strict-stopping", true, 0, true, false, false, true, Code::CANCELLED, Code::CANCELLED},
+        {"strict-invalid-success-token", true, 0, true, false, false, true, ok, Code::EXECUTION_EXCEPTION},
+        {"generation-quota-fail-open", true, 1, true, false, false, true, busy},
+        {"bare-zero-quota-fail-open", true, 0, false, true, false, true, busy},
+        {"generation-unavailable-fail-open", true, 1, true, false, false, true, Code::EXECUTION_EXCEPTION},
+        {"generation-runtime-error", true, 1, true, false, false, true, ok, ok, runtime_error},
+        {"bare-zero-runtime-error", true, 0, false, true, false, true, ok, ok, runtime_error},
+        {"strict-runtime-error", true, 0, true, false, false, true, ok, Code::EXECUTION_EXCEPTION, runtime_error},
+        {"generation-bad-alloc", true, 1, true, false, false, true, ok, ok, bad_alloc, AdmissionException::BAD_ALLOC},
+        {"bare-zero-bad-alloc", true, 0, false, true, false, true, ok, ok, bad_alloc, AdmissionException::BAD_ALLOC},
+        {"strict-bad-alloc", true, 0, true, false, false, true, ok, ok, bad_alloc, AdmissionException::BAD_ALLOC},
+        {"generation-gpu-oom", true, 1, true, false, false, true, ok, ok, gpu_oom, AdmissionException::GPU_OOM},
+        {"enqueue-invalid-stream", true, 1, true, false, true, true, ok, ok, {}, AdmissionException::NONE, Rejection::EXISTING_ERROR},
+        {"enqueue-scheduler-length-rejection",
+               true,
+               1,
+               true,
+               false,
+               true,
+               true,
+               ok,
+               ok,
+               {},
+               AdmissionException::NONE,
+               Rejection::SCHEDULER_LENGTH},
+    };
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    ScopedServingMetrics serving_metrics;
+    auto  executor     = std::make_unique<RecordingExecutor>();
+    auto* recorder     = executor.get();
+    engine->executor_  = std::move(executor);
+    int64_t request_id = 1000;
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.name);
+        auto reporter = std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags{});
+        engine->metrics_reporter_ = reporter;
+        ASSERT_EQ(engine->getScheduler().onflightStreams(), 0);
+        engine->model_config_.hidden_state_capture_layer_ids =
+            test_case.global_capture ? std::vector<int64_t>{0} : std::vector<int64_t>{};
+        engine->reserve_step_                               = 0;
+        auto                             cancellation_count = std::make_shared<std::atomic<int>>(0);
+        HiddenStateCaptureReservationPtr offered;
+        if (test_case.offer_reservation) {
+            offered = std::make_shared<HiddenStateCaptureReservation>(
+                [cancellation_count]() noexcept { ++*cancellation_count; });
+        }
+        recorder->next_reservation = offered;
+        recorder->reserve_error    = test_case.reserve_error;
+        recorder->admission_code   = test_case.admission_code;
+        recorder->reserve_calls.clear();
+        auto query             = std::make_shared<GenerateInput>();
+        query->request_id      = request_id++;
+        query->input_ids       = torch::tensor({1, 2}, torch::kInt32);
+        query->generate_config = std::make_shared<GenerateConfig>();
+        ASSERT_FALSE(query->generate_config->capture_hidden_states);
+        query->generate_config->max_new_tokens        = test_case.max_new_tokens;
+        query->generate_config->capture_hidden_states = test_case.capture_hidden_states;
+        query->generate_config->reuse_cache           = test_case.reuse_cache;
+
+        const auto expected_calls = test_case.expect_reserve_call ?
+                                        (std::vector<std::pair<int64_t, int64_t>>{{query->request_id, 2}}) :
+                                        (std::vector<std::pair<int64_t, int64_t>>{});
+        GenerateStreamPtr stream;
+        if (test_case.expected_exception != AdmissionException::NONE) {
+            if (test_case.expected_exception == AdmissionException::BAD_ALLOC) {
+                EXPECT_THROW(stream = engine->makeStream(query), std::bad_alloc);
+            } else {
+                EXPECT_THROW(stream = engine->makeStream(query), c10::OutOfMemoryError);
+            }
+            EXPECT_EQ(stream, nullptr);
+            EXPECT_EQ(recorder->reserve_calls, expected_calls);
+            EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+            continue;
+        }
+        ASSERT_NO_THROW(stream = engine->makeStream(query));
+        ASSERT_NE(stream, nullptr);
+        auto* metrics = reporter->getMetricsGroup<RtpLLMHiddenStateCaptureMetrics>();
+        const int expected_skip = test_case.global_capture && test_case.capture_hidden_states && test_case.reuse_cache;
+        EXPECT_EQ(captureMetricValue(reporter, metrics->eligibility_skip_qps_metric), expected_skip);
+        EXPECT_EQ(captureMetricValue(reporter, metrics->skip_config_qps_metric), expected_skip);
+        // The recording executor does not report publisher metrics. Engine must
+        // not recount its typed rejection, invalid success token or exception.
+        EXPECT_EQ(captureMetricValue(reporter, metrics->admission_rejected_qps_metric), 0);
+        EXPECT_EQ(captureMetricValue(reporter, metrics->skip_capacity_qps_metric), 0);
+        EXPECT_EQ(captureMetricValue(reporter, metrics->skip_unavailable_qps_metric), 0);
+        if (test_case.expected_creation_error != ErrorCode::NONE_ERROR) {
+            ASSERT_TRUE(stream->hasError());
+            EXPECT_EQ(stream->statusInfo().code(), test_case.expected_creation_error);
+            EXPECT_EQ(recorder->reserve_calls, expected_calls);
+            engine->enqueue(stream);
+            EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+            EXPECT_FALSE(stream->hasHiddenStateCaptureReservation());
+            recorder->next_reservation.reset();
+            continue;
+        }
+        ASSERT_FALSE(stream->hasError());
+        EXPECT_EQ(stream->generateConfig()->max_new_tokens, test_case.max_new_tokens);
+        EXPECT_EQ(stream->generateConfig()->isPrefillOnly(), test_case.max_new_tokens == 0);
+        EXPECT_EQ(recorder->reserve_calls, expected_calls);
+        const bool expected_reservation = test_case.expect_reserve_call && test_case.offer_reservation;
+        EXPECT_EQ(stream->hasHiddenStateCaptureReservation(), expected_reservation);
+        EXPECT_EQ(cancellation_count->load(), 0);
+        EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+
+        if (test_case.rejection == Rejection::EXISTING_ERROR) {
+            stream->reportError(ErrorCode::INVALID_PARAMS, "existing request error");
+        } else if (test_case.rejection == Rejection::SCHEDULER_LENGTH) {
+            // enqueue rewrites reserveStep before the real FIFO length check.
+            engine->reserve_step_ = engine->model_config_.max_seq_len;
+        }
+        engine->enqueue(stream);
+        EXPECT_EQ(recorder->reserve_calls, expected_calls);
+        if (test_case.rejection == Rejection::NONE) {
+            EXPECT_FALSE(stream->hasError());
+            EXPECT_EQ(engine->getScheduler().onflightStreams(), 1);
+            EXPECT_EQ(stream->hasHiddenStateCaptureReservation(), expected_reservation);
+            EXPECT_EQ(cancellation_count->load(), 0);
+        } else {
+            EXPECT_TRUE(stream->hasError());
+            EXPECT_TRUE(stream->isFinished());
+            EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+            EXPECT_FALSE(stream->hasHiddenStateCaptureReservation());
+            EXPECT_EQ(cancellation_count->load(), 1);
+            if (test_case.rejection == Rejection::EXISTING_ERROR) {
+                EXPECT_EQ(stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+                EXPECT_EQ(stream->stopReason(), "existing request error");
+            } else {
+                EXPECT_EQ(stream->statusInfo().code(), ErrorCode::LONG_PROMPT_ERROR);
+            }
+        }
+        stream->cancelHiddenStateCapture();
+        stream->cancelHiddenStateCapture();
+        EXPECT_FALSE(stream->hasHiddenStateCaptureReservation());
+        EXPECT_EQ(cancellation_count->load(), expected_reservation ? 1 : 0);
+        if (expected_reservation) {
+            EXPECT_FALSE(offered->active());
+            offered->cancel();
+            EXPECT_EQ(cancellation_count->load(), 1);
+        }
+        ASSERT_TRUE(engine->getScheduler().stop().ok());
+        recorder->next_reservation.reset();
+    }
+
+    // Keep the real per-item enqueue contract: a rejected sibling cannot roll
+    // back an admitted reservation. These checks reuse the same executor.
+    engine->reserve_step_                                = 0;
+    engine->model_config_.hidden_state_capture_layer_ids = {0};
+    recorder->reserve_error                              = {};
+    recorder->admission_code                             = Code::NONE_ERROR;
+    recorder->next_reservation                    = std::make_shared<HiddenStateCaptureReservation>([]() noexcept {});
+    auto query                                    = std::make_shared<GenerateInput>();
+    query->request_id                             = request_id++;
+    query->input_ids                              = torch::tensor({1, 2}, torch::kInt32);
+    query->generate_config                        = std::make_shared<GenerateConfig>();
+    query->generate_config->max_new_tokens        = 0;
+    query->generate_config->capture_hidden_states = true;
+    query->generate_config->reuse_cache           = false;
+    auto rejected                                 = std::make_shared<GenerateInput>(*query);
+    rejected->request_id                          = request_id++;
+    rejected->generate_config                     = std::make_shared<GenerateConfig>(*query->generate_config);
+    rejected->generate_config->reuse_cache        = true;
+    auto batch                                    = engine->enqueueMultiple({query, rejected});
+    ASSERT_EQ(batch.first, (std::vector<bool>{true, false}));
+    ASSERT_EQ(batch.second.size(), 2u);
+    EXPECT_FALSE(batch.second[0]->hasError());
+    EXPECT_TRUE(batch.second[0]->hasHiddenStateCaptureReservation());
+    EXPECT_EQ(batch.second[1]->statusInfo().code(), Code::INVALID_PARAMS);
+    EXPECT_FALSE(batch.second[1]->hasHiddenStateCaptureReservation());
+    batch.second[0]->cancelHiddenStateCapture();
+    ASSERT_TRUE(engine->getScheduler().stop().ok());
+
+    // Prepared groups must not reserve twice or undo strict prefill's zero decode reserve.
+    // The legacy prepared batch still sets its configured reserve for non-capture work.
+    engine->reserve_step_ = 3;
+    recorder->next_reservation = std::make_shared<HiddenStateCaptureReservation>([]() noexcept {});
+    auto strict = engine->makeStream(query);
+    auto legacy_query = std::make_shared<GenerateInput>(*query);
+    legacy_query->request_id = request_id++;
+    legacy_query->generate_config = std::make_shared<GenerateConfig>(*query->generate_config);
+    legacy_query->generate_config->capture_hidden_states = false;
+    auto legacy = engine->makeStream(legacy_query);
+    recorder->reserve_calls.clear();
+    ASSERT_EQ(engine->batchEnqueue({strict, legacy}), (std::vector<GenerateStreamPtr>{strict, legacy}));
+    EXPECT_TRUE(recorder->reserve_calls.empty());
+    EXPECT_TRUE(strict->hasHiddenStateCaptureReservation());
+    EXPECT_EQ(strict->reserveStep(), 0u);
+    EXPECT_EQ(legacy->reserveStep(), 3u);
+    EXPECT_EQ(engine->getScheduler().onflightStreams(), 2);
+    ASSERT_TRUE(engine->getScheduler().stop().ok());
+    engine->reserve_step_ = 0;
+
+    // With just one reservation, B is rejected before the fixed-size scheduler sees the group.
+    engine->runtime_config.use_batch_decode_scheduler = true;
+    engine->runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size = 2;
+    engine->initScheduler();
+    query->request_id = request_id++;
+    rejected->request_id = request_id++;
+    rejected->generate_config->reuse_cache = false;
+    recorder->backpressured_request_id = rejected->request_id;
+    recorder->next_reservation = std::make_shared<HiddenStateCaptureReservation>([]() noexcept {});
+    auto partial = engine->enqueueMultiple({query, rejected});
+    ASSERT_EQ(partial.first, (std::vector<bool>{true, false}));
+    ASSERT_EQ(partial.second[1]->statusInfo().code(), Code::HIDDEN_STATE_CAPTURE_BACKPRESSURE);
+    auto scheduled = engine->getScheduler().schedule();
+    ASSERT_TRUE(scheduled.ok());
+    ASSERT_EQ(scheduled->streams, (std::list<GenerateStreamPtr>{partial.second[0]}));
+    EXPECT_TRUE(partial.second[0]->hasHiddenStateCaptureReservation());
+    partial.second[0]->reportEvent(StreamEvents::GenerateDone);
+    ASSERT_TRUE(engine->getScheduler().schedule().ok());
+    EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+    partial.second[0]->cancelHiddenStateCapture();
+    engine->runtime_config.use_batch_decode_scheduler = false;
+
+    for (const auto* scheduler_mode : {"", "ratio"}) {
+        SCOPED_TRACE(scheduler_mode);
+        engine->runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode = scheduler_mode;
+        engine->runtime_config.fifo_scheduler_config.decode_prefill_ratio = "0";
+        engine->initScheduler();
+        query->request_id = request_id++;
+        auto bare = std::make_shared<GenerateInput>(*query);
+        bare->request_id = request_id++;
+        bare->generate_config = std::make_shared<GenerateConfig>(*query->generate_config);
+        bare->generate_config->capture_hidden_states = false;
+        recorder->backpressured_request_id = bare->request_id;
+        recorder->next_reservation = std::make_shared<HiddenStateCaptureReservation>([]() noexcept {});
+        recorder->reserve_calls.clear();
+        auto mixed = engine->enqueueMultiple({query, bare});
+        ASSERT_EQ(mixed.first, (std::vector<bool>{true, true}));
+        ASSERT_EQ(mixed.second.size(), 2u);
+        EXPECT_EQ(mixed.second[0]->streamId(), query->request_id);
+        EXPECT_EQ(mixed.second[1]->streamId(), bare->request_id);
+        EXPECT_EQ(recorder->reserve_calls,
+                  (std::vector<std::pair<int64_t, int64_t>>{{query->request_id, 2}, {bare->request_id, 2}}));
+        ASSERT_FALSE(mixed.second[0]->hasError());
+        ASSERT_FALSE(mixed.second[1]->hasError());
+        EXPECT_TRUE(mixed.second[0]->hasHiddenStateCaptureReservation());
+        EXPECT_FALSE(mixed.second[1]->hasHiddenStateCaptureReservation());
+        auto first = engine->getScheduler().schedule();
+        ASSERT_TRUE(first.ok());
+        ASSERT_EQ(first->streams.size(), 1u);
+        EXPECT_EQ(first->streams.front(), mixed.second[0]);
+        EXPECT_TRUE(mixed.second[0]->hasHiddenStateCaptureReservation());
+        mixed.second[0]->reportEvent(StreamEvents::GenerateDone);
+        auto second = engine->getScheduler().schedule();
+        ASSERT_TRUE(second.ok());
+        ASSERT_EQ(second->streams.size(), 1u);
+        EXPECT_EQ(second->streams.front(), mixed.second[1]);
+        EXPECT_FALSE(mixed.second[1]->hasError());
+        EXPECT_FALSE(mixed.second[1]->hasHiddenStateCaptureReservation());
+        ASSERT_EQ(recorder->reserve_calls.size(), 2u);
+        ASSERT_TRUE(engine->getScheduler().stop().ok());
+    }
+
+    // Both halves of a Decode-entrance handoff initially look like context streams.
+    // Only P runs the target prompt; D must retain its ordinary KV lookup policy.
+    auto handoff = std::make_shared<GenerateInput>(*query);
+    handoff->generate_config = std::make_shared<GenerateConfig>(*query->generate_config);
+    handoff->generate_config->max_new_tokens = 2;
+    handoff->generate_config->pd_separation = true;
+    engine->resource_context_.reuse_cache = true;
+    engine->resource_context_.ignore_request_cache_switches = true;
+    for (const auto role : {RoleType::DECODE, RoleType::PREFILL}) {
+        SCOPED_TRACE(role);
+        engine->resource_context_.role_type = engine->pd_sep_config.role_type = role;
+        recorder->reserve_calls.clear();
+        recorder->next_reservation = std::make_shared<HiddenStateCaptureReservation>([]() noexcept {});
+        auto stream = engine->makeStream(handoff);
+        EXPECT_FALSE(stream->hasError());
+        EXPECT_TRUE(stream->isContextStream());
+        EXPECT_EQ(recorder->reserve_calls.size(), role == RoleType::PREFILL ? 1u : 0u);
+        EXPECT_EQ(stream->canExecuteReservedHiddenStateCapture(), role == RoleType::PREFILL);
+        EXPECT_EQ(stream->streamCacheResource().reuseCache(), role == RoleType::DECODE);
+    }
+
+    for (const bool chunked : {false, true}) {
+        SCOPED_TRACE(chunked ? "chunked prefill" : "decode role");
+        engine->resource_context_.role_type = engine->pd_sep_config.role_type = chunked ? RoleType::PDFUSION : RoleType::DECODE;
+        engine->runtime_config.fifo_scheduler_config.prefill_chunk_size = chunked ? 2 : 0;
+        recorder->reserve_calls.clear();
+        auto stream = engine->enqueue(query);
+        EXPECT_EQ(stream->statusInfo().code(), Code::INVALID_PARAMS);
+        EXPECT_EQ(stream->stopReason(), chunked ? "required hidden-state capture needs PREFILL_CHUNK_SIZE=0" :
+                                                  "required hidden-state capture needs a target prefill role");
+        EXPECT_TRUE(recorder->reserve_calls.empty());
+        EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+        EXPECT_FALSE(stream->hasHiddenStateCaptureReservation());
+    }
+    engine->pd_sep_config.role_type                                 = RoleType::PDFUSION;
+    engine->runtime_config.fifo_scheduler_config.prefill_chunk_size = 0;
+    engine->executor_.reset();
+    auto stopped = engine->enqueue(query);
+    EXPECT_EQ(stopped->statusInfo().code(), Code::CANCELLED);
+    EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+}
+
+TEST_F(NormalEngineTest, testStopJoinsAsyncWorkerWithoutMovingExecutorDestructionToWorker) {
+    struct ShutdownState {
+        std::promise<std::thread::id> callback_entered;
+        std::promise<std::thread::id> destructor_entered;
+        std::promise<void>            worker_returned;
+        std::promise<void>            reserve_entered;
+        std::shared_future<void>      resume_callback;
+        std::shared_future<void>      resume_reserve;
+        std::atomic<int>              cancellation_count{0};
+        std::atomic<int>              admission_cancellation_count{0};
+        std::atomic<int>              reserve_calls{0};
+        std::atomic<bool>             callback_resumed{false};
+        std::atomic<bool>             reserve_resumed{false};
+    };
+    class ObservedStopScheduler: public FIFOScheduler {
+    public:
+        using FIFOScheduler::FIFOScheduler;
+
+        absl::Status requestStop() override {
+            auto status = FIFOScheduler::requestStop();
+            stop_entered.set_value();
+            return status;
+        }
+
+        std::promise<void> stop_entered;
+    };
+    class ObservedExecutor: public NormalExecutor {
+    public:
+        ObservedExecutor(const EngineInitParams&          params,
+                         std::shared_ptr<ShutdownState>   state,
+                         HiddenStateCaptureReservationPtr reservation):
+            NormalExecutor(params, nullptr), state_(std::move(state)), reservation_(std::move(reservation)) {}
+
+        ~ObservedExecutor() override {
+            state_->destructor_entered.set_value(std::this_thread::get_id());
+        }
+
+        HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t, int64_t) override {
+            auto state = state_;
+            if (++state->reserve_calls == 1) {
+                return std::exchange(reservation_, {});
+            }
+            // Neither the blocked call nor its returned token owns the executor.
+            auto reservation = std::make_shared<HiddenStateCaptureReservation>(
+                [state]() noexcept { ++state->admission_cancellation_count; });
+            state->reserve_entered.set_value();
+            state->reserve_resumed = state->resume_reserve.wait_for(std::chrono::seconds(30))
+                                     == std::future_status::ready;
+            return reservation;
+        }
+
+    private:
+        std::shared_ptr<ShutdownState>   state_;
+        HiddenStateCaptureReservationPtr reservation_;
+    };
+    auto               state              = std::make_shared<ShutdownState>();
+    auto               callback_entered   = state->callback_entered.get_future();
+    auto               destructor_entered = state->destructor_entered.get_future();
+    auto               worker_returned    = state->worker_returned.get_future();
+    auto               reserve_entered    = state->reserve_entered.get_future();
+    std::promise<void> resume_callback;
+    std::promise<void> resume_reserve;
+    state->resume_callback = resume_callback.get_future().share();
+    state->resume_reserve  = resume_reserve.get_future().share();
+    auto reservation       = std::make_shared<HiddenStateCaptureReservation>([state]() noexcept {
+        ++state->cancellation_count;
+        state->callback_entered.set_value(std::this_thread::get_id());
+        state->callback_resumed =
+            state->resume_callback.wait_for(std::chrono::seconds(30)) == std::future_status::ready;
+    });
+    auto engine            = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    auto scheduler = std::make_unique<ObservedStopScheduler>(engine->runtime_config,
+                                                            engine->model_config_,
+                                                            engine->pd_sep_config,
+                                                            engine->parallelism_config,
+                                                            engine->getCacheManager());
+    auto stop_entered = scheduler->stop_entered.get_future();
+    engine->scheduler_ = std::move(scheduler);
+    EngineInitParams params;
+    params.model_config_      = engine->model_config_;
+    params.runtime_config     = engine->runtime_config;
+    params.parallelism_config = engine->parallelism_config;
+    params.pd_sep_config      = engine->pd_sep_config;
+    params.py_model           = py::none();
+    auto  executor            = std::make_unique<ObservedExecutor>(params, state, reservation);
+    auto* observed_executor   = executor.get();
+    engine->executor_         = std::move(executor);
+    engine->model_config_.hidden_state_capture_layer_ids = {0};
+    ASSERT_TRUE(engine->startLoop().ok());
+    auto query                                           = std::make_shared<GenerateInput>();
+    query->request_id                                    = 2000;
+    query->input_ids                                     = torch::tensor({1, 2}, torch::kInt32);
+    query->generate_config                               = std::make_shared<GenerateConfig>();
+    query->generate_config->max_new_tokens               = 1;
+    query->generate_config->capture_hidden_states        = true;
+    query->generate_config->reuse_cache                  = false;
+    auto stream                                          = engine->makeStream(query);
+    ASSERT_TRUE(stream->hasHiddenStateCaptureReservation());
+    stream->incPendingAsyncBookkeeping();
+    stream->markDeferredRelease();
+
+    std::optional<py::gil_scoped_release> release;
+    if (Py_IsInitialized() && PyGILState_Check()) {
+        release.emplace();
+    }
+    // Use the real runner and last-worker release path. No fake dispatch queue
+    // or Executor owner is captured by this pending task or its token.
+    observed_executor->dispatch_runner_.launch([stream, state] {
+        stream->decPendingAsyncBookkeepingAndMaybeRelease();
+        state->worker_returned.set_value();
+    });
+    const auto callback_ready = callback_entered.wait_for(std::chrono::seconds(5));
+    EXPECT_EQ(callback_ready, std::future_status::ready);
+    std::thread::id worker_id;
+    if (callback_ready == std::future_status::ready) {
+        worker_id = callback_entered.get();
+    }
+    auto admission_query        = std::make_shared<GenerateInput>(*query);
+    admission_query->request_id = 2001;
+    auto admission = std::async(std::launch::async, [engine, admission_query] {
+        return engine->makeStream(admission_query);
+    });
+    EXPECT_EQ(reserve_entered.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    std::promise<absl::Status> stop_result;
+    auto                       stopped = stop_result.get_future();
+    std::thread                stop_thread([engine, &stop_result] {
+        try {
+            stop_result.set_value(engine->stop());
+        } catch (...) {
+            stop_result.set_exception(std::current_exception());
+        }
+    });
+    EXPECT_EQ(stop_entered.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    // stop has reached the real scheduler shutdown while reserve is still blocked.
+    EXPECT_EQ(destructor_entered.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+    EXPECT_EQ(stopped.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    resume_reserve.set_value();
+    const auto                 destructor_ready = destructor_entered.wait_for(std::chrono::seconds(5));
+    EXPECT_EQ(destructor_ready, std::future_status::ready);
+    if (destructor_ready == std::future_status::ready) {
+        const auto destructor_thread = destructor_entered.get();
+        EXPECT_EQ(destructor_thread, stop_thread.get_id());
+        EXPECT_NE(destructor_thread, worker_id);
+    }
+    // Destruction has begun, but the real AsyncRunner must still join the
+    // worker whose cancellation callback is blocked on our explicit gate.
+    EXPECT_EQ(stopped.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    // Destruction must not hold the admission mutex, even for a caller retaining
+    // the GIL when this fixture runs with an initialized Python interpreter.
+    auto late_admission = std::async(std::launch::async, [engine, query] {
+        std::optional<py::gil_scoped_acquire> gil;
+        if (Py_IsInitialized()) {
+            gil.emplace();
+        }
+        return engine->makeStream(query);
+    });
+    EXPECT_EQ(late_admission.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    resume_callback.set_value();
+    auto require_ready = [](auto& future) {
+        if (future.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            ADD_FAILURE() << "shutdown/admission did not finish after releasing both gates";
+            // Do not hang in thread::join or an async future's destructor on a deadlock regression.
+            std::abort();
+        }
+    };
+    require_ready(stopped);
+    require_ready(admission);
+    require_ready(late_admission);
+    stop_thread.join();
+    EXPECT_NO_THROW({
+        const auto status = stopped.get();
+        EXPECT_TRUE(status.ok()) << status.ToString();
+    });
+    EXPECT_EQ(worker_returned.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+    EXPECT_TRUE(state->callback_resumed.load());
+    EXPECT_EQ(state->cancellation_count.load(), 1);
+    EXPECT_EQ(engine->executor_.get(), nullptr);
+    EXPECT_TRUE(state->reserve_resumed.load());
+    EXPECT_EQ(state->reserve_calls.load(), 2);
+    auto admitted_stream = admission.get();
+    ASSERT_NE(admitted_stream, nullptr);
+    EXPECT_FALSE(admitted_stream->hasError());
+    EXPECT_TRUE(admitted_stream->hasHiddenStateCaptureReservation());
+    EXPECT_EQ(state->admission_cancellation_count.load(), 0);
+    // The token remains independently cancellable after executor destruction.
+    admitted_stream->cancelHiddenStateCapture();
+    admitted_stream->cancelHiddenStateCapture();
+    EXPECT_EQ(state->admission_cancellation_count.load(), 1);
+    auto late_stream = late_admission.get();
+    ASSERT_NE(late_stream, nullptr);
+    EXPECT_FALSE(late_stream->hasError());
+    EXPECT_FALSE(late_stream->hasHiddenStateCaptureReservation());
+    for (const bool capture : {true, false}) {
+        query->generate_config->capture_hidden_states = capture;
+        auto after_stop = engine->makeStream(query);
+        ASSERT_NE(after_stop, nullptr);
+        EXPECT_FALSE(after_stop->hasError());
+        EXPECT_FALSE(after_stop->hasHiddenStateCaptureReservation());
+    }
+    EXPECT_EQ(state->reserve_calls.load(), 2);
+    EXPECT_FALSE(stream->hasPendingAsyncBookkeeping());
+    EXPECT_FALSE(stream->isDeferredReleasePending());
+    EXPECT_FALSE(stream->hasHiddenStateCaptureReservation());
+    stream->cancelHiddenStateCapture();
+    EXPECT_EQ(state->cancellation_count.load(), 1);
+}
+
 TEST(NormalEnginePolicyTest, testEmptyBatchEarlyReturnPreservesRequiredAlignment) {
     EXPECT_TRUE(NormalEngine::shouldEarlyReturnEmptyBatch(
         /*streams_empty=*/true, /*tp_size=*/1));
@@ -597,7 +1406,7 @@ TEST_F(NormalEngineTest, testDecodeWarmupUsesWarmupCacheTopology) {
     ModelConfig   model_config;
     RuntimeConfig runtime_config;
     KVCacheConfig kv_cache_config;
-    auto params                    = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
+    auto          params           = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
     params.pd_sep_config.role_type = RoleType::DECODE;
 
     bool saw_decode_warmup             = false;
@@ -627,14 +1436,14 @@ TEST_F(NormalEngineTest, testDecodeWarmupUsesWarmupCacheTopology) {
 
 TEST_F(NormalEngineTest, testCacheManagerInitFailureDoesNotPublishPartialState) {
     ModelConfig model;
-    model.num_layers                   = 1;
-    model.attn_config.head_num         = 1;
-    model.attn_config.kv_head_num      = 1;
-    model.attn_config.size_per_head    = 1;
+    model.num_layers                          = 1;
+    model.attn_config.head_num                = 1;
+    model.attn_config.kv_head_num             = 1;
+    model.attn_config.size_per_head           = 1;
     model.attn_config.tokens_per_block        = 1;
     model.attn_config.kernel_tokens_per_block = 1;
-    model.kv_cache_spec_descs          = {{{"default", KVCacheSpecType::MultiHeadAttention}}};
-    const auto config                  = CacheConfigCreator::createWarmupConfig(model, {});
+    model.kv_cache_spec_descs                 = {{{"default", KVCacheSpecType::MultiHeadAttention}}};
+    const auto config                         = CacheConfigCreator::createWarmupConfig(model, {});
 
     auto            previous  = std::make_shared<KVCacheManager>(config, /*warmup=*/true);
     auto            candidate = std::make_shared<KVCacheManager>(config, /*warmup=*/true);
@@ -742,6 +1551,7 @@ TEST_F(NormalEngineTest, testPdRolesIgnoreGenerationPrefillWithOrWithoutSpeculat
             params.sp_config.type               = speculative_type;
             auto         proposal = speculative_type == SP_TYPE_NONE ? nullptr : makeLocalProposalParams(params);
             NormalEngine engine(params, std::move(proposal));
+            ASSERT_TRUE(engine.startLoop().ok());
             if (speculative_type == SP_TYPE_NONE) {
                 ASSERT_NE(dynamic_cast<NormalExecutor*>(engine.executor_.get()), nullptr);
             } else {
@@ -773,7 +1583,7 @@ TEST_F(NormalEngineTest, testPrefillWarmUpUsesCachelessSingleInput) {
     ModelConfig   model_config;
     RuntimeConfig runtime_config;
     KVCacheConfig kv_cache_config;
-    auto params            = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
+    auto          params = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
 
     const KVCacheSpecDesc default_desc{"default", KVCacheSpecType::MultiHeadAttention};
     KVCacheSpecDesc       indexer_desc{"indexer_kv", KVCacheSpecType::OpaqueKV};
@@ -862,16 +1672,18 @@ TEST_F(NormalEngineTest, testPpChunkedPrefillWarmupUsesStageCacheAndChunkShapes)
         RoleType                  role;
         std::vector<ForwardShape> shapes;
     };
+    // Row-heavy shapes share the global chunk budget across all three rows.
     const WarmupCase cases[] = {
         {4, SP_TYPE_NONE, RoleType::PDFUSION,
-         {{4, 0, 1}, {4, 4, 1}, {4, 8, 1}, {4, 12, 1}, {3, 16, 1}, {12, 14, 3}, {7, 0, 1}}},
+         {{4, 0, 1}, {4, 4, 1}, {4, 8, 1}, {4, 12, 1}, {3, 16, 1}, {3, 18, 3}, {7, 0, 1}}},
         {5, SP_TYPE_MTP, RoleType::PDFUSION,
-         {{4, 0, 1}, {4, 4, 1}, {4, 8, 1}, {4, 12, 1}, {3, 16, 1}, {15, 14, 3}, {7, 0, 1}}},
+         {{4, 0, 1}, {4, 4, 1}, {4, 8, 1}, {4, 12, 1}, {3, 16, 1}, {3, 18, 3}, {7, 0, 1}}},
         {5, SP_TYPE_MTP, RoleType::PREFILL,
-         {{4, 0, 1}, {4, 4, 1}, {4, 8, 1}, {4, 12, 1}, {3, 16, 1}, {15, 14, 3}, {7, 0, 1}}},
+         {{4, 0, 1}, {4, 4, 1}, {4, 8, 1}, {4, 12, 1}, {3, 16, 1}, {3, 18, 3}, {7, 0, 1}}},
         {std::numeric_limits<int>::max(), SP_TYPE_NONE, RoleType::PREFILL,
          {{19, 0, 1}, {57, 0, 3}, {7, 0, 1}}},
     };
+    const std::vector<std::string> expected_tags{"first", "last"};
     for (const auto& test_case : cases) {
         CustomConfig config;
         config.warm_up                  = true;
@@ -899,7 +1711,6 @@ TEST_F(NormalEngineTest, testPpChunkedPrefillWarmupUsesStageCacheAndChunkShapes)
                                             << ", role=" << test_case.role << ", stage=" << stage);
             params.parallelism_config.pp_rank    = stage;
             params.parallelism_config.world_rank = stage;
-            const std::string tag                = stage == 0 ? "first" : "last";
             auto proposal = stage == 1 && test_case.type != SP_TYPE_NONE ? makeLocalProposalParams(params) : nullptr;
             PPWarmupFactoryGuard      factories;
             std::vector<ForwardShape> shapes;
@@ -910,8 +1721,10 @@ TEST_F(NormalEngineTest, testPpChunkedPrefillWarmupUsesStageCacheAndChunkShapes)
                     const auto& cache = init.cache_manager->cacheConfig();
                     EXPECT_EQ(cache.layer_num, 1u);
                     EXPECT_EQ(cache.global_layer_begin, static_cast<uint32_t>(stage));
-                    EXPECT_EQ(cache.groupTags(), (std::vector<std::string>{tag}));
-                    EXPECT_EQ(cache.group(tag).block_num, 2u);
+                    EXPECT_EQ(cache.groupTags(), expected_tags);
+                    EXPECT_EQ(cache.layerIdsForGroup(expected_tags[stage]), std::vector<int>{0});
+                    EXPECT_TRUE(cache.layerIdsForGroup(expected_tags[1 - stage]).empty());
+                    EXPECT_EQ(cache.group(expected_tags[stage]).block_num, 2u);
                 }
                 // Stop on the final system-prompt shape, after the real chunk loop and row-heavy shape.
                 return std::make_unique<PPWarmupProbeModel>(
@@ -923,9 +1736,10 @@ TEST_F(NormalEngineTest, testPpChunkedPrefillWarmupUsesStageCacheAndChunkShapes)
                         EXPECT_TRUE(input.warmup);
                         EXPECT_TRUE(input.is_fake_stream);
                         EXPECT_EQ(input.sequence_lengths.numel(), 0);
-                        EXPECT_EQ(input.kv_cache_group_tags, (std::vector<std::string>{tag}));
-                        EXPECT_TRUE(input.kv_cache_block_id.eq(0).all().item<bool>());
-                        EXPECT_TRUE(input.kv_cache_kernel_block_id.eq(0).all().item<bool>());
+                        EXPECT_EQ(input.kv_cache_group_tags, expected_tags);
+                        // Prefill warmup aliases logical pages to the first nonzero physical block.
+                        EXPECT_TRUE(input.kv_cache_block_id.eq(1).all().item<bool>());
+                        EXPECT_TRUE(input.kv_cache_kernel_block_id.eq(1).all().item<bool>());
                     },
                     test_case.shapes.size());
             };
@@ -958,14 +1772,14 @@ TEST_F(NormalEngineTest, testPpDecodeWarmupUsesStageCacheAndSpeculativeHeadroom)
     params.sp_config.gen_num_per_cycle              = 3;
     params.sp_config.sp_dspark_mask_token_id        = 99;
 
+    const std::vector<std::string> expected_tags{"first", "last"};
     for (auto type : {SP_TYPE_NONE, SP_TYPE_MTP, SP_TYPE_EAGLE, SP_TYPE_DSPARK}) {
         for (int stage : {0, 1}) {
             SCOPED_TRACE(::testing::Message() << "type=" << type << ", stage=" << stage);
             params.sp_config.type                = type;
             params.parallelism_config.pp_rank    = stage;
             params.parallelism_config.world_rank = stage;
-            const std::string tag                = stage == 0 ? "first" : "last";
-            const int         warmup_length      = type == SP_TYPE_NONE ? 63 : type == SP_TYPE_DSPARK ? 55 : 57;
+            const int warmup_length              = type == SP_TYPE_NONE ? 63 : type == SP_TYPE_DSPARK ? 55 : 57;
             std::unique_ptr<ProposeModelEngineInitParams> proposal;
             if (stage == 1 && type != SP_TYPE_NONE) {
                 auto modules = std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
@@ -982,20 +1796,24 @@ TEST_F(NormalEngineTest, testPpDecodeWarmupUsesStageCacheAndSpeculativeHeadroom)
                     const auto& cache = init.cache_manager->cacheConfig();
                     EXPECT_EQ(cache.layer_num, 1u);
                     EXPECT_EQ(cache.global_layer_begin, static_cast<uint32_t>(stage));
-                    EXPECT_EQ(cache.groupTags(), (std::vector<std::string>{tag}));
-                    EXPECT_EQ(cache.group(tag).block_num, 2u);
+                    EXPECT_EQ(cache.groupTags(), expected_tags);
+                    EXPECT_EQ(cache.layerIdsForGroup(expected_tags[stage]), std::vector<int>{0});
+                    EXPECT_TRUE(cache.layerIdsForGroup(expected_tags[1 - stage]).empty());
+                    EXPECT_EQ(cache.group(expected_tags[stage]).block_num, 2u);
                 }
                 return std::make_unique<PPWarmupProbeModel>(stage, [&](const GptModelInputs& input) {
                     saw_warmup = true;
                     EXPECT_TRUE(input.warmup);
-                    EXPECT_EQ(input.kv_cache_group_tags, (std::vector<std::string>{tag}));
+                    EXPECT_EQ(input.kv_cache_group_tags, expected_tags);
                     ASSERT_GT(input.sequence_lengths.numel(), 0);
                     EXPECT_TRUE(input.input_lengths.eq(warmup_length).all().item<bool>());
                     EXPECT_TRUE(input.sequence_lengths.eq(warmup_length - 1).all().item<bool>());
                     ASSERT_TRUE(input.kv_cache_block_id.defined());
                     ASSERT_TRUE(input.kv_cache_kernel_block_id.defined());
                     EXPECT_EQ(input.kv_cache_block_id.sizes().vec(),
-                              (std::vector<int64_t>{1, input.input_lengths.numel(), 32}));
+                              (std::vector<int64_t>{static_cast<int64_t>(expected_tags.size()),
+                                                    input.input_lengths.numel(),
+                                                    32}));
                     EXPECT_EQ(input.kv_cache_kernel_block_id.sizes().vec(), input.kv_cache_block_id.sizes().vec());
                     EXPECT_TRUE(input.kv_cache_block_id.eq(0).all().item<bool>());
                     EXPECT_TRUE(input.kv_cache_kernel_block_id.eq(0).all().item<bool>());
@@ -1056,6 +1874,113 @@ TEST_F(NormalEngineTest, testPrefillOnlyReturnsOneEmptyOutput) {
     EXPECT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
 }
 
+TEST_F(NormalEngineTest, testPrefillTimelineFromActualForward) {
+    namespace memory_exporter = opentelemetry::exporter::memory;
+    telemetry::TelemetryRuntime::shutdown(5000);
+    std::shared_ptr<memory_exporter::InMemorySpanData> span_data;
+    auto                       exporter = memory_exporter::InMemorySpanExporterFactory::Create(span_data);
+    telemetry::TelemetryConfig trace_config;
+    trace_config.enabled = true;
+    trace_config.role    = "prefill";
+    ASSERT_TRUE(telemetry::TelemetryRuntime::initWithExporter(std::move(exporter), trace_config));
+
+    GenerateStream::TimeInfo times;
+    bool                     request_ok = false;
+    {
+        CustomConfig config;
+        config.role_type                       = RoleType::PREFILL;
+        auto engine                            = createMockEngine(config);
+        auto query                             = std::make_shared<GenerateInput>();
+        query->begin_time_us                   = autil::TimeUtility::currentTimeInMicroSeconds();
+        query->input_ids                       = torch::tensor({1, 2, 3, 4}, torch::kInt32);
+        query->generate_config                 = std::make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens = 0;
+        auto stream                            = engine->enqueue(query);
+        auto output                            = stream->nextOutput();
+        request_ok =
+            output.ok() && output.value().generate_outputs.size() == 1 && output.value().generate_outputs[0].finished;
+        const auto first_times = stream->getTimeInfo();
+        ASSERT_EQ(first_times.prefill_previous_release_us, 0);
+        stream->recordPrefillPreviousReleaseTime(first_times.prefill_forward_time_us + 1);
+        times = stream->getTimeInfo();
+        EXPECT_EQ(times.prefill_previous_release_us, 0);
+    }
+
+    EXPECT_TRUE(request_ok);
+    EXPECT_GT(times.begin_time_us, 0);
+    EXPECT_TRUE(times.running_started);
+    EXPECT_GE(times.scheduler_enqueue_time_us, times.begin_time_us);
+    EXPECT_LE(times.scheduler_enqueue_time_us, times.can_run_time_us);
+    EXPECT_LE(times.can_run_time_us, times.kv_ready_time_us);
+    EXPECT_LE(times.kv_ready_time_us, times.prefill_dispatch_time_us);
+    EXPECT_LE(times.prefill_dispatch_time_us, times.prefill_forward_time_us);
+    EXPECT_GT(times.prefill_forward_time_us, 0);
+    EXPECT_LE(times.prefill_previous_release_us, times.prefill_dispatch_time_us);
+
+    auto                   parent = telemetry::TelemetryRuntime::tracer()->StartSpan("prefill_actual_forward");
+    telemetry::PhaseTiming timing;
+    timing.begin_time_us               = times.begin_time_us;
+    timing.running_started             = times.running_started;
+    timing.running_started_time_us     = times.running_started_time_us;
+    timing.generation_done             = times.generation_done;
+    timing.generation_done_time_us     = times.generation_done_time_us;
+    timing.synthesis_end_time_us       = autil::TimeUtility::currentTimeInMicroSeconds();
+    timing.scheduler_enqueue_time_us   = times.scheduler_enqueue_time_us;
+    timing.can_run_time_us             = times.can_run_time_us;
+    timing.kv_ready_time_us            = times.kv_ready_time_us;
+    timing.prefill_previous_release_us = times.prefill_previous_release_us;
+    timing.prefill_dispatch_time_us    = times.prefill_dispatch_time_us;
+    timing.prefill_forward_time_us     = times.prefill_forward_time_us;
+    EXPECT_LE(times.prefill_forward_time_us, timing.synthesis_end_time_us);
+    EXPECT_TRUE(telemetry::TelemetryRuntime::isActive());
+    telemetry::synthesizePhaseSpans(parent, timing, telemetry::PhaseRole::Prefill, request_ok);
+    parent->End();
+    EXPECT_TRUE(telemetry::TelemetryRuntime::shutdown(5000));
+
+    const auto                                 spans           = span_data->GetSpans();
+    const opentelemetry::sdk::trace::SpanData* exported_parent = nullptr;
+    for (const auto& span : spans) {
+        if (span->GetName() == "prefill_actual_forward") {
+            exported_parent = span.get();
+        }
+    }
+    ASSERT_NE(exported_parent, nullptr);
+    const auto& attrs = exported_parent->GetAttributes();
+    const auto  value = [&](const char* key) {
+        auto it = attrs.find(key);
+        return it == attrs.end() ? int64_t{-1} : opentelemetry::nostd::get<int64_t>(it->second);
+    };
+    const int64_t admission = value(telemetry::kAttrRtpLlmPrefillAdmissionQueueWaitUs);
+    const int64_t acquire   = value(telemetry::kAttrRtpLlmPrefillKvCacheAcquireWallUs);
+    const int64_t early     = value(telemetry::kAttrRtpLlmPrefillEarlyBatchPrepareWallUs);
+    const int64_t previous  = value(telemetry::kAttrRtpLlmPrefillPreviousBatchWaitUs);
+    const int64_t final     = value(telemetry::kAttrRtpLlmPrefillFinalPrepareWallUs);
+    EXPECT_GE(admission, 0);
+    EXPECT_GE(acquire, 0);
+    EXPECT_EQ(early, 0);
+    EXPECT_GE(previous, 0);
+    EXPECT_GE(final, 0);
+    EXPECT_EQ(admission + acquire + early + previous + final,
+              times.prefill_forward_time_us - times.scheduler_enqueue_time_us);
+}
+
+TEST_F(NormalEngineTest, testPipelineParallelismRejectsCompactLogprobsBeforeScheduling) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    engine->parallelism_config.pp_size = 2;
+    auto query                              = make_shared<GenerateInput>();
+    query->input_ids                        = torch::tensor({1, 2}, torch::kInt32);
+    query->generate_config                  = make_shared<GenerateConfig>();
+    query->generate_config->return_logprobs = true;
+
+    auto stream = engine->makeStream(query);
+    EXPECT_EQ(stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+    query->generate_config->return_logprobs  = false;
+    query->generate_config->return_all_probs = ReturnAllProbsMode::DEFAULT;
+    EXPECT_FALSE(engine->makeStream(query)->hasError());
+}
+
 TEST_F(NormalEngineTest, testDecodeRoleRejectsPrefillOnlyBeforeScheduling) {
     CustomConfig config;
     config.role_type = RoleType::DECODE;
@@ -1082,6 +2007,62 @@ TEST_F(NormalEngineTest, testDecodeRoleRejectsPrefillOnlyBeforeScheduling) {
     ASSERT_NE(positive_stream, nullptr);
     EXPECT_FALSE(positive_stream->hasError());
     EXPECT_EQ(positive_stream->curBlocksNum(), 0);
+}
+
+TEST_F(NormalEngineTest, testSpeculativeAdmissionRejectsMultiSequenceEvenWhenDraftIsDisabled) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+
+    auto make_query = [](int mode, bool disabled) {
+        auto query                                   = make_shared<GenerateInput>();
+        query->input_ids                             = torch::tensor({1, 2, 3, 4}, torch::kInt32);
+        query->generate_config                       = make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens       = 1;
+        query->generate_config->force_disable_sp_run = disabled;
+        query->generate_config->return_all_probs     = ReturnAllProbsMode::ORIGINAL;
+        query->generate_config->num_return_sequences = mode == 0 ? 2 : 1;
+        query->generate_config->num_beams            = mode == 1 ? 2 : 1;
+        query->generate_config->variable_num_beams   = mode == 2 ? std::vector<int>{1, 2} : std::vector<int>{};
+        return query;
+    };
+    for (auto type : {SP_TYPE_MTP, SP_TYPE_EAGLE, SP_TYPE_DSPARK}) {
+        engine->sp_config.type = type;
+        for (int mode = 0; mode < 3; ++mode) {
+            for (bool disabled : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << "type=" << type << ", mode=" << mode << ", disabled=" << disabled);
+                auto query  = make_query(mode, disabled);
+                auto stream = engine->makeStream(query);
+                EXPECT_TRUE(stream->hasError());
+                EXPECT_EQ(stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+                EXPECT_EQ(stream->curBlocksNum(), 0);
+
+                auto [accepted, streams] = engine->enqueueMultiple({query});
+                EXPECT_EQ(accepted, std::vector<bool>{false});
+                ASSERT_EQ(streams.size(), 1);
+                EXPECT_EQ(streams[0]->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+                EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+                EXPECT_EQ(query->generate_config->force_disable_sp_run, disabled);
+                EXPECT_EQ(query->generate_config->return_all_probs, ReturnAllProbsMode::ORIGINAL);
+            }
+        }
+    }
+    auto fake        = make_query(0, true);
+    fake->fake_query = true;
+    EXPECT_FALSE(engine->makeStream(fake)->hasError());
+
+    auto single                                   = make_query(0, true);
+    single->generate_config->num_return_sequences = 1;
+    EXPECT_FALSE(engine->makeStream(single)->hasError());
+
+    engine->parallelism_config.pp_size          = 2;
+    engine->sp_config.type                      = SP_TYPE_EAGLE;
+    auto pp_query                               = make_query(0, true);
+    pp_query->generate_config->return_all_probs = ReturnAllProbsMode::NONE;
+    EXPECT_FALSE(engine->makeStream(pp_query)->hasError());
+
+    engine->parallelism_config.pp_size = 1;
+    engine->sp_config.type             = SP_TYPE_NONE;
+    EXPECT_FALSE(engine->makeStream(make_query(1, true))->hasError());
 }
 
 TEST_F(NormalEngineTest, testDirectEngineEntriesConvertPrefillValidationErrorsToStreamErrors) {
@@ -1162,7 +2143,8 @@ TEST_F(NormalEngineTest, testEnqueueMultipleRejectsMixedModesBeforeRoleFiltering
 
 TEST_F(NormalEngineTest, testEnqueueMultipleIgnoresInvalidStreamForModeCheck) {
     CustomConfig config;
-    auto         engine = createMockEngine(config);
+    // Inspect enqueue state before any background step can finish the valid request.
+    auto engine = createMockEngine(config, false);
 
     auto make_query = [](int max_new_tokens, int min_new_tokens) {
         auto query                             = make_shared<GenerateInput>();
@@ -1391,6 +2373,90 @@ TEST_F(NormalEngineTest, testSimple) {
         auto output2 = stream->nextOutput();
         ASSERT_TRUE(!output2.ok());
     }
+
+    startKmonServiceStatus(nullptr);
+    setKmonServiceServing(true);
+    struct StopFrontendTestMetrics {
+        ~StopFrontendTestMetrics() {
+            stopKmonServiceStatus();
+        }
+    } stop_frontend_test_metrics;
+
+    // test non-streaming query with AuxInfo-only frontend metric progress
+    {
+        std::shared_ptr<GenerateInput> query              = make_shared<GenerateInput>();
+        query->input_ids                                  = torch::tensor({1, 2, 3, 4, 5, 6, 7}, torch::kInt32);
+        query->generate_config                            = make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens            = 5;
+        query->generate_config->is_streaming              = false;
+        query->generate_config->frontend_metric_streaming = true;
+
+        shared_ptr<GenerateStream> stream = engine->enqueue(query);
+        ASSERT_TRUE(stream != nullptr);
+
+        GenerateOutputs final_output;
+        int             previous_output_len     = 0;
+        int64_t         previous_generate_count = 0;
+        while (true) {
+            auto output = stream->nextOutput();
+            ASSERT_TRUE(output.ok());
+            if (!output.value().frontend_metric_only) {
+                final_output = std::move(output.value());
+                break;
+            }
+            const auto& generated = output.value().generate_outputs[0];
+            ASSERT_FALSE(generated.output_ids.defined());
+            ASSERT_GE(generated.aux_info.step_output_len, 0);
+            ASSERT_GE(generated.aux_info.output_len, previous_output_len);
+            ASSERT_LE(generated.aux_info.output_len, 5);
+            previous_output_len = generated.aux_info.output_len;
+            if (output.value().frontend_generate_token_num.has_value()) {
+                ASSERT_GE(output.value().frontend_generate_token_num.value(), previous_generate_count);
+                previous_generate_count = output.value().frontend_generate_token_num.value();
+                ASSERT_TRUE(output.value().frontend_generate_execute_time_us.has_value());
+            }
+        }
+
+        ASSERT_FALSE(final_output.frontend_metric_only);
+        const auto& generated = final_output.generate_outputs[0];
+        ASSERT_TRUE(generated.output_ids.defined());
+        ASSERT_EQ(generated.output_ids.numel(), 5);
+        ASSERT_EQ(generated.aux_info.output_len, 5);
+        ASSERT_TRUE(final_output.frontend_generate_token_num.has_value());
+        ASSERT_EQ(final_output.frontend_generate_token_num.value(), 4);
+        ASSERT_TRUE(final_output.frontend_context_token_num.has_value());
+        ASSERT_EQ(final_output.frontend_context_token_num.value(), 7);
+        ASSERT_TRUE(final_output.frontend_generate_execute_time_us.has_value());
+        ASSERT_GT(final_output.frontend_generate_execute_time_us.value(), 0);
+
+        auto exhausted = stream->nextOutput();
+        ASSERT_FALSE(exhausted.ok());
+    }
+
+    // A one-token request has no later decode frame. Its terminal response must
+    // therefore carry the prefill counters from the same engine step.
+    {
+        std::shared_ptr<GenerateInput> query              = make_shared<GenerateInput>();
+        query->input_ids                                  = torch::tensor({1, 2, 3, 4, 5, 6, 7}, torch::kInt32);
+        query->generate_config                            = make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens            = 1;
+        query->generate_config->is_streaming              = false;
+        query->generate_config->frontend_metric_streaming = true;
+
+        shared_ptr<GenerateStream> stream = engine->enqueue(query);
+        ASSERT_TRUE(stream != nullptr);
+
+        auto final_output = stream->nextOutput();
+        ASSERT_TRUE(final_output.ok());
+        ASSERT_FALSE(final_output.value().frontend_metric_only);
+        ASSERT_TRUE(final_output.value().frontend_context_token_num.has_value());
+        ASSERT_EQ(final_output.value().frontend_context_token_num.value(), 7);
+        ASSERT_TRUE(final_output.value().frontend_context_execute_time_us.has_value());
+        ASSERT_GT(final_output.value().frontend_context_execute_time_us.value(), 0);
+
+        auto exhausted = stream->nextOutput();
+        ASSERT_FALSE(exhausted.ok());
+    }
 }
 
 TEST_F(NormalEngineTest, testParallelDispatchMultipleRequests) {
@@ -1432,11 +2498,18 @@ TEST_F(NormalEngineTest, testChunkedPrefillWarmupStartup) {
     auto engine                     = createMockEngine(config);
 
     // Token-heavy: one row walks the 19-token prompt in budget-4 chunks. Row-heavy: four rows
-    // each execute four tokens after a block-aligned 14-token synthetic prefix. The 7-token
-    // whole-segment shape runs once during warmup and once while constructing the system prompt.
+    // share the budget, each executing one token after a block-aligned 18-token synthetic prefix.
+    // The 7-token whole-segment shape runs once during warmup and once for the system prompt.
     ASSERT_EQ(*config.forward_shapes,
               (std::vector<ForwardShape>{
-                  {4, 0, 1}, {4, 4, 1}, {4, 8, 1}, {4, 12, 1}, {3, 16, 1}, {16, 14, 4}, {7, 0, 1}, {7, 0, 1}}));
+                  {4, 0, 1},
+                  {4, 4, 1},
+                  {4, 8, 1},
+                  {4, 12, 1},
+                  {3, 16, 1},
+                  {4, 18, 4},
+                  {7, 0, 1},
+                  {7, 0, 1}}));
     const auto& cache_config = engine->resourceContext().cache_manager->cacheConfig();
     ASSERT_EQ(cache_config.groups().size(), 1u);
     ASSERT_EQ(cache_config.groups().front().block_num, 100u);
@@ -1465,7 +2538,7 @@ TEST_F(NormalEngineTest, testChunkedPrefillWarmupAlignsPrefixWithOddBudget) {
     config.forward_shapes     = std::make_shared<std::vector<ForwardShape>>();
     (void)createMockEngine(config);
 
-    // Middle chunks align to two-token blocks; the five-token row-heavy query keeps prefix 14.
+    // Middle chunks align to two-token blocks; five row-heavy rows share the budget after prefix 18.
     ASSERT_EQ(*config.forward_shapes,
               (std::vector<ForwardShape>{
                   {4, 0, 1},
@@ -1473,7 +2546,7 @@ TEST_F(NormalEngineTest, testChunkedPrefillWarmupAlignsPrefixWithOddBudget) {
                   {4, 8, 1},
                   {4, 12, 1},
                   {3, 16, 1},
-                  {25, 14, 5},
+                  {5, 18, 5},
               }));
 }
 
@@ -1486,12 +2559,12 @@ TEST_F(NormalEngineTest, testChunkedPrefillGenerationGraphWarmupUsesChunkShapes)
     ModelConfig   model_config;
     RuntimeConfig runtime_config;
     KVCacheConfig kv_cache_config;
-    auto params = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
-    params.parallelism_config.role_type                             = RoleType::PDFUSION;
-    params.hw_kernel_config.enable_cuda_graph                       = true;
+    auto          params                = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
+    params.parallelism_config.role_type = RoleType::PDFUSION;
+    params.hw_kernel_config.enable_cuda_graph                        = true;
     params.hw_kernel_config.generation_prefill_capture_token_buckets = {4, 8};
 
-    auto forward_shapes = std::make_shared<std::vector<ForwardShape>>();
+    auto forward_shapes                = std::make_shared<std::vector<ForwardShape>>();
     NormalExecutor::test_model_factory = [vocab = model_config.vocab_size, forward_shapes](const GptModelInitParams&) {
         return std::make_unique<MockModel>(vocab, forward_shapes);
     };
@@ -1510,16 +2583,16 @@ TEST_F(NormalEngineTest, testChunkedPrefillGenerationGraphWarmupUsesChunkShapes)
                   {4, 8, 1},
                   {4, 12, 1},
                   {3, 16, 1},
-                  {16, 14, 4},
+                  {4, 18, 4},
               }));
 }
 
 TEST_F(NormalEngineTest, testChunkedPrefillLossWarmupUsesWholeSegment) {
     CustomConfig config;
-    config.warm_up             = true;
-    config.warm_up_with_loss   = true;
-    config.prefill_chunk_size  = 4;
-    config.forward_shapes      = std::make_shared<std::vector<ForwardShape>>();
+    config.warm_up            = true;
+    config.warm_up_with_loss  = true;
+    config.prefill_chunk_size = 4;
+    config.forward_shapes     = std::make_shared<std::vector<ForwardShape>>();
     (void)createMockEngine(config);
 
     ASSERT_EQ(*config.forward_shapes, (std::vector<ForwardShape>{{19 * 128, 0, 128}}));
@@ -1672,6 +2745,82 @@ TEST_F(NormalEngineTest, testReuseCache) {
         ASSERT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
         auto output2 = stream->nextOutput();
         ASSERT_TRUE(!output2.ok());
+    }
+}
+
+TEST_F(NormalEngineTest, WarmPrefixReuseFollowsGenerationCaptureAdmission) {
+    class AdmissionModel: public MockModel {
+    public:
+        using MockModel::MockModel;
+        MOCK_METHOD(HiddenStateCaptureAdmissionResult, tryReserveHiddenStateCapture, (int64_t, int64_t), (override));
+    };
+    autil::EnvGuard ignore_switches("RTP_LLM_IGNORE_REQUEST_CACHE_SWITCHES", "1");
+    CustomConfig config;
+    config.reuse_cache      = true;
+    config.tokens_per_block = 2;
+    ModelConfig   model_config;
+    RuntimeConfig runtime_config;
+    KVCacheConfig kv_cache_config;
+    auto params = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
+    params.model_config_.hidden_state_capture_layer_ids = {0};
+    struct RestoreFactory {
+        NormalExecutor::ModelFactory previous = std::move(NormalExecutor::test_model_factory);
+        ~RestoreFactory() { NormalExecutor::test_model_factory = std::move(previous); }
+    } restore_factory;
+    NormalExecutor::test_model_factory = [vocab = model_config.vocab_size](const GptModelInitParams&) {
+        auto model = std::make_unique<AdmissionModel>(vocab);
+        EXPECT_CALL(*model, tryReserveHiddenStateCapture(3, 7))
+            .WillOnce(testing::Return(HiddenStateCaptureAdmissionResult{ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE,
+                                                                        "quota full"}));
+        EXPECT_CALL(*model, tryReserveHiddenStateCapture(4, 9))
+            .WillOnce(testing::Return(HiddenStateCaptureAdmissionResult{
+                std::make_shared<HiddenStateCaptureReservation>([]() noexcept {})}));
+        return model;
+    };
+    auto engine = std::make_shared<NormalEngine>(params, nullptr);
+    ASSERT_TRUE(engine->startLoop().ok());
+    ASSERT_TRUE(engine->resourceContext().ignore_request_cache_switches);
+    ASSERT_TRUE(engine->resourceContext().reuse_cache);
+    ASSERT_TRUE(engine->resourceContext().enable_device_cache);
+
+    // Each ordinary completion adds one full device block. Re-reading the admitted prompt
+    // distinguishes blocks stored by the denied request from an incorrect insert by capture.
+    struct Case {
+        const char* name;
+        int         request_id;
+        int         length;
+        bool        requested;
+        bool        admitted;
+        int         reuse_length;
+    };
+    for (const auto& c : {Case{"cold seed", 1, 3, false, false, 0},
+                          Case{"capture off", 2, 5, false, false, 2},
+                          Case{"quota denied", 3, 7, true, false, 4},
+                          Case{"admitted", 4, 9, true, true, 0},
+                          Case{"read after capture", 5, 9, false, false, 6}}) {
+        SCOPED_TRACE(c.name);
+        auto query                                    = std::make_shared<GenerateInput>();
+        query->request_id                             = c.request_id;
+        query->input_ids                              = torch::arange(1, c.length + 1, torch::kInt32);
+        query->generate_config                        = std::make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens        = 1;
+        query->generate_config->reuse_cache           = false;
+        query->generate_config->capture_hidden_states = c.requested;
+        auto stream = engine->makeStream(query);
+        ASSERT_FALSE(stream->hasError()) << stream->stopReason();
+        ASSERT_EQ(stream->hasHiddenStateCaptureReservation(), c.admitted);
+        stream->reportEvent(StreamEvents::CanRun);
+        ASSERT_EQ(stream->moveToNext(), StreamState::RUNNING);
+        EXPECT_EQ(stream->reuseLength(), c.reuse_length);
+        EXPECT_EQ(stream->contextLength(), c.length - c.reuse_length);
+        EXPECT_EQ(stream->canExecuteReservedHiddenStateCapture(), c.admitted);
+        if (c.admitted) {
+            // A skipped forward releases quota, but must not insert this prompt into the warm cache.
+            stream->cancelHiddenStateCapture();
+            EXPECT_FALSE(stream->streamCacheResource().reuseCache());
+        }
+        stream->reportEvent(StreamEvents::GenerateDone);
+        ASSERT_EQ(stream->moveToNext(), StreamState::FINISHED);
     }
 }
 

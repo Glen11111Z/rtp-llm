@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -8,9 +7,9 @@
 #include <vector>
 
 #include "rtp_llm/cpp/cache/AsyncContext.h"
+#include "rtp_llm/cpp/cache/Types.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTree.h"
-#include "rtp_llm/cpp/cache/block_tree_cache/load/LoadJoinRegistry.h"
-#include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheMetricsReporter.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/metrics/BlockTreeCacheMetricsReporter.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/BlockTreeEvictor.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/GroupSet.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
@@ -21,12 +20,17 @@ namespace rtp_llm {
 class BatchPrivateBlockRegistry;
 class BlockTransferDispatcher;
 class BlockTreeTaskPool;
+struct CacheStageContext;
 
 struct BlockTreeMatchResult {
+    ReuseAccounting                                     reuse_accounting;
     size_t                                              matched_device_blocks{0};
+    size_t                                              matched_device_host_blocks{0};
+    // Subset of matched_device_blocks served by batch-private overlays.
+    size_t                                              matched_private_blocks{0};
     std::vector<MultiNodeResource>                      matched_device_resources;
     std::shared_ptr<LoadAsyncContext>                   async_context;
-    std::vector<BlockTreeCacheReuseTimeMetricsSnapshot> reuse_time_metrics_snapshots;
+    std::vector<BlockTreeCacheReuseTimeMetrics>         reuse_time_metrics;
 };
 
 // Owns matching and the complete lower-tier-to-device load workflow.
@@ -34,8 +38,6 @@ struct BlockTreeMatchResult {
 class BlockTreeLoader {
 public:
     // Invoked with the shared cache mutex held.
-    using SettledFn = std::function<void(bool check_watermark)>;
-
     BlockTreeLoader(BlockTree*                      tree,
                     BlockTreeEvictor&               evictor,
                     BlockTransferDispatcher*        transfer_dispatcher,
@@ -47,46 +49,55 @@ public:
                     bool                            enable_device_cache,
                     std::shared_ptr<StorageBackend> storage_backend,
                     BatchPrivateBlockRegistry*      batch_private_registry,
-                    SettledFn                       settled);
+                    std::function<void()>           schedule_capacity_check);
 
     // The caller must hold the shared BlockTreeCache mutex.
-    // epoch > 0 restricts the lookup to device-resident data and additionally
-    // matches batch-private blocks published by same-epoch sibling streams.
+    // batch_epoch > 0 restricts the lookup to device-resident data and
+    // additionally matches batch-private blocks published by same-epoch
+    // sibling streams.
     BlockTreeMatchResult matchLocked(const CacheKeysType&               cache_keys,
-                                     const std::function<bool(size_t)>& valid_prefix = {},
-                                     int64_t                            epoch        = 0);
+                                     const std::function<bool(size_t)>& valid_prefix           = {},
+                                     bool                               enable_storage_backend = true,
+                                     std::optional<int64_t>             request_id             = {},
+                                     bool                               skip_linear            = false,
+                                     int64_t                            batch_epoch            = 0);
     BlockIndicesType     matchedBlocksForGroup(std::string_view                      group_tag,
                                                const std::vector<MultiNodeResource>& matched_resources) const;
     bool                 abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
     void                 shutdown();
 
 private:
-    bool                                                validMatch(std::vector<TreeNode*>&            path,
-                                                                   std::vector<bool>&                 candidate_valid,
-                                                                   const std::function<bool(size_t)>& valid_prefix) const;
-    void                 collectReuseTimeSnapshots(TreeNode*                                            node,
-                                                   size_t                                               group_set_id,
-                                                   uint64_t                                             access_seq,
-                                                   int64_t                                              access_time_us,
-                                                   std::vector<BlockTreeCacheReuseTimeMetricsSnapshot>& snapshots);
-    BlockTreeMatchResult                                createMatchResult(std::vector<TreeNode*>&            path,
-                                                                          const CacheKeysType&               cache_keys,
-                                                                          const std::function<bool(size_t)>& valid_prefix,
-                                                                          int64_t                            epoch);
-    StorageRequest makeStorageRequest(const CacheKeysType& cache_keys, size_t local_matched_blocks_num) const;
-    bool           commitLoad(const std::shared_ptr<LoadAsyncContext>& context);
-    void           abortLoadLocked(const std::vector<TransferDescriptor>& load_descs,
-                                   const std::vector<bool>&               joined_loads,
-                                   size_t                                 prepared_desc_count,
-                                   uint64_t                               context_id,
-                                   bool                                   release_transferred_refs);
-    void           runLoadTask(const LoadTaskRunner::TaskPtr& task);
-    void           scheduleContextSettlement(const LoadTaskRunner::TaskPtr&           task,
-                                             const std::shared_ptr<LoadAsyncContext>& context);
-    bool           validateLoadTaskLocked(const LoadTaskRunner::Task& task) const;
-    bool           settleLoadLocked(LoadTaskRunner::Task&                           task,
-                                    bool                                            aggregate_success,
-                                    std::vector<std::shared_ptr<LoadAsyncContext>>& joined_contexts);
+    bool                 validMatch(std::vector<TreeNode*>&            path,
+                                    std::vector<bool>&                 candidate_valid,
+                                    const std::function<bool(size_t)>& valid_prefix,
+                                    bool                               skip_linear) const;
+    void                 collectReuseTimeMetrics(TreeNode*                                    node,
+                                                 size_t                                       group_set_id,
+                                                 uint64_t                                     access_seq,
+                                                 int64_t                                      access_time_us,
+                                                 std::vector<BlockTreeCacheReuseTimeMetrics>& metrics_list);
+    BlockTreeMatchResult createMatchResult(std::vector<TreeNode*>&            path,
+                                           const std::vector<bool>&           candidate_valid,
+                                           const CacheKeysType&               cache_keys,
+                                           const std::function<bool(size_t)>& valid_prefix,
+                                           bool                               enable_storage_backend,
+                                           std::optional<int64_t>             request_id,
+                                           bool                               skip_linear,
+                                           int64_t                            batch_epoch);
+    StorageRequest
+         makeStorageRequest(const CacheKeysType& cache_keys, size_t local_matched_blocks_num, bool skip_linear) const;
+    bool commitLoad(const std::shared_ptr<LoadAsyncContext>& context);
+    void abortLoadLocked(const std::vector<TransferDescriptor>&             load_descs,
+                         const std::vector<bool>&                           joined_loads,
+                         const std::vector<std::shared_ptr<LoadOperation>>& operations,
+                         bool                                               release_transferred_refs);
+    void scheduleLoadSettlement(const std::shared_ptr<LoadTask>&         task,
+                                const std::shared_ptr<LoadAsyncContext>& context);
+    bool validateLoadTaskLocked(const LoadTask& task) const;
+    bool settleLoadLocked(LoadTask&                task,
+                          bool                     aggregate_success,
+                          bool&                    host_success,
+                          const CacheStageContext& stage_context);
 
     bool changeTransferState(TreeNode*             node,
                              size_t                group_set_id,
@@ -95,16 +106,16 @@ private:
 
     BlockTree*                              tree_;
     BlockTreeEvictor&                       evictor_;
-    BlockTransferDispatcher*                transfer_dispatcher_;
     BlockTreeTaskPool*                      task_pool_;
     BlockTreeCacheMetricsReporter&          metrics_reporter_;
     std::mutex&                             mutex_;
+    const int                               host_timeout_ms_;
+    const int                               disk_timeout_ms_;
     bool                                    enable_device_cache_{true};
     std::shared_ptr<StorageBackend>         storage_backend_;
     BatchPrivateBlockRegistry*              batch_private_registry_{nullptr};
-    SettledFn                               settled_;
+    std::function<void()>                   schedule_capacity_check_;
     LoadTaskRunner                          load_task_runner_;
-    LoadJoinRegistry                        load_join_registry_;
     std::shared_ptr<LoadContextCoordinator> load_context_coordinator_;
 };
 

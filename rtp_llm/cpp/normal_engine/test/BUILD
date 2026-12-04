@@ -13,9 +13,29 @@ cc_import(
     shared_library = "@pip_gpu_cuda13_torch_torch//:site-packages/torch/lib/libtorch_nvshmem.so",
 )
 
+cc_library(
+    name = "cuda13_arm_torch_runtime",
+    # Torch 2.11 ARM bundles these outside the legacy torch.libs directory.
+    # Test executables need explicit link and runfiles dependencies.
+    srcs = [
+        "@pip_cuda13_arm_torch_torch//:site-packages/torch/lib/libarm_compute.so",
+        "@pip_cuda13_arm_torch_torch//:site-packages/torch/lib/libarm_compute_graph.so",
+        "@pip_cuda13_arm_torch_torch//:site-packages/torch/lib/libgfortran.so.5",
+        "@pip_cuda13_arm_torch_torch//:site-packages/torch/lib/libnvpl_blas_core.so.0",
+        "@pip_cuda13_arm_torch_torch//:site-packages/torch/lib/libnvpl_blas_lp64_gomp.so.0",
+        "@pip_cuda13_arm_torch_torch//:site-packages/torch/lib/libnvpl_lapack_core.so.0",
+        "@pip_cuda13_arm_torch_torch//:site-packages/torch/lib/libnvpl_lapack_lp64_gomp.so.0",
+        "@pip_cuda13_arm_torch_torch//:site-packages/torch/lib/libtorch_nvshmem.so",
+        "@pip_cuda13_arm_torch_nvidia_nvshmem_cu13//:site-packages/nvidia/nvshmem/lib/libnvshmem_host.so.3",
+    ],
+)
+
 cuda13_torch_link_deps = select({
     "@//:using_cuda13_x86": [
         ":cuda13_torch_nvshmem",
+    ],
+    "@//:using_cuda13_arm": [
+        ":cuda13_arm_torch_runtime",
     ],
     "//conditions:default": [],
 })
@@ -26,6 +46,19 @@ device_runtime_deps = device_impl_target() + select({
         "@local_config_cuda//cuda:cudart",
     ],
     "//conditions:default": [],
+})
+
+_batch_stream_processor_gpu_deps = select({
+    "@//:using_rocm": [
+        "//rtp_llm/models_py/bindings/core:exec_ctx_rocm",
+        "@local_config_rocm//rocm:rocm_headers",
+        "@local_config_rocm//rocm:rocm",
+    ],
+    "//conditions:default": [
+        "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
 })
 
 cc_library(
@@ -44,7 +77,12 @@ cc_library(
         "//rtp_llm/cpp/testing:device_test_utils",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
-    ] + torch_deps() + device_runtime_deps + cuda13_torch_link_deps,
+    ] + torch_deps() + device_runtime_deps + cuda13_torch_link_deps + select({
+        "@//:using_rocm": [
+            "//rtp_llm/models_py/bindings/core:exec_ctx_rocm",
+        ],
+        "//conditions:default": [],
+    }),
     alwayslink = 1,
     visibility = ["//visibility:public"],
 )
@@ -76,10 +114,12 @@ cc_test(
         "//rtp_llm/cpp/models",
         "//rtp_llm/cpp/normal_engine",
         "//rtp_llm/cpp/observability:execution_recorder",
+        "//rtp_llm/cpp/metrics",
+        "@havenask//aios/kmonitor:kmonitor_client_cpp",
         "//rtp_llm/cpp/testing:device_test_utils",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
-    ] + torch_deps() + device_runtime_deps + cuda13_torch_link_deps,
+    ] + _batch_stream_processor_gpu_deps + torch_deps() + cuda13_torch_link_deps,
     env = device_test_envs(),
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
@@ -96,6 +136,10 @@ cc_test(
         ":mock_engine",
         "//rtp_llm/cpp/cache",
         "//rtp_llm/cpp/engine_base/schedulers",
+        "//rtp_llm/cpp/telemetry",
+        "@io_opentelemetry_cpp//exporters/memory:in_memory_span_exporter",
+        "//rtp_llm/cpp/metrics",
+        "@havenask//aios/kmonitor:kmonitor_client_cpp",
     ] + torch_deps() + cuda13_torch_link_deps,
     env = device_test_envs(),
     exec_properties = {"gpu": "L20_CU13"},
@@ -139,19 +183,67 @@ cc_test(
             "@//:using_rocm": {
                 "TEST_USING_DEVICE": "ROCM",
                 "RTP_LLM_STREAM_ASYNC": stream_async,
+                "RTP_LLM_DEVICE_INPUT": "0",
             },
             "//conditions:default": {
                 "TEST_USING_DEVICE": "CUDA",
                 "LD_PRELOAD": "libtorch_cpu.so",
                 "RTP_LLM_STREAM_ASYNC": stream_async,
+                "RTP_LLM_DEVICE_INPUT": "0",
             },
         }),
         exec_properties = {"gpu": "L20_CU13"},
         tags = ["L20_CU13"],
-        deps = [":mock_engine"] + cuda13_torch_link_deps,
+        deps = [
+            ":mock_engine",
+            "//rtp_llm/cpp/distribute:cpu_tp_broadcaster",
+        ] + cuda13_torch_link_deps,
     )
     for mode, stream_async in [
         ("sync", "0"),
         ("async", "1"),
     ]
 ]
+cc_test(
+    name = "deferred_engine_start_test",
+    srcs = ["DeferredEngineStartTest.cc"],
+    copts = test_copts,
+    deps = [
+        ":mock_engine",
+        "//rtp_llm/cpp/model_rpc:model_rpc_server",
+        "@havenask//aios/autil:base64",
+        "@havenask//aios/autil:zlib",
+    ] + cuda13_torch_link_deps,
+    env = {"TEST_USING_DEVICE": "CUDA"},
+    exec_properties = {"gpu": "H20_CU13"},
+    tags = ["H20_CU13"],
+)
+
+cc_test(
+    name = "rpc_startup_test",
+    srcs = ["RpcStartupTest.cc"],
+    copts = test_copts,
+    deps = [
+        ":mock_engine",
+        "//rtp_llm/cpp/pybind:th_transformer_lib",
+        "@havenask//aios/autil:base64",
+        "@havenask//aios/autil:zlib",
+    ] + cuda13_torch_link_deps,
+    env = {"TEST_USING_DEVICE": "CUDA"},
+    exec_properties = {"gpu": "H20_CU13"},
+    tags = ["H20_CU13"],
+)
+
+cc_test(
+    name = "mtp_target_logprobs_test",
+    srcs = ["MtpTargetLogprobsTest.cc"],
+    copts = test_copts,
+    deps = [
+        "//rtp_llm/cpp/normal_engine",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ] + torch_deps() + device_runtime_deps + cuda13_torch_link_deps,
+    env = device_test_envs(),
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)

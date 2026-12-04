@@ -10,6 +10,31 @@ google_test_deps = [
     "@com_google_googletest//:gtest_main",
 ]
 
+cc_test(
+    name = "async_profile_trace_test",
+    srcs = ["AsyncProfileTraceTest.cc"],
+    copts = copts(),
+    deps = google_test_deps + [
+        "//rtp_llm/cpp/utils:async_profile_trace",
+        "@havenask//aios/autil:json",
+    ],
+)
+
+cc_test(
+    name = "async_profiling_scope_test",
+    srcs = ["AsyncProfilingScopeTest.cc"],
+    copts = copts(),
+    deps = google_test_deps + ["//rtp_llm/cpp/utils:async_profiling_scope"],
+)
+
+cc_test(
+    name = "serving_device_health_test",
+    srcs = ["ServingDeviceHealthTest.cc"],
+    copts = copts(),
+    deps = google_test_deps + ["//rtp_llm/cpp/utils:serving_device_health"],
+    linkopts = ["-pthread"],
+)
+
 test_deps = [
     "//rtp_llm/cpp/utils:core_utils",
     "//rtp_llm/cpp/utils:kv_cache_utils",
@@ -112,4 +137,23 @@ cc_test(
     srcs = ["AccessLoggerTest.cc"],
     deps = google_test_deps + ["//rtp_llm/cpp/utils:core_utils"],
     copts = copts(),
+)
+
+cc_import(
+    name = "cuda13_torch_nvshmem",
+    shared_library = "@pip_gpu_cuda13_torch_torch//:site-packages/torch/lib/libtorch_nvshmem.so",
+)
+
+cuda13_torch_link_deps = select({
+    "@//:using_cuda13_x86": [":cuda13_torch_nvshmem"],
+    "//conditions:default": [],
+})
+
+cc_test(
+    name = "signal_utils_test",
+    srcs = ["SignalUtilsTest.cc"],
+    copts = test_copts,
+    deps = google_test_deps + [
+        "//rtp_llm/cpp/utils:signal_utils",
+    ] + cuda13_torch_link_deps,
 )

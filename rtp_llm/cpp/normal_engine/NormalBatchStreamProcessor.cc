@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/normal_engine/NormalBatchStreamProcessor.h"
+#include "rtp_llm/cpp/normal_engine/HiddenStateCapturePolicy.h"
 
 namespace rtp_llm {
 
@@ -8,7 +9,8 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
     const ProfilingDebugLoggingConfig& profiling_debug_logging_config,
     const CacheConfig&                 cache_config,
     bool                               warm_up,
-    int                                async_worker_count) {
+    int                                async_worker_count,
+    kmonitor::MetricsReporterPtr        capture_metrics_reporter) {
     model_input_gatherer_config_.num_layers              = model_config.num_layers;
     model_input_gatherer_config_.vocab_size              = model_config.vocab_size;
     model_input_gatherer_config_.input_vocab_size        = model_config.input_vocab_size;
@@ -19,7 +21,8 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
         static_cast<PositionIdsStyle>(model_config.mm_model_config.mm_position_ids_style);
     model_input_gatherer_config_.position_id_len_factor     = model_config.attn_config.rope_config.index_factor;
     model_input_gatherer_config_.role_type                  = pd_sep_config.role_type;
-    model_input_gatherer_config_.decode_entrance            = pd_sep_config.decode_entrance;
+    model_input_gatherer_config_.block_stride_bytes         = 0;
+    model_input_gatherer_config_.scale_stride_bytes         = 0;
     model_input_gatherer_config_.seq_size_per_block         = cache_config.seq_size_per_block;
     model_input_gatherer_config_.kernel_seq_size_per_block  = cache_config.seq_size_per_block;
     model_input_gatherer_config_.kernel_blocks_per_kv_block = 1;
@@ -44,6 +47,14 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
         }
     }
     model_input_gatherer_config_.warm_up                 = warm_up;
+    model_input_gatherer_config_.enable_hidden_state_capture =
+        !selectHiddenStateCaptureLayerIds(HiddenStateCaptureModelRole::TARGET,
+                                          pd_sep_config.role_type,
+                                          warm_up,
+                                          model_config.hidden_state_capture_layer_ids)
+             .empty();
+    model_input_gatherer_config_.capture_metrics_reporter =
+        model_input_gatherer_config_.enable_hidden_state_capture ? capture_metrics_reporter : nullptr;
     model_input_gatherer_config_.enable_detail_log       = profiling_debug_logging_config.enable_detail_log;
     model_input_gatherer_config_.enable_model_inputs_log = profiling_debug_logging_config.enable_model_inputs_log;
 
@@ -99,9 +110,10 @@ absl::StatusOr<torch::Tensor> NormalBatchStreamProcessor::gatherKvCacheKernelBlo
 SamplerInputs NormalBatchStreamProcessor::allocateSamplerInputs(const StreamGroups& stream_groups,
                                                                 size_t              total_batch_size_in,
                                                                 size_t              total_batch_size_out,
-                                                                size_t              propose_step) const {
+                                                                size_t              propose_step,
+                                                                bool                materialize_host_token_ids) const {
     return sampler_input_gatherer_->allocateSamplerInputs(
-        stream_groups, total_batch_size_in, total_batch_size_out, propose_step);
+        stream_groups, total_batch_size_in, total_batch_size_out, propose_step, materialize_host_token_ids);
 }
 
 void NormalBatchStreamProcessor::fillSamplerCommonInputs(SamplerInputs&                sampler_inputs,

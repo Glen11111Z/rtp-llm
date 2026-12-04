@@ -3,6 +3,33 @@ py_test_deps = [
 ]
 
 py_test(
+    name = "dynamic_decode_gate_test",
+    srcs = ["dynamic_decode_gate_test.py"],
+    deps = py_test_deps,
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+    target_compatible_with = select({
+        "@//:using_cu12_9_or_13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
+    name = "dynamic_decode_scheduler_test",
+    srcs = ["dynamic_decode_scheduler_test.py"],
+    main = "dynamic_decode_scheduler_test.py",
+    deps = py_test_deps,
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+    target_compatible_with = select({
+        "@//:using_cu12_9_or_13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
     name = "qwen_gdn_graph_replay_test_rocm",
     srcs = ["qwen_gdn_graph_replay_test.py"],
     main = "qwen_gdn_graph_replay_test.py",
@@ -154,6 +181,7 @@ test_suite(
         "//rtp_llm/models_py/model_desc/test/qwen4_exp:ple_graph_test",
         "//rtp_llm/models_py/model_desc/test/qwen4_exp:ple_host_test",
         "//rtp_llm/models_py/model_desc/test/qwen4_exp:ple_prefetch_test",
+        "//rtp_llm/models_py/model_desc/test/qwen4_exp:pp_test",
         "//rtp_llm/models_py/model_desc/test/qwen4_exp:qsa_wiring_test",
         "//rtp_llm/models_py/model_desc/test/qwen4_exp:wiring_test",
     ],
@@ -170,6 +198,51 @@ py_test(
     deps = [
         "//rtp_llm/models_py/standalone:py_standalone_testlib",
     ],
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "cp_mtp_hidden_handoff_test",
+    srcs = ["cp_mtp_hidden_handoff_test.py"],
+    data = ["//rtp_llm/models_py:model_desc/cp_mtp_hidden_handoff.py"],
+    deps = ["//rtp_llm:torch"],
+)
+
+py_test(
+    name = "glm5_fmha_dispatch_test",
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    srcs = ["glm5_fmha_dispatch_test.py"],
+    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:modules"],
+)
+
+py_test(
+    name = "glm5_mtp_indexer_state_test",
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    srcs = ["glm5_mtp_indexer_state_test.py"],
+    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:modules"],
+)
+
+# Keep the broader Bert model integration suite on H20. The focused operator
+# contract is exercised by the CUDA target below.
+py_test(
+    name = "bert_multimodal_embedding_test",
+    srcs = ["bert_multimodal_embedding_test.py"],
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    env = {"GPU_COUNT": "1"},
+    timeout = "long",
+    tags = ["H20_CU13"],
+    exec_properties = {'gpu': 'H20_CU13', 'gpu_count': '1'},
+)
+
+py_test(
+    name = "embedding_lookup_op_cuda_test",
+    srcs = ["embedding_lookup_op_test.py"],
+    main = "embedding_lookup_op_test.py",
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
     env = {"GPU_COUNT": "1"},
     tags = ["H20_CU13"],
     exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},

@@ -405,6 +405,7 @@ class MasterClient:
                 "grpc_port",
                 "group",
                 "worker_generation",
+                "engine_index",
             ):
                 value = selected_vit.get(name)
                 if value is not None:
@@ -490,6 +491,11 @@ class MasterClient:
                     "grpc_port": s.grpc_port,
                     "group": s.group or None,
                     "worker_generation": s.worker_generation,
+                    **(
+                        {"engine_index": s.engine_index}
+                        if s.HasField("engine_index")
+                        else {}
+                    ),
                 }
                 for s in response.server_status
             ]
@@ -540,8 +546,8 @@ class MasterClient:
         """Probe hashes, then submit only missing media when routing requires them.
 
         With media input, an unsupported hash RPC returns None so the caller can
-        clear the ViT affinity pin and use the legacy embedding route. Required
-        hash acquisition errors and timeouts still fail the request.
+        clear the ViT affinity pin. PD admission still requires routing hashes;
+        hash acquisition errors and timeouts fail the request.
         """
         started = time.monotonic()
         unique_keys = list(dict.fromkeys(keys))

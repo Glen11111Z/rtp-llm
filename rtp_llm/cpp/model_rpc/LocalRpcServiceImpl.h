@@ -1,12 +1,15 @@
 #pragma once
 
 #include <memory>
+#include <algorithm>
+#include <functional>
+#include <chrono>
+#include <thread>
 #include <string>
 #include <iostream>
 #include "grpc++/grpc++.h"
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.grpc.pb.h"
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.pb.h"
-#include "rtp_llm/cpp/multimodal_processor/MultimodalProcessor.h"
 #include "rtp_llm/cpp/model_rpc/LocalRpcServer.h"
 
 namespace rtp_llm {
@@ -15,16 +18,19 @@ class LocalRpcServiceImpl: public RpcService::Service {
 public:
     LocalRpcServiceImpl() {}
     virtual ~LocalRpcServiceImpl() {}
+    virtual void updateRuntimeEndpoints(const RuntimeConfig& runtime_config) {
+        if (local_server_) {
+            local_server_->updateRuntimeEndpoints(runtime_config);
+        }
+    }
+    void startServices() {
+        if (local_server_) {
+            local_server_->startServices();
+        }
+    }
     virtual grpc::Status init(const EngineInitParams&                                maga_init_params,
                               std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
                               py::object                                             mm_process_engine) {
-        local_server_ = std::make_shared<LocalRpcServer>();
-        return local_server_->init(maga_init_params, std::move(propose_params), mm_process_engine);
-    }
-    grpc::Status init(const EngineInitParams&                                maga_init_params,
-                      std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
-                      py::object                                             weight_manager,
-                      py::object                                             mm_process_engine) {
         local_server_ = std::make_shared<LocalRpcServer>();
         return local_server_->init(maga_init_params, std::move(propose_params), mm_process_engine);
     }
@@ -122,12 +128,6 @@ public:
         return local_server_->CheckHealth(context, request, response);
     }
 
-    ::grpc::Status UpdateEplbConfig(::grpc::ServerContext*           context,
-                                    const UpdateEplbConfigRequestPB* request,
-                                    EmptyPB*                         response) override {
-        return local_server_->UpdateEplbConfig(context, request, response);
-    }
-
     ::grpc::Status SetPause(::grpc::ServerContext* context, const EmptyPB* request, EmptyPB* response) override {
         return local_server_->SetPause(context, request, response);
     }
@@ -148,19 +148,37 @@ public:
         return local_server_->getEngineScheduleInfo(latest_finised_version);
     }
 
-    std::shared_ptr<EngineBase> getEngine() const {
-        return local_server_->getEngine();
-    };
+    std::shared_ptr<KVCacheManager> getCacheManager() const {
+        return local_server_ ? local_server_->getCacheManager() : nullptr;
+    }
 
-    std::shared_ptr<MultimodalProcessor> getMultimodalProcessor() const {
-        return local_server_->getMultimodalProcessor();
-    };
+    std::shared_ptr<EngineBase> getEngine() const {
+        return local_server_ ? local_server_->getEngine() : nullptr;
+    }
 
     virtual size_t onflightRequestNum() {
         return local_server_->onflightRequestNum();
     }
 
-    virtual void beginShutdown() {}
+    virtual void setExternalDrainCallbacks(std::function<void()> begin, std::function<size_t()> count) {
+        external_begin_shutdown_ = std::move(begin);
+        external_onflight_       = std::move(count);
+    }
+
+    virtual void beginShutdown() {
+        external_begin_shutdown_();
+    }
+
+    virtual bool waitForDrain(std::chrono::system_clock::time_point deadline) {
+        while (onflightRequestNum() + external_onflight_()) {
+            if (std::chrono::system_clock::now() >= deadline) {
+                return false;
+            }
+            std::this_thread::sleep_until(
+                std::min(deadline, std::chrono::system_clock::now() + std::chrono::milliseconds(20)));
+        }
+        return true;
+    }
 
     virtual void stop() {
         if (local_server_) {
@@ -175,6 +193,8 @@ public:
     }
 
 protected:
+    std::function<void()>           external_begin_shutdown_ = [] {};
+    std::function<size_t()>         external_onflight_       = [] { return size_t(0); };
     std::shared_ptr<LocalRpcServer> local_server_;
 };
 

@@ -84,19 +84,36 @@ size_t MemoryEvaluationHelper::getKVCacheMemorySize(const RuntimeConfig&        
                                                     const ModelConfig&                               model_config,
                                                     const ParallelismConfig&                         parallelism_config,
                                                     const std::optional<WarmUpResult>&               warm_up_result,
-                                                    const std::optional<SpeculativeExecutionConfig>& sp_config) {
-    size_t device_reserved_memory_bytes = getGpuExecStatus().device_memory_status.available_bytes;
-    size_t runtime_required_bytes       = 0;
-
+                                                    const std::optional<SpeculativeExecutionConfig>& sp_config,
+                                                    size_t transfer_memory_bytes) {
     if (kv_cache_config.kv_cache_mem_mb > 0) {
-        RTP_LLM_LOG_INFO("KVCacheConfig explicitly specified kv cache memory size %ld MiB",
-                         kv_cache_config.kv_cache_mem_mb);
-        return kv_cache_config.kv_cache_mem_mb * 1024 * 1024;
+        return getKVCacheMemorySizeForBudget(
+            runtime_config, kv_cache_config, model_config, parallelism_config, 0, 0, warm_up_result);
     }
 
-    size_t env_runtime_required_bytes = MemoryEvaluationHelper::getDefaultRuntimeMemorySize(
-        runtime_config, parallelism_config, model_config, sp_config);
+    const auto remaining_bytes = availableCacheMemory(
+        runtime_config, model_config, parallelism_config, warm_up_result, sp_config, &kv_cache_config);
+    RTP_LLM_CHECK_WITH_INFO(remaining_bytes > transfer_memory_bytes,
+                            "available memory after runtime reservation %zu MiB cannot hold CRC transfer workspace "
+                            "%zu MiB and KV cache",
+                            remaining_bytes / 1024 / 1024,
+                            transfer_memory_bytes / 1024 / 1024);
+    const auto kv_cache_mem_size = remaining_bytes - transfer_memory_bytes;
+    RTP_LLM_LOG_INFO("CRC transfer workspace reserves %zu MiB, leaving %zu MiB for KV cache",
+                     transfer_memory_bytes / 1024 / 1024,
+                     kv_cache_mem_size / 1024 / 1024);
+    return kv_cache_mem_size;
+}
 
+// CRC planning needs the available budget even when the requested KV size is explicit.
+static size_t availableCacheMemoryForBudget(const RuntimeConfig&               runtime_config,
+                                            const KVCacheConfig*               kv_cache_config,
+                                            const ModelConfig&                 model_config,
+                                            const ParallelismConfig&           parallelism_config,
+                                            size_t                             device_reserved_memory_bytes,
+                                            size_t                             env_runtime_required_bytes,
+                                            const std::optional<WarmUpResult>& warm_up_result) {
+    size_t runtime_required_bytes = 0;
     if (warm_up_result) {
         if (device_reserved_memory_bytes != warm_up_result->device_reserved_bytes) {
             RTP_LLM_LOG_WARNING("device reserved memory bytes %ld when create config does not equal to "
@@ -121,6 +138,25 @@ size_t MemoryEvaluationHelper::getKVCacheMemorySize(const RuntimeConfig&        
                          runtime_required_bytes / 1024 / 1024);
     }
 
+    // Memory initialize() adds after this sizing but that this start already holds (see KVCacheConfig).
+    // Warm-up has run the target's initialize() before this sizing; the draft's always comes after.
+    // This only corrects sizing that runs before initialize(). If the sizing ever moves after both
+    // initialize() calls, free memory already reflects the growth: remove this adjustment.
+    const size_t  physical_free_bytes = device_reserved_memory_bytes;
+    const int64_t initialize_gpu_growth_bytes =
+        kv_cache_config ? (kv_cache_config->draft_initialize_gpu_growth_bytes
+                           + (warm_up_result ? 0 : kv_cache_config->target_initialize_gpu_growth_bytes)) :
+                          0;
+    if (initialize_gpu_growth_bytes != 0) {
+        const int64_t credited =
+            std::max<int64_t>(static_cast<int64_t>(physical_free_bytes) + initialize_gpu_growth_bytes, 0);
+        RTP_LLM_LOG_INFO("initialize() GPU growth %ld MiB already held: sizing from %ld MiB, not %ld MiB free",
+                         initialize_gpu_growth_bytes / 1024 / 1024,
+                         credited / 1024 / 1024,
+                         physical_free_bytes / 1024 / 1024);
+        device_reserved_memory_bytes = static_cast<size_t>(credited);
+    }
+
     size_t sample_need_mem =
         (size_t)runtime_config.max_generate_batch_size * model_config.vocab_size * 4 * 8;  // just estimated value
     RTP_LLM_LOG_INFO("sampler needs %ld MiB memory, model runtime needs %ld MiB memory, take max value.",
@@ -128,14 +164,93 @@ size_t MemoryEvaluationHelper::getKVCacheMemorySize(const RuntimeConfig&        
                      runtime_required_bytes / 1024 / 1024);
     runtime_required_bytes = std::max(sample_need_mem, runtime_required_bytes);
 
+    // Match target-role selection, publisher ownership and stream chunking without a cache -> engine dependency.
+    // Python canonical-hook capability is validated later; has_post_decoder_layernorm is not that capability.
+    const bool capture_owner = !model_config.hidden_state_capture_layer_ids.empty()
+                               && (parallelism_config.role_type == RoleType::PREFILL
+                                   || parallelism_config.role_type == RoleType::PDFUSION)
+                               && parallelism_config.tp_rank == 0 && parallelism_config.pp_size == 1
+                               && runtime_config.fifo_scheduler_config.prefill_chunk_size <= 0;
+    const size_t capture_headroom_bytes = capture_owner && model_config.hidden_state_capture_max_inflight_bytes > 0 ?
+        static_cast<size_t>(model_config.hidden_state_capture_max_inflight_bytes) : 0;
     RTP_LLM_CHECK_WITH_INFO(device_reserved_memory_bytes > runtime_required_bytes,
-                            "device reserved memory %ld  MiB is less than runtime required memory %ld MiB",
+                            "device reserved memory %zu MiB must exceed runtime required memory %zu MiB before "
+                            "reserving capture logical headroom %zu MiB",
                             device_reserved_memory_bytes / 1024 / 1024,
-                            runtime_required_bytes / 1024 / 1024);
+                            runtime_required_bytes / 1024 / 1024,
+                            capture_headroom_bytes / 1024 / 1024);
 
-    const auto kv_cache_mem_size = device_reserved_memory_bytes - runtime_required_bytes;
-    RTP_LLM_LOG_INFO("cache config final decided kv cache memory size %ld MiB", kv_cache_mem_size / 1024 / 1024);
-    return kv_cache_mem_size;
+    size_t available_cache_bytes = device_reserved_memory_bytes - runtime_required_bytes;
+    // Crediting initialize() growth only offsets runtime reserve already spent; whenever
+    // credited growth + sample_need_mem exceeds runtime_required_bytes (e.g. a restart
+    // lowered the reserve), clamp so cache sizing never exceeds physical free minus sampler.
+    if (initialize_gpu_growth_bytes > 0) {
+        RTP_LLM_CHECK_WITH_INFO(physical_free_bytes > sample_need_mem,
+                                "physical free memory %ld MiB is less than sampler required memory %ld MiB",
+                                physical_free_bytes / 1024 / 1024,
+                                sample_need_mem / 1024 / 1024);
+        const size_t physical_cap = physical_free_bytes - sample_need_mem;
+        if (available_cache_bytes > physical_cap) {
+            RTP_LLM_LOG_WARNING(
+                "credited cache memory size %ld MiB exceeds physical free minus sampler (%ld MiB); clamping to %ld MiB",
+                available_cache_bytes / 1024 / 1024,
+                physical_cap / 1024 / 1024,
+                physical_cap / 1024 / 1024);
+            available_cache_bytes = physical_cap;
+        }
+    }
+    // This logical quota is additional to runtime and must survive the physical clamp.
+    if (capture_headroom_bytes > 0) {
+        RTP_LLM_LOG_INFO("capture logical headroom %zu MiB is additional to runtime memory %zu MiB",
+                         capture_headroom_bytes / 1024 / 1024,
+                         runtime_required_bytes / 1024 / 1024);
+        RTP_LLM_CHECK_WITH_INFO(available_cache_bytes > capture_headroom_bytes,
+                                "available cache memory %zu bytes must exceed capture logical headroom %zu bytes",
+                                available_cache_bytes,
+                                capture_headroom_bytes);
+    }
+    return available_cache_bytes - capture_headroom_bytes;
+}
+
+size_t MemoryEvaluationHelper::availableCacheMemory(const RuntimeConfig&                             runtime_config,
+                                                    const ModelConfig&                               model_config,
+                                                    const ParallelismConfig&                         parallelism_config,
+                                                    const std::optional<WarmUpResult>&               warm_up_result,
+                                                    const std::optional<SpeculativeExecutionConfig>& sp_config,
+                                                    const KVCacheConfig*                             kv_cache_config) {
+    size_t device_reserved_memory_bytes = getGpuExecStatus().device_memory_status.available_bytes;
+    size_t env_runtime_required_bytes = MemoryEvaluationHelper::getDefaultRuntimeMemorySize(
+        runtime_config, parallelism_config, model_config, sp_config);
+    return availableCacheMemoryForBudget(runtime_config,
+                                         kv_cache_config,
+                                         model_config,
+                                         parallelism_config,
+                                         device_reserved_memory_bytes,
+                                         env_runtime_required_bytes,
+                                         warm_up_result);
+}
+
+size_t MemoryEvaluationHelper::getKVCacheMemorySizeForBudget(
+    const RuntimeConfig&               runtime_config,
+    const KVCacheConfig&               kv_cache_config,
+    const ModelConfig&                 model_config,
+    const ParallelismConfig&           parallelism_config,
+    size_t                             device_reserved_memory_bytes,
+    size_t                             env_runtime_required_bytes,
+    const std::optional<WarmUpResult>& warm_up_result) {
+    if (kv_cache_config.kv_cache_mem_mb > 0) {
+        // Explicit KV sizing leaves runtime and capture headroom to the caller.
+        RTP_LLM_LOG_INFO("KVCacheConfig explicitly specified kv cache memory size %ld MiB",
+                         kv_cache_config.kv_cache_mem_mb);
+        return kv_cache_config.kv_cache_mem_mb * 1024 * 1024;
+    }
+    return availableCacheMemoryForBudget(runtime_config,
+                                         &kv_cache_config,
+                                         model_config,
+                                         parallelism_config,
+                                         device_reserved_memory_bytes,
+                                         env_runtime_required_bytes,
+                                         warm_up_result);
 }
 
 }  // namespace rtp_llm

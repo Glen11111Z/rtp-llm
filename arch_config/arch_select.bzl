@@ -40,8 +40,8 @@ def copy_all_so():
     copy_so("@rtp_llm//:th_grammar_tokenizer_info")
     copy_so("@rtp_llm//:rtp_compute_ops")
 
-_CUDA13_X86_DEFERRED = ["flash-attn-3"]
-_CUDA13_ARM_DEFERRED = ["flash_attn", "flash-attn-3"]
+_CUDA13_X86_DEFERRED = ["flash-attn-3", "flashinfer-jit-cache"]
+_CUDA13_ARM_DEFERRED = ["flash_attn", "flash-attn-3", "flashinfer-jit-cache"]
 
 # xgrammar's wheel metadata pulls apache-tvm-ffi (and triton on x86), which only
 # the cuda12_9/cuda13 locks carry; dash_sc imports it optionally and degrades
@@ -69,10 +69,22 @@ _PPU_LOCK_SKIPPED = [
 
 def requirement(names):
     for name in names:
+        if name in ("quack-kernels", "flash-attn-4"):
+            native.py_library(
+                name = name,
+                deps = select({
+                    "@rtp_llm//:using_cuda13_x86": [requirement_gpu_cuda13(name)],
+                    "@rtp_llm//:using_cuda13_arm": [requirement_cuda13_arm(name)],
+                    "//conditions:default": [],
+                }),
+                visibility = ["//visibility:public"],
+            )
+            continue
         if name == "flash-mla-legacy":
             native.py_library(
                 name = name,
                 deps = select({
+                    "@rtp_llm//:using_cuda13_x86": [requirement_gpu_cuda13(name)],
                     "@rtp_llm//:using_cuda13_arm": [requirement_cuda13_arm(name)],
                     "//conditions:default": [],
                 }),
@@ -80,9 +92,10 @@ def requirement(names):
             )
             continue
         cuda13_x86_deps = [] if name in _CUDA13_X86_DEFERRED else [requirement_gpu_cuda13(name)]
+        cuda13_arm_deps = [] if name in _CUDA13_ARM_DEFERRED else [requirement_cuda13_arm(name)]
         if name == "nvidia-cutlass-dsl":
             cuda13_x86_deps.append(requirement_gpu_cuda13("nvidia-cutlass-dsl-libs-cu13"))
-        cuda13_arm_deps = [] if name in _CUDA13_ARM_DEFERRED else [requirement_cuda13_arm(name)]
+            cuda13_arm_deps.append(requirement_cuda13_arm("nvidia-cutlass-dsl-libs-cu13"))
         ppu_deps = [] if name in _PPU_LOCK_SKIPPED else [requirement_ppu(name)]
         if name in _DSV4_PLATFORM_ONLY:
             native.py_library(
@@ -129,6 +142,13 @@ def subscribe_deps():
         }),
     )
 
+# Keep the release metadata aligned with both CUDA 13 requirements locks.
+_CUDA13_FLASHINFER_WHEEL_DEPS = [
+    "flashinfer-python[cu13]==0.7.5+57f949b8.cu132",
+    "flashinfer-cubin==0.7.5+57f949b8.cu132",
+    "nvidia-cutlass-dsl[cu13]==4.8.1",
+]
+
 def whl_deps():
     return select({
         "@rtp_llm//:using_ppu": [
@@ -155,46 +175,49 @@ def whl_deps():
             # source upstream is download.pytorch.org/whl/cu130).
             "torch==2.11.0+cu130",
             "torchvision==0.26.0+cu130",
-            # CI-built DeepGEMM: opt_glm5 with isolated SM120 GEMMs.
-            "deep_gemm==2.8.0+122e18b.cu132",
-            "flash-mla==1.0.0+9241ae3",
+            # GLM5 kernels shared by the CUDA13 inference paths.
+            "deep-gemm==2.8.2+341b656.cu132",
+            "flash-mla==1.0.0+2e5429f",
+            "flash-mla-legacy@https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/miji/whl/eplb-20261023-01a16309/flash_mla_legacy-1.0.0%2B9241ae3.rtp1-cp310-cp310-linux_x86_64.whl",
             "deep-ep==2.1.0+a56d615",
-            "fast-hadamard-transform==1.1.0+e7706fa.cu132.torch2.11.cxx11abitrue",
+            "fast-hadamard-transform@https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/whls/fast_hadamard/fast_hadamard_transform-1.1.0-cp310-cp310-linux_x86_64.whl",
             "flash_attn==2.8.3.post1+cu13torch2.11cxx11abitrue.r1",
-            "flashinfer-python==0.6.9+8c4f4dcf",
-            "flashinfer-cubin==0.6.9+8c4f4dcf",
             # Unified rtp_kernel from cuda_extension feat/port-nvfp4-xqa@94fd20eb;
             # NVFP4 mm only (no XQA wrappers).
             "rtp-kernel==0.1.0+94fd20eb.cu132",
             # fastsafetensors / fast_safetensors rebuilt against torch 2.11+cu130
-            # (oss://rtp-maga/0502/).  Project name `fast-safetensors`; import name
+            # Project name `fast-safetensors`; import name
             # `fast_safetensors`.  Required by --load_method fastsafetensors smokes.
-            "fast-safetensors==0.7.3+torch2.11.cu130",
-            "fastsafetensors==0.1.20+ali",
+            "fast-safetensors==0.7.4.dev0+torch2.11.0.cu130.aone67401633",
+            "fastsafetensors==0.3.4.dev20260908+ali.fuseshm.gfb2c381b.aone70048596",
             "tilelang==0.1.15",
             "apache-tvm-ffi==0.1.12",
-            "nvidia-cutlass-dsl==4.4.2",
-            "nvidia-cutlass-dsl-libs-cu13==4.4.2",
-            # flash_attn_3 remains deferred for torch2.11+cu130.
-        ],
+            # FlashAttention 3 remains deferred on CUDA13.
+
+            "quack-kernels @ https://github.com/Dao-AILab/quack/archive/77a750c0d9548d4a6e23c0f64062d61b3ea420ff.tar.gz#sha256=ebc940da966e88a05be318c3dc3f650a7359a281642f8f2f77c28ba4e9affa05",
+            "flash-attn-4 @ https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/rtp-kernel/rtp_kernel_260612/flash_attn_4-4.0.0b21-py3-none-any.whl#sha256=8ad0cdd22b279ef2ca8b4e43a4fb33b7dc78936d36c41788bad9d67372056949",
+            "torch-c-dlpack-ext==0.1.5",
+        ] + _CUDA13_FLASHINFER_WHEEL_DEPS,
         "@rtp_llm//:using_cuda13_arm": [
             "torch==2.11.0+cu130",
             "torchvision==0.26.0+cu130",
             # DeepGEMM opt_glm5 + SM12x, CI-built against torch 2.11+cu130.
-            "deep_gemm==2.8.1+057ca59",
+            "deep-gemm==2.8.2+341b656.cu132",
             "flash-mla==1.0.0+2e5429f",
             "flash-mla-legacy==1.0.0+92fd68b.rtp1",
             "deep-ep==2.1.0+a56d615",
-            "flashinfer-python==0.6.9+8c4f4dcf",
-            "flashinfer-cubin==0.6.9+8c4f4dcf",
             "rtp-kernel==0.1.0+94fd20eb.cu132",
-            "fast-safetensors==0.7.3+torch2.11.cu130",
-            "fastsafetensors==0.1.20+ali",
+            "fast-safetensors==0.7.4.dev0+torch2.11.0.cu130.aone67401633",
+            "fastsafetensors==0.3.4.dev20260908+ali.fuseshm.gfb2c381b.aone70048596",
             "tilelang==0.1.15+cuda.gita35f8ddf",
             "apache-tvm-ffi==0.1.12",
-            # flash_attn / flash_attn_3 / fast_hadamard / nvidia_cutlass_dsl
-            # remain deferred.
-        ],
+            # FlashAttention wheels remain deferred on CUDA13 ARM.
+            "fast-hadamard-transform@https://rtp-opensource.oss-cn-hangzhou.aliyuncs.com/rtp_llm/cu129/fast_hadamard_transform-1.0.4.post1-cp310-cp310-linux_aarch64.whl",
+
+            "quack-kernels @ https://github.com/Dao-AILab/quack/archive/77a750c0d9548d4a6e23c0f64062d61b3ea420ff.tar.gz#sha256=ebc940da966e88a05be318c3dc3f650a7359a281642f8f2f77c28ba4e9affa05",
+            "flash-attn-4 @ https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/rtp-kernel/rtp_kernel_260612/flash_attn_4-4.0.0b21-py3-none-any.whl#sha256=8ad0cdd22b279ef2ca8b4e43a4fb33b7dc78936d36c41788bad9d67372056949",
+            "torch-c-dlpack-ext==0.1.5",
+        ] + _CUDA13_FLASHINFER_WHEEL_DEPS,
         "@rtp_llm//:using_cuda12_9_x86": [
             # torch 2.8.0+cu129: the upstream wheel (http.bzl torch_2.8_py310_cuda
             # fetches the same file); the artlab pytorch mirror copy is the
@@ -207,7 +230,7 @@ def whl_deps():
             # deep-ep follows the cuda12_9 lock pin (the internal d2fa38c build,
             # re-hosted on rtp-opensource rtp_llm/cu129/).
             "deep-ep==1.2.1.10.1+d2fa38c.cu129",
-            "fastsafetensors==0.1.19rc5+ali",
+            "fastsafetensors==0.3.4.dev20260908+ali.fuseshm.gfb2c381b.aone70048596",
             "flashinfer-python==0.6.9+e87d610f",
             "flashinfer-cubin==0.6.9+e87d610f",
             "cuda-tile==1.4.0",
@@ -216,7 +239,7 @@ def whl_deps():
             "fast-hadamard-transform==1.0.4.post1",
             "nvidia-cutlass-dsl==4.4.2",
             "nvidia-cutlass-dsl-libs-base==4.4.2",
-            "rtp-kernel==0.1.0+47e3c4a4.cu129",
+            "rtp-kernel==0.1.0+bdafb874.cu129",
         ],
         "@rtp_llm//:cuda_pre_12_9": [
             # torch 2.6.0+cu126: the aliyun pytorch mirror wheel (same file http.bzl
@@ -225,7 +248,7 @@ def whl_deps():
             "torchvision==0.21.0+cu126",
             "flash_attn==2.7.4.post1",
             "fast-safetensors==0.7.3+torch2.1.2.cu121",
-            "fastsafetensors==0.1.19rc5+ali",
+            "fastsafetensors==0.3.4.dev20260908+ali.fuseshm.gfb2c381b.aone70048596",
             "deep-ep==1.2.1+29d31c0",
             "deep_gemm==2.2.0+9b680f4",
             "flashinfer-python==0.6.0",
@@ -240,15 +263,15 @@ def whl_deps():
             "torchvision==0.24.0",
             "flash_attn==2.8.3",
             "flash-attn-3==3.0.0b1",
-            "fast-safetensors==0.7.3+torch2.1.2.cu121",
-            "fastsafetensors==0.1.19rc5+ali",
+            "fast-safetensors==0.7.4.dev0+torch2.9.0.cu129.aone67354779",
+            "fastsafetensors==0.3.4.dev20260908+ali.fuseshm.gfb2c381b.aone70048596",
             "flashinfer-python==0.6.9+e87d610f",
             "flashinfer-cubin==0.6.9+e87d610f",
             "deep_gemm==2.1.1+ee8d9c7.cu129",
             # No OSS mirror for the PAI aarch64 build; this pin mirrors the
-            # cuda12_arm lock, which also points at the artlab path.
+            # cuda12_arm lock; the caller selects the matching vendor index.
             "deep-ep==1.2.1.11+unknown.pai",
-            "rtp-kernel==0.1.0+47e3c4a4.cu129",
+            "rtp-kernel==0.1.0+bdafb874.cu129",
             "flash-mla==1.0.0+fcaae18.cu129",
             "fast-hadamard-transform==1.0.4.post1",
         ],
@@ -262,7 +285,7 @@ def whl_deps():
             "triton==3.8.0+amd.rocm7.2.0.git111ff227",
             "triton-kernels==1.0.0+amd.rocm7.2.0.git111ff227",
             "fast-safetensors==0.7.3+torch2.1.2.rocm",
-            "fastsafetensors==0.1.19rc5+ali",
+            "fastsafetensors==0.3.4.dev20260908+ali.fuseshm.gfb2c381b.aone70048596",
         ],
         "//conditions:default": ["torch==2.1.2"],
     })
@@ -285,7 +308,7 @@ def ml_pin_reqs():
             "transformers==5.2.0",
             "sentence-transformers==5.2.0",
             "pyarrow==14.0.0",
-            "xgrammar==0.2.5",
+            "xgrammar==0.2.9",
         ],
     })
 

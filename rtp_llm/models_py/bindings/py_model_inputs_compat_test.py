@@ -17,6 +17,8 @@ from rtp_llm.ops.compute_ops import (
     CacheStoreWriter,
     KVCache,
     LayerKVCache,
+    LinearReplayInputs,
+    LinearReplayLayerCache,
     PyAttentionInputs,
     PyModelInputs,
     PyModelOutputs,
@@ -135,6 +137,8 @@ class PyModelInputsCompatTest(unittest.TestCase):
             ("CacheStoreWriter", CacheStoreWriter),
             ("KVCache", KVCache),
             ("LayerKVCache", LayerKVCache),
+            ("LinearReplayInputs", LinearReplayInputs),
+            ("LinearReplayLayerCache", LinearReplayLayerCache),
             ("PyAttentionInputs", PyAttentionInputs),
         ):
             with self.subTest(class_name=class_name):
@@ -176,6 +180,7 @@ class PyModelInputsCompatTest(unittest.TestCase):
 
         self.assertEqual(hidden_states.data_ptr(), outputs.hidden_states.data_ptr())
         self.assertIsNone(outputs.mtp_target_hidden_states)
+        self.assertIsNone(outputs.dspark_confidence_hidden_logits)
         self.assertFalse(hasattr(outputs, "params_ptr"))
 
         target_features = torch.ones(2, 3)
@@ -185,6 +190,36 @@ class PyModelInputsCompatTest(unittest.TestCase):
         )
         with self.assertRaises(TypeError):
             PyModelOutputs(hidden_states, {"full": None})
+
+    def test_expert_token_counts_preserve_caller_storage(self) -> None:
+        inputs = PyModelInputs()
+        self.assertIsNone(inputs.expert_token_counts)
+        expert_token_counts = torch.zeros((2, 4), dtype=torch.int32)
+        inputs.expert_token_counts = expert_token_counts
+        self.assertEqual(
+            inputs.expert_token_counts.data_ptr(), expert_token_counts.data_ptr()
+        )
+        inputs.expert_token_counts.fill_(7)
+        self.assertTrue(
+            torch.equal(expert_token_counts, torch.full_like(expert_token_counts, 7))
+        )
+        disabled_inputs = PyModelInputs()
+        self.assertIsNone(disabled_inputs.expert_token_counts)
+        self.assertEqual(
+            inputs.expert_token_counts.data_ptr(), expert_token_counts.data_ptr()
+        )
+
+    def test_model_outputs_keeps_scalar_confidence_separate(self):
+        hidden = torch.ones(2, 3, dtype=torch.bfloat16)
+        target = torch.ones(2, 9, dtype=torch.bfloat16)
+        partial = torch.tensor([[2.0], [-1.0]], dtype=torch.float32)
+        outputs = PyModelOutputs(hidden, target, partial)
+        self.assertEqual(
+            outputs.dspark_confidence_hidden_logits.data_ptr(), partial.data_ptr()
+        )
+        self.assertEqual(outputs.mtp_target_hidden_states.data_ptr(), target.data_ptr())
+        outputs.dspark_confidence_hidden_logits = partial + 1
+        torch.testing.assert_close(outputs.dspark_confidence_hidden_logits, partial + 1)
 
     def test_attention_inputs_field_updates_directly(self) -> None:
         inputs = PyModelInputs()
@@ -246,14 +281,19 @@ class PyModelInputsCompatTest(unittest.TestCase):
         self.assertEqual(scale.data_ptr(), layer.kv_scale_base.data_ptr())
         self.assertEqual(16, layer.seq_size_per_block)
         self.assertEqual(3, layer.layer_id)
-        self.assertFalse(hasattr(layer, "group_id"))
+        self.assertEqual(-1, layer.group_id)
+        self.assertIsNone(layer.linear_replay)
+        with self.assertRaises(AttributeError):
+            layer.group_id = 2
         self.assertEqual("full", layer.tag)
 
         positional = LayerKVCache(base, 16, 3, "full", scale)
         self.assertEqual("full", positional.tag)
         self.assertEqual(3, positional.layer_id)
         self.assertEqual(scale.data_ptr(), positional.kv_scale_base.data_ptr())
-        self.assertFalse(hasattr(LayerKVCache(), "group_id"))
+        default_layer = LayerKVCache()
+        self.assertEqual(-1, default_layer.group_id)
+        self.assertIsNone(default_layer.linear_replay)
 
         with self.assertRaises(TypeError):
             LayerKVCache(base, 16, layer_id=3, group_id=2, tag="full")

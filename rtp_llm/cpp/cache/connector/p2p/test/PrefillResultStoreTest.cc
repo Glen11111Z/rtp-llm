@@ -186,6 +186,7 @@ TEST_F(PrefillResultStoreTest, StopWakesWaiter) {
 TEST_F(PrefillResultStoreTest, FillsTokenReuseMtpAndFirstTokenTensors) {
     auto result             = data(0);
     result.total_reuse_len  = 12;
+    result.writeback_first_use_len = 4;
     result.local_reuse_len  = 8;
     result.remote_reuse_len = 4;
     result.memory_reuse_len = 3;
@@ -202,6 +203,7 @@ TEST_F(PrefillResultStoreTest, FillsTokenReuseMtpAndFirstTokenTensors) {
     EXPECT_TRUE(payload.has_first_generate_token());
     EXPECT_EQ(payload.first_generate_token_id(), 0);
     EXPECT_EQ(payload.total_reuse_len(), 12);
+    EXPECT_EQ(payload.writeback_first_use_len(), 4);
     EXPECT_EQ(payload.local_reuse_len(), 8);
     EXPECT_EQ(payload.remote_reuse_len(), 4);
     EXPECT_EQ(payload.memory_reuse_len(), 3);
@@ -285,6 +287,20 @@ TEST_F(PrefillResultStoreTest, SerializationFailureClearsPartialPayload) {
     P2PConnectorStartLoadResponsePB response;
     EXPECT_FALSE(PrefillResultStore::fillStartLoadResponsePayload(result, response).ok());
     EXPECT_FALSE(response.has_payload());
+}
+
+TEST_F(PrefillResultStoreTest, SideChannelCarriesPrefillFrontendMetrics) {
+    PrefillResultStore::SideChannelData data;
+    data.frontend_context_token_num                  = 3;
+    data.frontend_context_token_num_with_cache       = 5;
+    data.frontend_context_execute_time_us            = 7;
+    data.frontend_context_execute_time_with_cache_us = 11;
+    P2PConnectorStartLoadResponsePB response;
+    ASSERT_TRUE(PrefillResultStore::fillStartLoadResponsePayload(data, response).ok());
+    EXPECT_EQ(response.payload().frontend_context_token_num(), 3);
+    EXPECT_EQ(response.payload().frontend_context_token_num_with_cache(), 5);
+    EXPECT_EQ(response.payload().frontend_context_execute_time_us(), 7);
+    EXPECT_EQ(response.payload().frontend_context_execute_time_with_cache_us(), 11);
 }
 
 }  // namespace rtp_llm

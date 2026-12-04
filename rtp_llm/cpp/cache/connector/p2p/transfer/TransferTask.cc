@@ -1,5 +1,6 @@
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/TransferTask.h"
 
+#include <algorithm>
 #include <exception>
 #include <limits>
 #include <mutex>
@@ -39,11 +40,14 @@ bool TransferTask::success() const {
 
 void TransferTask::cancel() {
     std::function<void()> done_callback;
+    decltype(cancel_callbacks_) cancel_callbacks;
     {
         std::unique_lock<std::shared_mutex> lock(mutex_);
         if (done_) {
             return;
         }
+        cancel_requested_ = true;
+        cancel_callbacks.swap(cancel_callbacks_);
         if (in_flight_ == 0) {
             // PENDING: fast fail，立即终止
             done_               = true;
@@ -55,23 +59,45 @@ void TransferTask::cancel() {
             done_callback       = std::move(done_callback_);
         } else {
             // TRANSFERRING: 仅记录取消意图，等待 notifyDone() 真正结束
-            cancel_requested_ = true;
             if (error_code_ == TransferErrorCode::OK) {
                 error_code_ = TransferErrorCode::CANCELLED;
                 error_msg_  = "TransferTask cancelled during transfer";
             }
         }
     }
+    for (const auto& entry : cancel_callbacks) {
+        invokeDoneCallback(entry.second);
+    }
     invokeDoneCallback(done_callback);
+}
+
+size_t TransferTask::addCancelCallback(std::function<void()> callback) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    if (done_ || cancel_requested_) {
+        return 0;
+    }
+    const auto id = next_cancel_callback_id_++;
+    cancel_callbacks_.emplace(id, std::move(callback));
+    return id;
+}
+
+void TransferTask::removeCancelCallback(size_t id) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    cancel_callbacks_.erase(id);
 }
 
 bool TransferTask::startTransfer() {
     std::unique_lock<std::shared_mutex> lock(mutex_);
-    if (done_ || cancel_requested_) {
+    if (done_ || cancel_requested_ || error_code_ != TransferErrorCode::OK) {
         return false;
     }
     ++in_flight_;
     return true;
+}
+
+bool TransferTask::isCancelled() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return cancel_requested_;
 }
 
 void TransferTask::forceCancel() {
@@ -81,6 +107,7 @@ void TransferTask::forceCancel() {
         if (done_) {
             return;
         }
+        cancel_requested_   = true;
         done_               = true;
         if (error_code_ == TransferErrorCode::OK) {
             error_code_ = TransferErrorCode::CANCELLED;
@@ -130,12 +157,16 @@ void TransferTask::completeTransfer(TransferErrorCode           error_code,
                                     const std::string&          error_msg,
                                     const std::vector<int64_t>* batch_keys,
                                     bool                        started) {
+    // The transport calls here after the write (and any staging copy) completes.
+    // Concurrent callbacks can acquire mutex_ in a different order.
+    const auto callback_time_us = currentTimeUs();
     std::function<void()> done_callback;
     {
         std::unique_lock<std::shared_mutex> lock(mutex_);
         if (done_) {
             return;
         }
+        last_physical_callback_time_us_ = std::max(last_physical_callback_time_us_, callback_time_us);
         if (started && in_flight_ > 0) {
             --in_flight_;
         }
@@ -206,7 +237,17 @@ TransferTaskStore::addTask(const std::string& unique_key,
     auto task = std::make_shared<TransferTask>(std::move(block_infos), deadline_ms, std::move(on_batch_copied));
     completed_batches_.erase(unique_key);
     task_map_[unique_key] = task;
+    auto callback = task_added_callback_;
+    lock.unlock();
+    if (callback) {
+        callback();
+    }
     return task;
+}
+
+void TransferTaskStore::setTaskAddedCallback(std::function<void()> callback) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    task_added_callback_ = std::move(callback);
 }
 
 std::shared_ptr<TransferTask> TransferTaskStore::getTask(const std::string& unique_key) const {

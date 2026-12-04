@@ -63,6 +63,7 @@ from rtp_llm.models_py.triton_kernels.fla.fused_recurrent import (
     fused_recurrent_gated_delta_rule,
 )
 from rtp_llm.models_py.triton_kernels.fla.gdn_gating import fused_gdn_gating
+from rtp_llm.models_py.triton_kernels.linear_replay import LinearReplay
 from rtp_llm.models_py.utils.typed_storage_view import LinearCacheConverter
 from rtp_llm.ops import (
     AttentionConfigs,
@@ -460,6 +461,7 @@ class Qwen3NextGatedDeltaNetBase(torch.nn.Module):
         self.conv_weights = weights[W.linear_attn_conv1d_w].squeeze(1)
         self.dt_bias = weights[W.linear_attn_dt_b]
         self.alog = weights[W.linear_attn_alog]
+        self._linear_replay: Optional[LinearReplay] = None
 
     def forward(
         self,
@@ -928,6 +930,17 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
             kv_cache.kv_cache_base.shape[0], -1
         )
         is_target_verify = self._is_target_verify(attn_inputs, attn_meta)
+        if is_target_verify and kv_cache.linear_replay is not None:
+            if attn_inputs.linear_replay is None:
+                raise RuntimeError("target LINEAR replay requires round metadata")
+            self._linear_replay = LinearReplay.bind(
+                self._linear_replay,
+                self,
+                kv_cache,
+                vector_gate=False,
+                state_v_first=True,
+            )
+            return self._linear_replay(mixed_qkv, a, b, attn_inputs.linear_replay)
         mixed_qkv = self._conv1d(
             mixed_qkv,
             kv_cache_tensor,
@@ -1449,6 +1462,7 @@ class Qwen3NextDecoderLayer(nn.Module):
                 enable_cuda_graph,
                 hw_kernel_config=hw_kernel_config,
                 linear_factory=self._linear_factory,
+                layer_id=layer_idx,
             )
         elif config.moe_style == 0:
             self.mlp = DenseMLP(
@@ -1545,7 +1559,7 @@ class Qwen3NextModel(GptModelBase):
             Embedding(
                 model_config, parallelism_config, weights.get_global_weight(W.embedding)
             )
-            if 0 in layer_ids
+            if self.owns_model_input
             else None
         )
         # Get enable_cuda_graph from py_hw_kernel_config
@@ -1579,7 +1593,7 @@ class Qwen3NextModel(GptModelBase):
                 weights.get_global_weight(W.final_ln_gamma),
                 eps=model_config.layernorm_eps,
             )
-            if self.layer_num - 1 in self.layer_ids()
+            if self.owns_model_output
             else None
         )
         self._init_capture_context(

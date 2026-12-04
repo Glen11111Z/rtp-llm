@@ -27,6 +27,10 @@ class CudaFp8DeepGEMMLinear(LinearBase):
     """CUDA FP8 DeepGEMM quantized Linear"""
 
     supports_fused_silu_quant = True
+    supports_deferred_bias = True
+    supports_fused_bias_gelu_quant = True
+    supports_prequantized_activation = True
+    fused_activation_quant_format = "fp8_ue8m0_block128_colmajor"
 
     # 全局共享的 scale cache，key = (device, K, max_len)
     _global_scale_cache: dict = {}
@@ -51,7 +55,18 @@ class CudaFp8DeepGEMMLinear(LinearBase):
 
         # Check quantization method - handle all other FP8 methods
         quant_method = quant_config.get_method()
-        return quant_method == "FP8_PER_BLOCK"
+        if quant_method == "FP8_PER_BLOCK":
+            return True
+        # MODELOPT_FP4 hybrid: attention/non-MoE atomic weights are FP8 per-block.
+        if (
+            quant_method == "modelopt_fp4"
+            and getattr(quant_config, "hybrid_attn_quant_method", None)
+            == "FP8_PER_BLOCK"
+            and weight_scale_2 is None
+            and input_scale is None
+        ):
+            return True
+        return False
 
     @torch.inference_mode()
     def __init__(
@@ -74,7 +89,10 @@ class CudaFp8DeepGEMMLinear(LinearBase):
 
         # Check if DeepGEMM is available
         if not has_deep_gemm():
-            error_msg = "DeepGEMM is not available. Please install the `deep_gemm` package to enable DeepGEMM kernels."
+            error_msg = (
+                "DeepGEMM is not available. Please install the `deep_gemm` "
+                "package to enable DeepGEMM kernels."
+            )
             logger.error(error_msg)
             raise RuntimeError(error_msg)
         # Check weight and weight scale dimensions
@@ -222,16 +240,31 @@ class CudaFp8DeepGEMMLinear(LinearBase):
             output = torch.empty(M, self.N, dtype=torch.bfloat16, device=input.device)
         return output
 
-    def quantize_input(self, input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def quantize_input(
+        self, input: torch.Tensor, input_scales: Optional[torch.Tensor] = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Quantize a 2D BF16 input once for reuse across compatible FP8 GEMMs."""
         M, _ = self._validate_input(input)
         if input.dtype == torch.float8_e4m3fn:
-            if not self.scale_ue8m0:
-                error_msg = "Scale UE8M0 is required for float8_e4m3fn input"
+            input_fp8 = input
+            if input_scales is not None:
+                expected_dtype = torch.int32 if self.scale_ue8m0 else torch.float32
+                if input_scales.dtype != expected_dtype:
+                    raise ValueError(
+                        f"input_scales.dtype={input_scales.dtype} but "
+                        f"scale_ue8m0={self.scale_ue8m0} expects {expected_dtype}"
+                    )
+            elif not self.scale_ue8m0:
+                # Legacy "fp8 in, no scale" path is only defined for UE8M0
+                # builds (where the cached_scales fill_(0x7F7F7F7F) means
+                # "scale = 1.0"). For fp32 builds there is no equivalent.
+                error_msg = (
+                    "fp8 input without input_scales requires UE8M0 build "
+                    "(int32 cached scales)"
+                )
                 logger.error(error_msg)
                 raise ValueError(error_msg)
-            input_fp8 = input
-            if self.cached_scales is not None and self.cached_scales_max_len >= M:
+            elif self.cached_scales is not None and self.cached_scales_max_len >= M:
                 aligned_M = (M + 3) // 4 * 4  # ceil_align(M, 4)
                 K_scaled = self.cached_scales.shape[1]  # K // 128 维度
                 input_scales = self.cached_scales[:M, :].as_strided(
@@ -266,6 +299,7 @@ class CudaFp8DeepGEMMLinear(LinearBase):
         input_fp8: torch.Tensor,
         input_scales: torch.Tensor,
         out: Optional[torch.Tensor] = None,
+        apply_bias: bool = True,
     ) -> torch.Tensor:
         """Run DeepGEMM with a caller-provided FP8 input and matching scales."""
         if input_fp8.dtype != torch.float8_e4m3fn:
@@ -283,15 +317,23 @@ class CudaFp8DeepGEMMLinear(LinearBase):
             c=None,
             disable_ue8m0_cast=not self.scale_ue8m0,
         )
-        if self.bias is not None:
-            output.add_(self.bias.to(output.dtype))
+        if apply_bias and self.bias is not None:
+            if output.is_cuda:
+                from rtp_llm.ops.compute_ops import rtp_llm_ops
+
+                rtp_llm_ops.fused_bias_add(output, self.bias.to(output.dtype))
+            else:
+                output.add_(self.bias.to(output.dtype))
         return output
 
     def forward(
-        self, input: torch.Tensor, out: Optional[torch.Tensor] = None
+        self,
+        input: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
+        input_scales: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         M, _ = self._validate_input(input)
-        input_fp8, input_scales = self.quantize_input(input)
+        input_fp8, input_scales = self.quantize_input(input, input_scales)
 
         # Prepare output tensor
         return self.forward_quantized(input_fp8, input_scales, out=out)
@@ -325,3 +367,51 @@ class CudaFp8DeepGEMMLinear(LinearBase):
             preserve_silu_mul_rounding=True,
         )
         return self.forward_quantized(input_fp8, input_scales)
+
+    def forward_without_bias(self, input: torch.Tensor) -> torch.Tensor:
+        input_fp8, input_scales = self.quantize_input(input)
+        return self.forward_quantized(input_fp8, input_scales, apply_bias=False)
+
+    def forward_with_bias_gelu(self, input: torch.Tensor) -> torch.Tensor:
+        output = self.forward_without_bias(input)
+        if self.bias is None:
+            return torch.nn.functional.gelu(output)
+        from rtp_llm.ops.compute_ops import rtp_llm_ops
+
+        rtp_llm_ops.fused_bias_gelu(output, self.bias.to(output.dtype))
+        return output
+
+    def forward_with_bias_gelu_quantized(
+        self, input: torch.Tensor
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        if not self.scale_ue8m0 or self.bias is None or self.N % 128 != 0:
+            return None
+        output = self.forward_without_bias(input)
+        return self._bias_gelu_quantize_output(output)
+
+    def _bias_gelu_quantize_output(
+        self, output: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        output_fp8 = torch.empty_like(output, dtype=torch.float8_e4m3fn)
+        output_scales = create_per_token_group_quant_fp8_output_scale(
+            x_shape=output.shape,
+            device=output.device,
+            group_size=128,
+            column_major_scales=True,
+            scale_tma_aligned=True,
+            scale_ue8m0=True,
+        )
+        from rtp_llm.ops.compute_ops import rtp_llm_ops
+
+        rtp_llm_ops.fused_bias_gelu_quant_fp8(
+            output, self.bias.to(output.dtype), output_fp8, output_scales
+        )
+        return output_fp8, output_scales
+
+    def forward_quantized_with_bias_gelu_quantized(
+        self, input: torch.Tensor, input_scales: torch.Tensor
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        if not self.scale_ue8m0 or self.bias is None or self.N % 128 != 0:
+            return None
+        output = self.forward_quantized(input, input_scales, apply_bias=False)
+        return self._bias_gelu_quantize_output(output)

@@ -15,13 +15,13 @@ using block_tree_cache_test::makeStructuralDevicePool;
 
 // Every test uses two FULL GroupSets with one device pool each, so a registered
 // key holds one member block per GroupSet.
-class BatchPrivateBlockRegistryTest : public ::testing::Test {
+class BatchPrivateBlockRegistryTest: public ::testing::Test {
 protected:
     void SetUp() override {
         for (size_t group_set_id = 0; group_set_id < 2; ++group_set_id) {
-            pools_.push_back(makeStructuralDevicePool(group_set_id, /*preallocate_all_blocks=*/false));
-            group_sets_.push_back(std::make_shared<FullGroupSet>(
-                std::vector<DeviceBlockPoolPtr>{pools_.back()}, nullptr, nullptr));
+            pools_.push_back(makeStructuralDevicePool(group_set_id));
+            group_sets_.push_back(
+                std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pools_.back()}, nullptr, nullptr));
         }
         block_tree_cache_test::prepareGroupSetsForTest(group_sets_);
     }
@@ -115,8 +115,7 @@ TEST_F(BatchPrivateBlockRegistryTest, RejectsEmptyMismatchedAndIncompleteResourc
     auto usable = makeResources(1);
 
     const size_t refs_before = referencedBlocks();
-    EXPECT_EQ(registry_.registerKeys(
-                  2, 7, CacheKeysType{}, std::vector<std::vector<GroupSetResource>>{}, group_sets_),
+    EXPECT_EQ(registry_.registerKeys(2, 7, CacheKeysType{}, std::vector<std::vector<GroupSetResource>>{}, group_sets_),
               0u);
     EXPECT_EQ(registry_.registerKeys(2, 7, CacheKeysType{21, 22}, mismatched, group_sets_), 0u);
     EXPECT_EQ(registry_.registerKeys(2, 7, keys, wrong_group_count, group_sets_), 0u);
@@ -149,8 +148,7 @@ TEST_F(BatchPrivateBlockRegistryTest, SecondOwnerSharesEntryUntilLastDrop) {
     auto                first_resources  = makeResources(first_keys.size());
     auto                second_resources = makeResources(first_keys.size());
 
-    EXPECT_EQ(registry_.registerKeys(2, 7, first_keys, first_resources, group_sets_),
-              memberBlocks(first_resources));
+    EXPECT_EQ(registry_.registerKeys(2, 7, first_keys, first_resources, group_sets_), memberBlocks(first_resources));
     EXPECT_EQ(registry_.registerKeys(2, 8, first_keys, second_resources, group_sets_), 0u);
     EXPECT_EQ(registry_.entryCount(), 1u);
     // The entry keeps the first owner's blocks and its single registry reference.
@@ -197,10 +195,8 @@ TEST_F(BatchPrivateBlockRegistryTest, ReapStaleEpochsReleasesStaleEntries) {
     auto                stale_resources = makeResources(stale_keys.size());
     auto                fresh_resources = makeResources(fresh_keys.size());
 
-    EXPECT_EQ(registry_.registerKeys(2, 7, stale_keys, stale_resources, group_sets_),
-              memberBlocks(stale_resources));
-    EXPECT_EQ(registry_.registerKeys(5, 8, fresh_keys, fresh_resources, group_sets_),
-              memberBlocks(fresh_resources));
+    EXPECT_EQ(registry_.registerKeys(2, 7, stale_keys, stale_resources, group_sets_), memberBlocks(stale_resources));
+    EXPECT_EQ(registry_.registerKeys(5, 8, fresh_keys, fresh_resources, group_sets_), memberBlocks(fresh_resources));
 
     EXPECT_EQ(registry_.reapStaleEpochs(0, group_sets_), 0u);
     EXPECT_EQ(registry_.reapStaleEpochs(5, group_sets_), memberBlocks(stale_resources));

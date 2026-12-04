@@ -4,7 +4,9 @@
 #include <pybind11/stl.h>
 #include <pybind11/embed.h>
 #include <torch/extension.h>
+#include <c10/core/Event.h>
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -15,9 +17,23 @@
 #include "rtp_llm/cpp/cache/KVCacheSpecBase.h"
 #include "rtp_llm/cpp/model_utils/AttentionConfig.h"
 #include "rtp_llm/models_py/bindings/CacheStoreWriter.h"
+#include "rtp_llm/models_py/bindings/LinearReplay.h"
 #include "rtp_llm/models_py/bindings/ParamsBase.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
+
+// Per-layer P2P publication hook carried with the model write inputs.
+namespace rtp_llm {
+
+using P2PLayerWriteCallback = std::function<bool(size_t,
+                                                 int,
+                                                 const std::string&,
+                                                 const std::vector<int64_t>&,
+                                                 const std::vector<int32_t>&,
+                                                 int64_t,
+                                                 const std::shared_ptr<torch::Event>&,
+                                                 int64_t)>;
+}  // namespace rtp_llm
 
 namespace torch_ext {
 
@@ -29,8 +45,10 @@ namespace torch_ext {
 struct LayerKVCache {
     torch::Tensor kv_cache_base;
     torch::Tensor kv_scale_base;
+    std::optional<LinearReplayLayerCache> linear_replay;
     int           seq_size_per_block = 0;
     int           layer_id           = -1;
+    int           group_id           = -1;
     std::string   tag                = "default";
 
     LayerKVCache() = default;
@@ -67,7 +85,17 @@ public:
         if (group_layout.empty() || !group_layout.hasLayer(layer)) {
             throw std::runtime_error("Layer " + std::to_string(layer_id) + " has no KV cache tensor for tag " + tag);
         }
-        return makeLayerCache(layer_id, group, group_layout.at(layer));
+        auto result = makeLayerCache(layer_id, group, group_layout.at(layer));
+        result.group_id = static_cast<int>(grouped_layout_.topology().groupIdForTag(tag));
+        const auto replay_group = linear_replay_by_tag_.find(tag);
+        if (replay_group != linear_replay_by_tag_.end() && layer < replay_group->second.size()) {
+            result.linear_replay = replay_group->second[layer];
+        }
+        return result;
+    }
+
+    void setLinearReplayByTag(std::map<std::string, std::vector<std::optional<LinearReplayLayerCache>>> replay) {
+        linear_replay_by_tag_ = std::move(replay);
     }
 
     std::vector<LayerKVCache> getLayerCacheGroups(int layer_id) const {
@@ -107,6 +135,7 @@ public:
     size_t getEntriesPerBlock(const std::string& tag) const;
 
 private:
+    std::map<std::string, std::vector<std::optional<LinearReplayLayerCache>>> linear_replay_by_tag_;
     void validateLayer(int layer_id) const {
         if (layer_id < 0 || static_cast<size_t>(layer_id) >= layerCount()) {
             throw std::runtime_error("Invalid layer index: " + std::to_string(layer_id));
@@ -240,13 +269,17 @@ struct PyModelInitResources {
 
 struct PyCacheStoreInputs {
     // Eligible non-warmup PD-prefill work item, filtered by PyWrappedModel before entering Python.
-    torch::Tensor input_lengths_host;     // int32, [decoder + context]
-    torch::Tensor prefix_lengths_host;    // int32, [context]
-    torch::Tensor publish_start_tokens;   // CPU int32, [context]; required for nonempty Prefill writes
-    torch::Tensor host_kv_cache_offset;   // int32, [batch, tag-local blocks]
-    torch::Tensor request_id;             // int64, [context]
-    torch::Tensor request_pd_separation;  // bool, [context]
-    torch::Tensor cache_keys;             // int64, [context, global key width]
+    torch::Tensor                  input_lengths_host;     // int32, [decoder + context]
+    torch::Tensor                  prefix_lengths_host;    // int32, [context]
+    torch::Tensor                  publish_start_tokens;   // CPU int32, [context]; required for nonempty Prefill writes
+    torch::Tensor                  host_kv_cache_offset;   // int32, [batch, tag-local blocks]
+    torch::Tensor                  request_id;             // int64, [context]
+    torch::Tensor                  request_pd_separation;  // bool, [context]
+    torch::Tensor                  cache_keys;             // int64, [context, global key width]
+    torch::Tensor                  request_deadline_ms;
+    rtp_llm::P2PLayerWriteCallback p2p_layer_write;
+    /** Null for ready host metadata; otherwise records D2H completion separately from KV readiness. */
+    std::shared_ptr<torch::Event> metadata_ready_event;
 };
 
 struct PyPrefillCudaGaphCopyParams {
@@ -277,9 +310,13 @@ struct PyContextParallelParams {
 struct PyAttentionInputs {
     bool          is_prefill{false};
     bool          is_target_verify{false};
+    bool          is_draft_extend{false};
+    std::optional<rtp_llm::LinearReplayInputs> linear_replay;
+    bool          is_packed_target_verify{false};
     torch::Tensor prefix_lengths;
     torch::Tensor sequence_lengths;
     torch::Tensor input_lengths;
+    torch::Tensor mtp_indexer_seed_rows;
     // Group-local kernel-granularity block IDs for attention compute.
     // Shape: [batch, max_kernel_blocks].
     torch::Tensor kv_cache_kernel_block_id;
@@ -296,6 +333,9 @@ struct PyAttentionInputs {
     torch::Tensor cu_seqlens_device;
     torch::Tensor cu_kv_seqlens_device;  // device only (no host mirror needed)
     torch::Tensor decode_cu_seqlens;
+    // Exact host KV total, or -1 when a model explicitly supports device-only
+    // attention metadata. In that case cu_kv_seqlens_device's live tail is
+    // authoritative; CUDA graph padding consumes that device value directly.
     int           context_total_kv_length = 0;
     int           total_tokens            = 0;
     torch::Tensor padding_offset;
@@ -359,8 +399,10 @@ struct PyModelInputs {
     AttentionInputsByTag attention_inputs_by_tag;
     BertEmbeddingInputs  bert_embedding_inputs;
     torch::Tensor        engram_token_windows;
-    bool                 need_all_logits        = true;
-    bool                 need_all_hidden_states = true;
+    // CP-local CPU history owned by normal prefill; undefined for decode and graphs.
+    torch::Tensor engram_token_windows_host;
+    bool          need_all_logits        = true;
+    bool          need_all_hidden_states = true;
 
     // Internal homogeneous-batch signal; not part of the Generate RPC/config surface.
     bool capture_hidden_states = false;
@@ -368,19 +410,36 @@ struct PyModelInputs {
     /** PP boundary tensors received from the upstream stage; empty under pp_size=1. */
     PPIntermediates pp_intermediates;
 
+    // Fixed-address int32 [layers, local_experts] accumulators; undefined when monitoring is disabled.
+    torch::Tensor expert_token_counts;
+
+    // Optional aliases to host metadata retained by the input owner. Encoder
+    // scheduling can consume these without synchronizing device tensors.
+    torch::Tensor input_ids_host;
+    torch::Tensor text_tokens_mask_host;
+
     bool hasAttentionInputsByTag() const {
         return !attention_inputs_by_tag.empty();
     }
 };
 
 struct PyModelOutputs {
+    // Canonical final hidden states consumed by LM head/sampler/response.
     torch::Tensor hidden_states;
+    // Optional packed auxiliary payload consumed only by the capture side path.
+    std::optional<torch::Tensor> captured_hidden_states;
+    // Recoverable capture-only diagnostic. Canonical serving output remains valid.
+    std::optional<std::string> capture_error;
     // Optional model-side features consumed by speculative decoders.  This is
     // a first-class forward output because CUDA graph replay does not execute
     // Python and therefore cannot safely recover it from mutable model state.
     torch::Tensor mtp_target_hidden_states;
     /** PP boundary tensors returned by non-last stages; empty on the last stage. */
     PPIntermediates pp_intermediates;
+    // Optional V4.1 confidence-head hidden contribution: CUDA FP32 [B*gamma, 1],
+    // computed from pre-norm proposal hidden. The sampler adds the Markov term.
+    // Explicit output ownership lets CUDA graph replay return current values.
+    torch::Tensor dspark_confidence_hidden_logits;
 
     PyModelOutputs() = default;
 
@@ -388,6 +447,13 @@ struct PyModelOutputs {
 
     PyModelOutputs(torch::Tensor hidden_states, torch::Tensor mtp_target_hidden_states):
         hidden_states(std::move(hidden_states)), mtp_target_hidden_states(std::move(mtp_target_hidden_states)) {}
+
+    PyModelOutputs(torch::Tensor hidden_states,
+                   torch::Tensor mtp_target_hidden_states,
+                   torch::Tensor dspark_confidence_hidden_logits):
+        hidden_states(std::move(hidden_states)),
+        mtp_target_hidden_states(std::move(mtp_target_hidden_states)),
+        dspark_confidence_hidden_logits(std::move(dspark_confidence_hidden_logits)) {}
 };
 
 void registerPyOpDefs(pybind11::module& m);

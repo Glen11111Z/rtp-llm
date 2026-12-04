@@ -7,6 +7,7 @@
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include <cstring>
 #if USING_CUDA
+#include "rtp_llm/models_py/bindings/cuda/kernels/mtp_target_verify_prepare.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #endif
@@ -353,57 +354,58 @@ void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
                                            const torch::Tensor& next_position_ids,
                                            size_t               position_id_len_factor,
                                            TensorHolder&        host_holder) {
+    auto to_cuda = [&host_holder](torch::Tensor tensor) {
+        if (tensor.is_cuda()) {
+            return tensor;
+        }
+        tensor = tensor.pin_memory();
+        host_holder.hold_host(tensor);
+        return tensor.to(torch::kCUDA, /*non_blocking=*/true);
+    };
+
     draft_input.last_hidden_states = target_hidden_states;
-    const auto& new_all_token_ids  = sampled_token_ids;
-
-    const size_t        batch_size   = new_all_token_ids.size(0);
-    const size_t        token_stride = new_all_token_ids.size(1);
-    const torch::Tensor new_all_token_ids_cpu =
-        new_all_token_ids.is_cuda() ? new_all_token_ids.cpu() : new_all_token_ids;
-    torch::Tensor input_lengths_cpu =
-        draft_input.input_lengths.is_cuda() ? draft_input.input_lengths.cpu().pin_memory() : draft_input.input_lengths;
-    torch::Tensor combo_tokens_cpu =
-        draft_input.combo_tokens.is_cuda() ? draft_input.combo_tokens.cpu().pin_memory() : draft_input.combo_tokens;
-
     const bool has_multimodal =
         draft_input.multimodal_features.has_value() && !draft_input.multimodal_features->empty();
     if (has_multimodal) {
+        const auto input_lengths_cpu =
+            draft_input.input_lengths.is_cuda() ? draft_input.input_lengths.cpu() : draft_input.input_lengths;
         draft_input.text_tokens_mask = shiftedMtpTokenField(draft_input.text_tokens_mask, input_lengths_cpu, 1);
         draft_input.combo_tokens_type_ids =
             shiftedMtpTokenField(draft_input.combo_tokens_type_ids, input_lengths_cpu, 0);
         shiftMtpMultimodalLocations(draft_input, input_lengths_cpu);
     }
-    int* input_lengths = input_lengths_cpu.data_ptr<int>();
-    int* combo_tokens  = combo_tokens_cpu.data_ptr<int>();
 
-    int  offset = 0;
-    int* combo_position_ids =
-        draft_input.combo_position_ids.defined() ? draft_input.combo_position_ids.data_ptr<int>() : nullptr;
-    /** CPU token/position aliases are updated in place; their original values must no longer be in use. */
-    for (int i = 0; i < batch_size; i++) {
-        int input_length = input_lengths[i];
-        memmove(combo_tokens + offset, combo_tokens + offset + 1, (input_length - 1) * sizeof(int));
+    const auto last_token_indices = draft_input.input_lengths.cumsum(0, torch::kInt64) - 1;
 
-        int new_token_id = new_all_token_ids_cpu.data_ptr<int>()[i * token_stride + token_stride - 1];
-        combo_tokens[offset + input_length - 1] = new_token_id;
+    /** Token assembly needs device indices, while host lengths remain available for attention preparation. */
+    draft_input.combo_tokens             = to_cuda(draft_input.combo_tokens);
+    const auto last_token_indices_device = to_cuda(last_token_indices);
+    const auto sampled_tokens =
+        to_cuda(sampled_token_ids.select(1, sampled_token_ids.size(1) - 1)).to(torch::kInt32);
 
-        if (combo_position_ids != nullptr) {
-            int* stream_position_ids = combo_position_ids + offset * position_id_len_factor;
-            memmove(stream_position_ids,
-                    stream_position_ids + position_id_len_factor,
-                    (input_length - 1) * position_id_len_factor * sizeof(int));
-            int* new_position_ids = stream_position_ids + (input_length - 1) * position_id_len_factor;
-            memcpy(new_position_ids,
-                   next_position_ids.data_ptr<int>() + i * position_id_len_factor,
-                   position_id_len_factor * sizeof(int));
+    /** Roll creates separate storage; replacing each row's tail removes the cross-request boundary values. */
+    draft_input.combo_tokens = torch::roll(draft_input.combo_tokens, {-1}, {0});
+    draft_input.combo_tokens.index_copy_(0, last_token_indices_device, sampled_tokens);
+
+    if (draft_input.combo_position_ids.defined()) {
+        /** Positions do not depend on sampled token values; keep host inputs on CPU for CP remapping. */
+        const auto width            = static_cast<int64_t>(position_id_len_factor);
+        auto       positions        = draft_input.combo_position_ids.reshape({-1, width});
+        auto       next_positions   = next_position_ids.reshape({-1, width});
+        auto       position_indices = last_token_indices;
+        if (positions.is_cuda() || next_positions.is_cuda() || position_indices.is_cuda()) {
+            positions        = to_cuda(positions);
+            next_positions   = to_cuda(next_positions);
+            position_indices = last_token_indices_device;
         }
-        offset += input_length;
+        positions = torch::roll(positions, {-1}, {0});
+        positions.index_copy_(0, position_indices, next_positions);
+        /** CPU roll allocates pageable storage; the draft model's fused H2D copy requires pinned memory. */
+        if (positions.is_cpu()) {
+            positions = positions.pin_memory();
+        }
+        draft_input.combo_position_ids = positions.reshape(draft_input.combo_position_ids.sizes());
     }
-
-    /** Keep draft-prefill lengths on the same device even when RTP_LLM_DEVICE_INPUT is disabled. */
-    draft_input.input_lengths  = toCudaInt32(input_lengths_cpu, host_holder);
-    draft_input.prefix_lengths = toCudaInt32(draft_input.prefix_lengths, host_holder);
-    draft_input.combo_tokens   = toCudaInt32(combo_tokens_cpu, host_holder);
 }
 
 void prepareDraftPrefillAfterVerify(GptModelInputs&                              model_input,
@@ -502,6 +504,72 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
     hidden_states_d_t              = model_input.last_hidden_states;
 }
 
+void execPackedCudaBroadcast(const std::vector<torch::Tensor*>& tensors, int root, int tp_rank) {
+    if (tensors.empty()) {
+        return;
+    }
+    constexpr int64_t kAlignBytes            = 16;
+    constexpr int64_t kMaxPackedBroadcastB   = 4 << 20;
+    bool              can_pack               = tensors.size() > 1 && tensors.size() <= MAX_FUSED_D2D_COPIES;
+    int64_t           total_bytes            = 0;
+    c10::Device       first_dev(c10::kCPU);
+    std::vector<int64_t> offsets;
+    std::vector<int64_t> sizes;
+    if (can_pack) {
+        offsets.reserve(tensors.size());
+        sizes.reserve(tensors.size());
+        first_dev = tensors.front()->defined() ? tensors.front()->device() : c10::Device(c10::kCPU);
+        for (const auto* tp : tensors) {
+            if (!tp || !tp->defined() || tp->numel() <= 0 || !tp->is_cuda() || !tp->is_contiguous()
+                || tp->device() != first_dev) {
+                can_pack = false;
+                break;
+            }
+            const int64_t nb      = static_cast<int64_t>(tp->nbytes());
+            const int64_t aligned = (nb + kAlignBytes - 1) & ~(kAlignBytes - 1);
+            if (total_bytes > kMaxPackedBroadcastB - aligned) {
+                can_pack = false;
+                break;
+            }
+            offsets.push_back(total_bytes);
+            sizes.push_back(nb);
+            total_bytes += aligned;
+        }
+    }
+    if (!can_pack || total_bytes <= 0) {
+        std::vector<torch::Tensor> flat;
+        flat.reserve(tensors.size());
+        for (auto* tp : tensors) {
+            if (tp && tp->defined()) {
+                flat.push_back(*tp);
+            }
+        }
+        if (!flat.empty()) {
+            execBroadcast({std::move(flat), root});
+        }
+        return;
+    }
+
+    auto  packed      = torch::empty({total_bytes}, torch::TensorOptions(torch::kUInt8).device(first_dev));
+    auto* packed_base = static_cast<uint8_t*>(packed.data_ptr());
+
+    if (tp_rank == root) {
+        FusedD2DCopyParams pack_params;
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            pack_params.add(tensors[i]->data_ptr(), packed_base + offsets[i], static_cast<size_t>(sizes[i]));
+        }
+        fusedCopy(pack_params);
+    }
+    execBroadcast({{packed}, root});
+    if (tp_rank != root) {
+        FusedD2DCopyParams unpack_params;
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            unpack_params.add(packed_base + offsets[i], tensors[i]->data_ptr(), static_cast<size_t>(sizes[i]));
+        }
+        fusedCopy(unpack_params);
+    }
+}
+
 void syncDraftPrefillAfterVerify(GptModelInputs&          draft_input,
                                  DraftInputLayout         layout,
                                  const ParallelismConfig& parallelism_config) {
@@ -510,9 +578,10 @@ void syncDraftPrefillAfterVerify(GptModelInputs&          draft_input,
     }
 
     if (layout == DraftInputLayout::FIXED_WIDTH) {
-        execBroadcast({{draft_input.combo_tokens}, 0});
-        execBroadcast({{draft_input.last_hidden_states}, 0});
-        execBroadcast({{draft_input.lm_output_indexes}, 0});
+        execPackedCudaBroadcast(
+            {&draft_input.combo_tokens, &draft_input.last_hidden_states, &draft_input.lm_output_indexes},
+            0,
+            parallelism_config.tp_rank);
     } else {
         tpSyncModelInputs(draft_input, parallelism_config);
     }
@@ -520,36 +589,21 @@ void syncDraftPrefillAfterVerify(GptModelInputs&          draft_input,
 
 void advanceDraftInput(GptModelInputs&      draft_input,
                        const torch::Tensor& draft_hidden_states,
-                       const torch::Tensor& draft_token_ids,
-                       size_t               position_id_len_factor,
-                       TensorHolder&        host_holder) {
+                       const torch::Tensor& draft_token_ids) {
     int batch_size                 = draft_input.combo_tokens.size(0);
     draft_input.last_hidden_states = draft_hidden_states;
     draft_input.combo_tokens       = draft_token_ids.reshape({batch_size});
 
-    if (draft_input.combo_position_ids.defined() && draft_input.combo_position_ids.is_cuda()) {
-        draft_input.combo_position_ids = draft_input.combo_position_ids + 1;
-    } else if (draft_input.combo_position_ids.defined()) {
+    if (draft_input.combo_position_ids.defined()) {
+        const auto& position_ids = draft_input.combo_position_ids;
+        /** Keep CPU output pinned for the model's asynchronous H2D copy. */
         auto next_position_ids =
-            torch::empty({(int64_t)(batch_size * position_id_len_factor)}, torch::kInt32).pin_memory();
-        int*       next_position_ids_ptr = next_position_ids.data_ptr<int>();
-        const auto position_ids_cpu      = draft_input.combo_position_ids.cpu().contiguous();
-        const int* position_ids_ptr      = position_ids_cpu.data_ptr<int>();
-        for (int64_t i = 0; i < next_position_ids.numel(); ++i) {
-            next_position_ids_ptr[i] = position_ids_ptr[i] + 1;
-        }
+            torch::empty(position_ids.sizes(), position_ids.options().pinned_memory(position_ids.device().is_cpu()));
+        torch::add_out(next_position_ids, position_ids, 1);
         draft_input.combo_position_ids = std::move(next_position_ids);
     }
 
-    if (draft_input.sequence_lengths.is_cuda()) {
-        draft_input.sequence_lengths = (draft_input.sequence_lengths + 1).to(torch::kInt32);
-    } else {
-        auto sequence_lengths_cpu = draft_input.sequence_lengths.cpu().clone().pin_memory();
-        for (int i = 0; i < batch_size; i++) {
-            sequence_lengths_cpu.data_ptr<int>()[i]++;
-        }
-        draft_input.sequence_lengths = toCudaInt32(sequence_lengths_cpu, host_holder);
-    }
+    draft_input.sequence_lengths = draft_input.sequence_lengths + 1;
 }
 
 void prepareDSparkProposeInput(GptModelInputs&            draft_input,
@@ -571,10 +625,21 @@ void prepareDSparkProposeInput(GptModelInputs&            draft_input,
     const int64_t query_width   = static_cast<int64_t>(propose_step) + static_cast<int64_t>(!sample_from_anchor);
     const int64_t logits_rows   = batch_size * static_cast<int64_t>(propose_step);
     const auto    cuda_i32      = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
-    const bool    width_changed = buffers.combo_tokens.defined()
-                               && (buffers.combo_tokens.dim() != 2 || buffers.combo_tokens.size(1) != query_width);
-    if (!buffers.combo_tokens.defined() || width_changed || buffers.combo_tokens.size(0) < batch_size) {
-        buffers.combo_tokens = torch::full({batch_size, query_width}, mask_token_id, cuda_i32);
+    const bool    width_changed = buffers.query_width != query_width;
+    if (round_state.proposal_tokens.defined()) {
+        const auto& tokens = round_state.proposal_tokens;
+        RTP_LLM_CHECK_WITH_INFO(tokens.is_cuda() && tokens.scalar_type() == torch::kInt32 && tokens.dim() == 1
+                                    && tokens.numel() == batch_size * query_width && tokens.is_contiguous(),
+                                "dspark fused proposal tokens must be contiguous CUDA int32 [batch * width]");
+        draft_input.combo_tokens = tokens;
+    } else {
+        if (!buffers.combo_tokens.defined() || buffers.combo_tokens.dim() != 2
+            || buffers.combo_tokens.size(1) != query_width || buffers.combo_tokens.size(0) < batch_size) {
+            buffers.combo_tokens = torch::full({batch_size, query_width}, mask_token_id, cuda_i32);
+        }
+        auto combo_tokens = buffers.combo_tokens.narrow(0, 0, batch_size);
+        combo_tokens.select(1, 0).copy_(toCudaInt32(anchors, host_holder));
+        draft_input.combo_tokens = combo_tokens.reshape({-1});
     }
     if (!buffers.input_lengths.defined() || width_changed || buffers.input_lengths.size(0) < batch_size) {
         buffers.input_lengths = torch::full({batch_size}, query_width, cuda_i32);
@@ -591,10 +656,7 @@ void prepareDSparkProposeInput(GptModelInputs&            draft_input,
         }
     }
 
-    auto combo_tokens = buffers.combo_tokens.narrow(0, 0, batch_size);
-    combo_tokens.select(1, 0).copy_(toCudaInt32(anchors, host_holder));
-
-    draft_input.combo_tokens = combo_tokens.reshape({-1});
+    buffers.query_width = query_width;
     draft_input.combo_position_ids =
         expandDSparkPositionIds(toCudaInt32(round_state.position_bases, host_holder), query_width);
     draft_input.engram_token_windows    = torch::Tensor();
@@ -615,6 +677,16 @@ torch::Tensor expandDSparkPositionIds(const torch::Tensor& position_bases, int64
     RTP_LLM_CHECK_WITH_INFO(width > 0, "DSpARK position width must be positive, got %ld", width);
     RTP_LLM_CHECK_WITH_INFO(
         position_bases.dim() == 2, "DSpARK position bases must be [batch, factor], got dim=%ld", position_bases.dim());
+#if USING_CUDA
+    if (position_bases.is_cuda() && position_bases.scalar_type() == torch::kInt32 && position_bases.stride(1) == 1
+        && position_bases.get_device() == at::cuda::current_device()) {
+        auto result = torch::empty({position_bases.numel() * width}, position_bases.options());
+        c10::cuda::CUDACachingAllocator::recordStream(position_bases.storage().data_ptr(),
+                                                      cuda_graph::graphGetCurrentStream());
+        invokeMtpPositionExpand(position_bases, result, width, at::cuda::getCurrentCUDAStream().stream());
+        return result;
+    }
+#endif
     auto bases = position_bases.to(torch::kInt32).unsqueeze(1);
     auto steps =
         torch::arange(width, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA)).reshape({1, width, 1});

@@ -34,7 +34,9 @@ public:
     ~RdmaStagingBufferPool();
 
     std::optional<HostStagingBlockPool::HostStagingBlockBatch>
-    mallocBatchWithBackoff(size_t count, std::chrono::milliseconds timeout);
+    mallocBatchWithBackoff(size_t count,
+                          std::chrono::milliseconds timeout,
+                          const std::shared_ptr<TransferTask>& task = nullptr);
     size_t strideBytes() const;
     size_t blockCount() const;
 
@@ -85,6 +87,7 @@ public:
     void        setTask(const std::shared_ptr<TransferTask>& task);
     std::string getUniqueKey() const;
     bool        isTimeout() const;
+    bool        isCancelled() const;
     uint64_t    getDeadlineMs() const;
 
     /// @brief 委托给底层 TransferTask::startTransfer()。

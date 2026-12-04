@@ -2,6 +2,9 @@
 
 #include <string>
 #include <utility>
+#include <atomic>
+#include <cstdint>
+#include <mutex>
 
 namespace rtp_llm {
 
@@ -46,6 +49,8 @@ enum class ErrorCode {
     OUTPUT_QUEUE_NO_UPDATE = 8105,
     // Retryable grammar resource failure. 8105 is already occupied by OUTPUT_QUEUE_NO_UPDATE.
     GRAMMAR_COMPILE_OVERLOADED = 8106,
+    // Transient strict capture admission rejection, before any reservation or publication is possible.
+    HIDDEN_STATE_CAPTURE_BACKPRESSURE = 8107,
 
     // rpc error
     GET_HOST_FAILED                       = 8200,
@@ -95,6 +100,7 @@ enum class ErrorCode {
     P2P_CONNECTOR_WORKER_READ_CANCELLED               = 8323,
     P2P_CONNECTOR_WORKER_READ_TIMEOUT                 = 8324,
     P2P_CONNECTOR_WORKER_READ_TRANSFER_NOT_DONE       = 8325,
+
     P2P_CONNECTOR_TRANSFER_BUILD_REQUEST_FAILED       = 8326,
     P2P_CONNECTOR_TRANSFER_CONNECTION_FAILED          = 8327,
     P2P_CONNECTOR_TRANSFER_RPC_FAILED                 = 8328,
@@ -146,6 +152,8 @@ inline std::string ErrorCodeToString(ErrorCode code) {
             return "OUTPUT_QUEUE_NO_UPDATE";
         case ErrorCode::GRAMMAR_COMPILE_OVERLOADED:
             return "GRAMMAR_COMPILE_OVERLOADED";
+        case ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE:
+            return "HIDDEN_STATE_CAPTURE_BACKPRESSURE";
         case ErrorCode::EXCEEDS_KV_CACHE_MAX_LEN:
             return "EXCEEDS_KV_CACHE_MAX_LEN";
         case ErrorCode::GRAMMAR_PARSER_REJECTED_TOKEN:
@@ -244,20 +252,6 @@ inline std::string ErrorCodeToString(ErrorCode code) {
             return "P2P_CONNECTOR_WORKER_READ_TIMEOUT";
         case ErrorCode::P2P_CONNECTOR_WORKER_READ_TRANSFER_NOT_DONE:
             return "P2P_CONNECTOR_WORKER_READ_TRANSFER_NOT_DONE";
-        case ErrorCode::P2P_CONNECTOR_TRANSFER_CONTEXT_DESTROYED:
-            return "P2P_CONNECTOR_TRANSFER_CONTEXT_DESTROYED";
-        case ErrorCode::P2P_CONNECTOR_TRANSFER_COPY_FAILED:
-            return "P2P_CONNECTOR_TRANSFER_COPY_FAILED";
-        case ErrorCode::P2P_CONNECTOR_TRANSFER_QUEUE_REJECTED:
-            return "P2P_CONNECTOR_TRANSFER_QUEUE_REJECTED";
-        case ErrorCode::P2P_CONNECTOR_TRANSFER_NOT_INITIALIZED:
-            return "P2P_CONNECTOR_TRANSFER_NOT_INITIALIZED";
-        case ErrorCode::P2P_CONNECTOR_TRANSFER_RPC_FAILED:
-            return "P2P_CONNECTOR_TRANSFER_RPC_FAILED";
-        case ErrorCode::P2P_CONNECTOR_TRANSFER_CONNECTION_FAILED:
-            return "P2P_CONNECTOR_TRANSFER_CONNECTION_FAILED";
-        case ErrorCode::P2P_CONNECTOR_TRANSFER_BUILD_REQUEST_FAILED:
-            return "P2P_CONNECTOR_TRANSFER_BUILD_REQUEST_FAILED";
         case ErrorCode::MM_LONG_PROMPT_ERROR:
             return "MM_LONG_PROMPT_ERROR";
         case ErrorCode::MM_WRONG_FORMAT_ERROR:
@@ -276,6 +270,20 @@ inline std::string ErrorCodeToString(ErrorCode code) {
             return "UNSAFE_OUTPUT_CONTENT";
         case ErrorCode::MM_REMOTE_RPC_FAILED:
             return "MM_REMOTE_RPC_FAILED";
+        case ErrorCode::P2P_CONNECTOR_TRANSFER_BUILD_REQUEST_FAILED:
+            return "P2P_CONNECTOR_TRANSFER_BUILD_REQUEST_FAILED";
+        case ErrorCode::P2P_CONNECTOR_TRANSFER_CONNECTION_FAILED:
+            return "P2P_CONNECTOR_TRANSFER_CONNECTION_FAILED";
+        case ErrorCode::P2P_CONNECTOR_TRANSFER_RPC_FAILED:
+            return "P2P_CONNECTOR_TRANSFER_RPC_FAILED";
+        case ErrorCode::P2P_CONNECTOR_TRANSFER_NOT_INITIALIZED:
+            return "P2P_CONNECTOR_TRANSFER_NOT_INITIALIZED";
+        case ErrorCode::P2P_CONNECTOR_TRANSFER_QUEUE_REJECTED:
+            return "P2P_CONNECTOR_TRANSFER_QUEUE_REJECTED";
+        case ErrorCode::P2P_CONNECTOR_TRANSFER_COPY_FAILED:
+            return "P2P_CONNECTOR_TRANSFER_COPY_FAILED";
+        case ErrorCode::P2P_CONNECTOR_TRANSFER_CONTEXT_DESTROYED:
+            return "P2P_CONNECTOR_TRANSFER_CONTEXT_DESTROYED";
         case ErrorCode::GET_PART_NODE_STATUS_FAILED:
             return "GET_PART_NODE_STATUS_FAILED";
         case ErrorCode::GET_ALL_NODE_STATUS_FAILED:
@@ -324,6 +332,50 @@ public:
 private:
     ErrorCode   code_ = ErrorCode::NONE_ERROR;
     std::string message_;
+};
+
+// Captures one failure. Ordering is local to this process, never a remote timestamp.
+class FirstError {
+public:
+    struct Snapshot {
+        ErrorInfo error;
+        uint64_t  order{0};
+    };
+
+    bool record(const ErrorInfo& error) {
+        if (error.ok())
+            return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (value_.order != 0)
+            return false;
+        value_.error.setErrorCode(error.code());
+        value_.order = next_order_.fetch_add(1, std::memory_order_relaxed);
+        try {
+            value_.error = error;
+        } catch (...) {
+            // Preserve the first code/order when diagnostic string copying fails.
+        }
+        return true;
+    }
+    Snapshot snapshot() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        try {
+            return value_;
+        } catch (...) {
+            Snapshot fallback;
+            fallback.error.setErrorCode(value_.error.code());
+            fallback.order = value_.order;
+            return fallback;
+        }
+    }
+    static Snapshot earlier(const Snapshot& a, const Snapshot& b) {
+        return a.order != 0 && (b.order == 0 || a.order < b.order) ? a : b;
+    }
+
+private:
+    inline static std::atomic<uint64_t> next_order_{1};
+    mutable std::mutex                  mutex_;
+    Snapshot                            value_;
 };
 
 template<typename T>
