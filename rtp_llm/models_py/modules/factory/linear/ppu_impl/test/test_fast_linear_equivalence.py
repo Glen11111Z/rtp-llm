@@ -97,6 +97,9 @@ class FastLinearEquivalenceTest(unittest.TestCase):
         self.assertEqual(q20.shape, (20, 1024))
         self.assertEqual(q10.data_ptr(), q20.data_ptr())
         self.assertEqual(s10.data_ptr(), s20.data_ptr())
+        q10_again, s10_again = self.scratch(10, 1024, torch.device("cuda"))
+        self.assertIs(q10_again, q10)
+        self.assertIs(s10_again, s10)
 
         q_wide, _ = self.scratch(20, 3072, torch.device("cuda"))
         self.assertNotEqual(q20.data_ptr(), q_wide.data_ptr())

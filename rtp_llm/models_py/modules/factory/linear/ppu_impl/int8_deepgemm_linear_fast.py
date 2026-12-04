@@ -54,21 +54,34 @@ def _quant_scratch(
     if capacity is None:
         return None, None
 
-    pool = getattr(_scratch_local, "pool", None)
-    if pool is None:
-        pool = _scratch_local.pool = {}
-    key = (str(device), width, capacity)
-    entry = pool.get(key)
-    if entry is None:
-        entry = (
+    state = getattr(_scratch_local, "state", None)
+    if state is None:
+        state = _scratch_local.state = {"bases": {}, "views": {}}
+    bases, views = state["bases"], state["views"]
+
+    base_key = (str(device), width, capacity)
+    base = bases.get(base_key)
+    if base is None:
+        base = (
             torch.empty((capacity, width), dtype=torch.int8, device=device),
             torch.empty((capacity, 1), dtype=torch.float32, device=device),
         )
-        pool[key] = entry
-        if len(pool) > _SCRATCH_MAX_ENTRIES:
-            pool.pop(next(iter(pool)))
-    q, scale = entry
-    return q[:rows], scale[:rows]
+        bases[base_key] = base
+        if len(bases) > _SCRATCH_MAX_ENTRIES:
+            bases.pop(next(iter(bases)))
+
+    # Cache the row-shaped views too: every layer in a step calls with the same
+    # rows, and a fresh slice would otherwise cost as much as the allocation it
+    # replaced.
+    view_key = (str(device), width, capacity, rows)
+    entry = views.get(view_key)
+    if entry is None:
+        q_base, scale_base = base
+        entry = (q_base[:rows], scale_base[:rows])
+        views[view_key] = entry
+        if len(views) > _SCRATCH_MAX_ENTRIES:
+            views.pop(next(iter(views)))
+    return entry
 
 
 def _per_token_quant_int8_2d(
