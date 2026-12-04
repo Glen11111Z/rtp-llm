@@ -148,6 +148,8 @@ std::string KVCacheConfig::to_string() const {
         << "block_tree_business_queue_max_size: " << block_tree_business_queue_max_size << "\n"
         << "block_tree_transfer_queue_max_size: " << block_tree_transfer_queue_max_size << "\n"
         << "block_tree_frozen_force_release_timeout_ms: " << block_tree_frozen_force_release_timeout_ms << "\n"
+        << "enable_reuse_cache_in_batch: " << enable_reuse_cache_in_batch << "\n"
+        << "block_tree_batch_private_max_entries: " << block_tree_batch_private_max_entries << "\n"
         << "block_tree_device_evict_low_watermark_ratio: " << block_tree_device_evict_low_watermark_ratio << "\n"
         << "block_tree_device_evict_high_watermark_ratio: " << block_tree_device_evict_high_watermark_ratio << "\n"
         << "block_tree_memory_evict_low_watermark_ratio: " << block_tree_memory_evict_low_watermark_ratio << "\n"

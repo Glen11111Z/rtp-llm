@@ -105,10 +105,12 @@ class KVCacheConfigPickleTest(TestCase):
         config.reserve_block_ratio = 9
         config.kv_cache_event_instance_group = "weighted-pools"
         state = config.__getstate__()
-        self.assertEqual(state[:2], ("KVCacheConfig", 29))
-        self.assertEqual(len(state), 86)
+        self.assertEqual(state[:2], ("KVCacheConfig", 30))
+        self.assertEqual(len(state), 88)
         self.assertEqual(state[80], config.kv_cache_pool_block_weights)
         self.assertTrue(state[79])
+        self.assertFalse(state[86])
+        self.assertEqual(state[87], 4096)
 
         restored = pickle.loads(pickle.dumps(config))
         self.assertEqual(restored.__getstate__(), state)
@@ -119,6 +121,21 @@ class KVCacheConfigPickleTest(TestCase):
         self.assertEqual(restored.reserve_block_ratio, 9)
         self.assertEqual(restored.kv_cache_event_instance_group, "weighted-pools")
 
+    def test_batch_private_reuse_fields_round_trip_and_v29_defaults_off(self):
+        config = KVCacheConfig()
+        config.enable_reuse_cache_in_batch = True
+        config.block_tree_batch_private_max_entries = 128
+        state = config.__getstate__()
+        self.assertEqual(state[86:], (True, 128))
+        restored = pickle.loads(pickle.dumps(config))
+        self.assertTrue(restored.enable_reuse_cache_in_batch)
+        self.assertEqual(restored.block_tree_batch_private_max_entries, 128)
+
+        previous = KVCacheConfig.__new__(KVCacheConfig)
+        previous.__setstate__((state[0], 29, *state[2:86]))
+        self.assertFalse(previous.enable_reuse_cache_in_batch)
+        self.assertEqual(previous.block_tree_batch_private_max_entries, 4096)
+
     def test_staging_overrides_round_trip_and_v25_inherits_the_shared_count(self):
         config = KVCacheConfig()
         config.disk_cache_staging_block_count = 16
@@ -127,12 +144,14 @@ class KVCacheConfigPickleTest(TestCase):
         config.block_tree_last_tier_evict_strategy = "watermark"
         config.device_cache_evict_max_pending_bytes = 456
         state = config.__getstate__()
-        self.assertEqual(state[81:], ("watermark", 456, 3, None, 7))
+        self.assertEqual(state[81:], ("watermark", 456, 3, None, 7, False, 4096))
         self.assertEqual(pickle.loads(pickle.dumps(config)).__getstate__(), state)
         restored = KVCacheConfig.__new__(KVCacheConfig)
         restored.__setstate__((state[0], 25, *state[2:81]))
         self.assertEqual(restored.disk_cache_staging_block_count, 16)
-        self.assertEqual(restored.__getstate__()[83:], (None, None, None))
+        self.assertEqual(
+            restored.__getstate__()[83:], (None, None, None, False, 4096)
+        )
 
         # The staging branch wrote a distinct v26 layout with 84 entries.
         staging_only = KVCacheConfig.__new__(KVCacheConfig)
@@ -189,8 +208,8 @@ class KVCacheConfigPickleTest(TestCase):
                 config.kv_cache_pool_block_weights = '{"full":7,"linear":2}'
                 state = config.__getstate__()
                 v22_state = _version_twenty_two_state(config)
-                self.assertEqual(len(state), 86)
-                self.assertEqual(state[:2], ("KVCacheConfig", 29))
+                self.assertEqual(len(state), 88)
+                self.assertEqual(state[:2], ("KVCacheConfig", 30))
                 self.assertEqual(state[63:68], tuple(BASE_EVENT_FIELD_VALUES.values()))
                 self.assertIs(state[68], enable_crc)
                 self.assertEqual(state[77], 6)

@@ -704,6 +704,12 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
         parallelism_config.tp_rank == 0;
     config.full_prefix_scan_interval_ms = owns_mutable_block_tree ? configured_scan_interval_ms : 0;
 
+    config.enable_batch_private_reuse = kv_cache_config.enable_reuse_cache_in_batch;
+    config.batch_private_max_entries  = kv_cache_config.block_tree_batch_private_max_entries;
+    RTP_LLM_CHECK_WITH_INFO(config.batch_private_max_entries > 0,
+                            "block_tree_batch_private_max_entries must be > 0, got %zu",
+                            config.batch_private_max_entries);
+
     auto cache_metrics_reporter = std::make_shared<BlockTreeCacheMetricsReporter>(std::move(metrics_reporter));
     auto reclaimer = std::make_shared<BlockTreeReclaimer>(cache_metrics_reporter);
     reclaimer->configure(parallelism_config.pp_rank * parallelism_config.tp_size + parallelism_config.tp_rank,

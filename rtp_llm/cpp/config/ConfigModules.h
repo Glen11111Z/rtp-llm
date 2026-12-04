@@ -189,6 +189,10 @@ struct KVCacheConfig {
     int64_t block_tree_business_queue_max_size = 10000;
     int64_t block_tree_transfer_queue_max_size = 10000;
     int64_t block_tree_frozen_force_release_timeout_ms   = 300000;
+    // Reuses full-block prefixes among streams admitted in the same scheduling epoch.
+    // Private entries stay device-only and never enter the block tree.
+    bool    enable_reuse_cache_in_batch           = false;
+    size_t  block_tree_batch_private_max_entries  = 4096;
     double  block_tree_device_evict_low_watermark_ratio  = kDefaultDeviceLowWatermarkRatio;
     double  block_tree_device_evict_high_watermark_ratio = kDefaultDeviceHighWatermarkRatio;
     double  block_tree_memory_evict_low_watermark_ratio  = kDefaultMemoryLowWatermarkRatio;

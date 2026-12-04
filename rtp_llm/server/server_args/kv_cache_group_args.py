@@ -504,6 +504,23 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         "0 表示关闭且不创建线程，非 0 时必须不小于 1000。仅非 FFN 服务的 TP rank 0 执行扫描。"
         "单批扫描节点数和单轮明细上限由 scanner 内部常量固定，不可配置。",
     )
+    kv_cache_group.add_argument(
+        "--enable_reuse_cache_in_batch",
+        env_name="ENABLE_REUSE_CACHE_IN_BATCH",
+        bind_to=(kv_cache_config, "enable_reuse_cache_in_batch"),
+        type=str2bool,
+        default=False,
+        help="在同一个调度 epoch 内允许后准入的请求复用同批生产者刚分配的完整 block 前缀。"
+        "私有块仅驻留 device、不进入 block tree，请求完成后再按常规路径全局发布；默认关闭。",
+    )
+    kv_cache_group.add_argument(
+        "--block_tree_batch_private_max_entries",
+        env_name="BLOCK_TREE_BATCH_PRIVATE_MAX_ENTRIES",
+        bind_to=(kv_cache_config, "block_tree_batch_private_max_entries"),
+        type=int,
+        default=4096,
+        help="批内私有前缀注册表的条目上限；超出后按 epoch 最旧淘汰。仅 enable_reuse_cache_in_batch 开启时生效。",
+    )
 
     # KVCM storage backend configuration arguments
     kv_cache_group.add_argument(

@@ -750,6 +750,8 @@ class KVCacheConfig:
     block_tree_business_queue_max_size: int
     block_tree_transfer_queue_max_size: int
     block_tree_frozen_force_release_timeout_ms: int
+    enable_reuse_cache_in_batch: bool
+    block_tree_batch_private_max_entries: int
     block_tree_device_evict_low_watermark_ratio: float
     block_tree_device_evict_high_watermark_ratio: float
     block_tree_memory_evict_low_watermark_ratio: float

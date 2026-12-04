@@ -627,6 +627,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("reco_client_config", &KVCacheConfig::kvcm_client_config)
         .def_readwrite("block_tree_full_prefix_scan_interval_ms",
                        &KVCacheConfig::block_tree_full_prefix_scan_interval_ms)
+        .def_readwrite("enable_reuse_cache_in_batch", &KVCacheConfig::enable_reuse_cache_in_batch)
+        .def_readwrite("block_tree_batch_private_max_entries",
+                       &KVCacheConfig::block_tree_batch_private_max_entries)
         .def("insertMultiTaskPromptTokens", &KVCacheConfig::insertMultiTaskPromptTokens)
         .def("to_string", &KVCacheConfig::to_string)
         .def_readwrite("kv_cache_event_publisher_type", &KVCacheConfig::kv_cache_event_publisher_type)
@@ -638,7 +641,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(py::pickle(
             [](const KVCacheConfig& self) {
                 return py::make_tuple(std::string("KVCacheConfig"),
-                                      29,
+                                      30,
                                       self.reuse_cache,
                                       self.multi_task_prompt,
                                       self.multi_task_prompt_str,
@@ -725,7 +728,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.device_cache_evict_max_pending_bytes,
                                       self.disk_cache_full_staging_block_count,
                                       self.disk_cache_swa_staging_block_count,
-                                      self.disk_cache_linear_staging_block_count);
+                                      self.disk_cache_linear_staging_block_count,
+                                      // v30 appends the batch-private reuse switch and registry
+                                      // capacity so indices 0-85 stay identical to v29.
+                                      self.enable_reuse_cache_in_batch,
+                                      self.block_tree_batch_private_max_entries);
             },
             [](py::tuple t) {
                 // Pickle version ladder after merging main #1643 (dsv41 btc):
@@ -739,7 +746,20 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 //       (size 81).
                 // Each step strips its tail fields and steps the version down so
                 // both families' older states keep decoding through main's ladder.
+                // v30 = v29 (86 fields) + batch-private reuse switch and registry capacity
+                // appended at the tail. Capture them, then step down to v29 for the
+                // shared ladder below.
                 const py::tuple extended_state = t;
+                bool            has_v30_batch_private_fields = false;
+                bool            batch_reuse_enabled          = false;
+                size_t          batch_private_max_entries    = 4096;
+                if (t.size() == 88 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 30) {
+                    has_v30_batch_private_fields = true;
+                    batch_reuse_enabled          = t[86].cast<bool>();
+                    batch_private_max_entries    = t[87].cast<size_t>();
+                    t                            = t[py::slice(0, 86, 1)].cast<py::tuple>();
+                    t[1]                         = py::int_(29);
+                }
                 const auto extended_version = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
                 // v29 appends staging counts to v28. The earlier staging branch appended them to v25.
                 const bool has_v29_staging = extended_version == 29 && t.size() == 86;
@@ -969,6 +989,10 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.disk_cache_full_staging_block_count   = extended_state[offset].cast<std::optional<int64_t>>();
                     c.disk_cache_swa_staging_block_count    = extended_state[offset + 1].cast<std::optional<int64_t>>();
                     c.disk_cache_linear_staging_block_count = extended_state[offset + 2].cast<std::optional<int64_t>>();
+                }
+                if (has_v30_batch_private_fields) {
+                    c.enable_reuse_cache_in_batch          = batch_reuse_enabled;
+                    c.block_tree_batch_private_max_entries = batch_private_max_entries;
                 }
                 if (has_pool_weights_field) {
                     c.kv_cache_pool_block_weights = pool_weights_state[71].cast<std::string>();

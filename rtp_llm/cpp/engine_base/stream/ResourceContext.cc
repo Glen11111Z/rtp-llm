@@ -17,6 +17,7 @@ void ResourceContext::initCacheConfig(const KVCacheConfig& kv_cache_config) {
     enable_disk_cache             = kv_cache_config.enable_disk_cache;
     enable_remote_cache           = kv_cache_config.enable_remote_cache;
     ignore_request_cache_switches = autil::EnvUtil::getEnv(kIgnoreRequestCacheSwitchesEnv, false);
+    enable_reuse_cache_in_batch   = kv_cache_config.enable_reuse_cache_in_batch;
 }
 
 }  // namespace rtp_llm

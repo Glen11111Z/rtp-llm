@@ -25,6 +25,7 @@ struct ResourceContext {
     bool enable_disk_cache{false};
     bool enable_remote_cache{false};
     bool ignore_request_cache_switches{false};
+    bool enable_reuse_cache_in_batch{false};
 
     void initCacheConfig(const KVCacheConfig& kv_cache_config);
 };

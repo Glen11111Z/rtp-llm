@@ -70,6 +70,11 @@ struct BlockTreeCacheConfig {
     // The factory zeroes this on ranks that do not own a mutable BlockTree.
     int64_t full_prefix_scan_interval_ms{30000};  // 30 seconds; 0 = disabled, no thread
 
+    // ---- Intra-batch prefix reuse ----
+    // Private entries are device-only and dropped by epoch; the registry caps them.
+    bool   enable_batch_private_reuse{false};
+    size_t batch_private_max_entries{4096};
+
     // ---- Query helpers ----
     bool isTierEnabled(Tier tier) const {
         switch (tier) {
