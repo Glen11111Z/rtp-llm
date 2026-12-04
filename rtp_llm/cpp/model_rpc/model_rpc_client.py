@@ -2110,19 +2110,24 @@ class ModelRpcClient(object):
 
         # Keep validation/normalization inside trans_input off caller-owned configs.
         # Each item retains its own positive request timeout; non-positive values
-        # use the same max_rpc_timeout_ms fallback as enqueue().
+        # use the same max_rpc_timeout_ms fallback as enqueue(). Only prompt-scoring
+        # requests need a deep copy because trans_input.validate() normalizes them
+        # in place; the common batch path reuses the caller config as-is.
         batch_inputs = []
         effective_timeouts_ms = []
         for inp in inputs:
-            config = inp.generate_config.model_copy(deep=True)
+            config = inp.generate_config
             request_timeout_ms = config.timeout_ms
             effective_ms = (
                 request_timeout_ms
                 if request_timeout_ms is not None and request_timeout_ms > 0
                 else self._max_rpc_timeout_ms
             )
+            if request_timeout_ms is None or request_timeout_ms <= 0:
+                config = config.model_copy(update={"timeout_ms": int(effective_ms)})
+            elif config.return_prompt_logits:
+                config = config.model_copy(deep=True)
             if effective_ms > 0:
-                config.timeout_ms = int(effective_ms)
                 effective_timeouts_ms.append(int(effective_ms))
             batch_input = replace(inp, generate_config=config)
             batch_input.greennet_verified_vit = inp.greennet_verified_vit
