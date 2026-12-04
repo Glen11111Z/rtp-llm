@@ -98,9 +98,12 @@ def silu_mul_per_token_quant_int8_dense(
 
     q = gate_up.new_empty((*gate_up.shape[:-1], width), dtype=torch.int8)
     scale = gate_up.new_empty((*gate_up.shape[:-1], 1), dtype=torch.float32)
-    gate_up_2d = gate_up.view(-1, gate_up_width)
-    q_2d = q.view(-1, width)
-    scale_2d = scale.view(-1, 1)
+    if gate_up.ndim == 2:
+        gate_up_2d, q_2d, scale_2d = gate_up, q, scale
+    else:
+        gate_up_2d = gate_up.view(-1, gate_up_width)
+        q_2d = q.view(-1, width)
+        scale_2d = scale.view(-1, 1)
     _launch_dense_silu(
         gate_up_2d, q_2d, scale_2d,
         num_warps=num_warps, num_stages=num_stages,

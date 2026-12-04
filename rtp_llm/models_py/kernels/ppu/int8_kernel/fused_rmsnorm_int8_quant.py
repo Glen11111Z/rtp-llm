@@ -124,9 +124,12 @@ def rmsnorm_per_token_quant_int8_dense(
 
     q = x.new_empty(x.shape, dtype=torch.int8)
     scale = x.new_empty((*x.shape[:-1], 1), dtype=torch.float32)
-    x_2d = x.view(-1, width)
-    q_2d = q.view(-1, width)
-    scale_2d = scale.view(-1, 1)
+    if x.ndim == 2:
+        x_2d, q_2d, scale_2d = x, q, scale
+    else:
+        x_2d = x.view(-1, width)
+        q_2d = q.view(-1, width)
+        scale_2d = scale.view(-1, 1)
     _launch_dense_rmsnorm(
         x_2d, weight, q_2d, scale_2d, eps,
         num_warps=num_warps, num_stages=num_stages,
