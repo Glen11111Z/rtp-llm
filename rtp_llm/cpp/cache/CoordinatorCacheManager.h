@@ -2,6 +2,7 @@
 
 #include "rtp_llm/cpp/cache/metrics/CachePoolMetrics.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -259,10 +260,14 @@ protected:
     // init-malloc callers can all pass the same reserve check and collectively
     // consume the forward-progress reserve before any one of them allocates.
     std::mutex malloc_mutex_;
+    // Warn-once flag for batch-private registrations on non-FULL topologies.
+    std::atomic<bool> batch_private_topology_warned_{false};
 
     struct PreparedKVCache {
         ReuseAccounting                reuse_accounting;
         size_t                         matched_device_blocks = 0;
+        // Subset of matched_device_blocks served by batch-private overlays.
+        size_t                         private_matched_blocks = 0;
         size_t                         total_logical_blocks  = 0;
         std::vector<RequiredPositions> required_positions;
         std::vector<BlockIndicesType>  referenced_blocks;
@@ -274,6 +279,7 @@ protected:
                                                      BatchKVCacheResource&                kv_resource,
                                                      const std::shared_ptr<CPSlotMapper>& cp_mapper,
                                                      PreparedKVCache&                     prepared,
+                                                     int64_t                              batch_epoch            = 0,
                                                      const std::function<bool(size_t)>&   valid_prefix           = {},
                                                      bool                                 enable_storage_backend = true,
                                                      std::optional<int64_t>               request_id             = {},

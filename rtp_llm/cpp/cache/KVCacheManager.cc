@@ -610,9 +610,26 @@ void KVCacheManager::reclaimLinearHistory(const BatchKVCacheResourcePtr& resourc
 void KVCacheManager::insertIntoCache(const InsertInfo& insert_info, size_t& resident_prefix_length) {
     RTP_LLM_PROFILE_FUNCTION();
     const int64_t begin_time_us = metrics_reporter_ == nullptr ? 0 : currentTimeUs();
+    RTP_LLM_CHECK_WITH_INFO(
+        insert_info.batch_epoch == 0 || insert_info.batch_kv_cache_resource->lastBlockAligned(),
+        "batch-private insert requires a block-aligned prefix");
     dropLastPartialBlock(insert_info.batch_kv_cache_resource);
     coordinator_manager_->insertIntoCache(insert_info, resident_prefix_length);
     reportCacheOperation(metrics_reporter_, RtpLLMCacheOperationMetricsCollector::OpType::INSERT, begin_time_us);
+}
+
+void KVCacheManager::dropBatchPrivate(int64_t epoch, int64_t owner_stream_id) {
+    if (block_tree_cache_ == nullptr) {
+        return;
+    }
+    block_tree_cache_->dropBatchPrivate(epoch, owner_stream_id);
+}
+
+void KVCacheManager::dumpBatchPrivate() const {
+    if (block_tree_cache_ == nullptr) {
+        return;
+    }
+    block_tree_cache_->dumpBatchPrivate();
 }
 
 int KVCacheManager::singleBatchNeedBlocks(const BatchKVCacheResourcePtr& batch_kv_cache_resource,

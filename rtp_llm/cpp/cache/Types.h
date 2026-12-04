@@ -111,6 +111,11 @@ struct MallocInfo {
     // pruning pages that an unfinished decode round may still use.
     bool preserve_inflight = false;
 
+    // Batch identity of the requesting stream. 0 keeps the global-only lookup
+    // path; >0 additionally matches batch-private blocks published by an
+    // earlier same-epoch stream in this scheduling batch.
+    int64_t batch_epoch = 0;
+
     int incrSeqLen() const;
 };
 
@@ -172,6 +177,8 @@ struct MallocResult {
     int64_t load_prepare_latency_us = 0;
     int64_t device_input_length     = 0;
     bool    load_attempted          = false;
+    // Subset of the reused prefix served by batch-private overlays.
+    int private_matched_blocks      = 0;
 };
 
 struct FreeInfo {
@@ -191,6 +198,10 @@ struct InsertInfo {
     // handoff whose linear state is supplied by the prefill side.
     bool pd_decode_linear_tail_only = false;
     ReuseAccounting reuse_accounting{};
+    // 0 publishes into the global prefix cache. >0 publishes a batch-private
+    // entry owned by owner_stream_id and visible only to same-epoch siblings.
+    int64_t batch_epoch     = 0;
+    int64_t owner_stream_id = 0;
 };
 
 }  // namespace rtp_llm

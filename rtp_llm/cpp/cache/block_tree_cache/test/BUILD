@@ -152,6 +152,17 @@ cc_library(
 )
 
 cc_test(
+    name = "batch_private_block_registry_test",
+    exec_properties = {"gpu": "L20_CU13"},
+    testonly = True,
+    srcs = ["BatchPrivateBlockRegistryTest.cc"],
+    copts = test_copts,
+    tags = ["L20_CU13"],
+    deps = test_deps + [":block_tree_cache_test_utils"],
+    env = {},
+)
+
+cc_test(
     name = "block_tree_cache_test",
     exec_properties = {"gpu": "L20_CU13"},
     testonly = True,

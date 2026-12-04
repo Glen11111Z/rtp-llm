@@ -12,6 +12,7 @@
 
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTree.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheConfig.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/batch_private/BatchPrivateBlockRegistry.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/metrics/BlockTreeCacheMetricsReporter.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/BlockTreeEvictor.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/GroupSet.h"
@@ -34,6 +35,8 @@ struct CacheStats {
     size_t device_heap_total_size{0};
     size_t host_heap_total_size{0};
     size_t disk_heap_total_size{0};
+    // Batch-private overlays currently pinned for same-epoch sibling reuse.
+    size_t batch_private_entries{0};
 };
 struct BlockTreeKeySnapshot {
     int64_t                   version{-1};
@@ -61,11 +64,24 @@ public:
     // Reject pending loads and wait for allocator callbacks before its members are destroyed.
     void shutdownLoads();
 
+    // epoch > 0 restricts the lookup to device-resident data and additionally
+    // matches batch-private blocks published by same-epoch sibling streams.
     BlockTreeMatchResult match(const CacheKeysType&               cache_keys,
                                const std::function<bool(size_t)>& valid_prefix           = {},
                                bool                               enable_storage_backend = true,
                                std::optional<int64_t>             request_id             = {},
-                               bool                               skip_linear            = false);
+                               bool                               skip_linear            = false,
+                               int64_t                            batch_epoch            = 0);
+    // Publishes device-resident blocks as batch-private entries scoped to epoch.
+    // Requires every GroupSet to be full-prefix; SWA/linear groups cannot be
+    // overlaid by an arbitrary suffix.
+    void                 registerBatchPrivate(const CacheKeysType&                              cache_keys,
+                                              const std::vector<std::vector<GroupSetResource>>& resources,
+                                              int64_t                                          epoch,
+                                              int64_t                                          owner_stream_id);
+    void                 dropBatchPrivate(int64_t epoch, int64_t owner_stream_id);
+    // Logs live batch-private entries (epoch, owners, key count); debug only.
+    void                 dumpBatchPrivate() const;
     ErrorInfo            matchForExternalInsert(const CacheKeysType&  cache_keys,
                                                 size_t                required_prefix_blocks,
                                                 BlockTreeMatchResult& match_result,
@@ -140,6 +156,10 @@ public:
 private:
     struct CapacityCallbackState;
 
+    // Batch-private overlays are only meaningful for full-prefix caches: SWA and
+    // linear groups cannot reuse an arbitrary suffix.
+    bool supportsBatchPrivate() const;
+
     ErrorInfo validateWritebackPrefixLocked(const CacheKeysType&          cache_keys,
                                             const std::vector<TreeNode*>& path,
                                             size_t                        required_prefix_blocks,
@@ -156,6 +176,7 @@ private:
     BlockTreeEvictor                               evictor_;
     bool                                           initialized_{false};
     std::atomic<bool>                              stopping_{false};
+    BatchPrivateBlockRegistry                      batch_private_registry_;
     BlockTreeLoader                                loader_;
     BlockTreeStorer                                storer_;
     std::unique_ptr<FullPrefixInvariantScanner>    full_prefix_scanner_;

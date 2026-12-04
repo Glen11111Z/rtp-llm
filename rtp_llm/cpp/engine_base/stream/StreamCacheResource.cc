@@ -367,6 +367,9 @@ void StreamCacheResource::releaseResource() {
     if (!resource_context_.cache_manager) {
         return;
     }
+    // Batch-private entries only serve same-epoch siblings; drop them before any
+    // path that may keep or replace this stream's physical blocks.
+    releaseBatchPrivateBlocks();
     // Check against double release
     if (resource_released_) {
         RTP_LLM_LOG_ERROR("=== DOUBLE RELEASE CACHE RESOURCE DETECTED ===");
@@ -556,6 +559,10 @@ absl::Status StreamCacheResource::initKVBlock() {
         malloc_info.incr_seq_len_override = stream_->seqLength();
     }
     malloc_info.request_id              = stream_->streamId();
+    malloc_info.batch_epoch =
+        resource_context_.enable_reuse_cache_in_batch && stream_->isContextStream() && !stream_->queryPdSep() ?
+            stream_->batchEpoch() :
+            0;
     malloc_info.verbose                 = malloc_failed_times_ >= 10 ? malloc_failed_times_ % 100 == 0 : true;
 
     const bool disable_first_malloc_reuse =
@@ -644,6 +651,7 @@ void StreamCacheResource::recordCacheReuseMallocResult(const MallocResult& resul
     cache_reuse_metrics_.report_match_cost_time = result.match_end_time_us > 0;
     malloc_begin_time_us_                       = result.malloc_begin_time_us;
     cache_reuse_metrics_.load_attempted         = result.load_attempted;
+    private_matched_blocks_                     = result.private_matched_blocks;
 
     // A retry must not inherit the previous attempt's metrics, even when it no longer needs a load.
     cache_reuse_metrics_.load_success                  = false;
@@ -792,6 +800,9 @@ bool StreamCacheResource::deferAllocatorLoadRelease() {
     if (!context || !context->needBackendMatch()) {
         return false;
     }
+    // The deferred context will free this resource asynchronously; its blocks may
+    // no longer serve the batch-private prefix.
+    releaseBatchPrivateBlocks();
     auto replacement = std::make_shared<BatchKVCacheResource>();
     replacement->resetBatchSize(batch_kv_cache_resource_->batchSize());
     replacement->initGroups(resource_context_.cache_manager->cacheConfig().topologyPtr());
@@ -864,6 +875,10 @@ absl::Status StreamCacheResource::incrKVBlock(int seq_len_override, bool preserv
     malloc_info.batch_kv_cache_resource      = batch_kv_cache_resource_;
     malloc_info.complete_token_ids           = stream_->completeTokenIdsPtr();
     malloc_info.request_id                   = stream_->streamId();
+    malloc_info.batch_epoch =
+        resource_context_.enable_reuse_cache_in_batch && stream_->isContextStream() && !stream_->queryPdSep() ?
+            stream_->batchEpoch() :
+            0;
     malloc_info.verbose                      = malloc_failed_times_ >= 10 ? malloc_failed_times_ % 100 == 0 : true;
     malloc_info.reuse_cache                  = reuseCache();
     malloc_info.enable_cache_lookup          = enableCacheLookup();
@@ -1077,6 +1092,12 @@ bool StreamCacheResource::asyncLoadCache() {
 }
 
 size_t StreamCacheResource::treeCoveredBlockNum() const {
+    // Batch-private blocks are only matched for non-PD context streams, so the
+    // P2P publication path must never observe them.
+    RTP_LLM_CHECK_WITH_INFO(private_matched_blocks_ == 0,
+                            "batch-private blocks must not feed P2P tree coverage, stream=%ld private=%d",
+                            stream_->streamId(),
+                            private_matched_blocks_);
     const auto& resource = batch_kv_cache_resource_->cacheResource(0);
     if (!allocator_load_context_) {
         // After materialization all restored tiers reside in the physical table.
@@ -1089,6 +1110,64 @@ size_t StreamCacheResource::treeCoveredBlockNum() const {
         return resource.deviceReuseBlockNum();
     }
     return load_context->matchedBlocks();
+}
+
+void StreamCacheResource::insertBatchPrivateBlocks() {
+    if (!resource_context_.cache_manager || !resource_context_.enable_reuse_cache_in_batch || !reuseCache()
+        || !stream_->isContextStream() || stream_->queryPdSep() || batch_private_registered_) {
+        return;
+    }
+    // Register only from a settled resource: an async allocator/P2P load may still
+    // replace or release the current block table.
+    if (allocator_load_context_ || p2p_load_context_) {
+        return;
+    }
+    if (batch_kv_cache_resource_->curBlocksNum() == 0) {
+        return;
+    }
+    // epoch==0 means the scheduler has not admitted this stream yet. Publishing
+    // at epoch 0 would promote batch-local data into the global prefix cache.
+    const int64_t batch_epoch = stream_->batchEpoch();
+    if (batch_epoch <= 0) {
+        RTP_LLM_LOG_WARNING("insertBatchPrivateBlocks without batch epoch, stream=%ld; skipping",
+                            stream_->streamId());
+        return;
+    }
+    const int seq_size_per_block = stream_->seqSizePerBlock();
+    if (seq_size_per_block <= 0) {
+        return;
+    }
+    // Publish only blocks this forward will actually compute. A chunked prefill
+    // registers its accumulated prefix, never blocks its later chunks own.
+    const size_t computable_tokens = static_cast<size_t>(std::max(0, stream_->prefixLength()))
+                                     + static_cast<size_t>(std::max(0, stream_->currentChunkLen()));
+    const size_t full_blocks_num = computable_tokens / static_cast<size_t>(seq_size_per_block);
+    const size_t n_blocks        = std::min(batch_kv_cache_resource_->cacheKeys(0).size(), full_blocks_num);
+    if (n_blocks == 0) {
+        return;
+    }
+    // Only keys and per-group block rows are read by the insert path, so copy the
+    // prefix instead of rebuilding the full layer view on the scheduler hot path.
+    InsertInfo insert_info{batch_kv_cache_resource_->prefixCopy(n_blocks), stream_->completeTokenIdsPtr(), false};
+    insert_info.batch_epoch     = batch_epoch;
+    insert_info.owner_stream_id = stream_->streamId();
+    size_t resident_prefix_length = 0;
+    resource_context_.cache_manager->insertIntoCache(insert_info, resident_prefix_length);
+    batch_private_registered_ = true;
+}
+
+void StreamCacheResource::releaseBatchPrivateBlocks() {
+    if (!batch_private_registered_) {
+        return;
+    }
+    batch_private_registered_ = false;
+    const int64_t batch_epoch = stream_->batchEpoch();
+    if (batch_epoch <= 0 || !resource_context_.cache_manager) {
+        return;
+    }
+    // Same-epoch siblings matched before this stream releases, and each holds
+    // its own request references, so the entries can be dropped here.
+    resource_context_.cache_manager->dropBatchPrivate(batch_epoch, stream_->streamId());
 }
 
 bool StreamCacheResource::loadCacheDone() {

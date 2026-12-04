@@ -96,6 +96,11 @@ public:
     void                        failPrefillPublication(const ErrorInfo& error);
     bool                        asyncLoadCache();
     bool                        loadCacheDone();
+    // Publish this stream's full-block prefix as a batch-private entry before it
+    // enters RUNNING, so same-epoch siblings admitted in the same batch can
+    // reuse it in the same forward pass. No-op unless
+    // enable_reuse_cache_in_batch is on and the scheduler assigned an epoch.
+    void                        insertBatchPrivateBlocks();
 
     // swap all linear groups rhs and lhs
     void swapLinearBlocks(int32_t batch_id, size_t rhs, size_t lhs);
@@ -215,6 +220,8 @@ private:
     bool         deferAllocatorLoadRelease();
     void         publishAllocatorReuse(const LoadAsyncContext& context, bool local_only);
     absl::Status prepareLinearReplayResources(bool prepare_tails = true);
+    // Drops the batch-private entries published by this stream, once.
+    void         releaseBatchPrivateBlocks();
 
     GenerateStream*                stream_;
     BatchKVCacheResourcePtr        batch_kv_cache_resource_;
@@ -227,6 +234,9 @@ private:
     bool                             fake_inited_           = false;
     bool                             resource_released_     = false;
     bool                             skip_remote_cache_     = false;
+    bool                             batch_private_registered_ = false;
+    // Batch-private portion of the last match; must never feed tree/P2P accounting.
+    int                              private_matched_blocks_      = 0;
     // Linear history reclaim: tokens committed to the reclaimable prefix
     // while the request keeps streaming; released once the prefix is marked.
     int                              pending_linear_history_committed_tokens_ = 0;

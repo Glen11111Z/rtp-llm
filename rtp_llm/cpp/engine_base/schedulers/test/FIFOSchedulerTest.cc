@@ -7566,4 +7566,74 @@ TEST_F(FIFOSchedulerTest, testGlobalChunkBudgetValidatesFanoutReuseAndShortFinal
     ASSERT_EQ(short_stream->currentBatchSize(), 8);
 }
 
+TEST_F(FIFOSchedulerTest, testBatchEpochFollowsReuseSwitchAndAdmissionBoundary) {
+    for (bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        auto resources = makeReadinessResources(32, 1, RoleType::PDFUSION, 8);
+        ASSERT_TRUE(resources.cache_manager->init());
+        auto              pd_sep_config = makePDFusionPDSepConfig();
+        ParallelismConfig parallelism_config;
+        FIFOScheduler     scheduler(resources.runtime_config,
+                                resources.model_config,
+                                pd_sep_config,
+                                parallelism_config,
+                                resources.cache_manager,
+                                nullptr,
+                                1,
+                                enabled);
+        const auto make_stream = [&](int id) {
+            auto stream = makeStream({id, id + 1}, resources.model_config, resources.runtime_config,
+                                     resources.resource_context, /*max_new_tokens=*/0);
+            stream->generateInput()->request_id  = id;
+            stream->generateConfig()->reuse_cache = false;
+            return stream;
+        };
+        auto first  = make_stream(1);
+        auto second = make_stream(3);
+        ASSERT_TRUE(scheduler.enqueue(first).ok());
+        ASSERT_TRUE(scheduler.enqueue(second).ok());
+        auto result = scheduler.schedule();
+        ASSERT_TRUE(result.ok());
+        ASSERT_EQ(result->streams.size(), 2);
+        if (enabled) {
+            EXPECT_GT(first->batchEpoch(), 0);
+            EXPECT_EQ(first->batchEpoch(), second->batchEpoch());
+        } else {
+            EXPECT_EQ(first->batchEpoch(), 0);
+            EXPECT_EQ(second->batchEpoch(), 0);
+        }
+    }
+}
+
+TEST_F(FIFOSchedulerTest, testExplicitGroupSharesOneBatchEpoch) {
+    auto resources = makeReadinessResources(32, 1, RoleType::PDFUSION, 8);
+    ASSERT_TRUE(resources.cache_manager->init());
+    auto              pd_sep_config = makePDFusionPDSepConfig();
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(resources.runtime_config,
+                            resources.model_config,
+                            pd_sep_config,
+                            parallelism_config,
+                            resources.cache_manager,
+                            nullptr,
+                            1,
+                            /*enable_reuse_in_batch=*/true);
+    const auto make_stream = [&](int id) {
+        auto stream = makeStream({id, id + 1}, resources.model_config, resources.runtime_config,
+                                 resources.resource_context, /*max_new_tokens=*/0);
+        stream->generateInput()->request_id  = id;
+        stream->generateConfig()->reuse_cache = false;
+        return stream;
+    };
+    auto       first    = make_stream(1);
+    auto       second   = make_stream(3);
+    const auto enqueued = scheduler.enqueueGroup({first, second});
+    ASSERT_EQ(enqueued.second.size(), 2u);
+    auto result = scheduler.schedule();
+    ASSERT_TRUE(result.ok());
+    ASSERT_EQ(result->streams.size(), 2);
+    EXPECT_GT(first->batchEpoch(), 0);
+    EXPECT_EQ(first->batchEpoch(), second->batchEpoch());
+}
+
 }  // namespace rtp_llm

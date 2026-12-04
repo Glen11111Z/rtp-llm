@@ -17,6 +17,7 @@
 
 namespace rtp_llm {
 
+class BatchPrivateBlockRegistry;
 class BlockTransferDispatcher;
 class BlockTreeTaskPool;
 struct CacheStageContext;
@@ -25,6 +26,8 @@ struct BlockTreeMatchResult {
     ReuseAccounting                                     reuse_accounting;
     size_t                                              matched_device_blocks{0};
     size_t                                              matched_device_host_blocks{0};
+    // Subset of matched_device_blocks served by batch-private overlays.
+    size_t                                              matched_private_blocks{0};
     std::vector<MultiNodeResource>                      matched_device_resources;
     std::shared_ptr<LoadAsyncContext>                   async_context;
     std::vector<BlockTreeCacheReuseTimeMetrics>         reuse_time_metrics;
@@ -45,14 +48,19 @@ public:
                     int                             host_timeout_ms,
                     bool                            enable_device_cache,
                     std::shared_ptr<StorageBackend> storage_backend,
+                    BatchPrivateBlockRegistry*      batch_private_registry,
                     std::function<void()>           schedule_capacity_check);
 
     // The caller must hold the shared BlockTreeCache mutex.
+    // batch_epoch > 0 restricts the lookup to device-resident data and
+    // additionally matches batch-private blocks published by same-epoch
+    // sibling streams.
     BlockTreeMatchResult matchLocked(const CacheKeysType&               cache_keys,
                                      const std::function<bool(size_t)>& valid_prefix           = {},
                                      bool                               enable_storage_backend = true,
                                      std::optional<int64_t>             request_id             = {},
-                                     bool                               skip_linear            = false);
+                                     bool                               skip_linear            = false,
+                                     int64_t                            batch_epoch            = 0);
     BlockIndicesType     matchedBlocksForGroup(std::string_view                      group_tag,
                                                const std::vector<MultiNodeResource>& matched_resources) const;
     bool                 abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
@@ -74,7 +82,8 @@ private:
                                            const std::function<bool(size_t)>& valid_prefix,
                                            bool                               enable_storage_backend,
                                            std::optional<int64_t>             request_id,
-                                           bool                               skip_linear);
+                                           bool                               skip_linear,
+                                           int64_t                            batch_epoch);
     StorageRequest
          makeStorageRequest(const CacheKeysType& cache_keys, size_t local_matched_blocks_num, bool skip_linear) const;
     bool commitLoad(const std::shared_ptr<LoadAsyncContext>& context);
@@ -104,6 +113,7 @@ private:
     const int                               disk_timeout_ms_;
     bool                                    enable_device_cache_{true};
     std::shared_ptr<StorageBackend>         storage_backend_;
+    BatchPrivateBlockRegistry*              batch_private_registry_{nullptr};
     std::function<void()>                   schedule_capacity_check_;
     LoadTaskRunner                          load_task_runner_;
     std::shared_ptr<LoadContextCoordinator> load_context_coordinator_;

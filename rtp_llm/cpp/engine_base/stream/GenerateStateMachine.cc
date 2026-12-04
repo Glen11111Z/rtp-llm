@@ -96,6 +96,11 @@ void GenerateStateMachine::handleWaiting() {
             status.store(StreamState::LOADING_CACHE, std::memory_order_release);
         } else if (role_type != RoleType::DECODE) {
             // Prefill can compute locally when there is no asynchronous load.
+            //
+            // No connector load is pending: block contents are either filled by
+            // the device-cache match or written by this stream's own forward this
+            // round, and per-layer K/V stores precede sibling attention reads.
+            stream_cache_resource_->insertBatchPrivateBlocks();
             transitionToRunning();
         }
         return;
@@ -116,6 +121,10 @@ void GenerateStateMachine::handleWaiting() {
     // flips isContextStream() to false; from that point block tables must grow
     // exactly like a decode stream.
     if (role_type == RoleType::PREFILL && stream_cache_resource_->isContextStream()) {
+        // Second pass after LOADING_CACHE: connector loads have completed (or the
+        // match failed and this stream rewrites the full uncached range), so the
+        // blocks are safe to expose to same-batch siblings.
+        stream_cache_resource_->insertBatchPrivateBlocks();
         transitionToRunning();
         return;
     }
@@ -129,6 +138,9 @@ void GenerateStateMachine::handleWaiting() {
         releaseResource();
         return;
     }
+    // No connector load is pending past this point, so the newly allocated
+    // blocks are safe to expose before the stream enters RUNNING.
+    stream_cache_resource_->insertBatchPrivateBlocks();
     transitionToRunning();
 }
 

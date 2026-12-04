@@ -12,6 +12,7 @@
 
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/batch_private/BatchPrivateBlockRegistry.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/CompletionStage.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
@@ -29,6 +30,7 @@ BlockTreeLoader::BlockTreeLoader(BlockTree*                      tree,
                                  int                             host_timeout_ms,
                                  bool                            enable_device_cache,
                                  std::shared_ptr<StorageBackend> storage_backend,
+                                 BatchPrivateBlockRegistry*      batch_private_registry,
                                  std::function<void()>           schedule_capacity_check):
     tree_(tree),
     evictor_(evictor),
@@ -39,6 +41,7 @@ BlockTreeLoader::BlockTreeLoader(BlockTree*                      tree,
     disk_timeout_ms_(disk_timeout_ms),
     enable_device_cache_(enable_device_cache),
     storage_backend_(std::move(storage_backend)),
+    batch_private_registry_(batch_private_registry),
     schedule_capacity_check_(std::move(schedule_capacity_check)),
     load_task_runner_(tree->groupSets(), transfer_dispatcher, *task_pool, metrics_reporter),
     load_context_coordinator_(std::make_shared<LoadContextCoordinator>(
@@ -57,12 +60,17 @@ BlockTreeMatchResult BlockTreeLoader::matchLocked(const CacheKeysType&          
                                                   const std::function<bool(size_t)>& valid_prefix,
                                                   bool                               enable_storage_backend,
                                                   std::optional<int64_t>             request_id,
-                                                  bool                               skip_linear) {
+                                                  bool                               skip_linear,
+                                                  int64_t                            batch_epoch) {
     if (cache_keys.empty()) {
         RTP_LLM_LOG_DEBUG("empty cache_keys, returning empty result");
         return {};
     }
 
+    // Batch-private lookups only accept device-resident data: lower-tier loads
+    // cannot complete within the scheduling round that created the epoch, so an
+    // empty global prefix is still a usable starting point.
+    const bool use_batch_private = batch_epoch > 0 && batch_private_registry_ != nullptr && !skip_linear;
     std::vector<TreeNode*> path = tree_->findNode(cache_keys);
     const bool             has_considered_group_set =
         std::any_of(tree_->groupSets().begin(), tree_->groupSets().end(), [skip_linear](const GroupSetPtr& group_set) {
@@ -73,15 +81,22 @@ BlockTreeMatchResult BlockTreeLoader::matchLocked(const CacheKeysType&          
     }
     std::vector<bool> candidate_valid;
     if (!path.empty() && !validMatch(path, candidate_valid, valid_prefix, skip_linear)
-        && (!storage_backend_ || !enable_storage_backend)) {
+        && (!storage_backend_ || !enable_storage_backend) && !use_batch_private) {
         return {};
     }
-    BlockTreeMatchResult result = createMatchResult(
-        path, candidate_valid, cache_keys, valid_prefix, enable_storage_backend, request_id, skip_linear);
-    RTP_LLM_LOG_DEBUG("matched %zu device blocks, cache_keys=%zu, tree_nodes=%zu",
+    BlockTreeMatchResult result = createMatchResult(path,
+                                                    candidate_valid,
+                                                    cache_keys,
+                                                    valid_prefix,
+                                                    enable_storage_backend,
+                                                    request_id,
+                                                    skip_linear,
+                                                    use_batch_private ? batch_epoch : 0);
+    RTP_LLM_LOG_DEBUG("matched %zu device blocks, cache_keys=%zu, tree_nodes=%zu, epoch=%ld",
                       result.matched_device_blocks,
                       cache_keys.size(),
-                      tree_->size());
+                      tree_->size(),
+                      batch_epoch);
     return result;
 }
 
@@ -181,7 +196,8 @@ BlockTreeMatchResult BlockTreeLoader::createMatchResult(std::vector<TreeNode*>& 
                                                         const std::function<bool(size_t)>& valid_prefix,
                                                         bool                               enable_storage_backend,
                                                         std::optional<int64_t>             request_id,
-                                                        bool                               skip_linear) {
+                                                        bool                               skip_linear,
+                                                        int64_t                            batch_epoch) {
     BlockTreeMatchResult result;
     const int64_t        access_time_us = currentTimeUs();
     const uint64_t       access_seq     = evictor_.nextAccessSeq();
@@ -227,6 +243,53 @@ BlockTreeMatchResult BlockTreeLoader::createMatchResult(std::vector<TreeNode*>& 
         }
     }
 
+    // Batch-private overlay: only a contiguous run starting at the global prefix
+    // end is reusable. The lookup is device-only, so it is accepted only when it
+    // reaches at least as far as the layered (host/disk/remote) match would have;
+    // otherwise this attempt falls back to main's normal path (negative-gain guard).
+    const bool                                          use_batch_private = batch_epoch > 0;
+    std::vector<std::vector<std::vector<BlockIdxType>>> private_segments;  // [key][group_set][member]
+    bool                                                device_only = false;
+    if (use_batch_private) {
+        const std::vector<GroupSetPtr>& group_sets             = tree_->groupSets();
+        const int64_t                   private_match_begin_us = currentTimeUs();
+        bool                            all_complete           = true;
+        for (size_t i = result.matched_device_blocks; i < cache_keys.size(); ++i) {
+            if (valid_prefix && !valid_prefix(i + 1)) {
+                break;
+            }
+            const auto* blocks = batch_private_registry_->findBlocks(cache_keys[i], batch_epoch);
+            if (blocks == nullptr || blocks->size() != group_sets.size()) {
+                break;
+            }
+            for (size_t group_set_id = 0; group_set_id < group_sets.size() && all_complete; ++group_set_id) {
+                const auto& row          = (*blocks)[group_set_id];
+                const bool  row_complete = row.size() == group_sets[group_set_id]->devicePools().size()
+                                          && std::all_of(row.begin(), row.end(), [](BlockIdxType block) {
+                                                 return !isNullBlockIdx(block);
+                                             });
+                all_complete = all_complete && row_complete;
+            }
+            if (!all_complete) {
+                break;
+            }
+            private_segments.push_back(*blocks);
+        }
+        if (!private_segments.empty()
+            && result.matched_device_blocks + private_segments.size() >= result.matched_device_host_blocks) {
+            device_only = true;
+        } else {
+            private_segments.clear();
+        }
+        const int64_t private_match_cost_us = currentTimeUs() - private_match_begin_us;
+        metrics_reporter_.reportBatchPrivateMatched(private_segments.size(), private_match_cost_us);
+    }
+    if (device_only) {
+        // No lower-tier descriptor and no StorageRequest: keep the device-only
+        // prefix (plus the private tail appended below) as this attempt's reuse.
+        result.matched_device_host_blocks = result.matched_device_blocks;
+    }
+
     std::vector<MultiNodeResource>              request_refs;
     std::vector<MultiNodeResource>              load_refs;
     std::vector<TransferDescriptor>             pending_load_descs;
@@ -240,6 +303,7 @@ BlockTreeMatchResult BlockTreeLoader::createMatchResult(std::vector<TreeNode*>& 
         const size_t       ready_reuse_count =
             std::min(group_set->computeReuseBlockCount(result.matched_device_blocks), result.matched_device_blocks);
         MultiNodeResource matched_device_resource{group_set_id, Tier::DEVICE};
+        matched_device_resource.start_index = result.matched_device_blocks - ready_reuse_count;
         for (size_t i = result.matched_device_blocks - ready_reuse_count; i < result.matched_device_blocks; ++i) {
             collectReuseTimeMetrics(path[i], group_set_id, access_seq, access_time_us, result.reuse_time_metrics);
             const GroupSetResource& resource = path[i]->group_set_resources[group_set_id];
@@ -288,11 +352,35 @@ BlockTreeMatchResult BlockTreeLoader::createMatchResult(std::vector<TreeNode*>& 
             }
         };
         // Outside the normal load window, fallback only pins existing device values.
-        append_range(host_prefix - host_reuse_count, std::min(host_prefix, load_begins[group_set_id]));
-        append_range(load_begins[group_set_id], path.size());
+        if (!device_only) {
+            append_range(host_prefix - host_reuse_count, std::min(host_prefix, load_begins[group_set_id]));
+            append_range(load_begins[group_set_id], path.size());
+        }
+    }
+    if (device_only && !private_segments.empty()) {
+        const size_t                    private_start = result.matched_device_blocks;
+        const std::vector<GroupSetPtr>& group_sets    = tree_->groupSets();
+        const bool                      private_refs_ready =
+            std::all_of(private_segments.begin(), private_segments.end(), [&](const auto& segment) {
+                return segment.size() == group_sets.size();
+            });
+        if (private_refs_ready) {
+            for (size_t group_set_id = 0; group_set_id < group_sets.size(); ++group_set_id) {
+                MultiNodeResource private_resource{group_set_id, Tier::DEVICE};
+                private_resource.start_index = private_start;
+                for (const auto& segment : private_segments) {
+                    private_resource.node_blocks.emplace_back(nullptr, segment[group_set_id]);
+                }
+                group_sets[group_set_id]->referenceBlocks(private_resource);
+                result.matched_device_resources.push_back(std::move(private_resource));
+            }
+            result.matched_device_blocks += private_segments.size();
+            result.matched_device_host_blocks = result.matched_device_blocks;
+            result.matched_private_blocks     = private_segments.size();
+        }
     }
     StorageRequest storage_request;
-    if (enable_storage_backend && storage_backend_ && path.size() < cache_keys.size()) {
+    if (!device_only && enable_storage_backend && storage_backend_ && path.size() < cache_keys.size()) {
         storage_request = makeStorageRequest(cache_keys, path.size(), skip_linear);
     }
     const bool use_storage     = !storage_request.empty();

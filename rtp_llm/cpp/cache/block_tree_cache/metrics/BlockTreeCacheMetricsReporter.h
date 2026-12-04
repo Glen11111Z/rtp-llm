@@ -90,6 +90,12 @@ public:
 
     void reportLoadJoin(size_t dependency_count) const;
     void reportLoadJoinWait(int64_t join_wait_latency_us) const;
+
+    // Batch-private reuse is tracked separately from global cache hits.
+    void reportBatchPrivateRegistered(size_t blocks) const;
+    void reportBatchPrivateMatched(size_t blocks, int64_t match_cost_us) const;
+    void reportBatchPrivateReclaimed(size_t blocks) const;
+    void reportBatchPrivateActiveEpochs(size_t epochs) const;
     void
     reportInvariantViolation(size_t group_set_id, const char* type, const char* reason, bool stable) const noexcept;
 

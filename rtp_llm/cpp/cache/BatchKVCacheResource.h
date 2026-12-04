@@ -189,6 +189,17 @@ public:
         return all_blocks;
     }
 
+    // Copy only the first n_blocks of every batch's keys and block rows, leaving
+    // this resource untouched. Used to publish a cacheable prefix snapshot.
+    BatchKVCacheResourcePtr prefixCopy(size_t n_blocks) const {
+        auto out = std::make_shared<BatchKVCacheResource>();
+        out->batch_resource.reserve(batch_resource.size());
+        for (const auto& resource : batch_resource) {
+            out->batch_resource.push_back(resource.prefixCopy(n_blocks));
+        }
+        return out;
+    }
+
     bool hasCacheKeys() const {
         if (batch_resource.empty()) {
             return false;

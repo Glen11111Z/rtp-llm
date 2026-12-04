@@ -57,6 +57,7 @@ BlockTreeCache::BlockTreeCache(std::unique_ptr<BlockTree>                     tr
             config_.device_host_timeout_ms,
             config_.enable_device_cache,
             storage_backend_,
+            &batch_private_registry_,
             [this] { scheduleCapacityCheck(); }),
     storer_(tree_.get(), evictor_, storage_backend_, [this] { scheduleCapacityCheck(); }),
     reclaimer_(std::move(reclaimer)),
@@ -241,14 +242,74 @@ BlockTreeMatchResult BlockTreeCache::match(const CacheKeysType&               ca
                                            const std::function<bool(size_t)>& valid_prefix,
                                            bool                               enable_storage_backend,
                                            std::optional<int64_t>             request_id,
-                                           bool                               skip_linear) {
+                                           bool                               skip_linear,
+                                           int64_t                            batch_epoch) {
+    if (batch_epoch > 0 && !supportsBatchPrivate()) {
+        batch_epoch = 0;
+    }
     BlockTreeMatchResult result;
     {
         CacheLockGuard lock(mutex_, *metrics_reporter_, "match");
-        result = loader_.matchLocked(cache_keys, valid_prefix, enable_storage_backend, request_id, skip_linear);
+        result = loader_.matchLocked(
+            cache_keys, valid_prefix, enable_storage_backend, request_id, skip_linear, batch_epoch);
     }
     metrics_reporter_->reportCacheReuseTimeMetrics(result.reuse_time_metrics);
     return result;
+}
+
+bool BlockTreeCache::supportsBatchPrivate() const {
+    const auto& group_sets = tree_->groupSets();
+    return !group_sets.empty()
+           && std::all_of(group_sets.begin(), group_sets.end(), [](const GroupSetPtr& group_set) {
+                  return group_set != nullptr && group_set->groupType() == CacheGroupType::FULL
+                         && !group_set->devicePools().empty();
+              });
+}
+
+void BlockTreeCache::registerBatchPrivate(const CacheKeysType&                              cache_keys,
+                                          const std::vector<std::vector<GroupSetResource>>& resources,
+                                          int64_t                                          epoch,
+                                          int64_t                                          owner_stream_id) {
+    if (epoch <= 0) {
+        return;
+    }
+    size_t registered_blocks = 0;
+    size_t reclaimed_blocks  = 0;
+    {
+        std::lock_guard<std::mutex>     lock(mutex_);
+        const std::vector<GroupSetPtr>& group_sets = tree_->groupSets();
+        if (!supportsBatchPrivate()) {
+            return;
+        }
+        reclaimed_blocks  = batch_private_registry_.reapStaleEpochs(epoch, group_sets);
+        registered_blocks = batch_private_registry_.registerKeys(
+            epoch, owner_stream_id, cache_keys, resources, group_sets);        reclaimed_blocks += batch_private_registry_.reclaimToLimit(config_.batch_private_max_entries, group_sets);
+    }
+    if (registered_blocks != 0) {
+        metrics_reporter_->reportBatchPrivateRegistered(registered_blocks);
+    }
+    if (reclaimed_blocks != 0) {
+        metrics_reporter_->reportBatchPrivateReclaimed(reclaimed_blocks);
+    }
+}
+
+void BlockTreeCache::dropBatchPrivate(int64_t epoch, int64_t owner_stream_id) {
+    if (epoch <= 0) {
+        return;
+    }
+    size_t reclaimed_blocks = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        reclaimed_blocks = batch_private_registry_.dropOwner(epoch, owner_stream_id, tree_->groupSets());
+    }
+    if (reclaimed_blocks != 0) {
+        metrics_reporter_->reportBatchPrivateReclaimed(reclaimed_blocks);
+    }
+}
+
+void BlockTreeCache::dumpBatchPrivate() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    batch_private_registry_.dump();
 }
 
 ErrorInfo BlockTreeCache::matchForExternalInsert(const CacheKeysType&  cache_keys,
@@ -428,6 +489,7 @@ CacheStats BlockTreeCache::getStats() const {
     stats.device_heap_total_size    = candidates.device_candidates;
     stats.host_heap_total_size      = candidates.host_candidates;
     stats.disk_heap_total_size      = candidates.disk_candidates;
+    stats.batch_private_entries     = batch_private_registry_.entryCount();
     return stats;
 }
 
@@ -438,11 +500,14 @@ std::vector<CachePoolMetrics> BlockTreeCache::poolMetrics() const {
 
 void BlockTreeCache::reportMetrics() const {
     EvictionVictimMetrics metrics_data;
+    size_t                batch_private_epochs = 0;
     {
         CacheLockGuard lock(mutex_, *metrics_reporter_, "other");
-        metrics_data = evictor_.getAndResetEvictionVictimMetrics();
+        metrics_data         = evictor_.getAndResetEvictionVictimMetrics();
+        batch_private_epochs = batch_private_registry_.activeEpochCount();
     }
     metrics_reporter_->reportEvictionMetrics(metrics_data);
+    metrics_reporter_->reportBatchPrivateActiveEpochs(batch_private_epochs);
     metrics_reporter_->reportQueueBacklog(task_pool_->queueSizes(), "business");
     metrics_reporter_->reportQueueBacklog(transfer_dispatcher_->queueSizes(), "transfer");
     if (storage_backend_)
