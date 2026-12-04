@@ -37,6 +37,21 @@ py_test(
 )
 
 py_test(
+    name = "test_fa3_full_prefill_probe",
+    srcs = ["test_fa3_full_prefill_probe.py"],
+    deps = [
+        ":torch",
+        "//rtp_llm:flash-attn-3",
+    ],
+    tags = ["manual", "PPU-ZW810E"],
+    exec_properties = {"gpu": "PPU-ZW810E", "gpu_count": "1"},
+    target_compatible_with = select({
+        "//:using_ppu": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
     name = "test_beam_search_cascade",
     srcs = ["test_beam_search_cascade.py"],
     deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
