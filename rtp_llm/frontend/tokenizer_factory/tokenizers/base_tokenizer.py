@@ -306,6 +306,20 @@ class BaseTokenizer:
     def encode(self, prompt: str, **kwargs):
         return self.tokenizer.encode(prompt, **kwargs)
 
+    def encode_batch(self, prompts: List[str], **kwargs) -> List[List[int]]:
+        """Encode a list of prompts in one native call.
+
+        Fast tokenizers expose the Rust ``encode_batch``; slow or wrapped
+        tokenizers fall back to per-prompt ``encode`` so callers stay correct.
+        """
+        native_tokenizer = getattr(self.tokenizer, "_tokenizer", None)
+        if native_tokenizer is not None and hasattr(native_tokenizer, "encode_batch"):
+            return [
+                encoding.ids
+                for encoding in native_tokenizer.encode_batch(list(prompts), **kwargs)
+            ]
+        return [self.tokenizer.encode(prompt, **kwargs) for prompt in prompts]
+
     def decode(self, token_id: Union[int, List[int]], **kwargs):
         if isinstance(token_id, List) and len(token_id) == 0:
             return ""
