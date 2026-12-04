@@ -1230,7 +1230,7 @@ MallocResult CoordinatorCacheManager::initMallocForCommonLen(const MallocInfo& m
         result.match_end_time_us = match_end_time_us;
         result.load_attempted    = load_attempted;
         result.reuse_accounting  = std::move(deferred_prepared->reuse_accounting);
-        result.private_matched_blocks = deferred_prepared->private_matched_blocks;
+        result.private_matched_blocks = static_cast<int>(deferred_prepared->private_matched_blocks);
         return result;
     }
 
@@ -1242,7 +1242,7 @@ MallocResult CoordinatorCacheManager::initMallocForCommonLen(const MallocInfo& m
     result.match_end_time_us = match_end_time_us;
     result.load_attempted    = load_attempted;
     result.reuse_accounting  = std::move(prepared.reuse_accounting);
-    result.private_matched_blocks = prepared.private_matched_blocks;
+    result.private_matched_blocks = static_cast<int>(prepared.private_matched_blocks);
     return result;
 }
 
