@@ -163,6 +163,7 @@ class FrontendWorker:
         fe_timing_enabled: bool = False,
     ) -> BatchPipelineResponse:
         fe_timing: Optional[Dict[str, int]] = {} if fe_timing_enabled else None
+        gc_out: List[GenerateConfig] = []
         responses = await self.pipeline.batch_infer(
             prompts=prompts,
             base_request_id=request_id,
@@ -172,15 +173,20 @@ class FrontendWorker:
             frontend_metric_tags=frontend_metric_tags,
             frontend_metric_observer=frontend_metric_observer,
             timing_out=fe_timing,
+            config_out=gc_out,
         )
-        # Reconstruct GenerateConfig to check flags (aux_info, calculate_loss, etc.)
-        gc = self.pipeline.create_generate_config(
-            generate_config,
-            len(self.pipeline.tokenizer),
-            self.pipeline._special_tokens,
-            self.pipeline.tokenizer,
-            generate_env_config=self.generate_env_config,
-        )
+        # Reuse the chunk's GenerateConfig when the pipeline returned it; the
+        # fallback keeps custom pipeline wrappers working.
+        if gc_out:
+            gc = gc_out[0]
+        else:
+            gc = self.pipeline.create_generate_config(
+                generate_config,
+                len(self.pipeline.tokenizer),
+                self.pipeline._special_tokens,
+                self.pipeline.tokenizer,
+                generate_env_config=self.generate_env_config,
+            )
         pipeline_responses = []
         shared_role_addrs: Optional[List[Dict[str, Any]]] = None
         for gen_response in responses:

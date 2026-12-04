@@ -738,6 +738,7 @@ class Pipeline(object):
         generate_env_config=None,
         request_ids: Optional[List[int]] = None,
         timing_out: Optional[Dict[str, int]] = None,
+        config_out: Optional[List[GenerateConfig]] = None,
         **kwargs: Any,
     ) -> List[Union[GenerateResponse, FtRuntimeException]]:
         frontend_metric_observer = kwargs.pop("frontend_metric_observer", None)
@@ -751,6 +752,9 @@ class Pipeline(object):
             generate_env_config=generate_env_config,
             **kwargs,
         )
+        if config_out is not None:
+            # Let the caller reuse this chunk's config instead of rebuilding it.
+            config_out.append(generate_config)
         generate_config.is_streaming = False
         if frontend_metric_observer is not None:
             generate_config = generate_config.model_copy(

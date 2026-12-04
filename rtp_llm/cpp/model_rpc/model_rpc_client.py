@@ -735,7 +735,7 @@ def _trans_jsonable_options(
     )
 
 
-def trans_input(input_py: GenerateInput):
+def trans_input(input_py: GenerateInput, config_pb: Optional[GenerateConfigPB] = None):
     input_pb = GenerateInputPB()
     input_pb.request_id = input_py.request_id
     input_pb.enqueued_by_master = bool(
@@ -809,6 +809,11 @@ def trans_input(input_py: GenerateInput):
     # then assert (without mutating) that the request entrypoint prepared grammar.
     input_py.generate_config.validate()
     validate_engine_ready(input_py.generate_config)
+
+    if config_pb is not None:
+        # Same-chunk inputs share one GenerateConfig; reuse its serialized PB.
+        input_pb.generate_config.CopyFrom(config_pb)
+        return input_pb
 
     generate_config_pb = input_pb.generate_config
     generate_config_pb.aux_info.value = input_py.generate_config.aux_info
@@ -2181,11 +2186,24 @@ class ModelRpcClient(object):
 
         try:
             batch_input_pb = BatchGenerateInputPB()
+            # Batch inputs normally come from one request and share the same
+            # GenerateConfig; serialize it once and copy the PB into siblings.
+            first_config = batch_inputs[0].generate_config
+            share_config_pb = all(
+                inp.generate_config is first_config
+                or inp.generate_config == first_config
+                for inp in batch_inputs[1:]
+            )
+            shared_config_pb = None
             for i, inp in enumerate(batch_inputs):
                 conversion_index = i
                 span, item_metadata = start_batch_item_span(inp.request_id, i)
                 item_spans.append(span)
-                input_pb = trans_input(inp)
+                input_pb = trans_input(
+                    inp, config_pb=shared_config_pb if share_config_pb else None
+                )
+                if share_config_pb and shared_config_pb is None:
+                    shared_config_pb = input_pb.generate_config
                 if preserve_capture_backpressure:
                     config_pb = input_pb.generate_config
                     if not (
