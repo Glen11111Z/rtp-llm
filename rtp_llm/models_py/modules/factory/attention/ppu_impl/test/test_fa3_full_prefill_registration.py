@@ -69,9 +69,15 @@ class Fa3FullPrefillRoutingTest(unittest.TestCase):
         inputs.prefill_cuda_graph_copy_params = PyPrefillCudaGaphCopyParams()
         return inputs
 
-    def _select(self, inputs, mode=CudaGraphSelectionMode.GENERATION_PREFILL_GRAPH):
+    def _select(
+        self,
+        inputs,
+        mode=CudaGraphSelectionMode.GENERATION_PREFILL_GRAPH,
+        *,
+        config=None
+    ):
         return attn_factory.get_fmha_impl(
-            make_config(128),
+            make_config(128) if config is None else config,
             None,
             inputs,
             is_cuda_graph=mode != CudaGraphSelectionMode.EAGER,
@@ -82,6 +88,30 @@ class Fa3FullPrefillRoutingTest(unittest.TestCase):
         self.assertIsInstance(
             self._select(self._capture_inputs(4)), PpuFA3PagedFullPrefillGraphImpl
         )
+
+    def test_four_request_graph_rejects_sliding_window(self):
+        config = make_config(128)
+        config.sliding_window = 64
+        with self.assertRaises(GenerationPrefillCudaGraphUnsupportedBackend):
+            self._select(self._capture_inputs(4), config=config)
+        self.graph_init.assert_not_called()
+
+    def test_four_request_graph_rejects_headwise_mask(self):
+        for headwise in (
+            {},
+            {
+                "sink_token_num": 4,
+                "swa_token_num": 64,
+                "seqlen_threshold": 64,
+                "0": [0] * 16,
+            },
+        ):
+            with self.subTest(headwise=headwise):
+                inputs = self._capture_inputs(4)
+                inputs.headwise_config = headwise
+                with self.assertRaises(GenerationPrefillCudaGraphUnsupportedBackend):
+                    self._select(inputs)
+        self.graph_init.assert_not_called()
 
     def test_default_and_explicit_disable_keep_fa2_single_request_fallback(self):
         with patch.dict(os.environ):

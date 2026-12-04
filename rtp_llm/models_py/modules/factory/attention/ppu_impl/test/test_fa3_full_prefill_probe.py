@@ -20,6 +20,8 @@ CASES = (
     (4, 128, ((45, 45), (128,), (32, 32, 32, 32), (1, 63, 64), (45, 45))),
     (4, 256, ((63,), (63, 64, 65), (64, 64, 64, 64), (256,), (65,))),
     (8, 2048, ((65,), (63, 64, 65), (256,) * 8, (2048,), (63,), (65,))),
+    (32, 2048, ((1,), (1,) * 32, (63, 64, 65), (45,) * 32, (64,) * 32, (2048,), (1,))),
+    (64, 4096, ((1,), (1,) * 64, (63, 64, 65), (45,) * 64, (64,) * 64, (4096,), (1,))),
 )
 
 
@@ -118,7 +120,9 @@ class PpuFa3FullPrefillProbeTest(unittest.TestCase):
         generator = torch.Generator(device="cuda").manual_seed(seed)
         q = torch.empty(capacity, HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
         cache = torch.empty(
-            1 + real_slots * table_width,
+            # At most T tokens fill real pages. Rounding up each real sequence
+            # can use at most one extra page per slot. Block 0 is reserved.
+            1 + table_width + real_slots,
             2,
             KV_HEADS,
             PAGE_SIZE,
@@ -327,7 +331,11 @@ class PpuFa3FullPrefillProbeTest(unittest.TestCase):
                     cache.copy_(new_cache)
                     page_table.copy_(new_table)
                     actual = replay(sum(layout))
-                    max_error = max(max_error, (actual - eager).abs().max().item())
+                    error = (actual - eager).abs().max().item()
+                    if not math.isfinite(error):
+                        max_error = None
+                    elif max_error is not None:
+                        max_error = max(max_error, error)
                     self.assertTrue(
                         torch.isfinite(actual).all().item(), "nonfinite real output"
                     )
@@ -337,6 +345,7 @@ class PpuFa3FullPrefillProbeTest(unittest.TestCase):
                 layout=layout,
                 replays=100,
                 eager_max_error=max_error,
+                nonfinite_error=max_error is None,
                 **context,
             )
 

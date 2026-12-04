@@ -42,6 +42,8 @@ def _validate_metadata(config, inputs):
         or not inputs.is_prefill
         or inputs.is_target_verify
         or inputs.cache_store_inputs is not None
+        or getattr(inputs, "headwise_config", None) is not None
+        or getattr(config, "sliding_window", 0) != 0
         or (inputs.combo_position_ids is not None and inputs.combo_position_ids.numel())
         or config.use_mla
         or config.is_sparse

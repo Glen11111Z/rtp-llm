@@ -472,11 +472,9 @@ class PpuFa3GraphReplayTest(unittest.TestCase):
                 outputs.append(decode.forward(raw.clone(), cache))
             torch.testing.assert_close(*outputs, atol=0.02, rtol=0.02)
 
-    @staticmethod
-    def pointers(impl):
+    def pointers(self, impl):
         params = impl.params
         tensors = (
-            impl.scheduler_metadata,
             impl.cu_seqlens,
             impl.page_table,
             params.kvlen_d,
@@ -485,9 +483,16 @@ class PpuFa3GraphReplayTest(unittest.TestCase):
             params.decode_page_indptr_d,
             params.paged_kv_last_page_len_d,
         )
-        return [
-            None if t is None else (t.data_ptr(), t.shape) for t in tensors
-        ], params.page_indice_d.data_ptr()
+        for tensor in (*tensors, params.page_indice_d):
+            self.assertIsInstance(tensor, torch.Tensor)
+        scheduler = impl.scheduler_metadata
+        if scheduler is not None:
+            self.assertIsInstance(scheduler, torch.Tensor)
+        return (
+            None if scheduler is None else (scheduler.data_ptr(), scheduler.shape),
+            [(tensor.data_ptr(), tensor.shape) for tensor in tensors],
+            params.page_indice_d.data_ptr(),
+        )
 
     def replay_layouts(self, slots, capacity, layouts):
         from rtp_llm.models_py.modules.factory.attention.ppu_impl.fa3_mha import (
