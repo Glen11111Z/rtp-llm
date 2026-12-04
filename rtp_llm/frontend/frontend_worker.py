@@ -182,6 +182,7 @@ class FrontendWorker:
             generate_env_config=self.generate_env_config,
         )
         pipeline_responses = []
+        shared_role_addrs: Optional[List[Dict[str, Any]]] = None
         for gen_response in responses:
             if isinstance(gen_response, FtRuntimeException):
                 pipeline_responses.append(BatchItemError(error=format_exception(gen_response)))
@@ -193,7 +194,13 @@ class FrontendWorker:
                 aux = out.aux_info
                 if gc.has_num_beams():
                     aux.beam_responses = generate_texts
-                aux_info_dict = asdict(aux)
+                # All items of a batch share one backend target, so role_addrs
+                # are converted once and reused by the remaining aux dicts.
+                if shared_role_addrs is None:
+                    aux_info_dict = aux.to_dict()
+                    shared_role_addrs = aux_info_dict["role_addrs"]
+                else:
+                    aux_info_dict = aux.to_dict(shared_role_addrs)
                 if fe_timing is not None:
                     # Chunk-level split from Pipeline.batch_infer, same value on
                     # every prompt of the chunk. Worker/dump/e2e are added by the
@@ -211,7 +218,7 @@ class FrontendWorker:
                 else None
             )
             pipeline_responses.append(
-                PipelineResponse(
+                PipelineResponse.model_construct(
                     response=generate_texts[0],
                     finished=out.finished,
                     aux_info=aux_info_dict,
