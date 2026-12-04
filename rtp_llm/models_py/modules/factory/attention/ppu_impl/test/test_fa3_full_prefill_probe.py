@@ -34,6 +34,23 @@ def signature(func):
         return f"unavailable ({exc})"
 
 
+def refresh_scheduler_metadata(captured, fresh):
+    if captured is None:
+        if fresh is not None:
+            raise AssertionError(f"scheduler kind changed from None to {type(fresh).__name__}")
+        return
+    if not isinstance(fresh, torch.Tensor):
+        raise AssertionError(f"scheduler kind changed from Tensor to {type(fresh).__name__}")
+    for field in ("shape", "dtype", "device"):
+        captured_value = getattr(captured, field)
+        fresh_value = getattr(fresh, field)
+        if fresh_value != captured_value:
+            raise AssertionError(
+                f"scheduler {field} changed from {captured_value} to {fresh_value}"
+            )
+    captured.copy_(fresh)
+
+
 def reference_sdpa(query, kv, lengths, sample_positions):
     """Evaluate FP32 CPU SDPA over the dense input before it was written to pages."""
     expected, positions = [], []
@@ -167,17 +184,21 @@ class PpuFa3FullPrefillProbeTest(unittest.TestCase):
         cache.fill_(17)
         log_event("warmup_start", lengths=[0] * real_slots + [capacity], **context)
         initial_metadata = schedule(lengths, cu_q, graph_options)
-        self.assertIsInstance(
-            initial_metadata, torch.Tensor, "expected scheduler tensor"
+        scheduler = None
+        if initial_metadata is not None:
+            self.assertIsInstance(initial_metadata, torch.Tensor, "expected None or Tensor")
+            scheduler = initial_metadata.clone()
+        scheduler_info = dict(
+            scheduler_kind="None" if scheduler is None else "Tensor",
+            scheduler_shape=None if scheduler is None else list(scheduler.shape),
+            scheduler_dtype=None if scheduler is None else str(scheduler.dtype),
+            scheduler_device=None if scheduler is None else str(scheduler.device),
         )
-        scheduler = initial_metadata.clone()
+        log_event("scheduler_initialized", **context, **scheduler_info)
 
         def refresh_scheduler():
             fresh = schedule(lengths, cu_q, graph_options)
-            self.assertIsInstance(fresh, torch.Tensor, "expected scheduler tensor")
-            self.assertEqual(fresh.shape, scheduler.shape, "scheduler shape changed")
-            self.assertEqual(fresh.dtype, scheduler.dtype, "scheduler dtype changed")
-            scheduler.copy_(fresh)
+            refresh_scheduler_metadata(scheduler, fresh)
 
         warmup_stream = torch.cuda.Stream()
         warmup_stream.wait_stream(torch.cuda.current_stream())
@@ -204,18 +225,18 @@ class PpuFa3FullPrefillProbeTest(unittest.TestCase):
                 cache_seqlens=lengths,
                 cu_seqlens_q=cu_q,
                 page_table=page_table,
-                scheduler=scheduler,
                 output=captured,
             )
+            if scheduler is not None:
+                tensors["scheduler"] = scheduler
             return {name: hex(tensor.data_ptr()) for name, tensor in tensors.items()}
 
         captured_ptrs = pointers()
         log_event(
             "capture_complete",
             pointers=captured_ptrs,
-            scheduler_shape=list(scheduler.shape),
-            scheduler_dtype=str(scheduler.dtype),
             **context,
+            **scheduler_info,
         )
 
         def replay(real_tokens):
@@ -306,13 +327,11 @@ class PpuFa3FullPrefillProbeTest(unittest.TestCase):
                     cache.copy_(new_cache)
                     page_table.copy_(new_table)
                     actual = replay(sum(layout))
+                    max_error = max(max_error, (actual - eager).abs().max().item())
                     self.assertTrue(
                         torch.isfinite(actual).all().item(), "nonfinite real output"
                     )
                     torch.testing.assert_close(actual, eager, atol=ATOL, rtol=RTOL)
-                    max_error = max(
-                        max_error, (actual - eager).abs().max().item()
-                    )
             log_event(
                 "semaphore_replays_checked",
                 layout=layout,
@@ -332,6 +351,35 @@ class PpuFa3FullPrefillProbeTest(unittest.TestCase):
 
     def test_vendor_auto_num_splits(self):
         self._check_split_mode(0)
+
+
+class SchedulerMetadataRefreshTest(unittest.TestCase):
+    def test_requires_same_none_or_tensor_kind(self):
+        metadata = torch.zeros(2, dtype=torch.int32)
+        refresh_scheduler_metadata(None, None)
+        for captured, fresh in ((None, metadata), (metadata, None)):
+            with self.subTest(captured_type=type(captured).__name__):
+                with self.assertRaisesRegex(AssertionError, "scheduler kind changed"):
+                    refresh_scheduler_metadata(captured, fresh)
+
+    def test_copies_into_stable_tensor_storage(self):
+        captured = torch.zeros(2, dtype=torch.int32)
+        ptr = captured.data_ptr()
+        fresh = torch.tensor([1, 7], dtype=torch.int32)
+        refresh_scheduler_metadata(captured, fresh)
+        self.assertEqual(captured.data_ptr(), ptr)
+        torch.testing.assert_close(captured, fresh)
+
+        incompatible_updates = (
+            ("shape", fresh[:1]),
+            ("dtype", fresh.float()),
+            ("device", torch.empty_like(fresh, device="meta")),
+        )
+        for field, incompatible in incompatible_updates:
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(AssertionError, f"scheduler {field} changed"):
+                    refresh_scheduler_metadata(captured, incompatible)
+                torch.testing.assert_close(captured, fresh)
 
 
 if __name__ == "__main__":
