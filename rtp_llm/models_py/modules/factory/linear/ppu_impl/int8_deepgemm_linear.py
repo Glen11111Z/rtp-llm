@@ -18,23 +18,24 @@ from rtp_llm.models_py.kernels.ppu.deepgemm_wrapper import (
     has_deep_gemm_int8_dense,
     int8_gemm_nt,
 )
+from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_rmsnorm_int8_quant import (
+    dense_fusion_supported_width,
+)
 from rtp_llm.models_py.kernels.ppu.int8_kernel.int8_quant import (
     per_token_quant_int8,
 )
 from rtp_llm.models_py.modules.factory.linear import LinearBase
-from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_fusion_config import (
-    get_int8_quant_fusion_mode,
-)
 from rtp_llm.ops import HWKernelConfig
 
 logger = logging.getLogger(__name__)
+
+_IS_PPU = is_ppu()
 
 
 class PpuInt8DeepGemmLinear(LinearBase):
     """Static per-channel INT8 weights with dynamic per-token activations."""
 
     QUANT_METHOD = "W8A8_INT8_PER_CHANNEL_COMPRESSED"
-    fused_silu_quant_requires_tp1 = True
 
     @classmethod
     def can_handle(
@@ -80,22 +81,6 @@ class PpuInt8DeepGemmLinear(LinearBase):
         self.weight = weight.reshape(self.n, self.k).contiguous()
         self.weight_scale = weight_scales.reshape(self.n, 1).contiguous()
         self.bias = bias
-
-        fusion_mode = get_int8_quant_fusion_mode()
-        enable_fusion = (
-            fusion_mode != "off" and weight.device.type == "cuda" and is_ppu()
-        )
-        self.supports_fused_silu_quant = (
-            enable_fusion
-            and fusion_mode in ("silu", "all")
-            and (self.k, self.n) == (3072, 1024)
-        )
-        self.supports_fused_rmsnorm_quant = (
-            enable_fusion
-            and fusion_mode in ("norm", "all")
-            and self.k == 1024
-            and self.n in (4096, 6144)
-        )
 
         # The wheel's own grid width, for every shape, with no knob -- see
         # deep_gemm_default_num_sms(). One source for warmup and execution
@@ -186,17 +171,31 @@ class PpuInt8DeepGemmLinear(LinearBase):
         return (
             x.dtype == torch.bfloat16
             and x.device == self.weight.device
-            and x.ndim == 2
-            and x.shape[1] == width
+            and x.ndim >= 1
+            and x.shape[-1] == width
             and x.is_contiguous()
         )
+
+    def supports_ppu_dense_fusion(self, operation: str, width: int) -> bool:
+        """Explicit capability probe for the Qwen3 PPU INT8 decoder only.
+
+        Deliberately not exposed through the generic ``supports_fused_silu_quant``
+        protocol, so ordinary DenseMLP callers never auto-enter these kernels.
+        """
+        if self.weight.device.type != "cuda" or not _IS_PPU:
+            return False
+        if operation == "rmsnorm":
+            return width == self.k and dense_fusion_supported_width(width)
+        if operation == "silu":
+            return width == 2 * self.k and dense_fusion_supported_width(self.k)
+        raise ValueError(f"Unknown PPU dense fusion operation {operation!r}")
 
     def forward_silu_and_mul_quantized(
         self, gate_up: torch.Tensor
     ) -> Optional[torch.Tensor]:
-        if not self.supports_fused_silu_quant or not self._supports_fusion_input(
-            gate_up, 2 * self.k
-        ):
+        if not self.supports_ppu_dense_fusion(
+            "silu", gate_up.shape[-1] if gate_up.ndim else 0
+        ) or not self._supports_fusion_input(gate_up, 2 * self.k):
             return None
 
         from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_dense_silu_mul_int8_quant import (
@@ -210,7 +209,7 @@ class PpuInt8DeepGemmLinear(LinearBase):
         self, x: torch.Tensor, weight: torch.Tensor, eps: float
     ) -> Optional[torch.Tensor]:
         if (
-            not self.supports_fused_rmsnorm_quant
+            not self.supports_ppu_dense_fusion("rmsnorm", self.k)
             or not self._supports_fusion_input(x, self.k)
             or weight.dtype != torch.bfloat16
             or weight.device != x.device

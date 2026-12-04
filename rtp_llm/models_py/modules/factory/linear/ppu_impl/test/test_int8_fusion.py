@@ -64,13 +64,11 @@ class DenseInt8LinearTest(unittest.TestCase):
         cls.linear = int8_deepgemm_linear.PpuInt8DeepGemmLinear
         cls.quantize = staticmethod(per_token_quant_int8)
 
-    def make_linear(self, k=1024, n=1024, mode="off", bias=None):
+    def make_linear(self, k=1024, n=1024, bias=None):
         weight = torch.randint(-15, 16, (n, k), device="cuda", dtype=torch.int8)
         scales = torch.full((n, 1), 0.001, device="cuda")
         with patch.dict(
-            os.environ,
-            PPU_INT8_QUANT_FUSION=mode,
-            RTP_LLM_PPU_DEEPGEMM_WARMUP="skip",
+            os.environ, RTP_LLM_PPU_DEEPGEMM_WARMUP="skip"
         ):
             return self.linear(weight.reshape(k, n), scales, bias=bias)
 
@@ -91,9 +89,9 @@ class DenseInt8LinearTest(unittest.TestCase):
 
     def test_fusion_and_prequantized_paths_do_not_requantize(self):
         linear = self.make_linear()
-        down = self.make_linear(3072, 1024, mode="silu")
-        qkv = self.make_linear(1024, 4096, mode="norm")
-        up = self.make_linear(1024, 6144, mode="norm")
+        down = self.make_linear(3072, 1024)
+        qkv = self.make_linear(1024, 4096)
+        up = self.make_linear(1024, 6144)
         x = torch.ones(1, 1024, dtype=torch.bfloat16, device="cuda")
         gamma = torch.ones_like(x[0])
         gate_up = torch.ones(1, 6144, dtype=x.dtype, device=x.device)
@@ -146,7 +144,7 @@ class DenseInt8LinearTest(unittest.TestCase):
         from rtp_llm.models_py.modules.base import FusedSiluAndMul
 
         torch.manual_seed(413)
-        linear = self.make_linear(3072, 1024, mode="silu")
+        linear = self.make_linear(3072, 1024)
         activation = FusedSiluAndMul()
         first, second = (
             torch.randn(rows, 6144, device="cuda", dtype=torch.bfloat16)
@@ -168,7 +166,7 @@ class DenseInt8LinearTest(unittest.TestCase):
         from rtp_llm.models_py.modules.base import RMSNorm
 
         torch.manual_seed(614)
-        linear = self.make_linear(1024, 4096, mode="norm")
+        linear = self.make_linear(1024, 4096)
         x = torch.randn(45, 1024, device="cuda", dtype=torch.bfloat16)
         gamma = torch.ones(1024, device=x.device, dtype=x.dtype)
         norm = RMSNorm(gamma)
@@ -185,20 +183,70 @@ class DenseInt8LinearTest(unittest.TestCase):
             graph.replay()
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
-    def test_fusion_capabilities_and_fallbacks(self):
-        down = self.make_linear(3072, 1024, mode="all")
-        self.assertTrue(down.supports_fused_silu_quant)
-        self.assertFalse(down.supports_fused_rmsnorm_quant)
-        up = self.make_linear(1024, 6144, mode="norm")
-        self.assertFalse(up.supports_fused_silu_quant)
-        self.assertTrue(up.supports_fused_rmsnorm_quant)
+    def test_graph_recapture_uses_lifetime_inputs(self):
+        from rtp_llm.models_py.modules.base import RMSNorm
+
+        torch.manual_seed(615)
+        linear = self.make_linear(1024, 4096)
+        x = torch.randn(45, 1024, device="cuda", dtype=torch.bfloat16)
+        gamma = torch.ones(1024, device=x.device, dtype=x.dtype)
+        norm = RMSNorm(gamma)
+        eps = norm.variance_epsilon
+        linear.forward_rmsnorm_quantized(x, gamma, eps)
+        torch.cuda.synchronize()
+        graphs = []
+        captured = []
+        for _ in range(2):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
+                captured.append(linear.forward_rmsnorm_quantized(x, gamma, eps))
+            graphs.append(graph)
+        x.normal_()
+        expected = linear(norm(x))
+        for graph, output in zip(graphs, captured):
+            graph.replay()
+            torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+    def test_capabilities_follow_widths_not_env_mode(self):
+        down = self.make_linear(3072, 1024)
+        up = self.make_linear(1024, 6144)
+        qkv = self.make_linear(1024, 4096)
+        self.assertTrue(down.supports_ppu_dense_fusion("silu", 6144))
+        self.assertFalse(down.supports_ppu_dense_fusion("silu", 4096))
+        self.assertTrue(qkv.supports_ppu_dense_fusion("rmsnorm", 1024))
+        self.assertFalse(qkv.supports_ppu_dense_fusion("rmsnorm", 512))
+        with self.assertRaisesRegex(ValueError, "PPU dense fusion operation"):
+            up.supports_ppu_dense_fusion("gelu", 1024)
+        wide = self.make_linear(16384, 8)
+        self.assertFalse(wide.supports_ppu_dense_fusion("rmsnorm", 16384))
+        self.assertFalse(wide.supports_ppu_dense_fusion("silu", 32768))
+        with patch.dict(os.environ, PPU_INT8_QUANT_FUSION="invalid"):
+            self.assertIsNotNone(self.make_linear())
+            self.assertIsNotNone(self.make_linear(3072, 1024)(torch.ones(
+                1, 3072, dtype=torch.bfloat16, device="cuda"
+            )))
+
+    def test_dense_widths_are_not_a_whitelist(self):
+        for k in (64, 127, 128, 512, 1024, 3072, 4096, 6144, 8192):
+            with self.subTest(k=k):
+                linear = self.make_linear(k, 8)
+                self.assertTrue(linear.supports_ppu_dense_fusion("rmsnorm", k))
+                self.assertTrue(
+                    linear.supports_ppu_dense_fusion("silu", 2 * k)
+                )
+        linear = self.make_linear(8192, 8)
+        self.assertFalse(linear.supports_ppu_dense_fusion("rmsnorm", 8192 * 2))
+        self.assertFalse(
+            linear.supports_ppu_dense_fusion("silu", 8192 * 4)
+        )
+
+    def test_fusion_input_fallbacks_are_explicit(self):
+        down = self.make_linear(3072, 1024)
+        up = self.make_linear(1024, 6144)
         x = torch.zeros(2, 1024, device="cuda", dtype=torch.bfloat16)
         gamma = torch.ones(1024, device=x.device, dtype=x.dtype)
         self.assertIsNone(up.forward_rmsnorm_quantized(x.float(), gamma, 1e-6))
         self.assertIsNone(up.forward_rmsnorm_quantized(x, gamma.float(), 1e-6))
-        self.assertIsNone(up.forward_rmsnorm_quantized(
-            x.view(1, 2, 1024), gamma, 1e-6
-        ))
         self.assertIsNone(up.forward_rmsnorm_quantized(
             x.T.contiguous().T, gamma, 1e-6
         ))
@@ -206,9 +254,19 @@ class DenseInt8LinearTest(unittest.TestCase):
         self.assertIsNone(down.forward_silu_and_mul_quantized(
             torch.empty(6144, 2, device=x.device, dtype=x.dtype).T
         ))
-        self.assertFalse(self.make_linear(3072, 1024).supports_fused_silu_quant)
-        with self.assertRaisesRegex(ValueError, "PPU_INT8_QUANT_FUSION"):
-            self.make_linear(mode="invalid")
+
+    def test_prefix_shapes_are_preserved(self):
+        down = self.make_linear(3072, 1024)
+        up = self.make_linear(1024, 6144)
+        x = torch.ones(2, 3, 1024, dtype=torch.bfloat16, device="cuda")
+        gamma = torch.ones(1024, device=x.device, dtype=x.dtype)
+        normalized = up.forward_rmsnorm_quantized(x, gamma, 1e-6)
+        self.assertIsNotNone(normalized)
+        self.assertEqual(normalized.shape, (2, 3, 6144))
+        gate_up = torch.ones(2, 3, 6144, dtype=x.dtype, device=x.device)
+        activated = down.forward_silu_and_mul_quantized(gate_up)
+        self.assertIsNotNone(activated)
+        self.assertEqual(activated.shape, (2, 3, 1024))
 
 
 if __name__ == "__main__":

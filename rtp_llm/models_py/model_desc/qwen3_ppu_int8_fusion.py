@@ -1,0 +1,342 @@
+"""Qwen3 PPU W8A8 decoder with explicit dense INT8 fusion wiring.
+
+Only :class:`Qwen3PpuInt8DecoderLayer`, selected by the Qwen3 model
+constructor, enters these kernels.  The generic ``DenseMLP`` and
+``CausalAttention`` keep their original call semantics.
+"""
+
+from dataclasses import dataclass
+from typing import Optional
+
+import torch
+import torch.nn as nn
+
+from rtp_llm.device.device_type import is_ppu
+from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_rmsnorm_int8_quant import (
+    dense_fusion_supported_width,
+)
+from rtp_llm.models_py.model_desc.qwen3 import Qwen3DecoderLayer
+from rtp_llm.ops.compute_ops import LayerKVCache
+from rtp_llm.utils.model_weight import W
+
+_FUSION_MODES = ("silu", "norm", "all")
+_W8A8_INT8_METHOD = "W8A8_INT8_PER_CHANNEL_COMPRESSED"
+
+
+def _hook_items(module: nn.Module):
+    return (
+        tuple(id(h) for h in getattr(module, "_forward_pre_hooks", {}).values()),
+        tuple(id(h) for h in getattr(module, "_forward_hooks", {}).values()),
+        tuple(id(h) for h in getattr(module, "_backward_pre_hooks", {}).values()),
+        tuple(id(h) for h in getattr(module, "_backward_hooks", {}).values()),
+    )
+
+
+def _has_hooks(module: nn.Module) -> bool:
+    return any(_hook_items(module))
+
+
+def _global_hooks_present() -> bool:
+    namespace = nn.modules.module
+    return any(
+        getattr(namespace, name, {})
+        for name in (
+            "_global_forward_pre_hooks",
+            "_global_forward_hooks",
+            "_global_backward_pre_hooks",
+            "_global_backward_hooks",
+        )
+    )
+
+
+def _module_is_standard(module: nn.Module, expected_type: type, expected_forward) -> bool:
+    return (
+        type(module) is expected_type
+        and id(type(module).forward) == expected_forward
+        and "forward" not in module.__dict__
+        and not _has_hooks(module)
+    )
+
+
+@dataclass(frozen=True)
+class _FusionPlan:
+    attention_norm: bool
+    mlp_norm: bool
+    silu: bool
+
+    def any(self) -> bool:
+        return self.attention_norm or self.mlp_norm or self.silu
+
+
+def _projection_supports(op: str, projection) -> bool:
+    k = getattr(projection, "k", None)
+    if k is None:
+        return False
+    probe = getattr(projection, "supports_ppu_dense_fusion", None)
+    method_name = "forward_silu_and_mul_quantized" if op == "silu" else "forward_rmsnorm_quantized"
+    if not callable(probe) or not callable(getattr(projection, method_name, None)):
+        return False
+    width = 2 * k if op == "silu" else k
+    try:
+        return bool(probe(op, width))
+    except (ValueError, AttributeError):
+        return False
+
+
+class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
+    def __init__(self, *args, fusion_mode: str, **kwargs):
+        super().__init__(*args, **kwargs)
+        if fusion_mode not in _FUSION_MODES:
+            raise ValueError(f"Unsupported PPU Qwen3 fusion mode {fusion_mode!r}")
+        self.fusion_mode = fusion_mode
+        self._fusion_plan: Optional[_FusionPlan] = None
+        self._plan_signature = None
+        self._slot_types = {
+            "input_layernorm": (self.input_layernorm,),
+            "post_attention_layernorm": (self.post_attention_layernorm,),
+            "self_attn": (self.self_attn,),
+            "mlp": (self.mlp,),
+            "act_fn": (self.mlp.act_fn,),
+            "qkv_proj": (self.self_attn.qkv_proj,),
+            "o_proj": (self.self_attn.o_proj,),
+            "up_proj": (self.mlp.up_proj,),
+            "down_proj": (self.mlp.down_proj,),
+        }
+        self._baseline = {
+            name: (type(module), id(type(module).forward))
+            for name, (module,) in self._slot_types.items()
+        }
+        self._refresh_fusion_plan_if_modules_changed()
+
+    def _module(self, name: str):
+        if name == "input_layernorm":
+            return self.input_layernorm
+        if name == "post_attention_layernorm":
+            return self.post_attention_layernorm
+        if name == "self_attn":
+            return self.self_attn
+        if name == "mlp":
+            return self.mlp
+        if name == "act_fn":
+            return self.mlp.act_fn
+        if name == "qkv_proj":
+            return self.self_attn.qkv_proj
+        if name == "o_proj":
+            return self.self_attn.o_proj
+        if name == "up_proj":
+            return self.mlp.up_proj
+        if name == "down_proj":
+            return self.mlp.down_proj
+        raise KeyError(name)
+
+    def _can_use_original_semantics(self) -> bool:
+        if _global_hooks_present():
+            return False
+        if torch.is_grad_enabled() and any(
+            parameter.requires_grad for parameter in self.parameters()
+        ):
+            return False
+        for name, (expected_type, expected_forward) in self._baseline.items():
+            try:
+                module = self._module(name)
+            except KeyError:
+                return False
+            if not _module_is_standard(module, expected_type, expected_forward):
+                return False
+        attn = self.self_attn
+        mlp = self.mlp
+        if not callable(getattr(type(attn), "_forward_from_qkv", None)):
+            return False
+        if not callable(getattr(type(mlp), "_apply_output_allreduce", None)):
+            return False
+        return True
+
+    def _structure_signature(self):
+        modules = []
+        for name in self._baseline:
+            try:
+                module = self._module(name)
+            except KeyError:
+                modules.append((name, None))
+                continue
+            modules.append(
+                (
+                    name,
+                    id(module),
+                    type(module),
+                    id(type(module).forward),
+                    "forward" in module.__dict__,
+                    _hook_items(module),
+                )
+            )
+        gamma_signature = []
+        for name in ("input_layernorm", "post_attention_layernorm"):
+            gamma = getattr(self._module(name), "weight", None)
+            gamma_signature.append(
+                None
+                if gamma is None
+                else (id(gamma), tuple(gamma.shape), gamma.dtype, gamma.is_contiguous())
+            )
+        projection_signature = []
+        for name in ("qkv_proj", "up_proj", "down_proj"):
+            projection = self._module(name)
+            projection_signature.append(
+                (id(projection), getattr(projection, "k", None), getattr(projection, "n", None))
+            )
+        return (
+            _global_hooks_present(),
+            torch.is_grad_enabled(),
+            tuple((id(p), p.requires_grad) for p in self.parameters()),
+            tuple(modules),
+            tuple(gamma_signature),
+            tuple(projection_signature),
+        )
+
+    def _build_plan(self) -> Optional[_FusionPlan]:
+        if not self._can_use_original_semantics():
+            return None
+        if not self.mlp.is_gated:
+            return None
+        qkv = self.self_attn.qkv_proj
+        up = self.mlp.up_proj
+        down = self.mlp.down_proj
+
+        attention_norm = False
+        if self.fusion_mode in ("norm", "all"):
+            gamma = self.input_layernorm.weight
+            qkv_k = getattr(qkv, "k", None)
+            attention_norm = (
+                qkv_k is not None
+                and _projection_supports("rmsnorm", qkv)
+                and gamma.dtype == torch.bfloat16
+                and gamma.is_contiguous()
+                and gamma.shape == (qkv_k,)
+            )
+        mlp_norm = False
+        if self.fusion_mode in ("norm", "all"):
+            gamma = self.post_attention_layernorm.weight
+            up_k = getattr(up, "k", None)
+            mlp_norm = (
+                up_k is not None
+                and _projection_supports("rmsnorm", up)
+                and gamma.dtype == torch.bfloat16
+                and gamma.is_contiguous()
+                and gamma.shape == (up_k,)
+            )
+        silu = False
+        if self.fusion_mode in ("silu", "all"):
+            down_k = getattr(down, "k", None)
+            silu = (
+                down_k is not None
+                and _projection_supports("silu", down)
+                and getattr(up, "n", 2 * down_k) == 2 * down_k
+            )
+        plan = _FusionPlan(attention_norm, mlp_norm, silu)
+        return plan if plan.any() else None
+
+    def _refresh_fusion_plan_if_modules_changed(self) -> Optional[_FusionPlan]:
+        signature = self._structure_signature()
+        if signature != self._plan_signature:
+            self._plan_signature = signature
+            self._fusion_plan = self._build_plan()
+        return self._fusion_plan
+
+    def fusion_summary(self) -> tuple[bool, bool, bool]:
+        plan = self._fusion_plan
+        if plan is None:
+            return (False, False, False)
+        return (plan.attention_norm, plan.mlp_norm, plan.silu)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        fmha_impl,
+        kv_cache: Optional[LayerKVCache] = None,
+    ) -> torch.Tensor:
+        if self._refresh_fusion_plan_if_modules_changed() is None:
+            return super().forward(hidden_states, fmha_impl, kv_cache)
+        return self._forward_qwen3_ppu_fused(hidden_states, fmha_impl, kv_cache)
+
+    def _forward_qwen3_ppu_fused(
+        self, hidden_states: torch.Tensor, fmha_impl, kv_cache: Optional[LayerKVCache]
+    ) -> torch.Tensor:
+        plan = self._fusion_plan
+        residual = hidden_states
+        qkv = None
+        if plan.attention_norm:
+            qkv = self.self_attn.qkv_proj.forward_rmsnorm_quantized(
+                hidden_states,
+                self.input_layernorm.weight,
+                self.input_layernorm.variance_epsilon,
+            )
+        if qkv is None:
+            hidden_states = self.input_layernorm(hidden_states)
+            qkv = self.self_attn.qkv_proj(hidden_states)
+        hidden_states = self.self_attn._forward_from_qkv(
+            qkv, hidden_states.shape[:-1], fmha_impl, kv_cache
+        )
+        hidden_states = residual + hidden_states
+
+        residual = hidden_states
+        up = None
+        if plan.mlp_norm:
+            up = self.mlp.up_proj.forward_rmsnorm_quantized(
+                hidden_states,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.variance_epsilon,
+            )
+        if up is None:
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            up = self.mlp.up_proj(hidden_states)
+        down = None
+        if plan.silu:
+            down = self.mlp.down_proj.forward_silu_and_mul_quantized(up)
+        if down is None:
+            down = self.mlp.down_proj(self.mlp.act_fn(up))
+        down = self.mlp._apply_output_allreduce(down)
+        return residual + down
+
+
+def _layer_widths(layer_weights) -> tuple[Optional[int], Optional[int]]:
+    hidden = layer_weights.get(W.pre_ln_gamma)
+    if hidden is None:
+        return None, None
+    down = layer_weights.get(W.ffn_w2)
+    return hidden.numel(), None if down is None else down.shape[0]
+
+
+def _select_ppu_qwen3_layer_class(
+    config,
+    parallelism_config,
+    layer_weights,
+    quant_config,
+    mode: str,
+) -> type:
+    if not is_ppu() or mode not in _FUSION_MODES or quant_config is None:
+        return Qwen3DecoderLayer
+    get_method = getattr(quant_config, "get_method", None)
+    if not callable(get_method):
+        return Qwen3DecoderLayer
+    try:
+        if get_method() != _W8A8_INT8_METHOD:
+            return Qwen3DecoderLayer
+    except Exception:
+        return Qwen3DecoderLayer
+    hidden_width, down_width = _layer_widths(layer_weights)
+    if hidden_width is None or down_width is None:
+        return Qwen3DecoderLayer
+    norm_ok = mode in ("norm", "all") and dense_fusion_supported_width(hidden_width)
+    silu_ok = mode in ("silu", "all") and dense_fusion_supported_width(down_width)
+    return Qwen3PpuInt8DecoderLayer if (norm_ok or silu_ok) else Qwen3DecoderLayer
+
+
+def select_ppu_qwen3_layer_class(
+    config,
+    parallelism_config,
+    layer_weights,
+    quant_config,
+    mode: str,
+) -> type:
+    return _select_ppu_qwen3_layer_class(
+        config, parallelism_config, layer_weights, quant_config, mode
+    )

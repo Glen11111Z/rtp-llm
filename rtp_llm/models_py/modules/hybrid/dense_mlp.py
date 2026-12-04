@@ -7,7 +7,6 @@ from torch import nn
 
 from rtp_llm.models_py.distributed.collective_torch import Group, all_reduce
 from rtp_llm.models_py.modules.base import FusedSiluAndMul
-from rtp_llm.models_py.modules.base.common.norm import BaseNorm
 from rtp_llm.models_py.modules.factory import LinearFactory
 from rtp_llm.ops import ActivationType, HWKernelConfig, ParallelismConfig
 from rtp_llm.utils.model_weight import W
@@ -42,11 +41,6 @@ class DenseMLP(nn.Module):
 
         self.activation_type = activation_type
         self.parallelism_config = parallelism_config
-        ffn_tp_size = parallelism_config.get_ffn_tp_size()
-        self.is_ffn_tp1 = (
-            ffn_tp_size == 1
-            and getattr(parallelism_config, "ffn_tp_size", ffn_tp_size) == 1
-        )
         if self.activation_type not in _ACTIVATION_FUNC_MAP:
             raise ValueError(f"Unsupported activation type: {activation_type}")
         self.act_fn = _ACTIVATION_FUNC_MAP[activation_type]()
@@ -100,47 +94,26 @@ class DenseMLP(nn.Module):
             input_scale_key=W.ffn_w2_i_s,
         )
 
-        self.fused_silu_quant_enabled = (
-            self.is_gated
-            and getattr(self.down_proj, "supports_fused_silu_quant", False)
-            and (
-                self.is_ffn_tp1
-                or not getattr(self.down_proj, "fused_silu_quant_requires_tp1", False)
-            )
-        )
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        skip_allreduce: bool = False,
-        *,
-        input_norm: Optional[BaseNorm] = None,
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, skip_allreduce: bool = False) -> torch.Tensor:
         output = None
         if not self.is_gated and self.activation_type == ActivationType.Gelu:
-            if input_norm is not None:
-                x = input_norm(x)
             activated = self.up_proj.forward_with_bias_gelu(x)
         else:
-            up = None
-            if input_norm is not None:
-                if self.is_ffn_tp1 and getattr(
-                    self.up_proj, "supports_fused_rmsnorm_quant", False
-                ):
-                    up = self.up_proj.forward_rmsnorm_quantized(
-                        x, input_norm.weight, input_norm.variance_epsilon
-                    )
-                if up is None:
-                    x = input_norm(x)
-            if up is None:
-                up = self.up_proj(x)
-            if self.fused_silu_quant_enabled:
+            up = self.up_proj(x)
+            if self.is_gated and getattr(
+                self.down_proj, "supports_fused_silu_quant", False
+            ):
                 output = self.down_proj.forward_silu_and_mul_quantized(up)
             if output is None:
                 activated = self.act_fn(up)
 
         if output is None:
             output = self.down_proj(activated)
+        return self._apply_output_allreduce(output, skip_allreduce)
+
+    def _apply_output_allreduce(
+        self, output: torch.Tensor, skip_allreduce: bool = False
+    ) -> torch.Tensor:
         if not skip_allreduce and self.parallelism_config.get_ffn_tp_size() > 1:
             output = all_reduce(output, group=Group.TP)
         return output

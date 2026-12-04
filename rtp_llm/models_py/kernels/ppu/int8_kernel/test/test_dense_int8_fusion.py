@@ -8,6 +8,8 @@ from rtp_llm.device.device_type import is_ppu
 
 
 ROWS = (0, 1, 45, 127, 128, 129, 512, 1520, 2279, 4096, 6133)
+DYNAMIC_WIDTHS = (1, 64, 127, 128, 129, 512, 768, 1024, 1536, 2048, 3072, 3420, 4096, 8192)
+PREFIX_SHAPES = ((1024,), (1, 1024), (3, 1024), (2, 3, 1024), (0, 1024), (2, 0, 1024))
 
 
 def comparison_metrics(reference, actual):
@@ -58,6 +60,27 @@ class DenseInt8FusionTest(unittest.TestCase):
         self.assertTrue(torch.equal(reference[0], q) and torch.equal(reference[1], scale),
                         comparison_metrics(reference, actual))
 
+    def assert_quantized_close(self, reference, actual, rows, width):
+        """Allow one INT8 LSB from flashinfer vs Triton reduction order.
+
+        ``RMSNorm`` delegates to flashinfer, whose sum-of-squares order can
+        differ from the Triton row reduction at a bf16 rounding boundary. The
+        per-row scale stays bit-identical; only the rounded activation can
+        shift by one step.
+        """
+        q, scale = actual
+        self.assertEqual(q.shape, (rows, width))
+        self.assertEqual(scale.shape, (rows, 1))
+        self.assertEqual(q.dtype, torch.int8)
+        self.assertEqual(scale.dtype, torch.float32)
+        self.assertTrue(q.is_contiguous() and scale.is_contiguous())
+        self.assertTrue(torch.equal(reference[1], scale),
+                        comparison_metrics(reference, actual))
+        if q.numel():
+            diff = (reference[0].to(torch.int16) - q.to(torch.int16)).abs()
+            self.assertLessEqual(diff.max().item(), 1,
+                                 comparison_metrics(reference, actual))
+
     def test_gate_first_silu_matches_wheel(self):
         torch.manual_seed(438)
         for rows in ROWS:
@@ -85,6 +108,68 @@ class DenseInt8FusionTest(unittest.TestCase):
                     rows,
                     1024,
                 )
+
+    def test_dynamic_widths_match_wheel(self):
+        from rtp_llm.models_py.modules.base import RMSNorm
+
+        torch.manual_seed(731)
+        for width in DYNAMIC_WIDTHS:
+            norm = RMSNorm(
+                torch.linspace(0.05, 2.0, width, device="cuda", dtype=torch.bfloat16),
+                eps=1e-6,
+            )
+            for rows in (0, 1, 45, 129, 512):
+                with self.subTest(width=width, rows=rows):
+                    data = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+                    if rows:
+                        data[0].mul_(1e-6)
+                        data[-1].mul_(1e6)
+                    normalized = norm(data) if rows else data
+                    self.assert_quantized_close(
+                        self.quantize(normalized),
+                        self.norm(data, norm.weight, norm.variance_epsilon),
+                        rows,
+                        width,
+                    )
+                    gate_up = torch.randn(
+                        rows, 2 * width, device="cuda", dtype=torch.bfloat16
+                    )
+                    gate_up[:, :width] *= 5
+                    activated = self.activation(gate_up) if rows else gate_up[:, :width]
+                    self.assert_quantized_equal(
+                        self.quantize(activated), self.silu(gate_up), rows, width
+                    )
+
+    def test_prefix_shapes_are_preserved(self):
+        torch.manual_seed(837)
+        weight = self.rms_norm.weight
+        eps = self.rms_norm.variance_epsilon
+        for prefix in PREFIX_SHAPES:
+            rows = 1
+            for dim in prefix[:-1]:
+                rows *= dim
+            with self.subTest(prefix=prefix):
+                x = torch.randn(*prefix, device="cuda", dtype=torch.bfloat16)
+                gate_up = torch.randn(
+                    *prefix[:-1], 2 * prefix[-1], device="cuda", dtype=torch.bfloat16
+                )
+                q, scale = self.norm(x, weight, eps)
+                self.assertEqual(q.shape, prefix)
+                self.assertEqual(scale.shape, (*prefix[:-1], 1))
+                sq, sscale = self.silu(gate_up)
+                self.assertEqual(sq.shape, (*prefix[:-1], prefix[-1]))
+                self.assertEqual(sscale.shape, (*prefix[:-1], 1))
+                if rows:
+                    ref_q, ref_scale = self.quantize(
+                        self.rms_norm(x.reshape(-1, prefix[-1]))
+                    )
+                    self.assertTrue(torch.equal(ref_q.reshape(q.shape), q))
+                    self.assertTrue(torch.equal(ref_scale.reshape(scale.shape), scale))
+                    gref_q, gref_scale = self.quantize(
+                        self.activation(gate_up.reshape(-1, 2 * prefix[-1]))
+                    )
+                    self.assertTrue(torch.equal(gref_q.reshape(sq.shape), sq))
+                    self.assertTrue(torch.equal(gref_scale.reshape(sscale.shape), sscale))
 
     def test_quant_reference_rounds_signed_half_ties_away_from_zero(self):
         data = torch.zeros((1, 1024), device="cuda", dtype=torch.bfloat16)
@@ -120,7 +205,7 @@ class DenseInt8FusionTest(unittest.TestCase):
             torch.empty(2, 6144, **args).float(),
             torch.empty(2, 6143, **args),
             torch.empty(6144, 2, **args).T,
-            torch.empty(1, 2, 6144, **args),
+            torch.empty(1, 2 * 8193, **args),
         ):
             with self.assertRaises(ValueError):
                 self.silu(gate_up)
@@ -133,6 +218,19 @@ class DenseInt8FusionTest(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 self.norm(x, weight, 1e-6)
+        with self.assertRaises(ValueError):
+            self.norm(torch.empty(1, 8193, **args), torch.empty(8193, **args), 1e-6)
+        for non_contiguous in (x.T.contiguous().T, torch.empty(2, 2048, **args)[:, ::2]):
+            with self.assertRaises(ValueError):
+                self.norm(non_contiguous, torch.empty(
+                    non_contiguous.shape[-1], **args
+                ), 1e-6)
+        for non_contiguous in (
+            torch.empty(6144, 2, **args).T,
+            torch.empty(2, 12288, **args)[:, ::2],
+        ):
+            with self.assertRaises(ValueError):
+                self.silu(non_contiguous)
 
 
 if __name__ == "__main__":

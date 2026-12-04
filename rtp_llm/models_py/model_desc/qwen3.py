@@ -59,20 +59,6 @@ class Qwen3DecoderLayer(nn.Module):
             weights[W.post_ln_gamma], eps=config.layernorm_eps
         )
 
-        self.fuse_attention_input_norm = (
-            self.self_attn.is_attn_tp1
-            and getattr(self.self_attn.qkv_proj, "supports_fused_rmsnorm_quant", False)
-            and self.input_layernorm.weight.dtype == torch.bfloat16
-            and self.input_layernorm.weight.is_contiguous()
-        )
-        self.fuse_mlp_input_norm = (
-            self.mlp.is_ffn_tp1
-            and self.mlp.is_gated
-            and getattr(self.mlp.up_proj, "supports_fused_rmsnorm_quant", False)
-            and self.post_attention_layernorm.weight.dtype == torch.bfloat16
-            and self.post_attention_layernorm.weight.is_contiguous()
-        )
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -80,24 +66,19 @@ class Qwen3DecoderLayer(nn.Module):
         kv_cache: Optional[LayerKVCache] = None,
     ) -> torch.Tensor:
         residual = hidden_states
-        input_norm = self.input_layernorm if self.fuse_attention_input_norm else None
-        if input_norm is None:
-            hidden_states = self.input_layernorm(hidden_states)
+        hidden_states = self.input_layernorm(hidden_states)
         # Self Attention
         hidden_states = self.self_attn(
             hidden_states=hidden_states,
             fmha_impl=fmha_impl,
             kv_cache=kv_cache,
-            input_norm=input_norm,
         )
         hidden_states = residual + hidden_states
 
         # Fully Connected
         residual = hidden_states
-        input_norm = self.post_attention_layernorm if self.fuse_mlp_input_norm else None
-        if input_norm is None:
-            hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states, input_norm=input_norm)
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
         hidden_states = residual + hidden_states
 
         return hidden_states
@@ -125,12 +106,19 @@ class Qwen3Model(GptModelBase):
         )
 
         fusion_mode = None
+        select_layer_class = None
         if is_ppu():
             from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_fusion_config import (
                 get_int8_quant_fusion_mode,
             )
 
             fusion_mode = get_int8_quant_fusion_mode()
+            if fusion_mode != "off":
+                from rtp_llm.models_py.model_desc.qwen3_ppu_int8_fusion import (
+                    select_ppu_qwen3_layer_class,
+                )
+
+                select_layer_class = select_ppu_qwen3_layer_class
 
         layer_ids = self.layer_ids()
         self.embed_tokens = (
@@ -140,9 +128,19 @@ class Qwen3Model(GptModelBase):
             if 0 in layer_ids
             else None
         )
-        self.layers = nn.ModuleList(
-            [
-                Qwen3DecoderLayer(
+
+        def build_layer(idx):
+            layer_class = Qwen3DecoderLayer
+            if select_layer_class is not None:
+                layer_class = select_layer_class(
+                    config,
+                    parallelism_config,
+                    weights.weights[idx],
+                    quant_config,
+                    fusion_mode,
+                )
+            if layer_class is Qwen3DecoderLayer:
+                return layer_class(
                     config,
                     parallelism_config,
                     idx,
@@ -150,28 +148,34 @@ class Qwen3Model(GptModelBase):
                     quant_config,
                     py_hw_kernel_config,
                 )
-                for idx in layer_ids
-            ]
-        )
+            return layer_class(
+                config,
+                parallelism_config,
+                idx,
+                weights.weights[idx],
+                quant_config,
+                py_hw_kernel_config,
+                fusion_mode=fusion_mode,
+            )
+
+        self.layers = nn.ModuleList([build_layer(idx) for idx in layer_ids])
         if fusion_mode is not None:
+            summaries = [
+                layer.fusion_summary()
+                for layer in self.layers
+                if hasattr(layer, "fusion_summary")
+            ]
             logger.info(
-                "PPU INT8 quant fusion mode=%s layers=%d attention_norm=%d "
-                "mlp_norm=%d silu=%d attention_tp=%d ffn_tp=%d "
-                "attention_gamma_dtypes=%s mlp_gamma_dtypes=%s "
-                "(eligibility depends on mode, backend, projection width, TP, and gamma)",
+                "PPU INT8 quant fusion mode=%s layers=%d fused_layers=%d "
+                "attention_norm=%d mlp_norm=%d silu=%d attention_tp=%d ffn_tp=%d",
                 fusion_mode,
                 len(self.layers),
-                sum(layer.fuse_attention_input_norm for layer in self.layers),
-                sum(layer.fuse_mlp_input_norm for layer in self.layers),
-                sum(
-                    layer.mlp.fused_silu_quant_enabled
-                    and getattr(layer.mlp.down_proj, "fused_silu_quant_requires_tp1", False)
-                    for layer in self.layers
-                ),
+                len(summaries),
+                sum(plan[0] for plan in summaries),
+                sum(plan[1] for plan in summaries),
+                sum(plan[2] for plan in summaries),
                 parallelism_config.get_attn_tp_size(),
                 parallelism_config.get_ffn_tp_size(),
-                sorted({str(layer.input_layernorm.weight.dtype) for layer in self.layers}),
-                sorted({str(layer.post_attention_layernorm.weight.dtype) for layer in self.layers}),
             )
         self.norm = (
             RMSNorm(

@@ -10,6 +10,14 @@ from rtp_llm.models_py.kernels.ppu.int8_kernel.int8_quant import _quantize_dense
 
 _IS_PPU = is_ppu()
 
+# PPU Triton resource boundary for a single normalized row. Wider rows fall
+# back to the ordinary producer + per_token_quant_int8 path.
+DENSE_FUSION_MAX_BLOCK = 8192
+
+
+def dense_fusion_supported_width(width: int) -> bool:
+    return 0 < width <= DENSE_FUSION_MAX_BLOCK
+
 
 @triton.jit
 def _fused_rmsnorm_int8_quant_kernel(x, gamma, output, scales, eps, K: tl.constexpr):
@@ -25,31 +33,102 @@ def _fused_rmsnorm_int8_quant_kernel(x, gamma, output, scales, eps, K: tl.conste
     tl.store(scales + row, scale)
 
 
+@triton.jit
+def _fused_rmsnorm_int8_quant_masked_kernel(
+    x, gamma, output, scales, eps, K: tl.constexpr, BLOCK: tl.constexpr
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    valid = cols < K
+    values = tl.load(x + row * K + cols, mask=valid, other=0.0).to(tl.float32)
+    weights = tl.load(gamma + cols, mask=valid, other=0.0).to(tl.float32)
+    mean_square = tl.sum(values * values, axis=0) / K
+    normalized = (values * tl.rsqrt(mean_square + eps)) * weights
+    rounded = normalized.to(tl.bfloat16).to(tl.float32)
+    q, scale = _quantize_dense_row(rounded)
+    tl.store(output + row * K + cols, q, mask=valid)
+    tl.store(scales + row, scale)
+
+
+def _resolve_launch(block: int, num_warps, num_stages) -> tuple[int, int]:
+    warps = min(max(block // 256, 1), 8) if num_warps is None else int(num_warps)
+    stages = 1 if num_stages is None else int(num_stages)
+    if warps not in (1, 2, 4, 8, 16, 32):
+        raise ValueError(f"num_warps must be one of 1,2,4,8,16,32, got {num_warps}")
+    if stages < 1:
+        raise ValueError(f"num_stages must be positive, got {num_stages}")
+    return warps, stages
+
+
+def _launch_dense_rmsnorm(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    q_2d: torch.Tensor,
+    scale_2d: torch.Tensor,
+    eps: float,
+    *,
+    num_warps=None,
+    num_stages=None,
+) -> None:
+    """Launch into caller-provided buffers (experiment/diagnostic entry)."""
+    rows, width = x_2d.shape
+    if rows == 0:
+        return
+    block = triton.next_power_of_2(width)
+    warps, stages = _resolve_launch(block, num_warps, num_stages)
+    if block == width:
+        # Exact B1 fast path for the current 1024-wide hidden size.
+        _fused_rmsnorm_int8_quant_kernel[(rows,)](
+            x_2d, weight, q_2d, scale_2d, eps, K=width,
+            num_warps=warps, num_stages=stages,
+        )
+    else:
+        _fused_rmsnorm_int8_quant_masked_kernel[(rows,)](
+            x_2d, weight, q_2d, scale_2d, eps, K=width, BLOCK=block,
+            num_warps=warps, num_stages=stages,
+        )
+
+
 def rmsnorm_per_token_quant_int8_dense(
-    x: torch.Tensor, weight: torch.Tensor, eps: float
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    num_warps=None,
+    num_stages=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if (
         not _IS_PPU
         or x.device.type != "cuda"
         or x.dtype != torch.bfloat16
-        or x.ndim != 2
-        or x.shape[1] != 1024
+        or x.ndim < 1
         or not x.is_contiguous()
     ):
-        raise ValueError("RMSNorm INT8 fusion requires contiguous PPU BF16 [M, 1024]")
+        raise ValueError("Dense RMSNorm INT8 fusion requires contiguous PPU BF16 [..., K]")
+
+    width = x.shape[-1]
+    if not dense_fusion_supported_width(width):
+        raise ValueError(
+            f"Dense RMSNorm INT8 fusion does not support width {width}"
+        )
     if (
         weight.device != x.device
         or weight.dtype != torch.bfloat16
-        or weight.shape != (1024,)
+        or weight.shape != (width,)
         or not weight.is_contiguous()
     ):
-        raise ValueError("RMSNorm INT8 fusion requires contiguous BF16 gamma [1024] on x's device")
-
-    rows = x.shape[0]
-    q = x.new_empty((rows, 1024), dtype=torch.int8)
-    scale = x.new_empty((rows, 1), dtype=torch.float32)
-    if rows:
-        _fused_rmsnorm_int8_quant_kernel[(rows,)](
-            x, weight, q, scale, eps, K=1024, num_warps=4, num_stages=1
+        raise ValueError(
+            f"Dense RMSNorm INT8 fusion requires contiguous BF16 gamma [{width}] "
+            "on x's device"
         )
+
+    q = x.new_empty(x.shape, dtype=torch.int8)
+    scale = x.new_empty((*x.shape[:-1], 1), dtype=torch.float32)
+    x_2d = x.view(-1, width)
+    q_2d = q.view(-1, width)
+    scale_2d = scale.view(-1, 1)
+    _launch_dense_rmsnorm(
+        x_2d, weight, q_2d, scale_2d, eps,
+        num_warps=num_warps, num_stages=num_stages,
+    )
     return q, scale

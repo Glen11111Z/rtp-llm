@@ -5,7 +5,6 @@ import torch.nn as nn
 
 from rtp_llm.device.device_type import DeviceType, get_device_type
 from rtp_llm.models_py.distributed.collective_torch import Group, all_reduce
-from rtp_llm.models_py.modules.base.common.norm import BaseNorm
 from rtp_llm.models_py.modules.factory import LinearFactory
 from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import FMHAImplBase
 from rtp_llm.ops import AttentionConfigs, HWKernelConfig, ParallelismConfig
@@ -37,10 +36,6 @@ class CausalAttention(nn.Module):
         self.layer_idx = layer_idx
         self.parallelism_config = parallelism_config
         self.tp_size = parallelism_config.get_attn_tp_size()
-        self.is_attn_tp1 = (
-            self.tp_size == 1
-            and getattr(parallelism_config, "tp_size", self.tp_size) == 1
-        )
         self.head_num = attn_config.head_num
         self.num_key_value_groups = attn_config.head_num // attn_config.kv_head_num
         self.head_dim = attn_config.size_per_head
@@ -85,22 +80,19 @@ class CausalAttention(nn.Module):
         fmha_impl: FMHAImplBase,
         kv_cache: Optional[LayerKVCache],
         gate: Optional[torch.Tensor] = None,
-        *,
-        input_norm: Optional[BaseNorm] = None,
     ) -> torch.Tensor:
         input_shape = hidden_states.shape[:-1]
-        qkv = None
-        if input_norm is not None:
-            if self.is_attn_tp1 and getattr(
-                self.qkv_proj, "supports_fused_rmsnorm_quant", False
-            ):
-                qkv = self.qkv_proj.forward_rmsnorm_quantized(
-                    hidden_states, input_norm.weight, input_norm.variance_epsilon
-                )
-            if qkv is None:
-                hidden_states = input_norm(hidden_states)
-        if qkv is None:
-            qkv = self.qkv_proj(hidden_states)
+        qkv = self.qkv_proj(hidden_states)
+        return self._forward_from_qkv(qkv, input_shape, fmha_impl, kv_cache, gate)
+
+    def _forward_from_qkv(
+        self,
+        qkv: torch.Tensor,
+        input_shape: torch.Size,
+        fmha_impl: FMHAImplBase,
+        kv_cache: Optional[LayerKVCache],
+        gate: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         if self.qk_fuse_norm is not None:
             qkv = self.qk_fuse_norm(qkv)
         attn_output = fmha_impl.forward(qkv, kv_cache, self.layer_idx)
