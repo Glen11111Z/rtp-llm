@@ -77,3 +77,19 @@ py_test(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
 )
+
+py_test(
+    name = "test_fa3_full_prefill_graph",
+    srcs = ["test_fa3_full_prefill_graph.py"],
+    deps = [
+        "//rtp_llm/models_py:ppu_entrypoint",
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+        "//rtp_llm:flash-attn-3",
+    ],
+    tags = ["manual", "PPU-ZW810E"],
+    exec_properties = {"gpu": "PPU-ZW810E", "gpu_count": "1"},
+    target_compatible_with = select({
+        "//:using_ppu": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
