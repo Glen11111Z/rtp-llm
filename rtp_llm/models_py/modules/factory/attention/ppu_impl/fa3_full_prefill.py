@@ -1,6 +1,7 @@
 """PPU FA3 generation-prefill graph for B request slots and one scratch slot."""
 
 import itertools
+import logging
 import os
 from typing import Optional
 
@@ -219,6 +220,14 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
             pack_gqa=False,
         )
         self.prepare_cuda_graph(attn_inputs)
+        logging.info(
+            "PPU full prefill graph: backend=fa3, real_requests=%d, slots=%d, "
+            "token_capacity=%d, scheduler=%s",
+            self.slots - 1,
+            self.slots,
+            self.token_capacity,
+            "None" if self.scheduler_metadata is None else "Tensor",
+        )
 
     def supports_generation_prefill_cuda_graph(self) -> bool:
         return True
