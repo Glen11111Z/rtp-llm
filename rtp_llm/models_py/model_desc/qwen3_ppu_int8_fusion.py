@@ -19,6 +19,23 @@ from rtp_llm.models_py.model_desc.qwen3 import Qwen3DecoderLayer
 from rtp_llm.ops.compute_ops import LayerKVCache
 from rtp_llm.utils.model_weight import W
 
+
+# Swap the registered W8A8 Linear for the branch-local host-fast subclass.
+# Done here (a branch-only module imported before any decoder layer is built)
+# so the migrated linear/quant files stay untouched.
+try:
+    from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear_fast import (
+        install_fast_linear,
+    )
+
+    install_fast_linear()
+except Exception:  # noqa: BLE001 - model load must fall back, not fail
+    import logging
+
+    logging.getLogger(__name__).exception(
+        "PPU INT8 fast linear install failed; using the migrated implementation"
+    )
+
 _FUSION_MODES = ("silu", "norm", "all")
 _W8A8_INT8_METHOD = "W8A8_INT8_PER_CHANNEL_COMPRESSED"
 

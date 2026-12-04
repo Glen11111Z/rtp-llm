@@ -13,6 +13,7 @@ from rtp_llm.models_py.kernels.ppu.deepgemm_warmup import (
     warmup_dense_int8_gemm,
 )
 from rtp_llm.models_py.kernels.ppu.deepgemm_wrapper import (
+    configure_deep_gemm_num_sms,
     deep_gemm_default_num_sms,
     has_deep_gemm_int8_dense,
     int8_gemm_nt,
@@ -117,13 +118,13 @@ class PpuInt8DeepGemmLinear(LinearBase):
             raise ValueError(
                 f"W8A8 Linear expected input K={self.k}, got {input.shape[-1]}"
             )
-        input_2d = input if input.ndim == 2 else input.reshape(-1, self.k)
+        input_2d = input.reshape(-1, self.k)
         if input_2d.shape[0] == 0:
             return input.new_empty((*input.shape[:-1], self.n))
 
         input_q, input_scale = per_token_quant_int8(input_2d)
         output = self.forward_quantized(input_q, input_scale, output_dtype=input.dtype)
-        return output if output.ndim == input.ndim else output.view(*input.shape[:-1], self.n)
+        return output.view(*input.shape[:-1], self.n)
 
     def forward_quantized(
         self,
@@ -149,28 +150,22 @@ class PpuInt8DeepGemmLinear(LinearBase):
             )
 
         output_shape = (*input_q.shape[:-1], self.n)
-        if input_q.ndim != 2 or input_q.shape[-1] != self.k:
-            input_q = input_q.view(-1, self.k)
-        if input_scale.ndim != 2 or input_scale.shape[-1] != 1:
-            input_scale = input_scale.view(-1, 1)
+        input_q = input_q.view(-1, self.k)
+        input_scale = input_scale.view(-1, 1)
         rows = input_q.shape[0]
         if rows == 0:
             return input_q.new_empty(output_shape, dtype=output_dtype)
 
         output = input_q.new_empty((rows, self.n), dtype=torch.bfloat16)
-        # ``num_gemm_sms`` is the DeepGEMM wheel's own grid width, resolved at
-        # init and already in effect process-wide; re-setting it around every
-        # launch only adds a device-query round trip.
-        int8_gemm_nt(
-            (input_q, input_scale),
-            (self.weight, self.weight_scale),
-            output,
-        )
+        with configure_deep_gemm_num_sms(self.num_gemm_sms):
+            int8_gemm_nt(
+                (input_q, input_scale),
+                (self.weight, self.weight_scale),
+                output,
+            )
         if self.bias is not None:
             output.add_(self.bias.to(output.dtype))
-        if output.dtype != output_dtype:
-            output = output.to(output_dtype)
-        return output if output.shape == output_shape else output.view(output_shape)
+        return output.to(output_dtype).view(output_shape)
 
     def _supports_fusion_input(self, x: torch.Tensor, width: int) -> bool:
         return (

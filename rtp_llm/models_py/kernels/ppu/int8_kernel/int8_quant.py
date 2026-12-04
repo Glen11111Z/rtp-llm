@@ -91,10 +91,7 @@ def per_token_quant_int8(
     if x.dim() < 2:
         raise ValueError(f"per-token INT8 quant expects ndim >= 2, got {x.dim()}")
     original_shape = x.shape
-    if x.dim() == 2 and x.is_contiguous():
-        x_contiguous = x
-    else:
-        x_contiguous = x.contiguous().view(-1, original_shape[-1])
+    x_contiguous = x.contiguous().view(-1, original_shape[-1])
     x_q = torch.empty_like(x_contiguous, dtype=torch.int8)
     scales = torch.empty(
         (x_contiguous.shape[0], 1),
@@ -118,8 +115,6 @@ def per_token_quant_int8(
         num_warps=num_warps,
         num_stages=1,
     )
-    if x.dim() == 2:
-        return x_q, scales
     return x_q.view(original_shape), scales.view(*original_shape[:-1], 1)
 
 
