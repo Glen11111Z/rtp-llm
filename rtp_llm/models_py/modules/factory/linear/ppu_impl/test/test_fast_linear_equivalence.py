@@ -37,11 +37,13 @@ class FastLinearEquivalenceTest(unittest.TestCase):
             PpuInt8DeepGemmLinearFast,
             _per_token_quant_int8_2d,
             _quant_scratch,
+            linear_out_scratch,
         )
 
         cls.quantize = staticmethod(per_token_quant_int8)
         cls.quantize_2d = staticmethod(_per_token_quant_int8_2d)
         cls.scratch = staticmethod(_quant_scratch)
+        cls.out_scratch = staticmethod(linear_out_scratch)
         cls.classes = (PpuInt8DeepGemmLinear, PpuInt8DeepGemmLinearFast)
 
     def make_pair(self, k=1024, n=1024, bias=None):
@@ -107,6 +109,45 @@ class FastLinearEquivalenceTest(unittest.TestCase):
         q_big, s_big = self.scratch(8192, 1024, torch.device("cuda"))
         self.assertIsNone(q_big)
         self.assertIsNone(s_big)
+
+    def test_linear_out_scratch_reuses_view(self):
+        o10 = self.out_scratch(10, 4096, torch.device("cuda"))
+        o20 = self.out_scratch(20, 4096, torch.device("cuda"))
+        self.assertEqual(o10.shape, (10, 4096))
+        self.assertEqual(o10.dtype, torch.bfloat16)
+        self.assertEqual(o10.data_ptr(), o20.data_ptr())
+        self.assertIs(self.out_scratch(10, 4096, torch.device("cuda")), o10)
+        self.assertIsNone(self.out_scratch(8192, 4096, torch.device("cuda")))
+
+    def test_out_buffer_paths_match_allocating_paths(self):
+        base, fast = self.make_pair()
+        base_up, fast_up = self.make_pair(1024, 6144)
+        base_down, fast_down = self.make_pair(3072, 1024)
+        x = torch.randn(30, 1024, dtype=torch.bfloat16, device="cuda")
+        gamma = torch.randn(1024, dtype=torch.bfloat16, device="cuda")
+        gate_up = torch.randn(30, 6144, dtype=torch.bfloat16, device="cuda")
+
+        q, scale = self.quantize(x)
+        out = self.out_scratch(30, 1024, torch.device("cuda"))
+        self.assert_identical(
+            fast.forward_quantized(q, scale, output_dtype=x.dtype, out=out),
+            base.forward_quantized(q, scale, output_dtype=x.dtype),
+        )
+        out_ref = self.out_scratch(30, 4096, torch.device("cuda"))
+        self.assert_identical(
+            fast.forward_rmsnorm_quantized(x, gamma, 1e-6, out=out_ref),
+            base.forward_rmsnorm_quantized(x, gamma, 1e-6),
+        )
+        out_up = self.out_scratch(30, 6144, torch.device("cuda"))
+        self.assert_identical(
+            fast_up.forward_rmsnorm_quantized(x, gamma, 1e-6, out=out_up),
+            base_up.forward_rmsnorm_quantized(x, gamma, 1e-6),
+        )
+        out_down = self.out_scratch(30, 1024, torch.device("cuda"))
+        self.assert_identical(
+            fast_down.forward_silu_and_mul_quantized(gate_up, out=out_down),
+            base_down.forward_silu_and_mul_quantized(gate_up),
+        )
 
     def test_repeated_calls_across_shapes_stay_bitwise_equal(self):
         torch.manual_seed(97)

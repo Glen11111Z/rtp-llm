@@ -23,9 +23,11 @@ from rtp_llm.utils.model_weight import W
 # Swap the registered W8A8 Linear for the branch-local host-fast subclass.
 # Done here (a branch-only module imported before any decoder layer is built)
 # so the migrated linear/quant files stay untouched.
+_linear_out_scratch = None
 try:
     from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear_fast import (
         install_fast_linear,
+        linear_out_scratch as _linear_out_scratch,
     )
 
     install_fast_linear()
@@ -35,6 +37,26 @@ except Exception:  # noqa: BLE001 - model load must fall back, not fail
     logging.getLogger(__name__).exception(
         "PPU INT8 fast linear install failed; using the migrated implementation"
     )
+
+
+def _projection_out(projection, rows: int, device, enabled: bool):
+    if not enabled or _linear_out_scratch is None:
+        return None
+    if not getattr(projection, "SUPPORTS_OUT_BUFFER", False):
+        return None
+    return _linear_out_scratch(rows, projection.n, device)
+
+
+def _tp1_only(parallelism_config) -> bool:
+    if parallelism_config is None:
+        return False
+    try:
+        return (
+            int(parallelism_config.get_attn_tp_size()) == 1
+            and int(parallelism_config.get_ffn_tp_size()) == 1
+        )
+    except Exception:  # noqa: BLE001
+        return False
 
 _FUSION_MODES = ("silu", "norm", "all")
 _W8A8_INT8_METHOD = "W8A8_INT8_PER_CHANNEL_COMPRESSED"
@@ -102,10 +124,14 @@ def _projection_supports(op: str, projection) -> bool:
 
 class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
     def __init__(self, *args, fusion_mode: str, **kwargs):
+        parallelism = kwargs.get("parallelism_config")
+        if parallelism is None and len(args) >= 2:
+            parallelism = args[1]
         super().__init__(*args, **kwargs)
         if fusion_mode not in _FUSION_MODES:
             raise ValueError(f"Unsupported PPU Qwen3 fusion mode {fusion_mode!r}")
         self.fusion_mode = fusion_mode
+        self._out_reuse = _linear_out_scratch is not None and _tp1_only(parallelism)
         self._fusion_plan: Optional[_FusionPlan] = None
         self._plan_signature = None
         self._slot_types = {
@@ -279,13 +305,26 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
     ) -> torch.Tensor:
         plan = self._fusion_plan
         residual = hidden_states
+        reuse_out = self._out_reuse and hidden_states.ndim == 2
+        rows = hidden_states.shape[0] if reuse_out else 0
+        device = hidden_states.device
         qkv = None
         if plan.attention_norm:
-            qkv = self.self_attn.qkv_proj.forward_rmsnorm_quantized(
-                hidden_states,
-                self.input_layernorm.weight,
-                self.input_layernorm.variance_epsilon,
-            )
+            qkv_proj = self.self_attn.qkv_proj
+            out = _projection_out(qkv_proj, rows, device, reuse_out)
+            if out is None:
+                qkv = qkv_proj.forward_rmsnorm_quantized(
+                    hidden_states,
+                    self.input_layernorm.weight,
+                    self.input_layernorm.variance_epsilon,
+                )
+            else:
+                qkv = qkv_proj.forward_rmsnorm_quantized(
+                    hidden_states,
+                    self.input_layernorm.weight,
+                    self.input_layernorm.variance_epsilon,
+                    out=out,
+                )
         if qkv is None:
             hidden_states = self.input_layernorm(hidden_states)
             qkv = self.self_attn.qkv_proj(hidden_states)
@@ -297,17 +336,32 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
         residual = hidden_states
         up = None
         if plan.mlp_norm:
-            up = self.mlp.up_proj.forward_rmsnorm_quantized(
-                hidden_states,
-                self.post_attention_layernorm.weight,
-                self.post_attention_layernorm.variance_epsilon,
-            )
+            up_proj = self.mlp.up_proj
+            out = _projection_out(up_proj, rows, device, reuse_out)
+            if out is None:
+                up = up_proj.forward_rmsnorm_quantized(
+                    hidden_states,
+                    self.post_attention_layernorm.weight,
+                    self.post_attention_layernorm.variance_epsilon,
+                )
+            else:
+                up = up_proj.forward_rmsnorm_quantized(
+                    hidden_states,
+                    self.post_attention_layernorm.weight,
+                    self.post_attention_layernorm.variance_epsilon,
+                    out=out,
+                )
         if up is None:
             hidden_states = self.post_attention_layernorm(hidden_states)
             up = self.mlp.up_proj(hidden_states)
         down = None
         if plan.silu:
-            down = self.mlp.down_proj.forward_silu_and_mul_quantized(up)
+            down_proj = self.mlp.down_proj
+            out = _projection_out(down_proj, rows, device, reuse_out)
+            if out is None:
+                down = down_proj.forward_silu_and_mul_quantized(up)
+            else:
+                down = down_proj.forward_silu_and_mul_quantized(up, out=out)
         if down is None:
             down = self.mlp.down_proj(self.mlp.act_fn(up))
         down = self.mlp._apply_output_allreduce(down)
