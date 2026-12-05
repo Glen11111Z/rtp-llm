@@ -1349,12 +1349,14 @@ class BackendRPCServerVisitor:
             key = (target, prefill, input.enqueued_by_master)
             groups.setdefault(key, []).append((index, input))
         if len(groups) == 1:
-            return await self.model_rpc_client.batch_enqueue(inputs)
+            return await self.model_rpc_client.batch_enqueue(
+                inputs, configs_validated=True
+            )
 
         async def run_group(group):
             try:
                 return await self.model_rpc_client.batch_enqueue(
-                    [item for _, item in group]
+                    [item for _, item in group], configs_validated=True
                 )
             except FtRuntimeException as error:
                 return [error] * len(group)

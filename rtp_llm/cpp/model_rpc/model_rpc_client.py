@@ -735,7 +735,11 @@ def _trans_jsonable_options(
     )
 
 
-def trans_input(input_py: GenerateInput, config_pb: Optional[GenerateConfigPB] = None):
+def trans_input(
+    input_py: GenerateInput,
+    config_pb: Optional[GenerateConfigPB] = None,
+    validate_config: bool = True,
+):
     input_pb = GenerateInputPB()
     input_pb.request_id = input_py.request_id
     input_pb.enqueued_by_master = bool(
@@ -807,7 +811,10 @@ def trans_input(input_py: GenerateInput, config_pb: Optional[GenerateConfigPB] =
     trans_multimodal_input(input_py, input_pb, input_py.generate_config)
     # Preserve main's regular GenerateConfig validation at the RPC boundary,
     # then assert (without mutating) that the request entrypoint prepared grammar.
-    input_py.generate_config.validate()
+    if validate_config:
+        # The batch path validates once in BackendRpcServerVisitor.batch_enqueue;
+        # re-running it here only repeats the same checks per item.
+        input_py.generate_config.validate()
     validate_engine_ready(input_py.generate_config)
 
     if config_pb is not None:
@@ -1144,11 +1151,157 @@ def _trans_frontend_metric_envelope(outputs_pb: GenerateOutputsPB) -> GenerateOu
     )
 
 
+def _aux_info_from_pb(aux_info_pb, role_addrs) -> AuxInfo:
+    current_aux_info = AuxInfo(
+        cost_time=aux_info_pb.cost_time_us / 1000.0,
+        first_token_cost_time=aux_info_pb.first_token_cost_time_us / 1000.0,
+        wait_time=aux_info_pb.wait_time_us / 1000.0,
+        iter_count=aux_info_pb.iter_count,
+        input_len=aux_info_pb.input_len,
+        prefix_len=aux_info_pb.prefix_len,
+        output_len=aux_info_pb.output_len,
+        step_output_len=aux_info_pb.step_output_len,
+        pd_sep=aux_info_pb.pd_sep,
+        xgrammar_update_timeout=aux_info_pb.xgrammar_update_timeout,
+        reuse_len=aux_info_pb.total_reuse_len,
+        actual_reuse_len=(
+            aux_info_pb.total_reuse_len + aux_info_pb.writeback_first_use_len
+        ),
+        writeback_first_use_len=aux_info_pb.writeback_first_use_len,
+        local_reuse_len=aux_info_pb.local_reuse_len,
+        remote_reuse_len=aux_info_pb.remote_reuse_len,
+        memory_reuse_len=aux_info_pb.memory_reuse_len,
+        disk_reuse_len=aux_info_pb.disk_reuse_len,
+        prefill_total_reuse_len=aux_info_pb.prefill_total_reuse_len,
+        prefill_local_reuse_len=aux_info_pb.prefill_local_reuse_len,
+        prefill_remote_reuse_len=aux_info_pb.prefill_remote_reuse_len,
+        prefill_memory_reuse_len=aux_info_pb.prefill_memory_reuse_len,
+        prefill_disk_reuse_len=aux_info_pb.prefill_disk_reuse_len,
+        decode_total_reuse_len=aux_info_pb.decode_total_reuse_len,
+        decode_local_reuse_len=aux_info_pb.decode_local_reuse_len,
+        decode_remote_reuse_len=aux_info_pb.decode_remote_reuse_len,
+        decode_memory_reuse_len=aux_info_pb.decode_memory_reuse_len,
+        decode_disk_reuse_len=aux_info_pb.decode_disk_reuse_len,
+        speculative_draft_rounds=aux_info_pb.speculative_draft_rounds,
+        speculative_verified_draft_tokens=(
+            aux_info_pb.speculative_verified_draft_tokens
+            if aux_info_pb.HasField("speculative_verified_draft_tokens")
+            else -1
+        ),
+        speculative_accepted_tokens_per_pos=list(
+            aux_info_pb.speculative_accepted_tokens_per_pos
+        ),
+        generation_prefill_cuda_graph_status=(
+            aux_info_pb.generation_prefill_cuda_graph_status
+            or GENERATION_PREFILL_CUDA_GRAPH_STATUS_NOT_REQUESTED
+        ),
+        aux_string=aux_info_pb.aux_string,
+        role_addrs=role_addrs,
+    )
+    if aux_info_pb.HasField("cum_log_probs"):
+        current_aux_info.cum_log_probs = trans_tensor(
+            aux_info_pb.cum_log_probs
+        ).tolist()
+    if aux_info_pb.HasField("softmax_probs"):
+        current_aux_info.softmax_probs = trans_tensor(
+            aux_info_pb.softmax_probs
+        ).tolist()
+    if len(aux_info_pb.multimodal_lengths) > 0:
+        current_aux_info.multimodal_lengths = dict(
+            aux_info_pb.multimodal_lengths
+        )
+
+    return current_aux_info
+
+
+class _AuxInfoDict(dict):
+    """Dict aux payload that keeps attribute access used by legacy callers."""
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError as error:
+            raise AttributeError(name) from error
+
+
+def _aux_info_pb_to_dict(aux_info_pb, role_addrs) -> Dict[str, Any]:
+    """Batch-only fast path: build the response aux dict directly from the PB.
+
+    Mirrors AuxInfo.to_dict() field names/types so the worker and observers can
+    consume it without constructing the dataclass or re-expanding containers.
+    """
+    return _AuxInfoDict(
+        {
+            "cost_time": aux_info_pb.cost_time_us / 1000.0,
+            "iter_count": aux_info_pb.iter_count,
+            "prefix_len": aux_info_pb.prefix_len,
+            "input_len": aux_info_pb.input_len,
+            "output_len": aux_info_pb.output_len,
+            "step_output_len": aux_info_pb.step_output_len,
+            "first_token_cost_time": aux_info_pb.first_token_cost_time_us / 1000.0,
+            "wait_time": aux_info_pb.wait_time_us / 1000.0,
+            "pd_sep": aux_info_pb.pd_sep,
+            "xgrammar_update_timeout": aux_info_pb.xgrammar_update_timeout,
+            "cum_log_probs": (
+                trans_tensor(aux_info_pb.cum_log_probs).tolist()
+                if aux_info_pb.HasField("cum_log_probs")
+                else []
+            ),
+            "beam_responses": [],
+            "softmax_probs": (
+                trans_tensor(aux_info_pb.softmax_probs).tolist()
+                if aux_info_pb.HasField("softmax_probs")
+                else []
+            ),
+            "reuse_len": aux_info_pb.total_reuse_len,
+            "actual_reuse_len": (
+                aux_info_pb.total_reuse_len + aux_info_pb.writeback_first_use_len
+            ),
+            "writeback_first_use_len": aux_info_pb.writeback_first_use_len,
+            "local_reuse_len": aux_info_pb.local_reuse_len,
+            "remote_reuse_len": aux_info_pb.remote_reuse_len,
+            "memory_reuse_len": aux_info_pb.memory_reuse_len,
+            "disk_reuse_len": aux_info_pb.disk_reuse_len,
+            "prefill_total_reuse_len": aux_info_pb.prefill_total_reuse_len,
+            "prefill_local_reuse_len": aux_info_pb.prefill_local_reuse_len,
+            "prefill_remote_reuse_len": aux_info_pb.prefill_remote_reuse_len,
+            "prefill_memory_reuse_len": aux_info_pb.prefill_memory_reuse_len,
+            "prefill_disk_reuse_len": aux_info_pb.prefill_disk_reuse_len,
+            "decode_total_reuse_len": aux_info_pb.decode_total_reuse_len,
+            "decode_local_reuse_len": aux_info_pb.decode_local_reuse_len,
+            "decode_remote_reuse_len": aux_info_pb.decode_remote_reuse_len,
+            "decode_memory_reuse_len": aux_info_pb.decode_memory_reuse_len,
+            "decode_disk_reuse_len": aux_info_pb.decode_disk_reuse_len,
+            "multimodal_lengths": (
+                dict(aux_info_pb.multimodal_lengths)
+                if len(aux_info_pb.multimodal_lengths) > 0
+                else {}
+            ),
+            "speculative_draft_rounds": aux_info_pb.speculative_draft_rounds,
+            "speculative_verified_draft_tokens": (
+                aux_info_pb.speculative_verified_draft_tokens
+                if aux_info_pb.HasField("speculative_verified_draft_tokens")
+                else -1
+            ),
+            "speculative_accepted_tokens_per_pos": list(
+                aux_info_pb.speculative_accepted_tokens_per_pos
+            ),
+            "generation_prefill_cuda_graph_status": (
+                aux_info_pb.generation_prefill_cuda_graph_status
+                or GENERATION_PREFILL_CUDA_GRAPH_STATUS_NOT_REQUESTED
+            ),
+            "role_addrs": list(role_addrs or []),
+            "aux_string": aux_info_pb.aux_string,
+        }
+    )
+
+
 def trans_output(
     input_py: GenerateInput,
     outputs_pb: GenerateOutputsPB,
     stream_state: StreamState,
     response_role_addrs=None,
+    aux_as_dict: bool = False,
 ) -> GenerateOutputs:
     if not outputs_pb.frontend_metric_only:
         _validate_prefill_only_response(input_py, outputs_pb, stream_state)
@@ -1326,65 +1479,16 @@ def trans_output(
         current_aux_info = None
         if aux_info_flag and len(output_pb.aux_info) > i:
             aux_info_pb = output_pb.aux_info[i]
-            current_aux_info = AuxInfo(
-                cost_time=aux_info_pb.cost_time_us / 1000.0,
-                first_token_cost_time=aux_info_pb.first_token_cost_time_us / 1000.0,
-                wait_time=aux_info_pb.wait_time_us / 1000.0,
-                iter_count=aux_info_pb.iter_count,
-                input_len=aux_info_pb.input_len,
-                prefix_len=aux_info_pb.prefix_len,
-                output_len=aux_info_pb.output_len,
-                step_output_len=aux_info_pb.step_output_len,
-                pd_sep=aux_info_pb.pd_sep,
-                xgrammar_update_timeout=aux_info_pb.xgrammar_update_timeout,
-                reuse_len=aux_info_pb.total_reuse_len,
-                actual_reuse_len=(
-                    aux_info_pb.total_reuse_len + aux_info_pb.writeback_first_use_len
-                ),
-                writeback_first_use_len=aux_info_pb.writeback_first_use_len,
-                local_reuse_len=aux_info_pb.local_reuse_len,
-                remote_reuse_len=aux_info_pb.remote_reuse_len,
-                memory_reuse_len=aux_info_pb.memory_reuse_len,
-                disk_reuse_len=aux_info_pb.disk_reuse_len,
-                prefill_total_reuse_len=aux_info_pb.prefill_total_reuse_len,
-                prefill_local_reuse_len=aux_info_pb.prefill_local_reuse_len,
-                prefill_remote_reuse_len=aux_info_pb.prefill_remote_reuse_len,
-                prefill_memory_reuse_len=aux_info_pb.prefill_memory_reuse_len,
-                prefill_disk_reuse_len=aux_info_pb.prefill_disk_reuse_len,
-                decode_total_reuse_len=aux_info_pb.decode_total_reuse_len,
-                decode_local_reuse_len=aux_info_pb.decode_local_reuse_len,
-                decode_remote_reuse_len=aux_info_pb.decode_remote_reuse_len,
-                decode_memory_reuse_len=aux_info_pb.decode_memory_reuse_len,
-                decode_disk_reuse_len=aux_info_pb.decode_disk_reuse_len,
-                speculative_draft_rounds=aux_info_pb.speculative_draft_rounds,
-                speculative_verified_draft_tokens=(
-                    aux_info_pb.speculative_verified_draft_tokens
-                    if aux_info_pb.HasField("speculative_verified_draft_tokens")
-                    else -1
-                ),
-                speculative_accepted_tokens_per_pos=list(
-                    aux_info_pb.speculative_accepted_tokens_per_pos
-                ),
-                generation_prefill_cuda_graph_status=(
-                    aux_info_pb.generation_prefill_cuda_graph_status
-                    or GENERATION_PREFILL_CUDA_GRAPH_STATUS_NOT_REQUESTED
-                ),
-                aux_string=aux_info_pb.aux_string,
-                role_addrs=response_role_addrs or input_py.generate_config.role_addrs,
-            )
-            if aux_info_pb.HasField("cum_log_probs"):
-                current_aux_info.cum_log_probs = trans_tensor(
-                    aux_info_pb.cum_log_probs
-                ).tolist()
-            if aux_info_pb.HasField("softmax_probs"):
-                current_aux_info.softmax_probs = trans_tensor(
-                    aux_info_pb.softmax_probs
-                ).tolist()
-            if len(aux_info_pb.multimodal_lengths) > 0:
-                current_aux_info.multimodal_lengths = dict(
-                    aux_info_pb.multimodal_lengths
+            if aux_as_dict:
+                current_aux_info = _aux_info_pb_to_dict(
+                    aux_info_pb,
+                    response_role_addrs or input_py.generate_config.role_addrs,
                 )
-
+            else:
+                current_aux_info = _aux_info_from_pb(
+                    aux_info_pb,
+                    response_role_addrs or input_py.generate_config.role_addrs,
+                )
             output_py.aux_info = current_aux_info
 
         if all_output_ids is not None:
@@ -2080,6 +2184,7 @@ class ModelRpcClient(object):
         *,
         allow_partial: bool = False,
         preserve_capture_backpressure: bool = False,
+        configs_validated: bool = False,
     ) -> list[GenerateOutputs | FtRuntimeException]:
         """Return results in input order; by default any failure raises.
 
@@ -2200,7 +2305,9 @@ class ModelRpcClient(object):
                 span, item_metadata = start_batch_item_span(inp.request_id, i)
                 item_spans.append(span)
                 input_pb = trans_input(
-                    inp, config_pb=shared_config_pb if share_config_pb else None
+                    inp,
+                    config_pb=shared_config_pb if share_config_pb else None,
+                    validate_config=not configs_validated,
                 )
                 if share_config_pb and shared_config_pb is None:
                     shared_config_pb = input_pb.generate_config
@@ -2307,6 +2414,7 @@ class ModelRpcClient(object):
                     output = trans_output(
                         batch_inputs[i], result_pb.final_output, stream_state,
                         response_role_addrs=response_role_addrs_list[i],
+                        aux_as_dict=True,
                     )
                     _validate_prefill_only_completed(batch_inputs[i], stream_state)
                     results.append(output)
@@ -2438,6 +2546,8 @@ class ModelRpcClient(object):
             break
 
     async def batch_enqueue(
-        self, inputs: list[GenerateInput]
+        self, inputs: list[GenerateInput], configs_validated: bool = False
     ) -> list[GenerateOutputs | FtRuntimeException]:
-        return await self.batch_generate(inputs, allow_partial=True)
+        return await self.batch_generate(
+            inputs, allow_partial=True, configs_validated=configs_validated
+        )

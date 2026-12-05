@@ -198,15 +198,22 @@ class FrontendWorker:
             aux_info_dict: Dict[str, Any] = {}
             if gc.aux_info:
                 aux = out.aux_info
-                if gc.has_num_beams():
-                    aux.beam_responses = generate_texts
-                # All items of a batch share one backend target, so role_addrs
-                # are converted once and reused by the remaining aux dicts.
-                if shared_role_addrs is None:
-                    aux_info_dict = aux.to_dict()
-                    shared_role_addrs = aux_info_dict["role_addrs"]
+                if isinstance(aux, dict):
+                    # Batch fast path: model_rpc_client already produced the
+                    # response dict from the protobuf.
+                    if gc.has_num_beams():
+                        aux["beam_responses"] = generate_texts
+                    aux_info_dict = aux
                 else:
-                    aux_info_dict = aux.to_dict(shared_role_addrs)
+                    if gc.has_num_beams():
+                        aux.beam_responses = generate_texts
+                    # All items of a batch share one backend target, so role_addrs
+                    # are converted once and reused by the remaining aux dicts.
+                    if shared_role_addrs is None:
+                        aux_info_dict = aux.to_dict()
+                        shared_role_addrs = aux_info_dict["role_addrs"]
+                    else:
+                        aux_info_dict = aux.to_dict(shared_role_addrs)
                 if fe_timing is not None:
                     # Chunk-level split from Pipeline.batch_infer, same value on
                     # every prompt of the chunk. Worker/dump/e2e are added by the
