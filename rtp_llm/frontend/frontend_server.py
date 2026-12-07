@@ -1317,9 +1317,6 @@ class FrontendServer(object):
                         aux["fe_worker_rt_ms"] = worker_done - begin_time
                         aux["fe_dump_rt_ms"] = dump_done - worker_done
                         aux["fe_e2e_rt_ms"] = dump_done - begin_time
-                        # TEMP: marks which FE optimization revision served the
-                        # chunk; removed once the experiment is signed off.
-                        aux["fe_impl_rev"] = 5
             response = ORJSONResponse(content=payload)
             self._report_batch_chunk(begin_time, len(prompts))
             return response
