@@ -3,12 +3,21 @@
 import torch
 import triton
 import triton.language as tl
+import triton.language.extra.libdevice as tldevice
 
 from rtp_llm.device.device_type import is_ppu
-from rtp_llm.models_py.kernels.ppu.int8_kernel.int8_quant import _quantize_dense_row
 
 
 _IS_PPU = is_ppu()
+
+
+@triton.jit
+def _quantize_dense_row(x):
+    absmax = tl.maximum(tl.max(tl.abs(x)), 1e-10)
+    scale = absmax / 127.0
+    x_q = tl.clamp((x / absmax) * 127.0, -128.0, 127.0)
+    x_q = tldevice.round(x_q).to(tl.int8)
+    return x_q, scale
 
 # PPU Triton resource boundary for a single normalized row. Wider rows fall
 # back to the ordinary producer + per_token_quant_int8 path.

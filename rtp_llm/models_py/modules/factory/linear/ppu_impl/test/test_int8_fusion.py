@@ -54,14 +54,14 @@ class DenseInt8LinearTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from rtp_llm.models_py.modules.factory.linear.ppu_impl import (
-            int8_deepgemm_linear,
+            int8_deepgemm_linear_fast,
         )
         from rtp_llm.models_py.kernels.ppu.int8_kernel.int8_quant import (
             per_token_quant_int8,
         )
 
-        cls.implementation = int8_deepgemm_linear
-        cls.linear = int8_deepgemm_linear.PpuInt8DeepGemmLinear
+        cls.implementation = int8_deepgemm_linear_fast
+        cls.linear = int8_deepgemm_linear_fast.PpuInt8DeepGemmLinearFast
         cls.quantize = staticmethod(per_token_quant_int8)
 
     def make_linear(self, k=1024, n=1024, bias=None):
@@ -107,8 +107,8 @@ class DenseInt8LinearTest(unittest.TestCase):
         )
         for name, run, expected_quantize_count in steps:
             with self.subTest(name=name), patch.object(
-                self.implementation, "per_token_quant_int8",
-                wraps=self.implementation.per_token_quant_int8,
+                self.implementation, "_per_token_quant_int8_2d",
+                wraps=self.implementation._per_token_quant_int8_2d,
             ) as quantize, patch.object(
                 self.implementation, "int8_gemm_nt",
                 wraps=self.implementation.int8_gemm_nt,

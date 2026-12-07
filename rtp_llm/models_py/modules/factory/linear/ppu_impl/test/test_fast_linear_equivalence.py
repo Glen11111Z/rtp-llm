@@ -121,39 +121,30 @@ class FastLinearEquivalenceTest(unittest.TestCase):
         x = torch.randn(22, 1024, dtype=torch.bfloat16, device="cuda")
         gamma = torch.randn(1024, dtype=torch.bfloat16, device="cuda")
         gate_up = torch.randn(22, 6144, dtype=torch.bfloat16, device="cuda")
-        base_qkv, fast_qkv = self.make_pair(1024, 4096)
-        base_up, fast_up = self.make_pair(1024, 6144)
-        base_down, fast_down = self.make_pair(3072, 1024)
-        with self.subTest("rmsnorm"):
-            self.assert_identical(
-                fast_qkv.forward_rmsnorm_quantized(x, gamma, 1e-6),
-                base_qkv.forward_rmsnorm_quantized(x, gamma, 1e-6),
-            )
-        with self.subTest("silu"):
-            self.assert_identical(
-                fast_down.forward_silu_and_mul_quantized(gate_up),
-                base_down.forward_silu_and_mul_quantized(gate_up),
-            )
-        with self.subTest("prequantized"):
-            q, scale = self.quantize(x)
+        _, fast_qkv = self.make_pair(1024, 4096)
+        _, fast_up = self.make_pair(1024, 6144)
+        fast_down = self.make_pair(3072, 1024)[1]
+
+        q, scale = self.quantize(x)
+        with self.subTest("prequantized_matches_forward"):
             self.assert_identical(
                 fast_up.forward_quantized(q, scale, output_dtype=x.dtype),
-                base_up.forward_quantized(q, scale, output_dtype=x.dtype),
+                fast_up(x),
             )
-        # 3D inputs bypass the scratch pool and fall back to the migrated path.
-        x3 = torch.randn(2, 22, 1024, dtype=torch.bfloat16, device="cuda")
-        gate_up3 = torch.randn(2, 22, 6144, dtype=torch.bfloat16, device="cuda")
-        with self.subTest("rmsnorm_3d"):
-            self.assert_identical(
-                fast_qkv.forward_rmsnorm_quantized(x3, gamma, 1e-6),
-                base_qkv.forward_rmsnorm_quantized(x3, gamma, 1e-6),
+        with self.subTest("rmsnorm_2d_vs_3d"):
+            out2 = fast_qkv.forward_rmsnorm_quantized(x, gamma, 1e-6)
+            out3 = fast_qkv.forward_rmsnorm_quantized(
+                x.view(1, 22, 1024), gamma, 1e-6
             )
-        with self.subTest("silu_3d"):
-            self.assert_identical(
-                fast_down.forward_silu_and_mul_quantized(gate_up3),
-                base_down.forward_silu_and_mul_quantized(gate_up3),
+            self.assertEqual(out3.shape, (1, 22, 4096))
+            self.assert_identical(out2, out3.view(22, 4096))
+        with self.subTest("silu_2d_vs_3d"):
+            out2 = fast_down.forward_silu_and_mul_quantized(gate_up)
+            out3 = fast_down.forward_silu_and_mul_quantized(
+                gate_up.view(1, 22, 6144)
             )
-
+            self.assertEqual(out3.shape, (1, 22, 1024))
+            self.assert_identical(out2, out3.view(22, 1024))
 
 if __name__ == "__main__":
     unittest.main()

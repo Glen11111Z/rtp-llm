@@ -24,7 +24,11 @@ from typing import Optional
 import torch
 import triton
 
+from rtp_llm.device.device_type import is_ppu
 from rtp_llm.models_py.kernels.ppu.deepgemm_wrapper import int8_gemm_nt
+from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_rmsnorm_int8_quant import (
+    dense_fusion_supported_width,
+)
 from rtp_llm.models_py.kernels.ppu.int8_kernel.int8_quant import (
     _per_token_quant_int8_kernel,
     per_token_quant_int8,
@@ -34,6 +38,8 @@ from rtp_llm.models_py.modules.factory.linear import LinearFactory
 from .int8_deepgemm_linear import PpuInt8DeepGemmLinear
 
 logger = logging.getLogger(__name__)
+
+_IS_PPU = is_ppu()
 
 # Prefill M varies per step; bucket the scratch capacity instead of caching
 # exact shapes. Buffers are per thread and shared across layers, which is safe
@@ -150,20 +156,19 @@ class PpuInt8DeepGemmLinearFast(PpuInt8DeepGemmLinear):
             "silu", gate_up.shape[-1] if gate_up.ndim else 0
         ) or not self._supports_fusion_input(gate_up, 2 * self.k):
             return None
-        if gate_up.ndim != 2:
-            return super().forward_silu_and_mul_quantized(gate_up)
-
-        q_buf, scale_buf = _quant_scratch(gate_up.shape[0], self.k, gate_up.device)
-        if q_buf is None:
-            return super().forward_silu_and_mul_quantized(gate_up)
-
         from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_dense_silu_mul_int8_quant import (
             silu_mul_per_token_quant_int8_dense,
         )
 
-        q, scale = silu_mul_per_token_quant_int8_dense(
-            gate_up, out_q=q_buf, out_scale=scale_buf
-        )
+        q_buf = scale_buf = None
+        if gate_up.ndim == 2:
+            q_buf, scale_buf = _quant_scratch(gate_up.shape[0], self.k, gate_up.device)
+        if q_buf is None:
+            q, scale = silu_mul_per_token_quant_int8_dense(gate_up)
+        else:
+            q, scale = silu_mul_per_token_quant_int8_dense(
+                gate_up, out_q=q_buf, out_scale=scale_buf
+            )
         return self.forward_quantized(q, scale, output_dtype=gate_up.dtype)
 
     def forward_rmsnorm_quantized(
@@ -178,21 +183,38 @@ class PpuInt8DeepGemmLinearFast(PpuInt8DeepGemmLinear):
             or not weight.is_contiguous()
         ):
             return None
-        if x.ndim != 2:
-            return super().forward_rmsnorm_quantized(x, weight, eps)
-
-        q_buf, scale_buf = _quant_scratch(x.shape[0], self.k, x.device)
-        if q_buf is None:
-            return super().forward_rmsnorm_quantized(x, weight, eps)
-
         from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_rmsnorm_int8_quant import (
             rmsnorm_per_token_quant_int8_dense,
         )
 
-        q, scale = rmsnorm_per_token_quant_int8_dense(
-            x, weight, eps, out_q=q_buf, out_scale=scale_buf
-        )
+        q_buf = scale_buf = None
+        if x.ndim == 2:
+            q_buf, scale_buf = _quant_scratch(x.shape[0], self.k, x.device)
+        if q_buf is None:
+            q, scale = rmsnorm_per_token_quant_int8_dense(x, weight, eps)
+        else:
+            q, scale = rmsnorm_per_token_quant_int8_dense(
+                x, weight, eps, out_q=q_buf, out_scale=scale_buf
+            )
         return self.forward_quantized(q, scale, output_dtype=x.dtype)
+
+    def _supports_fusion_input(self, x: torch.Tensor, width: int) -> bool:
+        return (
+            x.dtype == torch.bfloat16
+            and x.device == self.weight.device
+            and x.ndim >= 1
+            and x.shape[-1] == width
+            and x.is_contiguous()
+        )
+
+    def supports_ppu_dense_fusion(self, operation: str, width: int) -> bool:
+        if self.weight.device.type != "cuda" or not _IS_PPU:
+            return False
+        if operation == "rmsnorm":
+            return width == self.k and dense_fusion_supported_width(width)
+        if operation == "silu":
+            return width == 2 * self.k and dense_fusion_supported_width(self.k)
+        raise ValueError(f"Unknown PPU dense fusion operation {operation!r}")
 
     def forward_quantized(
         self,

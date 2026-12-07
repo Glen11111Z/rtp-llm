@@ -7,15 +7,6 @@ import triton.language.extra.libdevice as tldevice
 
 
 @triton.jit
-def _quantize_dense_row(x):
-    absmax = tl.maximum(tl.max(tl.abs(x)), 1e-10)
-    scale = absmax / 127.0
-    x_q = tl.clamp((x / absmax) * 127.0, -128.0, 127.0)
-    x_q = tldevice.round(x_q).to(tl.int8)
-    return x_q, scale
-
-
-@triton.jit
 def _per_token_quant_int8_kernel(
     x_ptr,
     xq_ptr,
@@ -29,7 +20,10 @@ def _per_token_quant_int8_kernel(
     cols = tl.arange(0, BLOCK)
     mask = cols < n_cols
     x = tl.load(x_ptr + row_id * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
-    x_q, scale = _quantize_dense_row(x)
+    absmax = tl.maximum(tl.max(tl.abs(x)), 1e-10)
+    scale = absmax / 127.0
+    x_q = tl.clamp((x / absmax) * 127.0, -128.0, 127.0)
+    x_q = tldevice.round(x_q).to(tl.int8)
     tl.store(xq_ptr + row_id * stride_xq + cols, x_q, mask=mask)
     tl.store(scale_ptr + row_id, scale)
 

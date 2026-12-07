@@ -5,8 +5,8 @@ import triton
 import triton.language as tl
 
 from rtp_llm.device.device_type import is_ppu
-from rtp_llm.models_py.kernels.ppu.int8_kernel.int8_quant import _quantize_dense_row
 from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_rmsnorm_int8_quant import (
+    _quantize_dense_row,
     _resolve_launch,
     dense_fusion_supported_width,
 )

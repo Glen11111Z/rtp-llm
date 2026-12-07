@@ -74,8 +74,8 @@ def build_case(rows, operation, k_override):
     )
     from rtp_llm.models_py.kernels.ppu.int8_kernel.int8_quant import per_token_quant_int8
     from rtp_llm.models_py.modules.base import FusedSiluAndMul, RMSNorm
-    from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear import (
-        PpuInt8DeepGemmLinear,
+    from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear_fast import (
+        PpuInt8DeepGemmLinearFast as PpuInt8DeepGemmLinear,
     )
 
     args = {"device": "cuda", "dtype": torch.bfloat16}
