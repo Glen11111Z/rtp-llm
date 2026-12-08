@@ -131,6 +131,28 @@ class AcblasLtBackendTest(unittest.TestCase):
                 flush=True,
             )
 
+    def test_fused_paths_match_deepgemm(self):
+        torch.manual_seed(19)
+        x = torch.randn(22, 1024, dtype=torch.bfloat16, device="cuda")
+        gamma = torch.randn(1024, dtype=torch.bfloat16, device="cuda")
+        gate_up = torch.randn(22, 6144, dtype=torch.bfloat16, device="cuda")
+        base_rms, acb_rms = self.make_pair(1024, 4096)
+        base_down, acb_down = self.make_pair(3072, 1024)
+
+        expected = base_rms.forward_rmsnorm_quantized(x, gamma, 1e-6)
+        actual = acb_rms.forward_rmsnorm_quantized(x, gamma, 1e-6)
+        self.assertEqual(actual.shape, expected.shape)
+        self.assertLess(
+            (actual.float() - expected.float()).abs().max().item(), 0.05
+        )
+
+        expected = base_down.forward_silu_and_mul_quantized(gate_up)
+        actual = acb_down.forward_silu_and_mul_quantized(gate_up)
+        self.assertEqual(actual.shape, expected.shape)
+        self.assertLess(
+            (actual.float() - expected.float()).abs().max().item(), 0.05
+        )
+
     def test_install_selects_backend_from_env(self):
         from rtp_llm.models_py.modules.factory.linear import LinearFactory
         from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_acblaslt_backend import (
