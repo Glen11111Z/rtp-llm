@@ -8,8 +8,12 @@ are untouched, and the DeepGEMM path remains the default backend.
 
 import logging
 import os
+import subprocess
+import sys
 import tempfile
 import threading
+import time
+import traceback
 from pathlib import Path
 from typing import Optional
 
@@ -32,11 +36,53 @@ from .int8_deepgemm_linear_fast import (
 
 logger = logging.getLogger(__name__)
 
+_diag_fp = None
+_diag_lock = threading.Lock()
+_diag_states = set()
+
+
+def _diag(msg: str) -> None:
+    """Append to a fixed, mounted log file so crash evidence survives restarts.
+
+    The engine rotates ``stdout/stderr`` per process, but ``logs/`` (LOG_DIR)
+    lives on the hippo worker volume, so a fixed name stays retrievable.
+    """
+    global _diag_fp
+    try:
+        with _diag_lock:
+            if _diag_fp is None:
+                base = os.environ.get("LOG_DIR") or os.path.join(os.getcwd(), "logs")
+                os.makedirs(base, exist_ok=True)
+                _diag_fp = open(os.path.join(base, "acblas_diag.log"), "a", buffering=1)
+                try:
+                    import faulthandler
+
+                    faulthandler.enable(file=_diag_fp, all_threads=True)
+                except Exception:
+                    pass
+            _diag_fp.write(
+                f"[{time.strftime('%H:%M:%S')}][pid={os.getpid()}] "
+                f"[thr={threading.get_ident()}] {msg}\n"
+            )
+            _diag_fp.flush()
+    except Exception:
+        pass
+
+
+def _diag_stream() -> str:
+    try:
+        s = torch.cuda.current_stream()
+        return f"dev={s.device} stream={s.cuda_stream}"
+    except Exception as exc:  # pragma: no cover - diagnostic only
+        return f"stream_error={exc!r}"
+
 _SDK_INCLUDE = ["/usr/local/PPU_SDK/include", "/usr/local/PPU_SDK/CUDA_SDK/include"]
 _SDK_LDFLAGS = [
     "-L/usr/local/PPU_SDK/lib",
     "-lacblasLt",
     "-lacblas",
+    "-static-libstdc++",
+    "-static-libgcc",
     "-Wl,-rpath,/usr/local/PPU_SDK/lib",
 ]
 _WORKSPACE_BYTES = 64 << 20
@@ -263,6 +309,12 @@ def _load_ext():
         bind = src_dir / "abl8_bind.cpp"
         core.write_text(_ABL8_CORE_SRC)
         bind.write_text(_ABL8_BIND_SRC)
+        _diag(
+            f"load_ext begin torch={torch.__version__} exe={sys.executable} "
+            f"cwd={os.getcwd()} {_diag_stream()} LD_LIBRARY_PATH="
+            f"{os.environ.get('LD_LIBRARY_PATH', '')[:400]}"
+        )
+        t0 = time.time()
         try:
             _ext = load(
                 name="rtp_ppu_acblaslt_int8_ext",
@@ -274,7 +326,15 @@ def _load_ext():
             )
         except Exception as exc:  # latch: never retry a 1-minute build
             _ext_error = exc
+            _diag(f"load_ext FAILED after {time.time() - t0:.1f}s: {traceback.format_exc()}")
             raise
+        _diag(f"load_ext OK in {time.time() - t0:.1f}s file={getattr(_ext, '__file__', '?')}")
+        try:
+            so = getattr(_ext, "__file__", "")
+            ldd = subprocess.run(["ldd", so], capture_output=True, text=True, timeout=20)
+            _diag("ldd:\n" + (ldd.stdout or ldd.stderr or "")[:2000])
+        except Exception:
+            _diag("ldd failed: " + traceback.format_exc())
         return _ext
 
 
@@ -409,6 +469,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         # Compile during model load, never on the first request: a ~40 s JIT
         # build inside a request can trip the worker watchdog.
         global _warm_failed_logged
+        _diag(f"init linear n={self.n} k={self.k} {_diag_stream()}")
         try:
             _load_ext()
         except Exception:
@@ -418,6 +479,31 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
                 logger.exception(
                     "acblasLt INT8 extension unavailable; using DeepGEMM"
                 )
+        self._selftest()
+
+    def _selftest(self) -> None:
+        """One tiny GEMM on this layer's real weight, during model load.
+
+        Distinguishes handle/stream/thread problems from request-time issues;
+        a native fault here is captured by the diag faulthandler.
+        """
+        if self._acblas_disabled:
+            _diag(f"selftest skipped (disabled) n={self.n} k={self.k}")
+            return
+        try:
+            dev = self.weight.device
+            q = torch.zeros((8, self.k), dtype=torch.int8, device=dev)
+            acc = torch.zeros((8, self.n), dtype=torch.int32, device=dev)
+            gemm = self._acblas_state(q, acc)
+            gemm.run()
+            torch.cuda.synchronize(dev)
+            _diag(
+                f"selftest OK n={self.n} k={self.k} algo={gemm.algo()} "
+                f"{_diag_stream()}"
+            )
+        except Exception:
+            self._acblas_disabled = True
+            _diag(f"selftest FAILED n={self.n} k={self.k}: {traceback.format_exc()}")
 
     def _acblas_state(self, q: torch.Tensor, acc: torch.Tensor):
         # Per-thread because the q/acc scratch above is per-thread; a shared
@@ -439,6 +525,12 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
             _ALGO_PICK,
         )
         states[key] = (ptrs, gemm)
+        if key not in _diag_states:
+            _diag_states.add(key)
+            _diag(
+                f"state n={self.n} k={self.k} M={key[0]} algo={gemm.algo()} "
+                f"ws_need={gemm.workspace_required()} {_diag_stream()}"
+            )
         return gemm
 
     def forward_quantized(
@@ -525,6 +617,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
             gemm.run()
         except Exception:
             self._acblas_disabled = True
+            _diag(f"gemm run FAILED n={self.n} k={self.k} M={rows}: {traceback.format_exc()}")
             logger.exception("acblasLt INT8 GEMM failed; falling back to DeepGEMM")
             return None
         return acc

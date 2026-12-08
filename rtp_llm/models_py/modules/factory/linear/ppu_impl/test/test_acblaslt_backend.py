@@ -411,7 +411,7 @@ class AcblasLtBackendTest(unittest.TestCase):
         )
 
         _, acb = self.make_pair(1024, 4096)
-        states = lambda: len(getattr(acb._acblas_local, "states", {}))
+        states = lambda: len([k for k in getattr(acb._acblas_local, "states", {}) if k[0] != 8])
         for rows in (22, 23, 24):
             x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
             q_buf, s_buf = _quant_scratch(rows, 1024, x.device)
