@@ -30,6 +30,12 @@ _SDK_LDFLAGS = [
 ]
 _WORKSPACE_BYTES = 64 << 20
 _ACC_BUCKETS = (64, 128, 256, 512, 1024, 2048, 4096)
+# Local sweep (2026-12-08): the 4th usable heuristic candidate was at least as
+# fast as the first for every Qwen3 shape (o_proj -1.7 us, qkv -0.4 us) and
+# produced bitwise-identical output. All candidates need 0 workspace.
+_ALGO_PICK = 3
+_DEQUANT_BLOCK = 256
+_DEQUANT_WARPS = 4
 
 _ABL8_CORE_SRC = r"""
 #include <acblasLt.h>
@@ -72,8 +78,8 @@ bool fail(int* status, char* err, int errlen, acblasStatus_t s, const char* what
 extern "C" {
 
 void* abl8_create(void* W, void* A, void* D, void* ws, size_t ws_bytes,
-                  int64_t M, int64_t N, int64_t K,
-                  int64_t* algo_id, int64_t* ws_required,
+                  int64_t M, int64_t N, int64_t K, int pick,
+                  int64_t* algo_id, int64_t* ws_required, int* n_candidates,
                   int* status, char* err, int errlen) {
   auto* st = new (std::nothrow) State();
   if (!st) { *status = -1; return nullptr; }
@@ -104,13 +110,21 @@ void* abl8_create(void* W, void* A, void* D, void* ws, size_t ws_bytes,
   s = acblasLtMatmulAlgoGetHeuristic(st->handle, st->op, st->Wd, st->Ad, st->Dd,
                                      st->Dd, st->pref, 8, results, &nres);
   if (s != ACBLAS_STATUS_SUCCESS) { fail(status, err, errlen, s, "heuristic"); return nullptr; }
-  bool found = false;
+  int usable = 0, chosen = -1;
+  int idx[8];
   for (int i = 0; i < nres; ++i) {
-    if (results[i].state == ACBLAS_STATUS_SUCCESS) { st->res = results[i]; found = true; break; }
+    if (results[i].state == ACBLAS_STATUS_SUCCESS) idx[usable++] = i;
   }
-  if (!found) {
+  if (n_candidates) *n_candidates = usable;
+  if (usable > 0) {
+    int eff = pick < 0 ? 0 : pick;
+    chosen = idx[eff < usable ? eff : 0];  // tuned pick, fall back to the first
+    st->res = results[chosen];
+  }
+  if (chosen < 0) {
     *status = static_cast<int>(ACBLAS_STATUS_NOT_SUPPORTED);
-    if (err && errlen > 0) snprintf(err, static_cast<size_t>(errlen), "no usable IMMA algo (nres=%d)", nres);
+    if (err && errlen > 0)
+      snprintf(err, static_cast<size_t>(errlen), "no usable IMMA algo (nres=%d, usable=%d)", nres, usable);
     return nullptr;
   }
   *algo_id = static_cast<int64_t>(st->res.algo.data[0]);
@@ -154,8 +168,8 @@ _ABL8_BIND_SRC = r"""
 
 extern "C" {
 void* abl8_create(void* W, void* A, void* D, void* ws, size_t ws_bytes,
-                  int64_t M, int64_t N, int64_t K,
-                  int64_t* algo_id, int64_t* ws_required,
+                  int64_t M, int64_t N, int64_t K, int pick,
+                  int64_t* algo_id, int64_t* ws_required, int* n_candidates,
                   int* status, char* err, int errlen);
 int abl8_run(void* h, void* stream);
 void abl8_destroy(void* h);
@@ -167,8 +181,10 @@ struct Int8Gemm {
   void* h = nullptr;
   torch::Tensor A, W, D, ws;
   int64_t algo_id = -1, ws_required = 0;
+  int64_t candidates = 0;
 
-  Int8Gemm(torch::Tensor A_, torch::Tensor W_, torch::Tensor D_, torch::Tensor ws_)
+  Int8Gemm(torch::Tensor A_, torch::Tensor W_, torch::Tensor D_, torch::Tensor ws_,
+           int64_t pick)
       : A(std::move(A_)), W(std::move(W_)), D(std::move(D_)), ws(std::move(ws_)) {
     TORCH_CHECK(A.is_cuda() && W.is_cuda() && D.is_cuda() && ws.is_cuda(), "tensors must be CUDA");
     TORCH_CHECK(A.scalar_type() == at::kChar && W.scalar_type() == at::kChar, "A/W must be int8");
@@ -179,9 +195,12 @@ struct Int8Gemm {
     TORCH_CHECK(A.is_contiguous() && W.is_contiguous() && D.is_contiguous(), "contiguous required");
     char err[256] = {0};
     int status = 0;
+    int ncand = 0;
     h = abl8_create(W.data_ptr(), A.data_ptr(), D.data_ptr(), ws.data_ptr(),
                     static_cast<size_t>(ws.numel()), M, N, K,
-                    &algo_id, &ws_required, &status, err, sizeof(err));
+                    static_cast<int>(pick),
+                    &algo_id, &ws_required, &ncand, &status, err, sizeof(err));
+    candidates = ncand;
     TORCH_CHECK(h != nullptr, "abl8_create failed: ", err, " status=", status);
   }
 
@@ -194,16 +213,19 @@ struct Int8Gemm {
   }
   int64_t algo() const { return algo_id; }
   int64_t workspace_required() const { return ws_required; }
+  int64_t num_candidates() const { return candidates; }
 };
 
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   py::class_<Int8Gemm>(m, "Int8Gemm")
-      .def(py::init<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>())
+      .def(py::init<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int64_t>(),
+           py::arg("A"), py::arg("W"), py::arg("D"), py::arg("ws"), py::arg("pick") = -1)
       .def("run", &Int8Gemm::run)
       .def("algo", &Int8Gemm::algo)
-      .def("workspace_required", &Int8Gemm::workspace_required);
+      .def("workspace_required", &Int8Gemm::workspace_required)
+      .def("num_candidates", &Int8Gemm::num_candidates);
 }
 """
 
@@ -344,9 +366,10 @@ def _dequant_kernel(
         tl.store(out_ptr + row * n_cols + cols, val.to(tl.bfloat16), mask=mask)
 
 
-def _dequant(acc, q_scale, w_scale, out, bias=None):
+def _dequant(acc, q_scale, w_scale, out, bias=None, block=None, warps=None):
     rows, n = acc.shape
-    block = 256
+    block = _DEQUANT_BLOCK if block is None else block
+    warps = _DEQUANT_WARPS if warps is None else warps
     grid = (rows, triton.cdiv(n, block))
     _dequant_kernel[grid](
         acc,
@@ -358,7 +381,7 @@ def _dequant(acc, q_scale, w_scale, out, bias=None):
         BLOCK=block,
         HAS_BIAS=bias is not None,
         OUT_FP16=out.dtype == torch.float16,
-        num_warps=4,
+        num_warps=warps,
         num_stages=1,
     )
     return out
@@ -389,6 +412,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
             self.weight,
             acc,
             _shared_workspace(q.device),
+            _ALGO_PICK,
         )
         states[key] = (ptrs, gemm)
         return gemm
