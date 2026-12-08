@@ -66,9 +66,10 @@ def _fused_dense_silu_mul_from_acc_kernel(
     valid = cols < K
     gs = tl.load(act_scale + row)
     gate_ptr = acc + row * (2 * K) + cols
-    ws = tl.load(w_scale + cols, mask=valid, other=0.0)
-    gate_f = (tl.load(gate_ptr, mask=valid, other=0).to(tl.float32) * gs * ws)
-    up_f = (tl.load(gate_ptr + K, mask=valid, other=0).to(tl.float32) * gs * ws)
+    ws_gate = tl.load(w_scale + cols, mask=valid, other=0.0)
+    ws_up = tl.load(w_scale + K + cols, mask=valid, other=0.0)
+    gate_f = (tl.load(gate_ptr, mask=valid, other=0).to(tl.float32) * gs * ws_gate)
+    up_f = (tl.load(gate_ptr + K, mask=valid, other=0).to(tl.float32) * gs * ws_up)
     if HAS_BIAS:  # bias is added before the bf16 rounding, as _dequant does
         gate_f += tl.load(bias + cols, mask=valid, other=0.0).to(tl.float32)
         up_f += tl.load(bias + K + cols, mask=valid, other=0.0).to(tl.float32)

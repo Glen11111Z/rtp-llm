@@ -35,7 +35,7 @@ class AcblasLtBackendTest(unittest.TestCase):
 
     def make_pair(self, k, n, bias=None):
         weight = torch.randint(-15, 16, (n, k), device="cuda", dtype=torch.int8)
-        scales = torch.full((n, 1), 0.001, device="cuda")
+        scales = torch.rand((n, 1), device="cuda") * 0.002 + 0.0005
         with patch.dict(os.environ, RTP_LLM_PPU_DEEPGEMM_WARMUP="skip"):
             return [
                 cls(weight.reshape(k, n), scales, bias=bias) for cls in self.classes
@@ -307,6 +307,75 @@ class AcblasLtBackendTest(unittest.TestCase):
                 f"fused={dev_new:.1f}us ({dev_new / dev_old:.3f}x)",
                 flush=True,
             )
+
+    def test_large_m_fused_and_plain(self):
+        torch.manual_seed(41)
+        for rows in (256, 512, 569, 600):
+            x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
+            gamma = torch.randn(1024, dtype=torch.bfloat16, device="cuda")
+            up_base, up = self.make_pair(1024, 6144)
+            down_base, down = self.make_pair(3072, 1024)
+            with self.subTest(rows=rows, path="plain"):
+                ref = down.forward_silu_and_mul_quantized(up(x))
+                acc, s, r = up.forward_quantized_int32(x)
+                out = down.forward_silu_and_mul_from_acc(
+                    acc, s, up.weight_scale, up.bias, rows=r
+                )
+                self.assertTrue(torch.equal(out, ref))
+                ref_dg = down_base.forward_silu_and_mul_quantized(up_base(x))
+                self.assertLess(
+                    (out.float() - ref_dg.float()).abs().max().item(), 0.05
+                )
+            with self.subTest(rows=rows, path="rmsnorm"):
+                ref = down.forward_silu_and_mul_quantized(
+                    up.forward_rmsnorm_quantized(x, gamma, 1e-6)
+                )
+                acc, s, r = up.forward_rmsnorm_quantized_int32(x, gamma, 1e-6)
+                out = down.forward_silu_and_mul_from_acc(
+                    acc, s, up.weight_scale, up.bias, rows=r
+                )
+                self.assertTrue(torch.equal(out, ref))
+
+    def test_large_m_all_projection_shapes(self):
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear_fast import (
+            _per_token_quant_int8_2d,
+            _quant_scratch,
+        )
+
+        torch.manual_seed(43)
+        for rows in (256, 569):
+            for k, n in ((1024, 4096), (1024, 1024), (3072, 1024), (1024, 6144)):
+                base, acb = self.make_pair(k, n)
+                x = torch.randn(rows, k, dtype=torch.bfloat16, device="cuda")
+                ref = base(x)
+                out = acb(x)
+                q_buf, s_buf = _quant_scratch(rows, k, x.device)
+                q, s = _per_token_quant_int8_2d(x, q_buf, s_buf)
+                out2 = acb.forward_quantized(q, s, output_dtype=x.dtype)
+                with self.subTest(rows=rows, k=k, n=n):
+                    self.assertLess((out.float() - ref.float()).abs().max().item(), 0.05)
+                    self.assertLess((out2.float() - ref.float()).abs().max().item(), 0.05)
+
+    def test_concurrent_forward(self):
+        import threading
+
+        _, acb = self.make_pair(1024, 4096)
+        errors = []
+
+        def run():
+            try:
+                for _ in range(10):
+                    acb(torch.randn(22, 1024, dtype=torch.bfloat16, device="cuda"))
+                    acb(torch.randn(569, 1024, dtype=torch.bfloat16, device="cuda"))
+            except Exception as exc:  # pragma: no cover - failure path
+                errors.append(repr(exc))
+
+        threads = [threading.Thread(target=run) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
 
     def test_padded_m_buckets_are_bitwise_equivalent(self):
         from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear_fast import (

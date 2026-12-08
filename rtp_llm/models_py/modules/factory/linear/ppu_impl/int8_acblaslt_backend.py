@@ -243,6 +243,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 _ext = None
 _ext_error = None
 _ext_lock = threading.Lock()
+_warm_failed_logged = False
 
 
 def _load_ext():
@@ -405,6 +406,18 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         super().__init__(*args, **kwargs)
         self._acblas_local = threading.local()
         self._acblas_disabled = False
+        # Compile during model load, never on the first request: a ~40 s JIT
+        # build inside a request can trip the worker watchdog.
+        global _warm_failed_logged
+        try:
+            _load_ext()
+        except Exception:
+            self._acblas_disabled = True
+            if not _warm_failed_logged:
+                _warm_failed_logged = True
+                logger.exception(
+                    "acblasLt INT8 extension unavailable; using DeepGEMM"
+                )
 
     def _acblas_state(self, q: torch.Tensor, acc: torch.Tensor):
         # Per-thread because the q/acc scratch above is per-thread; a shared
