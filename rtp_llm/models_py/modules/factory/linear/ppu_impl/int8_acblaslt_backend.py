@@ -107,7 +107,12 @@ _SDK_LDFLAGS = [
     "-Wl,-rpath,/usr/local/PPU_SDK/lib",
 ]
 _WORKSPACE_BYTES = 1 << 20
-_ACC_BUCKETS = (64, 128, 256, 512, 1024, 2048, 4096)
+# One fixed accumulator base per (device, N), allocated during model load so the
+# engine's KV sizing accounts for it. Requests above this M fall back to DeepGEMM.
+_MAX_ROWS = 640
+_ACC_BASES = {}
+_ACC_VIEWS = {}
+_BASES_LOCK = threading.Lock()
 # Local sweep (2026-12-08): the 4th usable heuristic candidate was at least as
 # fast as the first for every Qwen3 shape (o_proj -1.7 us, qkv -0.4 us) and
 # produced bitwise-identical output. All candidates need 0 workspace.
@@ -376,11 +381,17 @@ def _shared_workspace(device: torch.device) -> torch.Tensor:
     return ws
 
 
-def _capacity_for(rows: int) -> Optional[int]:
-    for cap in _ACC_BUCKETS:
-        if rows <= cap:
-            return cap
-    return None
+def _acc_base(width: int, device: torch.device):
+    key = (str(device), width)
+    base = _ACC_BASES.get(key)
+    if base is not None:
+        return base
+    with _BASES_LOCK:
+        base = _ACC_BASES.get(key)
+        if base is None:
+            base = torch.empty((_MAX_ROWS, width), dtype=torch.int32, device=device)
+            _ACC_BASES[key] = base
+    return base
 
 
 def _pad_rows(rows: int) -> int:
@@ -407,27 +418,13 @@ def _can_extend(t: torch.Tensor, rows: int) -> bool:
 
 
 def _acc_scratch(rows: int, width: int, device: torch.device):
-    cap = _capacity_for(rows)
-    if cap is None:
+    if rows > _MAX_ROWS:
         return None
-    state = getattr(_scratch_local, "state", None)
-    if state is None:
-        state = _scratch_local.state = {"bases": {}, "views": {}}
-    bases, views = state["bases"], state["views"]
-    base_key = (device, width, cap)
-    base = bases.get(base_key)
-    if base is None:
-        base = torch.empty((cap, width), dtype=torch.int32, device=device)
-        bases[base_key] = base
-        if len(bases) > 64:
-            bases.pop(next(iter(bases)))
-    view_key = (device, width, cap, rows)
-    view = views.get(view_key)
+    view_key = (str(device), width, rows)
+    view = _ACC_VIEWS.get(view_key)
     if view is None:
-        view = base[:rows]
-        views[view_key] = view
-        if len(views) > 64:
-            views.pop(next(iter(views)))
+        view = _acc_base(width, device)[:rows]
+        _ACC_VIEWS[view_key] = view
     return view
 
 
@@ -509,6 +506,12 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
                     "acblasLt INT8 extension unavailable; using DeepGEMM"
                 )
         self._selftest()
+        try:
+            if not self._acblas_disabled:
+                _acc_base(self.n, self.weight.device)
+                _diag(f"prealloc acc n={self.n} rows={_MAX_ROWS}")
+        except Exception:
+            _diag(f"prealloc acc FAILED n={self.n}: {traceback.format_exc()}")
         self._warm_production_shapes()
 
     def _warm_production_shapes(self) -> None:
@@ -597,7 +600,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         if key not in _diag_states:
             _diag_states.add(key)
             _diag(
-                f"state n={self.n} k={self.k} M={key[0]} algo={gemm.algo()} "
+                f"state n={self.n} k={self.k} M={key[1]} algo={gemm.algo()} "
                 f"ws_need={gemm.workspace_required()} {_diag_stream()}"
             )
         return gemm
