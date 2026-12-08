@@ -1,0 +1,164 @@
+"""acblasLt INT8 backend (B5) vs DeepGEMM: numeric equivalence and host timing."""
+
+import os
+import statistics
+import time
+import unittest
+from importlib.util import find_spec
+from unittest.mock import patch
+
+import torch
+
+
+def ppu_available():
+    return torch.cuda.is_available() and (
+        os.environ.get("PPU_HOME") or "ppu" in torch.__version__.lower()
+    )
+
+
+@unittest.skipUnless(ppu_available(), "requires the PPU wheel and hardware")
+class AcblasLtBackendTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from rtp_llm.models_py.kernels.ppu.int8_kernel.int8_quant import (
+            per_token_quant_int8,
+        )
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_acblaslt_backend import (
+            PpuInt8AcblasLtLinearFast,
+        )
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear_fast import (
+            PpuInt8DeepGemmLinearFast,
+        )
+
+        cls.quantize = staticmethod(per_token_quant_int8)
+        cls.classes = (PpuInt8DeepGemmLinearFast, PpuInt8AcblasLtLinearFast)
+
+    def make_pair(self, k, n, bias=None):
+        weight = torch.randint(-15, 16, (n, k), device="cuda", dtype=torch.int8)
+        scales = torch.full((n, 1), 0.001, device="cuda")
+        with patch.dict(os.environ, RTP_LLM_PPU_DEEPGEMM_WARMUP="skip"):
+            return [
+                cls(weight.reshape(k, n), scales, bias=bias) for cls in self.classes
+            ]
+
+    def test_matches_deepgemm_on_qwen3_shapes(self):
+        torch.manual_seed(11)
+        shapes = ((22, 1024, 4096), (45, 1024, 6144), (45, 3072, 1024), (128, 1024, 1024))
+        for rows, k, n in shapes:
+            base, acb = self.make_pair(k, n)
+            x = torch.randn(rows, k, dtype=torch.bfloat16, device="cuda")
+            q, s = self.quantize(x)
+            with self.subTest(shape=(rows, k, n)):
+                expected = base.forward_quantized(q, s, output_dtype=x.dtype)
+                actual = acb.forward_quantized(q, s, output_dtype=x.dtype)
+                diff = (actual.float() - expected.float()).abs()
+                ref = expected.float()
+                cos = torch.nn.functional.cosine_similarity(
+                    actual.float().flatten(), ref.flatten(), dim=0
+                )
+                print(
+                    f"\n[{rows}x{k}->{n}] max_abs={diff.max().item():.2e} "
+                    f"mean_abs={diff.mean().item():.2e} cos={cos.item():.8f}",
+                    flush=True,
+                )
+                self.assertEqual(actual.dtype, expected.dtype)
+                self.assertEqual(actual.shape, expected.shape)
+                self.assertLess(diff.max().item(), 0.05)
+                self.assertLess(diff.mean().item(), 0.005)
+                self.assertGreater(cos.item(), 0.999)
+
+    def test_matches_with_bias_and_fp16_output(self):
+        torch.manual_seed(13)
+        bias = torch.linspace(-0.7, 1.1, 1024, device="cuda")
+        base, acb = self.make_pair(1024, 1024, bias=bias)
+        x = torch.randn(45, 1024, dtype=torch.float16, device="cuda")
+        q, s = self.quantize(x)
+        expected = base.forward_quantized(q, s, output_dtype=x.dtype)
+        actual = acb.forward_quantized(q, s, output_dtype=x.dtype)
+        diff = (actual.float() - expected.float()).abs()
+        self.assertLess(diff.max().item(), 0.05)
+        self.assertLess(diff.mean().item(), 0.005)
+
+    def test_host_cost_small_m(self):
+        cases = (
+            (22, 1024, 4096),
+            (128, 1024, 4096),
+            (22, 1024, 6144),
+            (22, 3072, 1024),
+            (22, 1024, 1024),
+        )
+        for rows, k, n in cases:
+            base, acb = self.make_pair(k, n)
+            x = torch.randn(rows, k, dtype=torch.bfloat16, device="cuda")
+            q, s = self.quantize(x)
+
+            dg_fn = lambda: base.forward_quantized(q, s, output_dtype=x.dtype)
+            ac_fn = lambda: acb.forward_quantized(q, s, output_dtype=x.dtype)
+
+            def bench_pair(fns, iters=60):
+                for fn in fns:
+                    fn()
+                torch.cuda.synchronize()
+                samples = [[] for _ in fns]
+                for i in range(iters):
+                    for j, fn in enumerate(fns if i % 2 == 0 else reversed(fns)):
+                        idx = j if i % 2 == 0 else len(fns) - 1 - j
+                        t0 = time.perf_counter()
+                        fn()
+                        samples[idx].append((time.perf_counter() - t0) * 1e6)
+                torch.cuda.synchronize()
+                return [statistics.median(s) for s in samples]
+
+            dg_host, ac_host = bench_pair([dg_fn, ac_fn])
+
+            def stream_us(fn, iters=300):
+                fn()
+                torch.cuda.synchronize()
+                start, end = torch.cuda.Event(True), torch.cuda.Event(True)
+                start.record()
+                for _ in range(iters):
+                    fn()
+                end.record()
+                torch.cuda.synchronize()
+                return start.elapsed_time(end) * 1e3 / iters
+
+            dg_dev = stream_us(dg_fn)
+            ac_dev = stream_us(ac_fn)
+            print(
+                f"\n[{rows}x{k}->{n}] host: dg={dg_host:.1f}us acb={ac_host:.1f}us "
+                f"({ac_host / dg_host:.3f}x) | stream: dg={dg_dev:.1f}us "
+                f"acb={ac_dev:.1f}us ({ac_dev / dg_dev:.3f}x)",
+                flush=True,
+            )
+
+    def test_install_selects_backend_from_env(self):
+        from rtp_llm.models_py.modules.factory.linear import LinearFactory
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_acblaslt_backend import (
+            PpuInt8AcblasLtLinearFast,
+        )
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear import (
+            PpuInt8DeepGemmLinear,
+        )
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear_fast import (
+            PpuInt8DeepGemmLinearFast,
+            install_fast_linear,
+        )
+
+        saved = list(LinearFactory._strategies)
+        try:
+            LinearFactory._strategies[:] = [PpuInt8DeepGemmLinear]
+            with patch.dict(os.environ, PPU_INT8_GEMM_BACKEND="acblaslt"):
+                self.assertTrue(install_fast_linear())
+            self.assertIn(PpuInt8AcblasLtLinearFast, LinearFactory._strategies)
+            self.assertNotIn(PpuInt8DeepGemmLinear, LinearFactory._strategies)
+
+            LinearFactory._strategies[:] = [PpuInt8DeepGemmLinear]
+            with patch.dict(os.environ, PPU_INT8_GEMM_BACKEND="deepgemm"):
+                self.assertTrue(install_fast_linear())
+            self.assertIn(PpuInt8DeepGemmLinearFast, LinearFactory._strategies)
+        finally:
+            LinearFactory._strategies[:] = saved
+
+
+if __name__ == "__main__":
+    unittest.main()

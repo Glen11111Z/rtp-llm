@@ -1,0 +1,434 @@
+"""Branch-local acblasLt INT8 GEMM backend for PPU W8A8 linear.
+
+This is the B2a+B5 experiment: keep the existing quantisation entry points and
+replace only the DeepGEMM call with vendor acblasLt IMMA plus a dequantisation
+epilogue. Everything lives in this branch file; the migrated linear/quant files
+are untouched, and the DeepGEMM path remains the default backend.
+"""
+
+import logging
+import os
+import tempfile
+import threading
+from pathlib import Path
+from typing import Optional
+
+import torch
+import triton
+import triton.language as tl
+
+from .int8_deepgemm_linear_fast import PpuInt8DeepGemmLinearFast
+
+logger = logging.getLogger(__name__)
+
+_SDK_INCLUDE = ["/usr/local/PPU_SDK/include", "/usr/local/PPU_SDK/CUDA_SDK/include"]
+_SDK_LDFLAGS = [
+    "-L/usr/local/PPU_SDK/lib",
+    "-lacblasLt",
+    "-lacblas",
+    "-Wl,-rpath,/usr/local/PPU_SDK/lib",
+]
+_WORKSPACE_BYTES = 64 << 20
+_ACC_BUCKETS = (64, 128, 256, 512, 1024, 2048, 4096)
+
+_ABL8_CORE_SRC = r"""
+#include <acblasLt.h>
+#include <hggc_library_types.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <new>
+
+namespace {
+
+struct State {
+  acblasLtHandle_t handle = nullptr;
+  acblasLtMatmulDesc_t op = nullptr;
+  acblasLtMatrixLayout_t Wd = nullptr, Ad = nullptr, Dd = nullptr;
+  acblasLtMatmulPreference_t pref = nullptr;
+  acblasLtMatmulHeuristicResult_t res{};
+  void *W = nullptr, *A = nullptr, *D = nullptr, *ws = nullptr;
+  size_t ws_bytes = 0;
+};
+
+const char* st_name(acblasStatus_t s) {
+  switch (s) {
+    case ACBLAS_STATUS_SUCCESS: return "SUCCESS";
+    case ACBLAS_STATUS_NOT_SUPPORTED: return "NOT_SUPPORTED";
+    case ACBLAS_STATUS_INVALID_VALUE: return "INVALID_VALUE";
+    case ACBLAS_STATUS_ALLOC_FAILED: return "ALLOC_FAILED";
+    default: return "OTHER";
+  }
+}
+
+bool fail(int* status, char* err, int errlen, acblasStatus_t s, const char* what) {
+  *status = static_cast<int>(s);
+  if (err && errlen > 0) snprintf(err, static_cast<size_t>(errlen), "%s: %s", what, st_name(s));
+  return false;
+}
+
+}  // namespace
+
+extern "C" {
+
+void* abl8_create(void* W, void* A, void* D, void* ws, size_t ws_bytes,
+                  int64_t M, int64_t N, int64_t K,
+                  int64_t* algo_id, int64_t* ws_required,
+                  int* status, char* err, int errlen) {
+  auto* st = new (std::nothrow) State();
+  if (!st) { *status = -1; return nullptr; }
+  st->W = W; st->A = A; st->D = D; st->ws = ws; st->ws_bytes = ws_bytes;
+
+  acblasStatus_t s = acblasLtCreate(&st->handle);
+  if (s != ACBLAS_STATUS_SUCCESS) { fail(status, err, errlen, s, "acblasLtCreate"); return nullptr; }
+  s = acblasLtMatmulDescCreate(&st->op, ACBLAS_COMPUTE_32I, HGGC_R_32I);
+  if (s != ACBLAS_STATUS_SUCCESS) { fail(status, err, errlen, s, "matmulDescCreate"); return nullptr; }
+  acblasOperation_t tr = ACBLAS_OP_T;
+  s = acblasLtMatmulDescSetAttribute(st->op, ACBLASLT_MATMUL_DESC_TRANSA, &tr, sizeof(tr));
+  if (s != ACBLAS_STATUS_SUCCESS) { fail(status, err, errlen, s, "set TRANSA"); return nullptr; }
+
+  s = acblasLtMatrixLayoutCreate(&st->Wd, HGGC_R_8I, K, N, K);
+  if (s == ACBLAS_STATUS_SUCCESS) s = acblasLtMatrixLayoutCreate(&st->Ad, HGGC_R_8I, K, M, K);
+  if (s == ACBLAS_STATUS_SUCCESS) s = acblasLtMatrixLayoutCreate(&st->Dd, HGGC_R_32I, N, M, N);
+  if (s != ACBLAS_STATUS_SUCCESS) { fail(status, err, errlen, s, "layoutCreate"); return nullptr; }
+
+  s = acblasLtMatmulPreferenceCreate(&st->pref);
+  if (s != ACBLAS_STATUS_SUCCESS) { fail(status, err, errlen, s, "prefCreate"); return nullptr; }
+  size_t want = ws_bytes;
+  s = acblasLtMatmulPreferenceSetAttribute(
+      st->pref, ACBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &want, sizeof(want));
+  if (s != ACBLAS_STATUS_SUCCESS) { fail(status, err, errlen, s, "prefSetAttr"); return nullptr; }
+
+  acblasLtMatmulHeuristicResult_t results[8];
+  int nres = 0;
+  s = acblasLtMatmulAlgoGetHeuristic(st->handle, st->op, st->Wd, st->Ad, st->Dd,
+                                     st->Dd, st->pref, 8, results, &nres);
+  if (s != ACBLAS_STATUS_SUCCESS) { fail(status, err, errlen, s, "heuristic"); return nullptr; }
+  bool found = false;
+  for (int i = 0; i < nres; ++i) {
+    if (results[i].state == ACBLAS_STATUS_SUCCESS) { st->res = results[i]; found = true; break; }
+  }
+  if (!found) {
+    *status = static_cast<int>(ACBLAS_STATUS_NOT_SUPPORTED);
+    if (err && errlen > 0) snprintf(err, static_cast<size_t>(errlen), "no usable IMMA algo (nres=%d)", nres);
+    return nullptr;
+  }
+  *algo_id = static_cast<int64_t>(st->res.algo.data[0]);
+  *ws_required = static_cast<int64_t>(st->res.workspaceSize);
+  *status = 0;
+  return st;
+}
+
+int abl8_run(void* h, void* stream) {
+  auto* st = static_cast<State*>(h);
+  hggcStream_t s = reinterpret_cast<hggcStream_t>(stream);
+  void* wp = st->ws_bytes > 0 ? st->ws : nullptr;
+  int32_t alpha = 1, beta = 0;
+  return static_cast<int>(acblasLtMatmul(
+      st->handle, st->op, &alpha, st->W, st->Wd, st->A, st->Ad, &beta,
+      st->D, st->Dd, st->D, st->Dd, &st->res.algo, wp, st->ws_bytes, s));
+}
+
+void abl8_destroy(void* h) {
+  auto* st = static_cast<State*>(h);
+  if (!st) return;
+  if (st->pref) acblasLtMatmulPreferenceDestroy(st->pref);
+  if (st->Wd) acblasLtMatrixLayoutDestroy(st->Wd);
+  if (st->Ad) acblasLtMatrixLayoutDestroy(st->Ad);
+  if (st->Dd) acblasLtMatrixLayoutDestroy(st->Dd);
+  if (st->op) acblasLtMatmulDescDestroy(st->op);
+  if (st->handle) acblasLtDestroy(st->handle);
+  delete st;
+}
+
+}  // extern "C"
+"""
+
+_ABL8_BIND_SRC = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+extern "C" {
+void* abl8_create(void* W, void* A, void* D, void* ws, size_t ws_bytes,
+                  int64_t M, int64_t N, int64_t K,
+                  int64_t* algo_id, int64_t* ws_required,
+                  int* status, char* err, int errlen);
+int abl8_run(void* h, void* stream);
+void abl8_destroy(void* h);
+}
+
+namespace {
+
+struct Int8Gemm {
+  void* h = nullptr;
+  torch::Tensor A, W, D, ws;
+  int64_t algo_id = -1, ws_required = 0;
+
+  Int8Gemm(torch::Tensor A_, torch::Tensor W_, torch::Tensor D_, torch::Tensor ws_)
+      : A(std::move(A_)), W(std::move(W_)), D(std::move(D_)), ws(std::move(ws_)) {
+    TORCH_CHECK(A.is_cuda() && W.is_cuda() && D.is_cuda() && ws.is_cuda(), "tensors must be CUDA");
+    TORCH_CHECK(A.scalar_type() == at::kChar && W.scalar_type() == at::kChar, "A/W must be int8");
+    TORCH_CHECK(D.scalar_type() == at::kInt, "D must be int32");
+    TORCH_CHECK(A.dim() == 2 && W.dim() == 2 && D.dim() == 2, "2D required");
+    int64_t M = A.size(0), K = A.size(1), N = W.size(0);
+    TORCH_CHECK(W.size(1) == K && D.size(0) == M && D.size(1) == N, "shape mismatch");
+    TORCH_CHECK(A.is_contiguous() && W.is_contiguous() && D.is_contiguous(), "contiguous required");
+    char err[256] = {0};
+    int status = 0;
+    h = abl8_create(W.data_ptr(), A.data_ptr(), D.data_ptr(), ws.data_ptr(),
+                    static_cast<size_t>(ws.numel()), M, N, K,
+                    &algo_id, &ws_required, &status, err, sizeof(err));
+    TORCH_CHECK(h != nullptr, "abl8_create failed: ", err, " status=", status);
+  }
+
+  ~Int8Gemm() { if (h) abl8_destroy(h); }
+
+  void run() {
+    void* stream = reinterpret_cast<void*>(at::cuda::getCurrentCUDAStream(A.get_device()).stream());
+    int rc = abl8_run(h, stream);
+    TORCH_CHECK(rc == 0, "acblasLtMatmul failed rc=", rc);
+  }
+  int64_t algo() const { return algo_id; }
+  int64_t workspace_required() const { return ws_required; }
+};
+
+}  // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  py::class_<Int8Gemm>(m, "Int8Gemm")
+      .def(py::init<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>())
+      .def("run", &Int8Gemm::run)
+      .def("algo", &Int8Gemm::algo)
+      .def("workspace_required", &Int8Gemm::workspace_required);
+}
+"""
+
+_ext = None
+_ext_error = None
+_ext_lock = threading.Lock()
+
+
+def _load_ext():
+    global _ext, _ext_error
+    if _ext is not None:
+        return _ext
+    with _ext_lock:
+        if _ext is not None:
+            return _ext
+        if _ext_error is not None:
+            raise _ext_error
+        from torch.utils.cpp_extension import load
+
+        src_dir = Path(tempfile.gettempdir()) / "rtp_ppu_acblaslt_int8"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        core = src_dir / "abl8_core.cpp"
+        bind = src_dir / "abl8_bind.cpp"
+        core.write_text(_ABL8_CORE_SRC)
+        bind.write_text(_ABL8_BIND_SRC)
+        try:
+            _ext = load(
+                name="rtp_ppu_acblaslt_int8_ext",
+                sources=[str(core), str(bind)],
+                extra_include_paths=_SDK_INCLUDE,
+                extra_cflags=["-O2"],
+                extra_ldflags=_SDK_LDFLAGS,
+                verbose=False,
+            )
+        except Exception as exc:  # latch: never retry a 1-minute build
+            _ext_error = exc
+            raise
+        return _ext
+
+
+_scratch_local = threading.local()
+_workspaces = {}
+_workspace_lock = threading.Lock()
+
+
+def _shared_workspace(device: torch.device) -> torch.Tensor:
+    ws = _workspaces.get(device)
+    if ws is not None:
+        return ws
+    with _workspace_lock:
+        ws = _workspaces.get(device)
+        if ws is None:
+            ws = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+            _workspaces[device] = ws
+    return ws
+
+
+def _capacity_for(rows: int) -> Optional[int]:
+    for cap in _ACC_BUCKETS:
+        if rows <= cap:
+            return cap
+    return None
+
+
+def _acc_scratch(rows: int, width: int, device: torch.device):
+    cap = _capacity_for(rows)
+    if cap is None:
+        return None
+    state = getattr(_scratch_local, "state", None)
+    if state is None:
+        state = _scratch_local.state = {"bases": {}, "views": {}}
+    bases, views = state["bases"], state["views"]
+    base_key = (device, width, cap)
+    base = bases.get(base_key)
+    if base is None:
+        base = torch.empty((cap, width), dtype=torch.int32, device=device)
+        bases[base_key] = base
+        if len(bases) > 64:
+            bases.pop(next(iter(bases)))
+    view_key = (device, width, cap, rows)
+    view = views.get(view_key)
+    if view is None:
+        view = base[:rows]
+        views[view_key] = view
+        if len(views) > 64:
+            views.pop(next(iter(views)))
+    return view
+
+
+@triton.jit
+def _dequant_kernel(
+    acc_ptr,
+    qs_ptr,
+    ws_ptr,
+    bias_ptr,
+    out_ptr,
+    n_cols,
+    BLOCK: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    OUT_FP16: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col_block = tl.program_id(1)
+    cols = col_block * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < n_cols
+    acc = tl.load(acc_ptr + row * n_cols + cols, mask=mask, other=0).to(tl.float32)
+    qs = tl.load(qs_ptr + row)
+    ws = tl.load(ws_ptr + cols, mask=mask, other=0.0)
+    val = acc * qs * ws
+    if HAS_BIAS:
+        val += tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    if OUT_FP16:
+        tl.store(out_ptr + row * n_cols + cols, val.to(tl.float16), mask=mask)
+    else:
+        tl.store(out_ptr + row * n_cols + cols, val.to(tl.bfloat16), mask=mask)
+
+
+def _dequant(acc, q_scale, w_scale, out, bias=None):
+    rows, n = acc.shape
+    block = 256
+    grid = (rows, triton.cdiv(n, block))
+    _dequant_kernel[grid](
+        acc,
+        q_scale,
+        w_scale,
+        bias if bias is not None else acc,
+        out,
+        n_cols=n,
+        BLOCK=block,
+        HAS_BIAS=bias is not None,
+        OUT_FP16=out.dtype == torch.float16,
+        num_warps=4,
+        num_stages=1,
+    )
+    return out
+
+
+class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
+    """Fast linear with the GEMM swapped to acblasLt IMMA + dequant epilogue."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._acblas_local = threading.local()
+        self._acblas_disabled = False
+
+    def _acblas_state(self, q: torch.Tensor, acc: torch.Tensor):
+        # Per-thread because the q/acc scratch above is per-thread; a shared
+        # dict would ping-pong between threads' buffers and rebuild handles.
+        states = getattr(self._acblas_local, "states", None)
+        if states is None:
+            states = self._acblas_local.states = {}
+        key = (q.shape[0], self.n, self.k)
+        state = states.get(key)
+        ptrs = (q.data_ptr(), acc.data_ptr(), self.weight.data_ptr())
+        if state is not None and state[0] == ptrs:
+            return state[1]
+        ext = _load_ext()
+        gemm = ext.Int8Gemm(
+            q,
+            self.weight,
+            acc,
+            _shared_workspace(q.device),
+        )
+        states[key] = (ptrs, gemm)
+        return gemm
+
+    def forward_quantized(
+        self,
+        input_q: torch.Tensor,
+        input_scale: torch.Tensor,
+        *,
+        output_dtype: torch.dtype,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if input_q.ndim == 0 or input_q.shape[-1] != self.k:
+            raise ValueError(f"Expected quantized activation [..., {self.k}], got {input_q.shape}")
+        if (
+            input_q.dtype != torch.int8
+            or input_scale.dtype != torch.float32
+            or input_scale.shape != (*input_q.shape[:-1], 1)
+            or input_q.device != self.weight.device
+            or input_scale.device != input_q.device
+            or not input_q.is_contiguous()
+            or not input_scale.is_contiguous()
+        ):
+            raise ValueError(
+                "Expected contiguous INT8 activation and FP32 scale [..., 1] "
+                "on the Linear weight device"
+            )
+
+        output_shape = (*input_q.shape[:-1], self.n)
+        if input_q.ndim != 2 or input_q.shape[-1] != self.k:
+            input_q = input_q.view(-1, self.k)
+        if input_scale.ndim != 2 or input_scale.shape[-1] != 1:
+            input_scale = input_scale.view(-1, 1)
+        rows = input_q.shape[0]
+        if rows == 0:
+            return input_q.new_empty(output_shape, dtype=output_dtype)
+
+        acc = _acc_scratch(rows, self.n, input_q.device)
+        if acc is None or self._acblas_disabled:
+            return super().forward_quantized(
+                input_q, input_scale, output_dtype=output_dtype
+            )
+        try:
+            gemm = self._acblas_state(input_q, acc)
+            gemm.run()
+        except Exception:
+            self._acblas_disabled = True
+            logger.exception("acblasLt INT8 GEMM failed; falling back to DeepGEMM")
+            return super().forward_quantized(
+                input_q, input_scale, output_dtype=output_dtype
+            )
+
+        if out is not None and (
+            output_dtype != torch.bfloat16
+            or out.dtype != torch.bfloat16
+            or out.device != input_q.device
+            or out.shape != (rows, self.n)
+            or not out.is_contiguous()
+        ):
+            out = None
+        output = out if out is not None else input_q.new_empty((rows, self.n), dtype=torch.bfloat16)
+        bias = self.bias if self.bias is not None else None
+        _dequant(acc, input_scale, self.weight_scale, output, bias=bias)
+        if output.dtype != output_dtype:
+            output = output.to(output_dtype)
+        return output if output.shape == output_shape else output.view(output_shape)

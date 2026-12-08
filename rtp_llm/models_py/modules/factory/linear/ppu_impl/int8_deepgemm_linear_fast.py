@@ -18,6 +18,7 @@ caller (benchmarks, unit tests) keeps using the original class.
 """
 
 import logging
+import os
 import threading
 from typing import Optional
 
@@ -266,11 +267,24 @@ class PpuInt8DeepGemmLinearFast(PpuInt8DeepGemmLinear):
 def install_fast_linear() -> bool:
     """Swap the registered baseline strategy for the fast subclass.
 
-    Returns ``False`` (and leaves the baseline in place) when the factory shape
-    is not what we expect, so callers can fall back without failing model load.
+    ``PPU_INT8_GEMM_BACKEND=acblaslt`` selects the branch-local acblasLt
+    backend; anything else keeps DeepGEMM. Returns ``False`` (and leaves the
+    baseline in place) when the factory shape is not what we expect.
     """
+    backend = os.environ.get("PPU_INT8_GEMM_BACKEND", "deepgemm").strip().lower()
+    strategy = PpuInt8DeepGemmLinearFast
+    if backend == "acblaslt":
+        try:
+            from .int8_acblaslt_backend import PpuInt8AcblasLtLinearFast
+
+            strategy = PpuInt8AcblasLtLinearFast
+        except Exception:  # noqa: BLE001 - keep DeepGEMM if the backend is unusable
+            logger.exception(
+                "[ppu int8 fast linear] acblasLt backend unavailable; using DeepGEMM"
+            )
+
     strategies = LinearFactory._strategies
-    if PpuInt8DeepGemmLinearFast in strategies:
+    if strategy in strategies:
         return True
     try:
         strategies.remove(PpuInt8DeepGemmLinear)
@@ -280,6 +294,8 @@ def install_fast_linear() -> bool:
             "keeping the migrated implementation"
         )
         return False
-    strategies.append(PpuInt8DeepGemmLinearFast)
-    logger.info("[ppu int8 fast linear] registered host-fast W8A8 Linear strategy")
+    strategies.append(strategy)
+    logger.info(
+        "[ppu int8 fast linear] registered %s strategy", strategy.__name__
+    )
     return True
