@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 _diag_fp = None
 _diag_lock = threading.Lock()
 _diag_states = set()
+_warmed_shapes = set()
 
 
 def _diag(msg: str) -> None:
@@ -459,6 +460,13 @@ def _dequant(acc, q_scale, w_scale, out, bias=None, block=None, warps=None):
     return out
 
 
+_warm_guard_lock = threading.Lock()
+
+
+def _warm_guard():
+    return _warm_guard_lock
+
+
 class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
     """Fast linear with the GEMM swapped to acblasLt IMMA + dequant epilogue."""
 
@@ -480,6 +488,50 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
                     "acblasLt INT8 extension unavailable; using DeepGEMM"
                 )
         self._selftest()
+        self._warm_production_shapes()
+
+    def _warm_production_shapes(self) -> None:
+        """Trigger first-use costs at load: big-M GEMM + acb-only Triton kernels.
+
+        The first long request otherwise JIT-compiles `_dequant` and the fused
+        SiLU kernel and runs the first M=576 GEMM inside the request, which can
+        look like a hang to the health watchdog.
+        """
+        key = (self.n, self.k)
+        if key in _warmed_shapes:
+            return
+        with _warm_guard():
+            if key in _warmed_shapes:
+                return
+            try:
+                dev = self.weight.device
+                m = 576
+                t0 = time.time()
+                q = torch.zeros((m, self.k), dtype=torch.int8, device=dev)
+                acc = torch.zeros((m, self.n), dtype=torch.int32, device=dev)
+                gemm = self._acblas_state(q, acc)
+                gemm.run()
+                torch.cuda.synchronize(dev)
+                _diag(f"warm gemm n={self.n} k={self.k} M={m} "
+                      f"{time.time() - t0:.2f}s")
+                s = torch.ones((m, 1), dtype=torch.float32, device=dev)
+                out = torch.empty((m, self.n), dtype=torch.bfloat16, device=dev)
+                t0 = time.time()
+                _dequant(acc, s, self.weight_scale, out)
+                torch.cuda.synchronize(dev)
+                _diag(f"warm dequant n={self.n} {time.time() - t0:.2f}s")
+                t0 = time.time()
+                acc2 = torch.zeros((8, 2 * self.k), dtype=torch.int32, device=dev)
+                ws2 = torch.ones((2 * self.k, 1), dtype=torch.float32, device=dev)
+                a_s = torch.ones((8, 1), dtype=torch.float32, device=dev)
+                silu_mul_per_token_quant_int8_dense_from_acc(
+                    acc2, a_s, ws2, rows=8
+                )
+                torch.cuda.synchronize(dev)
+                _diag(f"warm silu K={self.k} {time.time() - t0:.2f}s")
+                _warmed_shapes.add(key)
+            except Exception:
+                _diag(f"warm FAILED n={self.n} k={self.k}: {traceback.format_exc()}")
 
     def _selftest(self) -> None:
         """One tiny GEMM on this layer's real weight, during model load.
