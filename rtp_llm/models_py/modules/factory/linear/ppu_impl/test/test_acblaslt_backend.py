@@ -356,6 +356,22 @@ class AcblasLtBackendTest(unittest.TestCase):
                     self.assertLess((out.float() - ref.float()).abs().max().item(), 0.05)
                     self.assertLess((out2.float() - ref.float()).abs().max().item(), 0.05)
 
+    def test_states_survive_thread_exit(self):
+        # Regression: pybind11 handles used to live in threading.local and were
+        # destroyed without the GIL when the forward thread exited (SIGSEGV).
+        import threading
+
+        _, acb = self.make_pair(1024, 1024)
+
+        def run():
+            acb(torch.randn(22, 1024, dtype=torch.bfloat16, device="cuda"))
+
+        t = threading.Thread(target=run)
+        t.start()
+        t.join()
+        torch.cuda.synchronize()
+        self.assertEqual(acb(torch.randn(22, 1024, dtype=torch.bfloat16, device="cuda")).shape, (22, 1024))
+
     def test_concurrent_forward(self):
         import threading
 
@@ -411,7 +427,7 @@ class AcblasLtBackendTest(unittest.TestCase):
         )
 
         _, acb = self.make_pair(1024, 4096)
-        states = lambda: len([k for k in getattr(acb._acblas_local, "states", {}) if k[0] != 8])
+        states = lambda: len([k for k in getattr(acb, "_acblas_states", {}) if k[1] not in (8, 576)])
         for rows in (22, 23, 24):
             x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
             q_buf, s_buf = _quant_scratch(rows, 1024, x.device)

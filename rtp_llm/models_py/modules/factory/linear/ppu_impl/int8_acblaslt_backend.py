@@ -6,6 +6,7 @@ epilogue. Everything lives in this branch file; the migrated linear/quant files
 are untouched, and the DeepGEMM path remains the default backend.
 """
 
+import atexit
 import logging
 import os
 import subprocess
@@ -40,6 +41,24 @@ _diag_fp = None
 _diag_lock = threading.Lock()
 _diag_states = set()
 _warmed_shapes = set()
+# pybind11 objects must never be destroyed by threading.local / thread-state
+# teardown (no GIL): keep them in plain dicts and clear them under GIL at exit.
+_state_dicts = []
+_state_dicts_lock = threading.Lock()
+
+
+def _register_state_dict(d):
+    with _state_dicts_lock:
+        _state_dicts.append(d)
+
+
+@atexit.register
+def _clear_gemm_states():
+    with _state_dicts_lock:
+        dicts = list(_state_dicts)
+        _state_dicts.clear()
+    for d in dicts:
+        d.clear()
 
 
 def _diag(msg: str) -> None:
@@ -472,7 +491,8 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._acblas_local = threading.local()
+        self._acblas_states = {}
+        _register_state_dict(self._acblas_states)
         self._acblas_disabled = False
         # Compile during model load, never on the first request: a ~40 s JIT
         # build inside a request can trip the worker watchdog.
@@ -558,12 +578,10 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
             _diag(f"selftest FAILED n={self.n} k={self.k}: {traceback.format_exc()}")
 
     def _acblas_state(self, q: torch.Tensor, acc: torch.Tensor):
-        # Per-thread because the q/acc scratch above is per-thread; a shared
-        # dict would ping-pong between threads' buffers and rebuild handles.
-        states = getattr(self._acblas_local, "states", None)
-        if states is None:
-            states = self._acblas_local.states = {}
-        key = (q.shape[0], self.n, self.k)
+        # keyed by thread so per-thread q/acc scratch stays valid; a plain dict
+        # (not threading.local) so pybind objects are never freed by TLS teardown.
+        states = self._acblas_states
+        key = (threading.get_ident(), q.shape[0], self.n, self.k)
         state = states.get(key)
         ptrs = (q.data_ptr(), acc.data_ptr(), self.weight.data_ptr())
         if state is not None and state[0] == ptrs:
