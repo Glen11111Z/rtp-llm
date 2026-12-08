@@ -48,6 +48,47 @@ def _fused_dense_silu_mul_int8_quant_kernel(
     tl.store(scales + row, scale)
 
 
+@triton.jit
+def _fused_dense_silu_mul_from_acc_kernel(
+    acc,
+    act_scale,
+    w_scale,
+    bias,
+    output,
+    scales,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+    BF16_ROUND: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    valid = cols < K
+    gs = tl.load(act_scale + row)
+    gate_ptr = acc + row * (2 * K) + cols
+    ws = tl.load(w_scale + cols, mask=valid, other=0.0)
+    gate_f = (tl.load(gate_ptr, mask=valid, other=0).to(tl.float32) * gs * ws)
+    up_f = (tl.load(gate_ptr + K, mask=valid, other=0).to(tl.float32) * gs * ws)
+    if HAS_BIAS:  # bias is added before the bf16 rounding, as _dequant does
+        gate_f += tl.load(bias + cols, mask=valid, other=0.0).to(tl.float32)
+        up_f += tl.load(bias + K + cols, mask=valid, other=0.0).to(tl.float32)
+    gate = gate_f.to(tl.bfloat16)
+    up = up_f.to(tl.bfloat16)
+    if BF16_ROUND:
+        sig = (1.0 / (1.0 + tl.exp(-gate.to(tl.float32)))).to(tl.bfloat16)
+        activated = (sig * gate).to(tl.bfloat16)
+        activated = (activated * up).to(tl.bfloat16)
+        rounded = activated.to(tl.float32)
+    else:
+        gate_f32 = gate.to(tl.float32)
+        up_f32 = up.to(tl.float32)
+        activated = (gate_f32 / (1.0 + tl.exp(-gate_f32))) * up_f32
+        rounded = activated.to(tl.bfloat16).to(tl.float32)
+    q, scale = _quantize_dense_row(rounded)
+    tl.store(output + row * K + cols, q, mask=valid)
+    tl.store(scales + row, scale)
+
+
 def _launch_dense_silu(
     gate_up_2d: torch.Tensor,
     q_2d: torch.Tensor,
@@ -126,5 +167,102 @@ def silu_mul_per_token_quant_int8_dense(
     _launch_dense_silu(
         gate_up_2d, q_2d, scale_2d,
         num_warps=num_warps, num_stages=num_stages,
+    )
+    return q, scale
+
+
+def silu_mul_per_token_quant_int8_dense_from_acc(
+    acc: torch.Tensor,
+    act_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    rows: int | None = None,
+    num_warps=None,
+    num_stages=None,
+    out_q: torch.Tensor | None = None,
+    out_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dequantize an int32 gate|up accumulator, then SiLU-mul and quantize.
+
+    Fuses the Linear's dequant epilogue into the SiLU+quant kernel, removing
+    one launch per MLP. Numerics match dequant-to-bf16 followed by
+    ``silu_mul_per_token_quant_int8_dense`` bit for bit.
+    """
+    if (
+        not _IS_PPU
+        or acc.device.type != "cuda"
+        or acc.dtype != torch.int32
+        or acc.ndim != 2
+        or not acc.is_contiguous()
+    ):
+        raise ValueError("fused SiLU-from-acc requires contiguous PPU int32 [M, 2K]")
+
+    gate_up_width = acc.shape[-1]
+    width = gate_up_width // 2
+    if gate_up_width == 0 or gate_up_width % 2 or not dense_fusion_supported_width(width):
+        raise ValueError(
+            f"fused SiLU-from-acc does not support gate|up width {gate_up_width}"
+        )
+    total = acc.shape[0]
+    rows = total if rows is None else rows
+    if not 0 <= rows <= total:
+        raise ValueError(f"rows={rows} exceeds accumulator rows={total}")
+    if (
+        act_scale.dtype != torch.float32
+        or act_scale.shape != (rows, 1)
+        or act_scale.device != acc.device
+        or not act_scale.is_contiguous()
+        or w_scale.dtype != torch.float32
+        or w_scale.numel() != gate_up_width
+        or w_scale.device != acc.device
+        or not w_scale.is_contiguous()
+    ):
+        raise ValueError("fused SiLU-from-acc got incompatible scales")
+    if bias is not None and (
+        bias.numel() != gate_up_width
+        or bias.device != acc.device
+        or not bias.is_contiguous()
+    ):
+        raise ValueError("fused SiLU-from-acc got an incompatible bias")
+
+    if out_q is None:
+        q = acc.new_empty((rows, width), dtype=torch.int8)
+        scale = acc.new_empty((rows, 1), dtype=torch.float32)
+    else:
+        q, scale = out_q, out_scale
+        if (
+            q.dtype != torch.int8
+            or q.shape != (rows, width)
+            or q.device != acc.device
+            or not q.is_contiguous()
+            or scale is None
+            or scale.dtype != torch.float32
+            or scale.shape != (rows, 1)
+            or scale.device != acc.device
+            or not scale.is_contiguous()
+        ):
+            raise ValueError(
+                "silu_mul_per_token_quant_int8_dense_from_acc got incompatible out buffers"
+            )
+    if rows == 0:
+        return q, scale
+
+    block = triton.next_power_of_2(width)
+    warps, stages = _resolve_launch(block, num_warps, num_stages)
+    bf16_round = width % 8 != 0
+    _fused_dense_silu_mul_from_acc_kernel[(rows,)](
+        acc,
+        act_scale,
+        w_scale,
+        bias if bias is not None else acc,
+        q,
+        scale,
+        K=width,
+        BLOCK=block,
+        BF16_ROUND=bf16_round,
+        HAS_BIAS=bias is not None,
+        num_warps=warps,
+        num_stages=stages,
     )
     return q, scale

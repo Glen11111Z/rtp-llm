@@ -5,6 +5,7 @@ constructor, enters these kernels.  The generic ``DenseMLP`` and
 ``CausalAttention`` keep their original call semantics.
 """
 
+import logging
 from dataclasses import dataclass
 from typing import Optional
 
@@ -30,11 +31,11 @@ try:
 
     install_fast_linear()
 except Exception:  # noqa: BLE001 - model load must fall back, not fail
-    import logging
-
     logging.getLogger(__name__).exception(
         "PPU INT8 fast linear install failed; using the migrated implementation"
     )
+
+logger = logging.getLogger(__name__)
 
 _FUSION_MODES = ("silu", "norm", "all")
 _W8A8_INT8_METHOD = "W8A8_INT8_PER_CHANNEL_COMPRESSED"
@@ -100,6 +101,16 @@ def _projection_supports(op: str, projection) -> bool:
         return False
 
 
+def _supports_acc_fusion(up, down) -> bool:
+    """True when up/down can chain through an int32 accumulator."""
+    return (
+        hasattr(type(up), "forward_quantized_int32")
+        and hasattr(type(up), "forward_rmsnorm_quantized_int32")
+        and hasattr(type(down), "forward_silu_and_mul_from_acc")
+        and getattr(up, "n", -1) == 2 * getattr(down, "k", -2)
+    )
+
+
 class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
     def __init__(self, *args, fusion_mode: str, **kwargs):
         super().__init__(*args, **kwargs)
@@ -108,6 +119,7 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
         self.fusion_mode = fusion_mode
         self._fusion_plan: Optional[_FusionPlan] = None
         self._plan_signature = None
+        self._acc_fusion_broken = False
         self._slot_types = {
             "input_layernorm": (self.input_layernorm,),
             "post_attention_layernorm": (self.post_attention_layernorm,),
@@ -296,20 +308,55 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
 
         residual = hidden_states
         up = None
-        if plan.mlp_norm:
-            up = self.mlp.up_proj.forward_rmsnorm_quantized(
-                hidden_states,
-                self.post_attention_layernorm.weight,
-                self.post_attention_layernorm.variance_epsilon,
-            )
-        if up is None:
-            hidden_states = self.post_attention_layernorm(hidden_states)
-            up = self.mlp.up_proj(hidden_states)
         down = None
-        if plan.silu:
-            down = self.mlp.down_proj.forward_silu_and_mul_quantized(up)
+        acc_fused = (
+            plan.silu
+            and hidden_states.ndim == 2
+            and not self._acc_fusion_broken
+            and _supports_acc_fusion(self.mlp.up_proj, self.mlp.down_proj)
+        )
+        if acc_fused:
+            try:
+                up_proj = self.mlp.up_proj
+                if plan.mlp_norm:
+                    state = up_proj.forward_rmsnorm_quantized_int32(
+                        hidden_states,
+                        self.post_attention_layernorm.weight,
+                        self.post_attention_layernorm.variance_epsilon,
+                    )
+                else:
+                    state = up_proj.forward_quantized_int32(
+                        self.post_attention_layernorm(hidden_states)
+                    )
+                down = self.mlp.down_proj.forward_silu_and_mul_from_acc(
+                    state[0],
+                    state[1],
+                    up_proj.weight_scale,
+                    up_proj.bias,
+                    rows=state[2],
+                )
+            except Exception:  # noqa: BLE001 - keep the layer alive
+                self._acc_fusion_broken = True
+                down = None
+                logger.exception(
+                    "PPU int8 int32-accumulator MLP fusion failed; "
+                    "falling back to the separate quant/SiLU path"
+                )
         if down is None:
-            down = self.mlp.down_proj(self.mlp.act_fn(up))
+            up = None
+            if plan.mlp_norm:
+                up = self.mlp.up_proj.forward_rmsnorm_quantized(
+                    hidden_states,
+                    self.post_attention_layernorm.weight,
+                    self.post_attention_layernorm.variance_epsilon,
+                )
+            if up is None:
+                hidden_states = self.post_attention_layernorm(hidden_states)
+                up = self.mlp.up_proj(hidden_states)
+            if plan.silu:
+                down = self.mlp.down_proj.forward_silu_and_mul_quantized(up)
+            if down is None:
+                down = self.mlp.down_proj(self.mlp.act_fn(up))
         down = self.mlp._apply_output_allreduce(down)
         return residual + down
 

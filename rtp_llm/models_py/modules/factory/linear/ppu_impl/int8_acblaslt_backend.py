@@ -17,7 +17,18 @@ import torch
 import triton
 import triton.language as tl
 
-from .int8_deepgemm_linear_fast import PpuInt8DeepGemmLinearFast
+from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_dense_silu_mul_int8_quant import (
+    silu_mul_per_token_quant_int8_dense_from_acc,
+)
+from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_rmsnorm_int8_quant import (
+    rmsnorm_per_token_quant_int8_dense,
+)
+
+from .int8_deepgemm_linear_fast import (
+    PpuInt8DeepGemmLinearFast,
+    _per_token_quant_int8_2d,
+    _quant_scratch,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -450,28 +461,13 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         if rows == 0:
             return input_q.new_empty(output_shape, dtype=output_dtype)
 
-        pad = _pad_rows(rows)
-        if pad > rows:
-            if _can_extend(input_q, pad):
-                input_q_gemm = input_q.as_strided((pad, self.k), (self.k, 1))
-            else:
-                pad = rows
-                input_q_gemm = input_q
-        else:
-            input_q_gemm = input_q
-
-        acc = _acc_scratch(pad, self.n, input_q.device)
-        acc_rows = acc if pad == rows else _acc_scratch(rows, self.n, input_q.device)
-        if acc is None or acc_rows is None or self._acblas_disabled:
+        acc = self._gemm_into_acc(input_q)
+        if acc is None:
             return super().forward_quantized(
                 input_q, input_scale, output_dtype=output_dtype
             )
-        try:
-            gemm = self._acblas_state(input_q_gemm, acc)
-            gemm.run()
-        except Exception:
-            self._acblas_disabled = True
-            logger.exception("acblasLt INT8 GEMM failed; falling back to DeepGEMM")
+        acc_rows = acc if acc.shape[0] == rows else _acc_scratch(rows, self.n, input_q.device)
+        if acc_rows is None:
             return super().forward_quantized(
                 input_q, input_scale, output_dtype=output_dtype
             )
@@ -490,3 +486,114 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         if output.dtype != output_dtype:
             output = output.to(output_dtype)
         return output if output.shape == output_shape else output.view(output_shape)
+
+    def _gemm_into_acc(self, input_q: torch.Tensor):
+        """Run the GEMM for ``input_q`` and return the padded int32 accumulator.
+
+        Returns ``None`` when the backend cannot run (already falling back).
+        The accumulator lives in thread-local scratch and must be consumed on
+        the same stream before another GEMM of the same shape reuses it.
+        """
+        rows = input_q.shape[0]
+        pad = _pad_rows(rows)
+        if pad > rows:
+            if _can_extend(input_q, pad):
+                input_q_gemm = input_q.as_strided((pad, self.k), (self.k, 1))
+            else:
+                pad = rows
+                input_q_gemm = input_q
+        else:
+            input_q_gemm = input_q
+        acc = _acc_scratch(pad, self.n, input_q.device)
+        if acc is None or self._acblas_disabled:
+            return None
+        try:
+            gemm = self._acblas_state(input_q_gemm, acc)
+            gemm.run()
+        except Exception:
+            self._acblas_disabled = True
+            logger.exception("acblasLt INT8 GEMM failed; falling back to DeepGEMM")
+            return None
+        return acc
+
+    def _quantize_2d(self, input_2d: torch.Tensor, reuse_scratch: bool):
+        q_buf = scale_buf = None
+        if reuse_scratch:
+            q_buf, scale_buf = _quant_scratch(
+                input_2d.shape[0], self.k, input_2d.device
+            )
+        return _per_token_quant_int8_2d(input_2d, q_buf, scale_buf)
+
+    def _acc_result(self, input_q: torch.Tensor, input_scale: torch.Tensor):
+        acc = self._gemm_into_acc(input_q)
+        if acc is None:
+            raise RuntimeError("acblasLt int32 GEMM unavailable")
+        return acc, input_scale, input_q.shape[0]
+
+    def forward_quantized_int32(self, input: torch.Tensor):
+        """Quantize+GEMM and return ``(acc, act_scale, rows)`` without dequant.
+
+        Used by the int32-fused SiLU path; ``acc`` has padded rows but only
+        ``rows`` are valid.
+        """
+        if input.shape[-1] != self.k:
+            raise ValueError(f"W8A8 Linear expected input K={self.k}, got {input.shape[-1]}")
+        input_2d = input if input.ndim == 2 else input.reshape(-1, self.k)
+        if input_2d.shape[0] == 0:
+            raise RuntimeError("no tokens to fuse")
+        q, scale = self._quantize_2d(
+            input_2d, reuse_scratch=input_2d is input and input_2d.is_contiguous()
+        )
+        return self._acc_result(q, scale)
+
+    def forward_rmsnorm_quantized_int32(
+        self, x: torch.Tensor, weight: torch.Tensor, eps: float
+    ):
+        """RMSNorm+quant+GEMM returning ``(acc, act_scale, rows)``."""
+        if (
+            x.ndim != 2
+            or x.dtype != torch.bfloat16
+            or weight.dtype != torch.bfloat16
+            or weight.device != x.device
+            or weight.shape != (self.k,)
+            or not weight.is_contiguous()
+            or not x.is_contiguous()
+        ):
+            raise RuntimeError("acblasLt int32 RMSNorm path unsupported for this input")
+
+        q_buf, s_buf = _quant_scratch(x.shape[0], self.k, x.device)
+        q, scale = rmsnorm_per_token_quant_int8_dense(
+            x, weight, eps, out_q=q_buf, out_scale=s_buf
+        )
+        return self._acc_result(q, scale)
+
+    def forward_silu_and_mul_from_acc(
+        self,
+        acc: torch.Tensor,
+        act_scale: torch.Tensor,
+        w_scale: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+        *,
+        rows: Optional[int] = None,
+    ) -> torch.Tensor:
+        """Dequant+SiLU+mul+quant from the up-projection's int32 accumulator."""
+        width = 2 * self.k
+        if acc.dtype != torch.int32 or acc.shape[-1] != width:
+            raise ValueError(f"expected int32 gate|up [{width}], got {acc.shape}")
+        rows = acc.shape[0] if rows is None else rows
+        from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_dense_silu_mul_int8_quant import (
+            silu_mul_per_token_quant_int8_dense_from_acc,
+        )
+        from .int8_deepgemm_linear_fast import _quant_scratch
+
+        q_buf, s_buf = _quant_scratch(rows, self.k, acc.device)
+        q, scale = silu_mul_per_token_quant_int8_dense_from_acc(
+            acc,
+            act_scale,
+            w_scale,
+            bias=bias,
+            rows=rows,
+            out_q=q_buf,
+            out_scale=s_buf,
+        )
+        return self.forward_quantized(q, scale, output_dtype=torch.bfloat16)

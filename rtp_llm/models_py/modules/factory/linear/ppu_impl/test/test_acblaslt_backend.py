@@ -210,6 +210,104 @@ class AcblasLtBackendTest(unittest.TestCase):
             ts.append((time.perf_counter() - t0) * 1e6)
         print(f"\nraw Int8Gemm build (handle+heuristic): {ts}", flush=True)
 
+    def test_silu_from_acc_matches_two_step(self):
+        torch.manual_seed(31)
+        x = torch.randn(22, 1024, dtype=torch.bfloat16, device="cuda")
+        gamma = torch.randn(1024, dtype=torch.bfloat16, device="cuda")
+        for bias in (None, torch.linspace(-0.3, 0.5, 6144, device="cuda")):
+            up_base, up_acb = self.make_pair(1024, 6144, bias=bias)
+            down_base, down_acb = self.make_pair(3072, 1024)
+            with self.subTest(bias=bias is not None, path="plain"):
+                gate_up = up_acb(x)
+                ref = down_acb.forward_silu_and_mul_quantized(gate_up)
+                acc, act_scale, rows = up_acb.forward_quantized_int32(x)
+                out = down_acb.forward_silu_and_mul_from_acc(
+                    acc, act_scale, up_acb.weight_scale, up_acb.bias, rows=rows
+                )
+                self.assertTrue(torch.equal(out, ref))
+                ref_dg = down_base.forward_silu_and_mul_quantized(up_base(x))
+                self.assertLess(
+                    (out.float() - ref_dg.float()).abs().max().item(), 0.05
+                )
+            with self.subTest(bias=bias is not None, path="rmsnorm"):
+                ref = down_acb.forward_silu_and_mul_quantized(
+                    up_acb.forward_rmsnorm_quantized(x, gamma, 1e-6)
+                )
+                acc, act_scale, rows = up_acb.forward_rmsnorm_quantized_int32(
+                    x, gamma, 1e-6
+                )
+                out = down_acb.forward_silu_and_mul_from_acc(
+                    acc, act_scale, up_acb.weight_scale, up_acb.bias, rows=rows
+                )
+                self.assertTrue(torch.equal(out, ref))
+
+    def test_fused_mlp_host_and_stream(self):
+        torch.manual_seed(37)
+        _, up = self.make_pair(1024, 6144)
+        _, down = self.make_pair(3072, 1024)
+        x = torch.randn(22, 1024, dtype=torch.bfloat16, device="cuda")
+        gamma = torch.randn(1024, dtype=torch.bfloat16, device="cuda")
+
+        def fused_plain():
+            acc, s, rows = up.forward_quantized_int32(x)
+            return down.forward_silu_and_mul_from_acc(
+                acc, s, up.weight_scale, up.bias, rows=rows
+            )
+
+        def old_plain():
+            return down.forward_silu_and_mul_quantized(up(x))
+
+        def fused_norm():
+            acc, s, rows = up.forward_rmsnorm_quantized_int32(x, gamma, 1e-6)
+            return down.forward_silu_and_mul_from_acc(
+                acc, s, up.weight_scale, up.bias, rows=rows
+            )
+
+        def old_norm():
+            return down.forward_silu_and_mul_quantized(
+                up.forward_rmsnorm_quantized(x, gamma, 1e-6)
+            )
+
+        for name, old, fused in (
+            ("plain", old_plain, fused_plain),
+            ("rmsnorm", old_norm, fused_norm),
+        ):
+            self.assertTrue(torch.equal(old(), fused()))
+            a, b = old, fused
+            for fn in (a, b):
+                fn()
+            torch.cuda.synchronize()
+            samples = ([], [])
+            for i in range(60):
+                order = (0, 1) if i % 2 == 0 else (1, 0)
+                for idx in order:
+                    t0 = time.perf_counter()
+                    (a if idx == 0 else b)()
+                    samples[idx].append((time.perf_counter() - t0) * 1e6)
+            torch.cuda.synchronize()
+            host_old = statistics.median(samples[0])
+            host_new = statistics.median(samples[1])
+
+            def stream_us(fn, iters=300):
+                fn()
+                torch.cuda.synchronize()
+                st, en = torch.cuda.Event(True), torch.cuda.Event(True)
+                st.record()
+                for _ in range(iters):
+                    fn()
+                en.record()
+                torch.cuda.synchronize()
+                return st.elapsed_time(en) * 1e3 / iters
+
+            dev_old = stream_us(a)
+            dev_new = stream_us(b)
+            print(
+                f"\n[MLP {name} M=22] host old={host_old:.1f}us fused={host_new:.1f}us "
+                f"({host_new / host_old:.3f}x) | stream old={dev_old:.1f}us "
+                f"fused={dev_new:.1f}us ({dev_new / dev_old:.3f}x)",
+                flush=True,
+            )
+
     def test_padded_m_buckets_are_bitwise_equivalent(self):
         from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear_fast import (
             _per_token_quant_int8_2d,
