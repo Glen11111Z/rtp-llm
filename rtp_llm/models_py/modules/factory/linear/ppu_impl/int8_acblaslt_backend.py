@@ -268,6 +268,29 @@ def _capacity_for(rows: int) -> Optional[int]:
     return None
 
 
+def _pad_rows(rows: int) -> int:
+    """Round M up so nearby prompt lengths share one acblasLt state.
+
+    A shape the vendor has not seen pays a ~40 us heuristic; with 112 linears
+    that is ~5 ms whenever prefill M changes. 8/16/64-row granularity keeps the
+    number of distinct M small at a few percent of extra GEMM work.
+    """
+    if rows <= 64:
+        return (rows + 7) // 8 * 8
+    if rows <= 256:
+        return (rows + 15) // 16 * 16
+    return (rows + 63) // 64 * 64
+
+
+def _can_extend(t: torch.Tensor, rows: int) -> bool:
+    """True when ``t`` is an offset-0 view of a buffer that has ``rows`` rows."""
+    try:
+        need = rows * t.shape[-1] * t.element_size()
+        return t.storage_offset() == 0 and t.untyped_storage().nbytes() >= need
+    except Exception:
+        return False
+
+
 def _acc_scratch(rows: int, width: int, device: torch.device):
     cap = _capacity_for(rows)
     if cap is None:
@@ -403,13 +426,24 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         if rows == 0:
             return input_q.new_empty(output_shape, dtype=output_dtype)
 
-        acc = _acc_scratch(rows, self.n, input_q.device)
-        if acc is None or self._acblas_disabled:
+        pad = _pad_rows(rows)
+        if pad > rows:
+            if _can_extend(input_q, pad):
+                input_q_gemm = input_q.as_strided((pad, self.k), (self.k, 1))
+            else:
+                pad = rows
+                input_q_gemm = input_q
+        else:
+            input_q_gemm = input_q
+
+        acc = _acc_scratch(pad, self.n, input_q.device)
+        acc_rows = acc if pad == rows else _acc_scratch(rows, self.n, input_q.device)
+        if acc is None or acc_rows is None or self._acblas_disabled:
             return super().forward_quantized(
                 input_q, input_scale, output_dtype=output_dtype
             )
         try:
-            gemm = self._acblas_state(input_q, acc)
+            gemm = self._acblas_state(input_q_gemm, acc)
             gemm.run()
         except Exception:
             self._acblas_disabled = True
@@ -428,7 +462,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
             out = None
         output = out if out is not None else input_q.new_empty((rows, self.n), dtype=torch.bfloat16)
         bias = self.bias if self.bias is not None else None
-        _dequant(acc, input_scale, self.weight_scale, output, bias=bias)
+        _dequant(acc_rows, input_scale, self.weight_scale, output, bias=bias)
         if output.dtype != output_dtype:
             output = output.to(output_dtype)
         return output if output.shape == output_shape else output.view(output_shape)

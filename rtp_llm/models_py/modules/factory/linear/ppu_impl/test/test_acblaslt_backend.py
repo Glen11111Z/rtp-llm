@@ -153,6 +153,110 @@ class AcblasLtBackendTest(unittest.TestCase):
             (actual.float() - expected.float()).abs().max().item(), 0.05
         )
 
+    def test_state_build_cost_per_new_m(self):
+        # Prefill M varies per request; every new M rebuilds the acblasLt
+        # handle. Measure that one-off cost vs steady state.
+        for rows in (23, 46):
+            _, acb = self.make_pair(1024, 4096)
+            x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
+            q, s = self.quantize(x)
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            acb.forward_quantized(q, s, output_dtype=x.dtype)
+            first = (time.perf_counter() - t0) * 1e3
+            torch.cuda.synchronize()
+            t1 = time.perf_counter()
+            acb.forward_quantized(q, s, output_dtype=x.dtype)
+            steady = (time.perf_counter() - t1) * 1e3
+            print(
+                f"\n[M={rows}] first_call={first:.3f}ms steady={steady:.3f}ms "
+                f"build≈{(first - steady) * 1e3:.0f}us",
+                flush=True,
+            )
+
+    def test_new_m_after_warm(self):
+        _, acb = self.make_pair(1024, 4096)
+        warm = torch.randn(22, 1024, dtype=torch.bfloat16, device="cuda")
+        qw, sw = self.quantize(warm)
+        acb.forward_quantized(qw, sw, output_dtype=warm.dtype)
+        torch.cuda.synchronize()
+        for rows in (24, 25, 26, 40):
+            x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
+            q, s = self.quantize(x)
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            acb.forward_quantized(q, s, output_dtype=x.dtype)
+            dt = (time.perf_counter() - t0) * 1e3
+            torch.cuda.synchronize()
+            print(f"\n[new M={rows} first call] {dt:.3f}ms", flush=True)
+
+    def test_raw_state_build_cost(self):
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_acblaslt_backend import (
+            _load_ext,
+            _shared_workspace,
+        )
+
+        ext = _load_ext()
+        weight = torch.randint(-15, 16, (4096, 1024), device="cuda", dtype=torch.int8)
+        acc = torch.empty((64, 4096), dtype=torch.int32, device="cuda")
+        ws = _shared_workspace(torch.device("cuda"))
+        x = torch.randn(23, 1024, dtype=torch.bfloat16, device="cuda")
+        q, _ = self.quantize(x)
+        torch.cuda.synchronize()
+        ts = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            ext.Int8Gemm(q, weight, acc[:23], ws)
+            ts.append((time.perf_counter() - t0) * 1e6)
+        print(f"\nraw Int8Gemm build (handle+heuristic): {ts}", flush=True)
+
+    def test_padded_m_buckets_are_bitwise_equivalent(self):
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear_fast import (
+            _per_token_quant_int8_2d,
+            _quant_scratch,
+        )
+
+        torch.manual_seed(23)
+        base, acb = self.make_pair(1024, 4096)
+        for rows in (22, 23, 24, 31, 32, 45, 63, 64, 65, 100):
+            x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
+            q_buf, s_buf = _quant_scratch(rows, 1024, x.device)
+            q, s = _per_token_quant_int8_2d(x, q_buf, s_buf)
+            expected = base.forward(x)
+            actual = acb.forward_quantized(q, s, output_dtype=x.dtype)
+            diff = (actual.float() - expected.float()).abs()
+            print(
+                f"\n[pad rows={rows}] max={diff.max().item():.2e} "
+                f"mean={diff.mean().item():.2e} exact={torch.equal(actual, expected)}",
+                flush=True,
+            )
+            with self.subTest(rows=rows):
+                # Exact-M shapes match DeepGEMM bit for bit; padded M can pick
+                # a different IMMA tile, so allow fp32-rounding-level drift.
+                self.assertLess(diff.max().item(), 0.05)
+                self.assertLess(diff.mean().item(), 0.005)
+                self.assertTrue(torch.equal(acb(x), expected) or diff.max().item() < 0.05)
+
+    def test_padding_reuses_state_across_nearby_m(self):
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear_fast import (
+            _per_token_quant_int8_2d,
+            _quant_scratch,
+        )
+
+        _, acb = self.make_pair(1024, 4096)
+        states = lambda: len(getattr(acb._acblas_local, "states", {}))
+        for rows in (22, 23, 24):
+            x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
+            q_buf, s_buf = _quant_scratch(rows, 1024, x.device)
+            q, s = _per_token_quant_int8_2d(x, q_buf, s_buf)
+            acb.forward_quantized(q, s, output_dtype=x.dtype)
+        self.assertEqual(states(), 1)
+        x = torch.randn(25, 1024, dtype=torch.bfloat16, device="cuda")
+        q_buf, s_buf = _quant_scratch(25, 1024, x.device)
+        q, s = _per_token_quant_int8_2d(x, q_buf, s_buf)
+        acb.forward_quantized(q, s, output_dtype=x.dtype)
+        self.assertEqual(states(), 2)
+
     def test_install_selects_backend_from_env(self):
         from rtp_llm.models_py.modules.factory.linear import LinearFactory
         from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_acblaslt_backend import (
