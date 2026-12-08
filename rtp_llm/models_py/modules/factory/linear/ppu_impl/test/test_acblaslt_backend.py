@@ -344,7 +344,7 @@ class AcblasLtBackendTest(unittest.TestCase):
 
         torch.manual_seed(43)
         for rows in (256, 569):
-            for k, n in ((1024, 4096), (1024, 1024), (3072, 1024), (1024, 6144)):
+            for k, n in ((1024, 4096), (2048, 1024), (1024, 1024), (3072, 1024), (1024, 6144)):
                 base, acb = self.make_pair(k, n)
                 x = torch.randn(rows, k, dtype=torch.bfloat16, device="cuda")
                 ref = base(x)
