@@ -41,6 +41,7 @@ _diag_fp = None
 _diag_lock = threading.Lock()
 _diag_states = set()
 _warmed_shapes = set()
+_selftest_shapes = set()
 # pybind11 objects must never be destroyed by threading.local / thread-state
 # teardown (no GIL): keep them in plain dicts and clear them under GIL at exit.
 _state_dicts = []
@@ -105,7 +106,7 @@ _SDK_LDFLAGS = [
     "-static-libgcc",
     "-Wl,-rpath,/usr/local/PPU_SDK/lib",
 ]
-_WORKSPACE_BYTES = 64 << 20
+_WORKSPACE_BYTES = 1 << 20
 _ACC_BUCKETS = (64, 128, 256, 512, 1024, 2048, 4096)
 # Local sweep (2026-12-08): the 4th usable heuristic candidate was at least as
 # fast as the first for every Qwen3 shape (o_proj -1.7 us, qkv -0.4 us) and
@@ -525,15 +526,8 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
                 return
             try:
                 dev = self.weight.device
-                m = 576
-                t0 = time.time()
-                q = torch.zeros((m, self.k), dtype=torch.int8, device=dev)
+                m = 8
                 acc = torch.zeros((m, self.n), dtype=torch.int32, device=dev)
-                gemm = self._acblas_state(q, acc)
-                gemm.run()
-                torch.cuda.synchronize(dev)
-                _diag(f"warm gemm n={self.n} k={self.k} M={m} "
-                      f"{time.time() - t0:.2f}s")
                 s = torch.ones((m, 1), dtype=torch.float32, device=dev)
                 out = torch.empty((m, self.n), dtype=torch.bfloat16, device=dev)
                 t0 = time.time()
@@ -562,6 +556,8 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         if self._acblas_disabled:
             _diag(f"selftest skipped (disabled) n={self.n} k={self.k}")
             return
+        if (self.n, self.k) in _selftest_shapes:
+            return
         try:
             dev = self.weight.device
             q = torch.zeros((8, self.k), dtype=torch.int8, device=dev)
@@ -573,6 +569,9 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
                 f"selftest OK n={self.n} k={self.k} algo={gemm.algo()} "
                 f"{_diag_stream()}"
             )
+            _selftest_shapes.add((self.n, self.k))
+            key = (threading.get_ident(), 8, self.n, self.k)
+            self._acblas_states.pop(key, None)  # free the probe buffers
         except Exception:
             self._acblas_disabled = True
             _diag(f"selftest FAILED n={self.n} k={self.k}: {traceback.format_exc()}")
