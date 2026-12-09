@@ -113,10 +113,10 @@ _MAX_ROWS = 640
 _ACC_BASES = {}
 _ACC_VIEWS = {}
 _BASES_LOCK = threading.Lock()
-# Local sweep (2026-12-08): the 4th usable heuristic candidate was at least as
-# fast as the first for every Qwen3 shape (o_proj -1.7 us, qkv -0.4 us) and
-# produced bitwise-identical output. All candidates need 0 workspace.
-_ALGO_PICK = 3
+# Use the library's top heuristic candidate. The 4th candidate was slightly
+# faster in microbenchmarks but selects different algos at some M and was not
+# stable on the pod driver.
+_ALGO_PICK = 0
 _DEQUANT_BLOCK = 256
 _DEQUANT_WARPS = 4
 
