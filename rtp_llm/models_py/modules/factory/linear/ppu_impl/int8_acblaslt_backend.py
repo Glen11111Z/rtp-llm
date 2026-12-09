@@ -571,14 +571,6 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
     # must fall back to DeepGEMM above this, silently.
     max_int32_rows = _MAX_ROWS
 
-    def _maybe_warmup(self) -> None:
-        """Skip the inherited DeepGEMM warmup: this layer never calls it.
-
-        The base class JITs DeepGEMM kernels during model load; in acb mode
-        that only lengthens startup (and mixes two GEMM stacks in-process).
-        """
-        _diag(f"skip deepgemm warmup n={self.n} k={self.k}")
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._acblas_states = {}
