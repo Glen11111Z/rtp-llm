@@ -309,11 +309,17 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
         residual = hidden_states
         up = None
         down = None
+        acc_rows = hidden_states.shape[0] if hidden_states.ndim == 2 else -1
         acc_fused = (
             plan.silu
             and hidden_states.ndim == 2
             and not self._acc_fusion_broken
             and _supports_acc_fusion(self.mlp.up_proj, self.mlp.down_proj)
+            and acc_rows
+            <= min(
+                getattr(self.mlp.up_proj, "max_int32_rows", 0),
+                getattr(self.mlp.down_proj, "max_int32_rows", 0),
+            )
         )
         if acc_fused:
             try:

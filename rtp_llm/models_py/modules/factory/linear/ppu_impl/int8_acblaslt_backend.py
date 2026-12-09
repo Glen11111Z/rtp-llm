@@ -316,6 +316,49 @@ _ext = None
 _ext_error = None
 _ext_lock = threading.Lock()
 _warm_failed_logged = False
+_inflight = {}
+_inflight_lock = threading.Lock()
+_watchdog_started = False
+
+
+def _set_inflight(label: str) -> None:
+    with _inflight_lock:
+        _inflight[threading.get_ident()] = (label, time.time())
+    _ensure_watchdog()
+
+
+def _clear_inflight() -> None:
+    with _inflight_lock:
+        _inflight.pop(threading.get_ident(), None)
+
+
+def _ensure_watchdog() -> None:
+    global _watchdog_started
+    if _watchdog_started:
+        return
+    with _inflight_lock:
+        if _watchdog_started:
+            return
+        _watchdog_started = True
+
+    def _watch():
+        while True:
+            time.sleep(5.0)
+            now = time.time()
+            stuck = [(tid, lbl, now - t0) for tid, (lbl, t0) in list(_inflight.items()) if now - t0 > 15.0]
+            if not stuck:
+                continue
+            for tid, lbl, age in stuck:
+                _diag(f"WATCHDOG thread={tid} stuck {age:.1f}s in {lbl}")
+            try:
+                import faulthandler
+
+                if _diag_fp is not None:
+                    faulthandler.dump_traceback(file=_diag_fp, all_threads=True)
+            except Exception:
+                pass
+
+    threading.Thread(target=_watch, name="acblas-watchdog", daemon=True).start()
 
 
 def _load_ext():
@@ -486,6 +529,10 @@ def _warm_guard():
 
 class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
     """Fast linear with the GEMM swapped to acblasLt IMMA + dequant epilogue."""
+
+    # Batched prefill M can far exceed the reserved accumulator budget; callers
+    # must fall back to DeepGEMM above this, silently.
+    max_int32_rows = _MAX_ROWS
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -685,9 +732,12 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         if acc is None or self._acblas_disabled:
             return None
         try:
+            _set_inflight(f"gemm n={self.n} k={self.k} rows={rows}")
             gemm = self._acblas_state(input_q_gemm, acc)
             gemm.run()
+            _clear_inflight()
         except Exception:
+            _clear_inflight()
             self._acblas_disabled = True
             _diag(f"gemm run FAILED n={self.n} k={self.k} M={rows}: {traceback.format_exc()}")
             logger.exception("acblasLt INT8 GEMM failed; falling back to DeepGEMM")
@@ -740,9 +790,13 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
             raise RuntimeError("acblasLt int32 RMSNorm path unsupported for this input")
 
         q_buf, s_buf = _quant_scratch(x.shape[0], self.k, x.device)
-        q, scale = rmsnorm_per_token_quant_int8_dense(
-            x, weight, eps, out_q=q_buf, out_scale=s_buf
-        )
+        _set_inflight(f"rmsnorm_quant k={self.k} rows={x.shape[0]}")
+        try:
+            q, scale = rmsnorm_per_token_quant_int8_dense(
+                x, weight, eps, out_q=q_buf, out_scale=s_buf
+            )
+        finally:
+            _clear_inflight()
         return self._acc_result(q, scale)
 
     def forward_silu_and_mul_from_acc(
@@ -765,13 +819,17 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         from .int8_deepgemm_linear_fast import _quant_scratch
 
         q_buf, s_buf = _quant_scratch(rows, self.k, acc.device)
-        q, scale = silu_mul_per_token_quant_int8_dense_from_acc(
-            acc,
-            act_scale,
-            w_scale,
-            bias=bias,
-            rows=rows,
-            out_q=q_buf,
-            out_scale=s_buf,
-        )
+        _set_inflight(f"silu_from_acc k={self.k} rows={rows}")
+        try:
+            q, scale = silu_mul_per_token_quant_int8_dense_from_acc(
+                acc,
+                act_scale,
+                w_scale,
+                bias=bias,
+                rows=rows,
+                out_q=q_buf,
+                out_scale=s_buf,
+            )
+        finally:
+            _clear_inflight()
         return self.forward_quantized(q, scale, output_dtype=torch.bfloat16)
