@@ -1,18 +1,16 @@
 """Register the PPU FA3 attention backends with the open-source factory.
 
-The open-source attention package picks its implementations in a
-``get_device_type()`` branch, which must not grow a PPU arm. Instead it drains
-the ``attention`` backend slot after building its lists, so register a hook
-here and let it hand the lists over.
+The attention package builds its device-specific implementation lists and then
+passes them to the ``attention`` backend hook registered here.
 
-Ordering in those lists is priority: earlier wins. FA3 inserts at the front to
-outrank the FlashInfer impls the open-source CUDA branch appends (PPU is not
-ROCm, so it takes that branch). Each impl still self-filters via
-``support_parallelism_config`` / its own availability check, so FA3 losing
-flash_attn_3 falls back to FlashInfer rather than failing.
+The factory considers implementations in list order. FA3 inserts its backends
+before the FlashInfer implementations. The factory checks each backend's
+supported roles, model configuration, and runtime availability.
 
 Every backend is env-gated: set PPU_USE_FA3_DECODE / PPU_USE_FA3_PREFILL /
 PPU_USE_FA3_VERIFY to 0 to disable it.
+Set PPU_USE_FA3_FULL_PREFILL_GRAPH=1 to opt into FA3 generation-prefill
+graphs. This also requires PPU_USE_FA3_PREFILL to be enabled.
 """
 
 import logging
@@ -23,6 +21,9 @@ _registered = False
 
 
 def _register_impls(prefill_mha_imps, decode_mha_imps, **_ignored) -> None:
+    from rtp_llm.models_py.modules.factory.attention.ppu_impl.fa3_full_prefill import (
+        PpuFA3PagedFullPrefillGraphImpl,
+    )
     from rtp_llm.models_py.modules.factory.attention.ppu_impl.fa3_mha import (
         FA3DecodeImpl,
         FA3PrefillPagedImpl,
@@ -30,7 +31,7 @@ def _register_impls(prefill_mha_imps, decode_mha_imps, **_ignored) -> None:
     )
 
     decode_mha_imps.insert(0, FA3DecodeImpl)
-    prefill_mha_imps.insert(0, FA3PrefillPagedImpl)
+    prefill_mha_imps[:0] = [PpuFA3PagedFullPrefillGraphImpl, FA3PrefillPagedImpl]
 
     logging.info(
         "[ppu attn register] FA3 decode/prefill registered at highest priority "
