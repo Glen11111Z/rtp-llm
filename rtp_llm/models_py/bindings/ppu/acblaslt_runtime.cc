@@ -157,6 +157,9 @@ Plan* createPlan(const void* a,
     *err = api_.error;
     return nullptr;
   }
+  std::fprintf(stderr, "[acblaslt-int8] createPlan begin M=%lld N=%lld K=%lld\n",
+               static_cast<long long>(m), static_cast<long long>(n),
+               static_cast<long long>(k));
   Plan* p = new Plan();
   p->a = a;
   p->w = w;
@@ -216,6 +219,8 @@ Plan* createPlan(const void* a,
   p->res = results[idx[eff]];
   p->algo = static_cast<int64_t>(p->res.algo.data[0]);
   p->ws_required = static_cast<int64_t>(p->res.workspaceSize);
+  std::fprintf(stderr, "[acblaslt-int8] createPlan done M=%lld algo=%lld\n",
+               static_cast<long long>(m), static_cast<long long>(p->algo));
   return p;
 }
 

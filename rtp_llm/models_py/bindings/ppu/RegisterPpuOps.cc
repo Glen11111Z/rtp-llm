@@ -26,6 +26,7 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
 #ifdef USE_PPU
     py::class_<rtp_llm::AcblasLtInt8Gemm>(rtp_ops_m, "AcblasLtInt8Gemm")
         .def(py::init<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int64_t>(),
+             py::call_guard<py::gil_scoped_release>(),
              py::arg("A"), py::arg("W"), py::arg("acc"), py::arg("workspace"), py::arg("pick") = 0)
         .def("run",
              &rtp_llm::AcblasLtInt8Gemm::run,

@@ -79,6 +79,12 @@ def _diag(msg: str) -> None:
                     import faulthandler
 
                     faulthandler.enable(file=_diag_fp, all_threads=True)
+                    # A vendor call can block with the GIL held (plan build),
+                    # which starves our Python watchdog; this timer is backed
+                    # by a C thread and repeats so the last dump shows the hang.
+                    faulthandler.dump_traceback_later(
+                        120, repeat=True, file=_diag_fp
+                    )
                 except Exception:
                     pass
             _diag_fp.write(
@@ -583,6 +589,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
             f"init linear n={self.n} k={self.k} {_diag_stream()} "
             f"env_backend={os.environ.get('PPU_INT8_GEMM_BACKEND')}"
         )
+        _ensure_watchdog()
         try:
             if _load_prebuilt() is None:
                 _load_ext()
@@ -677,6 +684,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         if state is not None and state[0] == ptrs:
             return state[1]
         prebuilt = _load_prebuilt()
+        _diag(f"state_begin n={self.n} k={self.k} M={q.shape[0]} prebuilt={prebuilt is not None}")
         if prebuilt is not None:
             gemm = prebuilt(
                 q,
