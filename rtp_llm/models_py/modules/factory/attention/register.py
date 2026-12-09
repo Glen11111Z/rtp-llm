@@ -11,6 +11,9 @@ Every backend is env-gated: set PPU_USE_FA3_DECODE / PPU_USE_FA3_PREFILL /
 PPU_USE_FA3_VERIFY to 0 to disable it.
 Set PPU_USE_FA3_FULL_PREFILL_GRAPH=1 to opt into FA3 generation-prefill
 graphs. This also requires PPU_USE_FA3_PREFILL to be enabled.
+The graph implementation is placed before the regular FA3 paged prefill
+implementation. The factory selects it only when its support checks pass;
+otherwise it continues through the remaining prefill candidates.
 """
 
 import logging
