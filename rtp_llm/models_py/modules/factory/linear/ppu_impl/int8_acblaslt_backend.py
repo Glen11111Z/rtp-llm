@@ -305,7 +305,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   py::class_<Int8Gemm>(m, "Int8Gemm")
       .def(py::init<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int64_t>(),
            py::arg("A"), py::arg("W"), py::arg("D"), py::arg("ws"), py::arg("pick") = -1)
-      .def("run", &Int8Gemm::run)
+      .def("run", &Int8Gemm::run, py::call_guard<py::gil_scoped_release>())
       .def("algo", &Int8Gemm::algo)
       .def("workspace_required", &Int8Gemm::workspace_required)
       .def("num_candidates", &Int8Gemm::num_candidates);
