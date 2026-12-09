@@ -1,0 +1,291 @@
+// Copyright 2026 Alibaba Group Holding Limited.
+// SPDX-License-Identifier: Apache-2.0
+#include "rtp_llm/models_py/bindings/ppu/acblaslt_runtime.h"
+
+#ifdef USE_PPU
+#include <acblasLt.h>
+#include <hggc_library_types.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include <dlfcn.h>
+
+#include "rtp_llm/models_py/bindings/ppu/kernels/acblaslt_int8_dequant.h"
+
+namespace rtp_llm {
+namespace acblaslt {
+
+namespace {
+
+constexpr int kMaxCandidates = 8;
+
+const char* statusName(acblasStatus_t s) {
+  switch (s) {
+    case ACBLAS_STATUS_SUCCESS:
+      return "SUCCESS";
+    case ACBLAS_STATUS_NOT_SUPPORTED:
+      return "NOT_SUPPORTED";
+    case ACBLAS_STATUS_INVALID_VALUE:
+      return "INVALID_VALUE";
+    case ACBLAS_STATUS_ALLOC_FAILED:
+      return "ALLOC_FAILED";
+    default:
+      return "OTHER";
+  }
+}
+
+// The Bazel action cannot see the PPU SDK install tree, so the shared object
+// is resolved at runtime and every entry point is a function pointer.
+struct Api {
+  bool loaded = false;
+  std::string error;
+  decltype(&acblasLtCreate) create = nullptr;
+  decltype(&acblasLtDestroy) destroy = nullptr;
+  decltype(&acblasLtMatmulDescCreate) descCreate = nullptr;
+  decltype(&acblasLtMatmulDescDestroy) descDestroy = nullptr;
+  decltype(&acblasLtMatmulDescSetAttribute) descSetAttr = nullptr;
+  decltype(&acblasLtMatrixLayoutCreate) layoutCreate = nullptr;
+  decltype(&acblasLtMatrixLayoutDestroy) layoutDestroy = nullptr;
+  decltype(&acblasLtMatmulPreferenceCreate) prefCreate = nullptr;
+  decltype(&acblasLtMatmulPreferenceDestroy) prefDestroy = nullptr;
+  decltype(&acblasLtMatmulPreferenceSetAttribute) prefSetAttr = nullptr;
+  decltype(&acblasLtMatmulAlgoGetHeuristic) heuristic = nullptr;
+  decltype(&acblasLtMatmul) matmul = nullptr;
+};
+
+template <typename Fn>
+bool bindSym(void* lib, Fn& fn, const char* name, std::string* err) {
+  fn = reinterpret_cast<Fn>(dlsym(lib, name));
+  if (fn == nullptr) {
+    *err = std::string("libacblasLt.so missing symbol ") + name;
+    return false;
+  }
+  return true;
+}
+
+Api& api() {
+  static Api a = [] {
+    Api out;
+    const char* env = std::getenv("RTP_LLM_ACBLASLT_LIB");
+    const char* candidates[] = {
+        env,
+        "/usr/local/PPU_SDK/lib/libacblasLt.so",
+        "libacblasLt.so",
+    };
+    void* lib = nullptr;
+    const char* used = nullptr;
+    for (const char* path : candidates) {
+      if (path == nullptr || path[0] == '\0') {
+        continue;
+      }
+      lib = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+      if (lib != nullptr) {
+        used = path;
+        break;
+      }
+    }
+    if (lib == nullptr) {
+      const char* e = dlerror();
+      out.error = std::string("failed to dlopen libacblasLt.so: ") + (e ? e : "unknown");
+      return out;
+    }
+    std::fprintf(stderr, "[acblaslt-int8] loaded %s\n", used);
+    bool ok = bindSym(lib, out.create, "acblasLtCreate", &out.error) &&
+              bindSym(lib, out.destroy, "acblasLtDestroy", &out.error) &&
+              bindSym(lib, out.descCreate, "acblasLtMatmulDescCreate", &out.error) &&
+              bindSym(lib, out.descDestroy, "acblasLtMatmulDescDestroy", &out.error) &&
+              bindSym(lib, out.descSetAttr, "acblasLtMatmulDescSetAttribute", &out.error) &&
+              bindSym(lib, out.layoutCreate, "acblasLtMatrixLayoutCreate", &out.error) &&
+              bindSym(lib, out.layoutDestroy, "acblasLtMatrixLayoutDestroy", &out.error) &&
+              bindSym(lib, out.prefCreate, "acblasLtMatmulPreferenceCreate", &out.error) &&
+              bindSym(lib, out.prefDestroy, "acblasLtMatmulPreferenceDestroy", &out.error) &&
+              bindSym(lib, out.prefSetAttr, "acblasLtMatmulPreferenceSetAttribute", &out.error) &&
+              bindSym(lib, out.heuristic, "acblasLtMatmulAlgoGetHeuristic", &out.error) &&
+              bindSym(lib, out.matmul, "acblasLtMatmul", &out.error);
+    out.loaded = ok;
+    return out;
+  }();
+  return a;
+}
+
+}  // namespace
+
+struct Plan {
+  acblasLtHandle_t handle = nullptr;
+  acblasLtMatmulDesc_t op = nullptr;
+  acblasLtMatrixLayout_t wd = nullptr, ad = nullptr, dd = nullptr;
+  acblasLtMatmulPreference_t pref = nullptr;
+  acblasLtMatmulHeuristicResult_t res{};
+  const void* a = nullptr;
+  const void* w = nullptr;
+  void* acc = nullptr;
+  void* ws = nullptr;
+  size_t ws_bytes = 0;
+  int64_t m = 0, n = 0, k = 0;
+  int64_t algo = -1;
+  int64_t ws_required = 0;
+};
+
+bool ensureLoaded(std::string* err) {
+  Api& a = api();
+  if (!a.loaded && err != nullptr) {
+    *err = a.error;
+  }
+  return a.loaded;
+}
+
+Plan* createPlan(const void* a,
+                 const void* w,
+                 void* acc,
+                 int64_t m,
+                 int64_t n,
+                 int64_t k,
+                 void* workspace,
+                 size_t workspace_bytes,
+                 int64_t pick,
+                 std::string* err) {
+  const Api& api_ = api();
+  if (!api_.loaded) {
+    *err = api_.error;
+    return nullptr;
+  }
+  Plan* p = new Plan();
+  p->a = a;
+  p->w = w;
+  p->acc = acc;
+  p->ws = workspace;
+  p->ws_bytes = workspace_bytes;
+  p->m = m;
+  p->n = n;
+  p->k = k;
+
+  auto fail = [&](const char* what, acblasStatus_t s) {
+    *err = std::string(what) + ": " + statusName(s);
+    destroyPlan(p);
+    return nullptr;
+  };
+
+  acblasStatus_t s = api_.create(&p->handle);
+  if (s != ACBLAS_STATUS_SUCCESS) return fail("acblasLtCreate", s);
+  s = api_.descCreate(&p->op, ACBLAS_COMPUTE_32I, HGGC_R_32I);
+  if (s != ACBLAS_STATUS_SUCCESS) return fail("matmulDescCreate", s);
+  acblasOperation_t trans = ACBLAS_OP_T;
+  s = api_.descSetAttr(p->op, ACBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans));
+  if (s != ACBLAS_STATUS_SUCCESS) return fail("set TRANSA", s);
+
+  s = api_.layoutCreate(&p->wd, HGGC_R_8I, k, n, k);
+  if (s == ACBLAS_STATUS_SUCCESS) s = api_.layoutCreate(&p->ad, HGGC_R_8I, k, m, k);
+  if (s == ACBLAS_STATUS_SUCCESS) s = api_.layoutCreate(&p->dd, HGGC_R_32I, n, m, n);
+  if (s != ACBLAS_STATUS_SUCCESS) return fail("layoutCreate", s);
+
+  s = api_.prefCreate(&p->pref);
+  if (s != ACBLAS_STATUS_SUCCESS) return fail("prefCreate", s);
+  size_t want = workspace_bytes;
+  s = api_.prefSetAttr(p->pref, ACBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &want, sizeof(want));
+  if (s != ACBLAS_STATUS_SUCCESS) return fail("prefSetAttr", s);
+
+  acblasLtMatmulHeuristicResult_t results[kMaxCandidates];
+  int nres = 0;
+  s = api_.heuristic(p->handle, p->op, p->wd, p->ad, p->dd, p->dd, p->pref, kMaxCandidates,
+                     results, &nres);
+  if (s != ACBLAS_STATUS_SUCCESS) return fail("heuristic", s);
+  int idx[kMaxCandidates];
+  int usable = 0;
+  for (int i = 0; i < nres; ++i) {
+    if (results[i].state == ACBLAS_STATUS_SUCCESS) {
+      idx[usable++] = i;
+    }
+  }
+  if (usable == 0) {
+    *err = "no usable IMMA algo (nres=" + std::to_string(nres) + ")";
+    destroyPlan(p);
+    return nullptr;
+  }
+  int eff = pick < 0 ? 0 : static_cast<int>(pick);
+  if (eff >= usable) {
+    eff = 0;
+  }
+  p->res = results[idx[eff]];
+  p->algo = static_cast<int64_t>(p->res.algo.data[0]);
+  p->ws_required = static_cast<int64_t>(p->res.workspaceSize);
+  return p;
+}
+
+void destroyPlan(Plan* p) {
+  if (p == nullptr) {
+    return;
+  }
+  const Api& a = api();
+  if (p->pref) a.prefDestroy(p->pref);
+  if (p->wd) a.layoutDestroy(p->wd);
+  if (p->ad) a.layoutDestroy(p->ad);
+  if (p->dd) a.layoutDestroy(p->dd);
+  if (p->op) a.descDestroy(p->op);
+  if (p->handle) a.destroy(p->handle);
+  delete p;
+}
+
+bool runGemm(Plan* p, void* stream, std::string* err) {
+  const Api& a = api();
+  int32_t alpha = 1, beta = 0;
+  void* wp = p->ws_bytes > 0 ? p->ws : nullptr;
+  acblasStatus_t s = a.matmul(p->handle,
+                              p->op,
+                              &alpha,
+                              p->w,
+                              p->wd,
+                              p->a,
+                              p->ad,
+                              &beta,
+                              p->acc,
+                              p->dd,
+                              p->acc,
+                              p->dd,
+                              &p->res.algo,
+                              wp,
+                              p->ws_bytes,
+                              reinterpret_cast<hggcStream_t>(stream));
+  if (s != ACBLAS_STATUS_SUCCESS) {
+    *err = std::string("acblasLtMatmul: ") + statusName(s);
+    return false;
+  }
+  return true;
+}
+
+bool runPlan(Plan* p,
+             const void* act_scale,
+             const void* w_scale,
+             void* out,
+             const void* bias,
+             bool has_bias,
+             int64_t rows,
+             void* stream,
+             std::string* err) {
+  if (!runGemm(p, stream, err)) {
+    return false;
+  }
+  invokeAcblasltInt8Dequant(reinterpret_cast<const int32_t*>(p->acc),
+                            reinterpret_cast<const float*>(act_scale),
+                            reinterpret_cast<const float*>(w_scale),
+                            bias,
+                            out,
+                            static_cast<int>(rows),
+                            static_cast<int>(p->n),
+                            has_bias,
+                            reinterpret_cast<cudaStream_t>(stream));
+  return true;
+}
+
+int64_t planAlgo(const Plan* p) {
+  return p->algo;
+}
+
+int64_t planWorkspaceRequired(const Plan* p) {
+  return p->ws_required;
+}
+
+}  // namespace acblaslt
+}  // namespace rtp_llm
+#endif

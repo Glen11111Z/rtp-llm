@@ -1,0 +1,42 @@
+// Copyright 2026 Alibaba Group Holding Limited.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#ifdef USE_PPU
+#include <torch/extension.h>
+
+namespace rtp_llm {
+
+// One int8 IMMA GEMM plus the dequantisation epilogue, in a single host call.
+// Holds the vendor handle/descriptors so per-step work is matmul + kernel only.
+class AcblasLtInt8Gemm {
+ public:
+  AcblasLtInt8Gemm(torch::Tensor A,
+                   torch::Tensor W,
+                   torch::Tensor acc,
+                   torch::Tensor workspace,
+                   int64_t pick);
+  ~AcblasLtInt8Gemm();
+
+  AcblasLtInt8Gemm(const AcblasLtInt8Gemm&) = delete;
+  AcblasLtInt8Gemm& operator=(const AcblasLtInt8Gemm&) = delete;
+
+  // Matmul + fused dequant of the first `rows` accumulator rows into bf16 out.
+  void run(torch::Tensor act_scale,
+           torch::Tensor w_scale,
+           torch::Tensor out,
+           int64_t rows,
+           torch::Tensor bias);
+
+  // Matmul only; leaves the int32 accumulator live for a fused downstream kernel.
+  void run_gemm();
+
+  int64_t algo() const;
+  int64_t workspace_required() const;
+
+ private:
+  struct Impl;
+  Impl* impl_;
+};
+
+}  // namespace rtp_llm
+#endif

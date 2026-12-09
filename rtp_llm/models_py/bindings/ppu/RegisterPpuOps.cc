@@ -3,6 +3,7 @@
 #include "rtp_llm/models_py/bindings/cuda/RegisterBaseBindings.hpp"
 #include "rtp_llm/models_py/bindings/cuda/RegisterAttnOpBindings.hpp"
 #include "rtp_llm/models_py/bindings/ppu/FusedRopeKVCacheOp.h"
+#include "rtp_llm/models_py/bindings/ppu/AcblasLtInt8GemmOp.h"
 #ifdef ENABLE_FP8
 #include "rtp_llm/models_py/bindings/cuda/kernels/scaled_fp8_quant.h"
 #endif
@@ -23,6 +24,20 @@ static void per_token_quant_fp8_stub(torch::Tensor input, torch::Tensor output_q
 
 void registerPyModuleOps(py::module& rtp_ops_m) {
 #ifdef USE_PPU
+    py::class_<rtp_llm::AcblasLtInt8Gemm>(rtp_ops_m, "AcblasLtInt8Gemm")
+        .def(py::init<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int64_t>(),
+             py::arg("A"), py::arg("W"), py::arg("acc"), py::arg("workspace"), py::arg("pick") = 0)
+        .def("run",
+             &rtp_llm::AcblasLtInt8Gemm::run,
+             py::call_guard<py::gil_scoped_release>(),
+             py::arg("act_scale"), py::arg("w_scale"), py::arg("out"),
+             py::arg("rows"), py::arg("bias") = torch::Tensor())
+        .def("run_gemm",
+             &rtp_llm::AcblasLtInt8Gemm::run_gemm,
+             py::call_guard<py::gil_scoped_release>())
+        .def("algo", &rtp_llm::AcblasLtInt8Gemm::algo)
+        .def("workspace_required", &rtp_llm::AcblasLtInt8Gemm::workspace_required);
+
     rtp_ops_m.def("ppu_silu_and_mul_post_quant_mxfp4",
                   [](torch::Tensor gate_up, py::object swiglu_limit) {
                       const bool apply_swiglu_limit = !swiglu_limit.is_none();

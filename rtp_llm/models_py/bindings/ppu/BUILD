@@ -54,6 +54,30 @@ cc_library(
 )
 
 cc_library(
+    name = "acblaslt_int8_gemm_op",
+    srcs = [
+        "AcblasLtInt8GemmOp.cc",
+        "acblaslt_runtime.cc",
+    ],
+    hdrs = [
+        "AcblasLtInt8GemmOp.h",
+        "acblaslt_runtime.h",
+    ],
+    copts = cuda_copts(),
+    deps = [
+        "//3rdparty/ppu_sdk:ppu_sdk_hdrs",
+        "//rtp_llm/models_py/bindings/common:common",
+        "//rtp_llm/models_py/bindings/ppu/kernels:ppu_acblaslt_int8_dequant",
+    ] + torch_deps(),
+    target_compatible_with = select({
+        "@//:using_ppu": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
+    alwayslink = 1,
+)
+
+cc_library(
     name = "ppu_bindings_register",
     srcs = [
         "RegisterPpuOps.cc",
@@ -71,6 +95,7 @@ cc_library(
         ":no_block_copy",
         ":ppu_silu_mul_mxfp4_op",
         ":ppu_rope_kvcache_op",
+        ":acblaslt_int8_gemm_op",
     ],
     visibility = ["//visibility:public"],
     alwayslink = 1,

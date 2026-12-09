@@ -98,6 +98,40 @@ def _diag_stream() -> str:
         return f"stream_error={exc!r}"
 
 _SDK_INCLUDE = ["/usr/local/PPU_SDK/include", "/usr/local/PPU_SDK/CUDA_SDK/include"]
+_PREBUILT = None
+_PREBUILT_CHECKED = False
+_PREBUILT_LOCK = threading.Lock()
+
+
+def _load_prebuilt():
+    """Return the in-repo pybind op class, or None.
+
+    Prefer the precompiled ``librtp_compute_ops`` op: it fuses GEMM+dequant into
+    one host call and needs no runtime cpp_extension compile. Set
+    PPU_INT8_ACBLASLT_PREBUILT=0 to force the JIT extension for comparison.
+    """
+    global _PREBUILT, _PREBUILT_CHECKED
+    if _PREBUILT_CHECKED:
+        return _PREBUILT
+    with _PREBUILT_LOCK:
+        if _PREBUILT_CHECKED:
+            return _PREBUILT
+        _PREBUILT_CHECKED = True
+        if os.environ.get("PPU_INT8_ACBLASLT_PREBUILT", "1") == "0":
+            _diag("prebuilt op disabled by env")
+            return None
+        try:
+            from librtp_compute_ops.rtp_llm_ops import (
+                AcblasLtInt8Gemm as _PrebuiltGemm,
+            )
+
+            _PREBUILT = _PrebuiltGemm
+            _diag("prebuilt librtp_compute_ops AcblasLtInt8Gemm available")
+        except Exception:
+            _diag(f"prebuilt op unavailable: {traceback.format_exc()}")
+    return _PREBUILT
+
+
 _SDK_LDFLAGS = [
     "-L/usr/local/PPU_SDK/lib",
     "-lacblasLt",
@@ -117,6 +151,9 @@ _BASES_LOCK = threading.Lock()
 # faster in microbenchmarks but selects different algos at some M and was not
 # stable on the pod driver.
 _ALGO_PICK = 0
+# pybind's torch::Tensor caster rejects Python None, so "no bias" is an
+# undefined-in-effect (0-element) tensor; the op treats numel()==0 as absent.
+_NO_BIAS = torch.Tensor()
 _DEQUANT_BLOCK = 256
 _DEQUANT_WARPS = 4
 
@@ -544,7 +581,8 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         global _warm_failed_logged
         _diag(f"init linear n={self.n} k={self.k} {_diag_stream()}")
         try:
-            _load_ext()
+            if _load_prebuilt() is None:
+                _load_ext()
         except Exception:
             self._acblas_disabled = True
             if not _warm_failed_logged:
@@ -613,7 +651,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
             q = torch.zeros((8, self.k), dtype=torch.int8, device=dev)
             acc = torch.zeros((8, self.n), dtype=torch.int32, device=dev)
             gemm = self._acblas_state(q, acc)
-            gemm.run()
+            self._run_gemm_only(gemm)
             torch.cuda.synchronize(dev)
             _diag(
                 f"selftest OK n={self.n} k={self.k} algo={gemm.algo()} "
@@ -635,14 +673,24 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         ptrs = (q.data_ptr(), acc.data_ptr(), self.weight.data_ptr())
         if state is not None and state[0] == ptrs:
             return state[1]
-        ext = _load_ext()
-        gemm = ext.Int8Gemm(
-            q,
-            self.weight,
-            acc,
-            _shared_workspace(q.device),
-            _ALGO_PICK,
-        )
+        prebuilt = _load_prebuilt()
+        if prebuilt is not None:
+            gemm = prebuilt(
+                q,
+                self.weight,
+                acc,
+                _shared_workspace(q.device),
+                _ALGO_PICK,
+            )
+        else:
+            ext = _load_ext()
+            gemm = ext.Int8Gemm(
+                q,
+                self.weight,
+                acc,
+                _shared_workspace(q.device),
+                _ALGO_PICK,
+            )
         states[key] = (ptrs, gemm)
         if key not in _diag_states:
             _diag_states.add(key)
@@ -685,13 +733,15 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         if rows == 0:
             return input_q.new_empty(output_shape, dtype=output_dtype)
 
-        acc = self._gemm_into_acc(input_q)
+        pad = _pad_rows(rows)
+        input_q_gemm = input_q
+        if pad > rows:
+            if _can_extend(input_q, pad):
+                input_q_gemm = input_q.as_strided((pad, self.k), (self.k, 1))
+            else:
+                pad = rows
+        acc = None if self._acblas_disabled else _acc_scratch(pad, self.n, input_q.device)
         if acc is None:
-            return super().forward_quantized(
-                input_q, input_scale, output_dtype=output_dtype
-            )
-        acc_rows = acc if acc.shape[0] == rows else _acc_scratch(rows, self.n, input_q.device)
-        if acc_rows is None:
             return super().forward_quantized(
                 input_q, input_scale, output_dtype=output_dtype
             )
@@ -704,12 +754,69 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
             or not out.is_contiguous()
         ):
             out = None
-        output = out if out is not None else input_q.new_empty((rows, self.n), dtype=torch.bfloat16)
         bias = self.bias if self.bias is not None else None
+
+        # Precompiled op: one C++ call does matmul + dequant, skipping the
+        # Python/Triton epilogue launch entirely.
+        if (
+            _load_prebuilt() is not None
+            and output_dtype == torch.bfloat16
+            and (bias is None or bias.dtype == torch.bfloat16)
+        ):
+            output = (
+                out
+                if out is not None
+                else input_q.new_empty((rows, self.n), dtype=torch.bfloat16)
+            )
+            try:
+                _set_inflight(f"fused gemm n={self.n} k={self.k} rows={rows}")
+                gemm = self._acblas_state(input_q_gemm, acc)
+                gemm.run(
+                    input_scale,
+                    self.weight_scale,
+                    output,
+                    rows,
+                    bias if bias is not None else _NO_BIAS,
+                )
+                _clear_inflight()
+            except Exception:
+                _clear_inflight()
+                self._acblas_disabled = True
+                _diag(
+                    f"fused gemm FAILED n={self.n} k={self.k} M={rows}: "
+                    f"{traceback.format_exc()}"
+                )
+                logger.exception("acblasLt fused INT8 GEMM failed; using DeepGEMM")
+                return super().forward_quantized(
+                    input_q, input_scale, output_dtype=output_dtype
+                )
+            return output if output.shape == output_shape else output.view(output_shape)
+
+        acc = self._gemm_into_acc(input_q)
+        if acc is None:
+            return super().forward_quantized(
+                input_q, input_scale, output_dtype=output_dtype
+            )
+        acc_rows = acc if acc.shape[0] == rows else _acc_scratch(rows, self.n, input_q.device)
+        if acc_rows is None:
+            return super().forward_quantized(
+                input_q, input_scale, output_dtype=output_dtype
+            )
+
+        output = out if out is not None else input_q.new_empty((rows, self.n), dtype=torch.bfloat16)
         _dequant(acc_rows, input_scale, self.weight_scale, output, bias=bias)
         if output.dtype != output_dtype:
             output = output.to(output_dtype)
         return output if output.shape == output_shape else output.view(output_shape)
+
+    @staticmethod
+    def _run_gemm_only(gemm) -> None:
+        """Matmul without the epilogue (prebuilt op exposes run_gemm separately)."""
+        run_gemm = getattr(gemm, "run_gemm", None)
+        if run_gemm is not None:
+            run_gemm()
+        else:
+            gemm.run()
 
     def _gemm_into_acc(self, input_q: torch.Tensor):
         """Run the GEMM for ``input_q`` and return the padded int32 accumulator.
@@ -734,7 +841,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         try:
             _set_inflight(f"gemm n={self.n} k={self.k} rows={rows}")
             gemm = self._acblas_state(input_q_gemm, acc)
-            gemm.run()
+            self._run_gemm_only(gemm)
             _clear_inflight()
         except Exception:
             _clear_inflight()
