@@ -1,16 +1,23 @@
 """Register the PPU FA3 attention backends with the open-source factory.
 
-The attention package builds its device-specific implementation lists and then
-passes them to the ``attention`` backend hook registered here.
+The open-source attention package picks its implementations in a
+``get_device_type()`` branch, which must not grow a PPU arm. Instead it drains
+the ``attention`` backend slot after building its lists, so register a hook
+here and let it hand the lists over.
 
-The factory considers implementations in list order. FA3 inserts its backends
-before the FlashInfer implementations. The factory checks each backend's
-supported roles, model configuration, and runtime availability.
+Ordering in those lists is priority: earlier wins. FA3 inserts at the front to
+outrank the FlashInfer impls the open-source CUDA branch appends (PPU is not
+ROCm, so it takes that branch). Each impl still self-filters via
+``support_parallelism_config`` / its own availability check, so FA3 losing
+flash_attn_3 falls back to FlashInfer rather than failing.
 
 Every backend is env-gated: set PPU_USE_FA3_DECODE / PPU_USE_FA3_PREFILL /
 PPU_USE_FA3_VERIFY to 0 to disable it.
-Set PPU_USE_FA3_FULL_PREFILL_GRAPH=1 to opt into FA3 generation-prefill
-graphs. This also requires PPU_USE_FA3_PREFILL to be enabled.
+Set PPU_USE_FA3_FULL_PREFILL_GRAPH=1 to opt into the dedicated PPU FA3
+generation-prefill graph backend. It is checked before the regular FA3 paged
+prefill backend and is selected only when its support checks pass; otherwise
+the factory continues through the remaining prefill candidates. The graph
+backend also requires PPU_USE_FA3_PREFILL to remain enabled.
 """
 
 import logging
