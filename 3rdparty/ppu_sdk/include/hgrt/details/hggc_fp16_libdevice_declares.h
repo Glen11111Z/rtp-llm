@@ -1,15 +1,30 @@
-/*===---- hggc_fp16_libdevice_declares.h ---------------------------===
+/*
+ * Copyright (c) 2022-2026 T-Head (Shanghai) Semiconductor Co., Ltd.
+ * All rights reserved.
  *
- * decls for fp16 libdevice functions
- * Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
- * See https://llvm.org/LICENSE.txt for license information.
- * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ * This software and the accompanying documentation are proprietary to
+ * T-Head and are furnished pursuant to, and subject to, a written
+ * license agreement executed between T-Head and the recipient.
+ * Unauthorized copying, distribution, or disclosure in whole or in
+ * part is strictly prohibited.
  *
- *===-----------------------------------------------------------------------===
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS. T-HEAD EXPRESSLY
+ * DISCLAIMS ALL WARRANTIES, WHETHER EXPRESS, IMPLIED, STATUTORY, OR
+ * OTHERWISE, INCLUDING BUT NOT LIMITED TO WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND
+ * NON-INFRINGEMENT.
+ *
+ * IN NO EVENT SHALL T-HEAD BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES ARISING
+ * OUT OF OR IN CONNECTION WITH THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGES.
+ *
+ * Recipients are required to retain this notice in all copies and
+ * derivative works.
  */
 
 #if !defined(__HGGC_INCLUDE_COMPILER_INTERNAL_HEADERS__)
-#warning "hgrt/details/hggc_fp16_libdevice_declares.h is an internal header file and must not be used directly.  Please use hggc_runtime.h instead."
+#warning "hgrt/details/hggc_fp16_libdevice_declares.h is for internal use, always inlucde hggc_runtime.h"
 #define __HGGC_INCLUDE_COMPILER_INTERNAL_HEADERS__
 #define __UNDEF_HGGC_INCLUDE_COMPILER_INTERNAL_HEADERS_HGGC_FP16_LIBDEVICE_DECLARES_H__
 #endif
@@ -234,6 +249,8 @@ __DEVICE__ __half __ppukernel_ldcv_f16(const __half* ptr);
 __DEVICE__ __half2 __ppukernel_ldcv_2f16(const __half2* ptr);
 __DEVICE__ __half __ppukernel_ldg_f16(const __half* ptr);
 __DEVICE__ __half2 __ppukernel_ldg_2f16(const __half2* ptr);
+__DEVICE__ __half __ppukernel_ld_smem_f16(const __half* ptr);
+__DEVICE__ __half2 __ppukernel_ld_smem_2f16(const __half2* ptr);
 __DEVICE__ __half __ppukernel_ldlu_f16(const __half* ptr);
 __DEVICE__ __half2 __ppukernel_ldlu_2f16(const __half2* ptr);
 __DEVICE__ __half __ppukernel_ldce_f16(const __half* ptr);
@@ -339,6 +356,11 @@ __DEVICE__ __half2 __ppumath_rsqrt_2f16(const __half2 a);
 __DEVICE__ __half2 __ppumath_sin_2f16(const __half2 a);
 __DEVICE__ __half2 __ppumath_sqrt_2f16(const __half2 a);
 __DEVICE__ __half2 __ppumath_trunc_2f16(const __half2 h);
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// float Math Functions
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+__DEVICE__ float __ppumath_tanh_f32(const float h);
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Atomic op

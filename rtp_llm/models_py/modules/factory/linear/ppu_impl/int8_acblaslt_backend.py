@@ -571,6 +571,14 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
     # must fall back to DeepGEMM above this, silently.
     max_int32_rows = _MAX_ROWS
 
+    def _maybe_warmup(self) -> None:
+        """Skip the inherited DeepGEMM warmup: this layer never calls it.
+
+        The base class JITs DeepGEMM kernels during model load; in acb mode
+        that only lengthens startup (and mixes two GEMM stacks in-process).
+        """
+        _diag(f"skip deepgemm warmup n={self.n} k={self.k}")
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._acblas_states = {}
@@ -579,7 +587,10 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         # Compile during model load, never on the first request: a ~40 s JIT
         # build inside a request can trip the worker watchdog.
         global _warm_failed_logged
-        _diag(f"init linear n={self.n} k={self.k} {_diag_stream()}")
+        _diag(
+            f"init linear n={self.n} k={self.k} {_diag_stream()} "
+            f"env_backend={os.environ.get('PPU_INT8_GEMM_BACKEND')}"
+        )
         try:
             if _load_prebuilt() is None:
                 _load_ext()
@@ -742,9 +753,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
                 pad = rows
         acc = None if self._acblas_disabled else _acc_scratch(pad, self.n, input_q.device)
         if acc is None:
-            return super().forward_quantized(
-                input_q, input_scale, output_dtype=output_dtype
-            )
+            return self._dg_forward(input_q, input_scale, output_dtype)
 
         if out is not None and (
             output_dtype != torch.bfloat16
@@ -787,27 +796,31 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
                     f"{traceback.format_exc()}"
                 )
                 logger.exception("acblasLt fused INT8 GEMM failed; using DeepGEMM")
-                return super().forward_quantized(
-                    input_q, input_scale, output_dtype=output_dtype
-                )
+                return self._dg_forward(input_q, input_scale, output_dtype)
             return output if output.shape == output_shape else output.view(output_shape)
 
         acc = self._gemm_into_acc(input_q)
         if acc is None:
-            return super().forward_quantized(
-                input_q, input_scale, output_dtype=output_dtype
-            )
+            return self._dg_forward(input_q, input_scale, output_dtype)
         acc_rows = acc if acc.shape[0] == rows else _acc_scratch(rows, self.n, input_q.device)
         if acc_rows is None:
-            return super().forward_quantized(
-                input_q, input_scale, output_dtype=output_dtype
-            )
+            return self._dg_forward(input_q, input_scale, output_dtype)
 
         output = out if out is not None else input_q.new_empty((rows, self.n), dtype=torch.bfloat16)
         _dequant(acc_rows, input_scale, self.weight_scale, output, bias=bias)
         if output.dtype != output_dtype:
             output = output.to(output_dtype)
         return output if output.shape == output_shape else output.view(output_shape)
+
+    def _dg_forward(self, input_q, input_scale, output_dtype):
+        """DeepGEMM fallback, marked in-flight so the watchdog covers its JIT."""
+        _set_inflight(f"dg fallback n={self.n} k={self.k} rows={input_q.shape[0]}")
+        try:
+            return super().forward_quantized(
+                input_q, input_scale, output_dtype=output_dtype
+            )
+        finally:
+            _clear_inflight()
 
     @staticmethod
     def _run_gemm_only(gemm) -> None:

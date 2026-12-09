@@ -4,6 +4,7 @@
 
 #ifdef USE_PPU
 #include <acblasLt.h>
+#include <acompute_version.h>
 #include <hggc_library_types.h>
 
 #include <cstdio>
@@ -80,7 +81,7 @@ Api& api() {
       if (path == nullptr || path[0] == '\0') {
         continue;
       }
-      lib = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+      lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
       if (lib != nullptr) {
         used = path;
         break;
@@ -92,6 +93,11 @@ Api& api() {
       return out;
     }
     std::fprintf(stderr, "[acblaslt-int8] loaded %s\n", used);
+    using VersionFn = size_t (*)();
+    if (auto v = reinterpret_cast<VersionFn>(dlsym(lib, "acblasLtGetVersion"))) {
+      std::fprintf(stderr, "[acblaslt-int8] libacblasLt version %zu (built with ACOMPUTE %d.%d.%d)\n",
+                   v(), ACOMPUTE_MAJOR, ACOMPUTE_MINOR, ACOMPUTE_PATCHLEVEL);
+    }
     bool ok = bindSym(lib, out.create, "acblasLtCreate", &out.error) &&
               bindSym(lib, out.destroy, "acblasLtDestroy", &out.error) &&
               bindSym(lib, out.descCreate, "acblasLtMatmulDescCreate", &out.error) &&

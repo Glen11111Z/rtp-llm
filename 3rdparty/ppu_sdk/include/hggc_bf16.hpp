@@ -1,6 +1,27 @@
 /*
-* hggc_bf16.hpp
-*/
+ * Copyright (c) 2022-2026 T-Head (Shanghai) Semiconductor Co., Ltd.
+ * All rights reserved.
+ *
+ * This software and the accompanying documentation are proprietary to
+ * T-Head and are furnished pursuant to, and subject to, a written
+ * license agreement executed between T-Head and the recipient.
+ * Unauthorized copying, distribution, or disclosure in whole or in
+ * part is strictly prohibited.
+ *
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS. T-HEAD EXPRESSLY
+ * DISCLAIMS ALL WARRANTIES, WHETHER EXPRESS, IMPLIED, STATUTORY, OR
+ * OTHERWISE, INCLUDING BUT NOT LIMITED TO WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND
+ * NON-INFRINGEMENT.
+ *
+ * IN NO EVENT SHALL T-HEAD BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES ARISING
+ * OUT OF OR IN CONNECTION WITH THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGES.
+ *
+ * Recipients are required to retain this notice in all copies and
+ * derivative works.
+ */
 
 #if !defined(__HGGC_BF16_HPP__)
 #define __HGGC_BF16_HPP__
@@ -9,13 +30,11 @@
 #error "Do not include this file directly. Instead, include hggc_bf16.h."
 #endif
 
-/* Set up function decorations */
 #if defined(__HGGCCC__)
 #include "hgrt/details/hggc_bf16_libdevice_declares.h"
 #endif /* defined(__HGGCCC__) */
 
 
-/* All other definitions in this file are only visible to C++ compilers */
 #if defined(__cplusplus)
 
 #define HGGCRT_INF_BF16            __ushort_as_bfloat16((unsigned short)0x7F80U)
@@ -44,8 +63,8 @@
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16 &__ppu_bfloat16::operator=(const __ppu_bfloat16_raw &hr) { __x = hr.x; return *this; }
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ volatile __ppu_bfloat16 &__ppu_bfloat16::operator=(const __ppu_bfloat16_raw &hr) volatile { __x = hr.x; return *this; }
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ volatile __ppu_bfloat16 &__ppu_bfloat16::operator=(const volatile __ppu_bfloat16_raw &hr) volatile { __x = hr.x; return *this; }
-    __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::operator __ppu_bfloat16_raw() const { __ppu_bfloat16_raw ret; ret.x = __x; return ret; }
-    __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::operator __ppu_bfloat16_raw() const volatile { __ppu_bfloat16_raw ret; ret.x = __x; return ret; }
+    __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::operator __ppu_bfloat16_raw() const { __ppu_bfloat16_raw out; out.x = __x; return out; }
+    __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::operator __ppu_bfloat16_raw() const volatile { __ppu_bfloat16_raw out; out.x = __x; return out; }
 
 #if !defined(__HGGC_NO_BFLOAT16_CONVERSIONS__)
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::__ppu_bfloat16(const float f) { __x = __float2bfloat16(f).__x;  }
@@ -54,12 +73,6 @@
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16 &__ppu_bfloat16::operator=(const float f) { __x = __float2bfloat16(f).__x; return *this; }
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16 &__ppu_bfloat16::operator=(const double f) { __x = __double2bfloat16(f).__x; return *this; }
 
-/*
- * Implicit type conversions to/from integer types were only available to nvcc compilation.
- * Introducing them for all compilers is a potentially breaking change that may affect
- * overloads resolution and will require users to update their code.
- * Define __HGGC_BF16_DISABLE_IMPLICIT_INTEGER_CONVERTS_FOR_HOST_COMPILERS__ to opt-out.
- */
 #if !(defined __HGGC_BF16_DISABLE_IMPLICIT_INTEGER_CONVERTS_FOR_HOST_COMPILERS__) || (defined __HGGCCC__)
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::__ppu_bfloat16(short val) { __x = __short2bfloat16_rn(val).__x;  }
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::__ppu_bfloat16(unsigned short val) { __x = __ushort2bfloat16_rn(val).__x;  }
@@ -86,47 +99,47 @@
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::operator signed char() const { return __bfloat162char_rz(*this); }
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::operator unsigned char() const { return __bfloat162uchar_rz(*this); }
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::operator char() const {
-        char value;
-        
-        if (((char)-1) < (char)0)
+        const bool char_is_signed = ((char)-1) < (char)0;
+        char ch;
+        if (char_is_signed)
         {
-            value = static_cast<char>(__bfloat162char_rz(*this));
+            ch = static_cast<char>(__bfloat162char_rz(*this));
         }
         else
         {
-            value = static_cast<char>(__bfloat162uchar_rz(*this));
+            ch = static_cast<char>(__bfloat162uchar_rz(*this));
         }
-        return value;
+        return ch;
     }
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::operator short() const { return __bfloat162short_rz(*this); }
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::operator unsigned short() const { return __bfloat162ushort_rz(*this); }
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::operator int() const { return __bfloat162int_rz(*this); }
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::operator unsigned int() const { return __bfloat162uint_rz(*this); }
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::operator long() const {
-        long retval;
+        long result_val;
         
         if (sizeof(long) == sizeof(long long))
         {
-            retval = static_cast<long>(__bfloat162ll_rz(*this));
+            result_val = static_cast<long>(__bfloat162ll_rz(*this));
         }
         else
         {
-            retval = static_cast<long>(__bfloat162int_rz(*this));
+            result_val = static_cast<long>(__bfloat162int_rz(*this));
         }
-        return retval;
+        return result_val;
     }
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::operator unsigned long() const {
-        unsigned long retval;
+        unsigned long result_val;
         
         if (sizeof(unsigned long) == sizeof(unsigned long long))
         {
-            retval = static_cast<unsigned long>(__bfloat162ull_rz(*this));
+            result_val = static_cast<unsigned long>(__bfloat162ull_rz(*this));
         }
         else
         {
-            retval = static_cast<unsigned long>(__bfloat162uint_rz(*this));
+            result_val = static_cast<unsigned long>(__bfloat162uint_rz(*this));
         }
-        return retval;
+        return result_val;
     }
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::operator long long() const { return __bfloat162ll_rz(*this); }
     __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat16::operator unsigned long long() const { return __bfloat162ull_rz(*this); }
@@ -164,29 +177,27 @@ __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat16 &operator+=(__ppu_b
 __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat16 &operator-=(__ppu_bfloat16 &lh, const __ppu_bfloat16 &rh) { lh = __hsub(lh, rh); return lh; }
 __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat16 &operator*=(__ppu_bfloat16 &lh, const __ppu_bfloat16 &rh) { lh = __hmul(lh, rh); return lh; }
 __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat16 &operator/=(__ppu_bfloat16 &lh, const __ppu_bfloat16 &rh) { lh = __hdiv(lh, rh); return lh; }
-__HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat16 &operator++(__ppu_bfloat16 &h)      { __ppu_bfloat16_raw one; one.x = 0x3F80U; h += one; return h; }
-__HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat16 &operator--(__ppu_bfloat16 &h)      { __ppu_bfloat16_raw one; one.x = 0x3F80U; h -= one; return h; }
+__HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat16 &operator++(__ppu_bfloat16 &h)      { __ppu_bfloat16_raw unit_val; unit_val.x = 0x3F80U; h += unit_val; return h; }
+__HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat16 &operator--(__ppu_bfloat16 &h)      { __ppu_bfloat16_raw unit_val; unit_val.x = 0x3F80U; h -= unit_val; return h; }
 __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat16  operator++(__ppu_bfloat16 &h, const int ignored)
 {
-    // ignored on purpose. Parameter only needed to distinguish the function declaration from other types of operators.
     static_cast<void>(ignored);
 
-    const __ppu_bfloat16 ret = h;
-    __ppu_bfloat16_raw one;
-    one.x = 0x3F80U;
-    h += one;
-    return ret;
+    const __ppu_bfloat16 prev_val = h;
+    __ppu_bfloat16_raw unit_val;
+    unit_val.x = 0x3F80U;
+    h += unit_val;
+    return prev_val;
 }
 __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat16  operator--(__ppu_bfloat16 &h, const int ignored)
 {
-    // ignored on purpose. Parameter only needed to distinguish the function declaration from other types of operators.
     static_cast<void>(ignored);
 
-    const __ppu_bfloat16 ret = h;
-    __ppu_bfloat16_raw one;
-    one.x = 0x3F80U;
-    h -= one;
-    return ret;
+    const __ppu_bfloat16 prev_val = h;
+    __ppu_bfloat16_raw unit_val;
+    unit_val.x = 0x3F80U;
+    h -= unit_val;
+    return prev_val;
 }
 __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat16 operator+(const __ppu_bfloat16 &h) { return h; }
 __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat16 operator-(const __ppu_bfloat16 &h) { return __hneg(h); }
@@ -208,7 +219,7 @@ __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat162::__ppu_bfloat162(const 
 __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat162 &__ppu_bfloat162::operator=(const __ppu_bfloat162 &src) { __BFLOAT162_TO_UI(*this) = __BFLOAT162_TO_CUI(src); return *this; }
 __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat162::__ppu_bfloat162(const __ppu_bfloat162_raw &h2r ) { __BFLOAT162_TO_UI(*this) = __BFLOAT162_TO_CUI(h2r); }
 __HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat162 &__ppu_bfloat162::operator=(const __ppu_bfloat162_raw &h2r) { __BFLOAT162_TO_UI(*this) = __BFLOAT162_TO_CUI(h2r); return *this; }
-__HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat162::operator __ppu_bfloat162_raw() const { __ppu_bfloat162_raw ret; ret.x = 0U; ret.y = 0U; __BFLOAT162_TO_UI(ret) = __BFLOAT162_TO_CUI(*this); return ret; }
+__HGGC_HOSTDEVICE__ __HGGC_BF16_INLINE__ __ppu_bfloat162::operator __ppu_bfloat162_raw() const { __ppu_bfloat162_raw out; out.x = 0U; out.y = 0U; __BFLOAT162_TO_UI(out) = __BFLOAT162_TO_CUI(*this); return out; }
 
 #if !defined(__HGGC_NO_BFLOAT162_OPERATORS__)
 __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat162 operator+(const __ppu_bfloat162 &lh, const __ppu_bfloat162 &rh) { return __hadd2(lh, rh); }
@@ -219,31 +230,29 @@ __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat162& operator+=(__ppu_
 __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat162& operator-=(__ppu_bfloat162 &lh, const __ppu_bfloat162 &rh) { lh = __hsub2(lh, rh); return lh; }
 __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat162& operator*=(__ppu_bfloat162 &lh, const __ppu_bfloat162 &rh) { lh = __hmul2(lh, rh); return lh; }
 __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat162& operator/=(__ppu_bfloat162 &lh, const __ppu_bfloat162 &rh) { lh = __h2div(lh, rh); return lh; }
-__HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat162 &operator++(__ppu_bfloat162 &h)      { __ppu_bfloat162_raw one; one.x = 0x3F80U; one.y = 0x3F80U; h = __hadd2(h, one); return h; }
-__HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat162 &operator--(__ppu_bfloat162 &h)      { __ppu_bfloat162_raw one; one.x = 0x3F80U; one.y = 0x3F80U; h = __hsub2(h, one); return h; }
+__HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat162 &operator++(__ppu_bfloat162 &h)      { __ppu_bfloat162_raw unit_val; unit_val.x = 0x3F80U; unit_val.y = 0x3F80U; h = __hadd2(h, unit_val); return h; }
+__HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat162 &operator--(__ppu_bfloat162 &h)      { __ppu_bfloat162_raw unit_val; unit_val.x = 0x3F80U; unit_val.y = 0x3F80U; h = __hsub2(h, unit_val); return h; }
 __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat162  operator++(__ppu_bfloat162 &h, const int ignored)
 {
-    // ignored on purpose. Parameter only needed to distinguish the function declaration from other types of operators.
     static_cast<void>(ignored);
 
-    const __ppu_bfloat162 ret = h;
-    __ppu_bfloat162_raw one;
-    one.x = 0x3F80U;
-    one.y = 0x3F80U;
-    h = __hadd2(h, one);
-    return ret;
+    const __ppu_bfloat162 prev_val = h;
+    __ppu_bfloat162_raw unit_val;
+    unit_val.x = 0x3F80U;
+    unit_val.y = 0x3F80U;
+    h = __hadd2(h, unit_val);
+    return prev_val;
 }
 __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat162  operator--(__ppu_bfloat162 &h, const int ignored)
 {
-    // ignored on purpose. Parameter only needed to distinguish the function declaration from other types of operators.
     static_cast<void>(ignored);
 
-    const __ppu_bfloat162 ret = h;
-    __ppu_bfloat162_raw one;
-    one.x = 0x3F80U;
-    one.y = 0x3F80U;
-    h = __hsub2(h, one);
-    return ret;
+    const __ppu_bfloat162 prev_val = h;
+    __ppu_bfloat162_raw unit_val;
+    unit_val.x = 0x3F80U;
+    unit_val.y = 0x3F80U;
+    h = __hsub2(h, unit_val);
+    return prev_val;
 }
 __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat162 operator+(const __ppu_bfloat162 &h) { return h; }
 __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ __ppu_bfloat162 operator-(const __ppu_bfloat162 &h) { return __hneg2(h); }
@@ -255,7 +264,6 @@ __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ bool operator>=(const __ppu_bfloat
 __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ bool operator<=(const __ppu_bfloat162 &lh, const __ppu_bfloat162 &rh) { return __hble2(lh, rh); }
 #endif /* !defined(__HGGC_NO_BFLOAT162_OPERATORS__) */
 
-/* Restore -Weffc++ warnings from here on */
 #if defined(__GNUC__)
 #if __GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 6)
 #pragma GCC diagnostic pop
@@ -265,165 +273,29 @@ __HGGC_HOSTDEVICE__ __HGGC_BF16_FORCEINLINE__ bool operator<=(const __ppu_bfloat
 #undef __HGGC_HOSTDEVICE__
 #undef __HGGC_ALIGN__
 #if !defined(__LIBPPUDEVICE_INTERNAL__)
-__HGGC_HOSTDEVICE_BF16_DECL__ unsigned short __internal_float2bfloat16(const float f, unsigned int &sign, unsigned int &remainder)
+__HGGC_HOSTDEVICE_BF16_DECL__ unsigned short __internal_float2bfloat16(const float f, unsigned int &sign, unsigned int &trailing_bits)
 {
-    unsigned int x;
+    unsigned int ieee_encoding;
 
 #if defined(__HGGC_ARCH__)
-    x = __float_as_uint(f);
+    ieee_encoding = __float_as_uint(f);
 #elif defined(__HGGCCC__)
-    (void)memcpy(&x, &f, sizeof(f));
+    (void)memcpy(&ieee_encoding, &f, sizeof(f));
 #else
-    (void)std::memcpy(&x, &f, sizeof(f));
+    (void)std::memcpy(&ieee_encoding, &f, sizeof(f));
 #endif
 
-    if ((x & 0x7fffffffU) > 0x7f800000U) {
+    const unsigned int exp_and_frac = ieee_encoding & 0x7fffffffU;
+
+    if (exp_and_frac > 0x7f800000U) {
         sign = 0U;
-        remainder = 0U;
+        trailing_bits = 0U;
         return static_cast<unsigned short>(0x7fffU);
     }
-    sign = x >> 31U;
-    remainder = x << 16U;
-    return static_cast<unsigned short>(x >> 16U);
-}
 
-__HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __double2bfloat16(const double x)
-{
-    float f = static_cast<float>(x);
-    const double d = static_cast<double>(f);
-    unsigned int u;
-#if defined(__HGGC_ARCH__)
-    return __US_AS_BF(__ppukernel_double2bfloat16_bf16(x));
-#elif defined(__HGGCCC__)
-    (void)memcpy(&u, &f, sizeof(f));
-#else
-    (void)std::memcpy(&u, &f, sizeof(f));
-#endif
-    bool x_is_not_nan = ((u << (unsigned)1U) <= (unsigned)0xFF000000U);
-
-
-    if ((x > 0.0) && (d > x)) {
-        u--;
-    }
-    if ((x < 0.0) && (d < x)) {
-        u--;
-    }
-    if ((d != x) && x_is_not_nan) {
-        u |= 1U;
-    }
-
-#if defined(__HGGC_ARCH__)
-    f = __int_as_float(static_cast<int>(u));
-#elif defined(__HGGCCC__)
-    (void)memcpy(&f, &u, sizeof(f));
-#else
-    (void)std::memcpy(&f, &u, sizeof(f));
-#endif
-
-    return __float2bfloat16(f);
-}
-
-__HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __float2bfloat16(const float a)
-{
-    __ppu_bfloat16 val;
-#if __HGGC_ARCH__
-    val = __US_AS_BF(__ppukernel_float2bfloat16_bf16(a));
-#else
-    __ppu_bfloat16_raw r;
-    unsigned int sign = 0U;
-    unsigned int remainder = 0U;
-    r.x = __internal_float2bfloat16(a, sign, remainder);
-    if ((remainder > 0x80000000U) || ((remainder == 0x80000000U) && ((r.x & 0x1U) != 0U))) {
-        r.x++;
-    }
-    val = r;
-#endif
-    return val;
-}
-__HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __float2bfloat16_rn(const float a)
-{
-    __ppu_bfloat16 val;
-#if __HGGC_ARCH__
-    val = __US_AS_BF(__ppukernel_float2bfloat16_rn_bf16(a));
-#else
-    __ppu_bfloat16_raw r;
-    unsigned int sign = 0U;
-    unsigned int remainder = 0U;
-    r.x = __internal_float2bfloat16(a, sign, remainder);
-    if ((remainder > 0x80000000U) || ((remainder == 0x80000000U) && ((r.x & 0x1U) != 0U))) {
-        r.x++;
-    }
-    val = r;
-#endif
-    return val;
-}
-__HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __float2bfloat16_rz(const float a)
-{
-    __ppu_bfloat16 val;
-#if __HGGC_ARCH__
-    val = __US_AS_BF(__ppukernel_float2bfloat16_rz_bf16(a));
-#else
-    __ppu_bfloat16_raw r;
-    unsigned int sign = 0U;
-    unsigned int remainder = 0U;
-    r.x = __internal_float2bfloat16(a, sign, remainder);
-    val = r;
-#endif
-    return val;
-}
-__HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __float2bfloat16_rd(const float a)
-{
-    __ppu_bfloat16 val;
-#if __HGGC_ARCH__
-    val = __US_AS_BF(__ppukernel_float2bfloat16_rd_bf16(a));
-#else
-    __ppu_bfloat16_raw r;
-    unsigned int sign = 0U;
-    unsigned int remainder = 0U;
-    r.x = __internal_float2bfloat16(a, sign, remainder);
-    if ((remainder != 0U) && (sign != 0U)) {
-        r.x++;
-    }
-    val = r;
-#endif
-    return val;
-}
-__HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __float2bfloat16_ru(const float a)
-{
-    __ppu_bfloat16 val;
-#if __HGGC_ARCH__
-    val = __US_AS_BF(__ppukernel_float2bfloat16_ru_bf16(a));
-#else
-    __ppu_bfloat16_raw r;
-    unsigned int sign = 0U;
-    unsigned int remainder = 0U;
-    r.x = __internal_float2bfloat16(a, sign, remainder);
-    if ((remainder != 0U) && (sign == 0U)) {
-        r.x++;
-    }
-    val = r;
-#endif
-    return val;
-}
-__HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 __float2bfloat162_rn(const float a)
-{
-    __ppu_bfloat162 val;
-#if __HGGC_ARCH__
-    val = __UI_AS_BF2(__ppukernel_float2bfloat162_rn_2bf16(a));
-#else
-    val = __ppu_bfloat162(__float2bfloat16_rn(a), __float2bfloat16_rn(a));
-#endif
-    return val;
-}
-__HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 __floats2bfloat162_rn(const float a, const float b)
-{
-    __ppu_bfloat162 val;
-#if __HGGC_ARCH__
-    val = __UI_AS_BF2(__ppukernel_floats2bfloat162_rn_2bf16(a, b));
-#else
-    val = __ppu_bfloat162(__float2bfloat16_rn(a), __float2bfloat16_rn(b));
-#endif
-    return val;
+    trailing_bits = ieee_encoding << 16U;
+    sign = ieee_encoding >> 31U;
+    return static_cast<unsigned short>(ieee_encoding >> 16U);
 }
 
 __HGGC_HOSTDEVICE_BF16_DECL__ float __internal_bfloat162float(const unsigned short h)
@@ -455,6 +327,145 @@ __HGGC_HOSTDEVICE_BF16_DECL__ float __high2float(const __ppu_bfloat162 a)
 {
     return __internal_bfloat162float(static_cast<__ppu_bfloat162_raw>(a).y);
 }
+
+__HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __float2bfloat16(const float a)
+{
+    __ppu_bfloat16 val;
+#if __HGGC_ARCH__
+    val = __US_AS_BF(__ppukernel_float2bfloat16_bf16(a));
+#else
+    __ppu_bfloat16_raw truncated;
+    unsigned int polarity = 0U;
+    unsigned int low_bits = 0U;
+    truncated.x = __internal_float2bfloat16(a, polarity, low_bits);
+    const unsigned int midpoint = 0x80000000U;
+    const bool above_mid = low_bits > midpoint;
+    const bool at_mid_odd = (low_bits == midpoint) && ((truncated.x & 0x1U) != 0U);
+    if (above_mid || at_mid_odd) {
+        truncated.x++;
+    }
+    val = truncated;
+#endif
+    return val;
+}
+__HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __float2bfloat16_rn(const float a)
+{
+    __ppu_bfloat16 val;
+#if __HGGC_ARCH__
+    val = __US_AS_BF(__ppukernel_float2bfloat16_rn_bf16(a));
+#else
+    __ppu_bfloat16_raw truncated;
+    unsigned int polarity = 0U;
+    unsigned int low_bits = 0U;
+    truncated.x = __internal_float2bfloat16(a, polarity, low_bits);
+    const unsigned int midpoint = 0x80000000U;
+    const bool round_up = (low_bits > midpoint) ||
+                          ((low_bits == midpoint) && ((truncated.x & 0x1U) != 0U));
+    if (round_up) {
+        truncated.x++;
+    }
+    val = truncated;
+#endif
+    return val;
+}
+__HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __float2bfloat16_ru(const float a)
+{
+#if __HGGC_ARCH__
+    return __US_AS_BF(__ppukernel_float2bfloat16_ru_bf16(a));
+#else
+    __ppu_bfloat16_raw bf16_raw;
+    unsigned int neg_flag = 0U;
+    unsigned int tail_bits = 0U;
+    bf16_raw.x = __internal_float2bfloat16(a, neg_flag, tail_bits);
+    if ((tail_bits != 0U) & (neg_flag == 0U)) {
+        bf16_raw.x++;
+    }
+    return bf16_raw;
+#endif
+}
+__HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __float2bfloat16_rd(const float a)
+{
+#if __HGGC_ARCH__
+    return __US_AS_BF(__ppukernel_float2bfloat16_rd_bf16(a));
+#else
+    __ppu_bfloat16_raw bf16_raw;
+    unsigned int neg_flag = 0U;
+    unsigned int tail_bits = 0U;
+    bf16_raw.x = __internal_float2bfloat16(a, neg_flag, tail_bits);
+    if ((tail_bits != 0U) & (neg_flag != 0U)) {
+        bf16_raw.x++;
+    }
+    return bf16_raw;
+#endif
+}
+__HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __float2bfloat16_rz(const float a)
+{
+#if __HGGC_ARCH__
+    return __US_AS_BF(__ppukernel_float2bfloat16_rz_bf16(a));
+#else
+    __ppu_bfloat16_raw bf16_raw;
+    unsigned int neg_flag = 0U;
+    unsigned int tail_bits = 0U;
+    bf16_raw.x = __internal_float2bfloat16(a, neg_flag, tail_bits);
+    return bf16_raw;
+#endif
+}
+__HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 __float2bfloat162_rn(const float a)
+{
+    __ppu_bfloat162 val;
+#if __HGGC_ARCH__
+    val = __UI_AS_BF2(__ppukernel_float2bfloat162_rn_2bf16(a));
+#else
+    val = __ppu_bfloat162(__float2bfloat16_rn(a), __float2bfloat16_rn(a));
+#endif
+    return val;
+}
+__HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 __floats2bfloat162_rn(const float a, const float b)
+{
+    __ppu_bfloat162 val;
+#if __HGGC_ARCH__
+    val = __UI_AS_BF2(__ppukernel_floats2bfloat162_rn_2bf16(a, b));
+#else
+    val = __ppu_bfloat162(__float2bfloat16_rn(a), __float2bfloat16_rn(b));
+#endif
+    return val;
+}
+
+__HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __double2bfloat16(const double x)
+{
+#if defined(__HGGC_ARCH__)
+    return __US_AS_BF(__ppukernel_double2bfloat16_bf16(x));
+#else
+    float f32_intermediate = static_cast<float>(x);
+    unsigned int encoded;
+#if defined(__HGGCCC__)
+    (void)memcpy(&encoded, &f32_intermediate, sizeof(f32_intermediate));
+#else
+    (void)std::memcpy(&encoded, &f32_intermediate, sizeof(f32_intermediate));
+#endif
+
+    const double back_converted = static_cast<double>(f32_intermediate);
+    const bool within_finite = ((encoded << 1U) <= 0xFF000000U);
+
+    const bool overestimated = ((x > 0.0) && (back_converted > x)) ||
+                               ((x < 0.0) && (back_converted < x));
+    if (overestimated) {
+        encoded--;
+    }
+
+    if (within_finite && (back_converted != x)) {
+        encoded |= 1U;
+    }
+
+#if defined(__HGGCCC__)
+    (void)memcpy(&f32_intermediate, &encoded, sizeof(f32_intermediate));
+#else
+    (void)std::memcpy(&f32_intermediate, &encoded, sizeof(f32_intermediate));
+#endif
+
+    return __float2bfloat16(f32_intermediate);
+#endif
+}
 #endif // !defined(__LIBPPUDEVICE_INTERNAL__)
 
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 make_bfloat162(const __ppu_bfloat16 x, const __ppu_bfloat16 y)
@@ -463,7 +474,6 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 make_bfloat162(const __ppu_bfloat1
 }
 
 #if !defined(__LIBPPUDEVICE_INTERNAL__)
-/* Definitions of intrinsics */
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 __float22bfloat162_rn(const float2 a)
 {
     __ppu_bfloat162 val = __floats2bfloat162_rn(a.x, a.y);
@@ -471,11 +481,10 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 __float22bfloat162_rn(const float2
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ float2 __bfloat1622float2(const __ppu_bfloat162 a)
 {
-    float hi_float;
-    float lo_float;
-    lo_float = __internal_bfloat162float(((__ppu_bfloat162_raw)a).x);
-    hi_float = __internal_bfloat162float(((__ppu_bfloat162_raw)a).y);
-    return make_float2(lo_float, hi_float);
+    const __ppu_bfloat162_raw pair = (__ppu_bfloat162_raw)a;
+    const float lower_f = __internal_bfloat162float(pair.x);
+    const float upper_f = __internal_bfloat162float(pair.y);
+    return make_float2(lower_f, upper_f);
 }
 #if defined(__HGGCCC__) 
 __HGGC_BF16_DECL__ int __bfloat162int_rn(const __ppu_bfloat16 h)
@@ -488,26 +497,22 @@ __HGGC_HOSTDEVICE_BF16_DECL__ int __bfloat162int_rz(const __ppu_bfloat16 h)
 #if defined(__HGGC_ARCH__)
     return __ppukernel_bfloat162int_rz_bf16(__BF_AS_US(h));
 #else
-    const float f = __bfloat162float(h);
-    int   i;
-    i = static_cast<int>(f);
-    const int max_val = (int)0x7fffffffU;
-    const int min_val = (int)0x80000000U;
-    const unsigned short bits = static_cast<unsigned short>(static_cast<__ppu_bfloat16_raw>(h).x << 1U);
-    // saturation fixup
-    if (bits > (unsigned short)0xFF00U) {
-        // NaN
-        i = 0;
-    } else if (f >= static_cast<float>(max_val)) {
-        // saturate maximum
-        i = max_val;
-    } else if (f < static_cast<float>(min_val)) {
-        // saturate minimum
-        i = min_val;
-    } else {
-        i = static_cast<int>(f);
+    const unsigned short raw_val = static_cast<__ppu_bfloat16_raw>(h).x;
+    if ((raw_val & 0x7FFFU) > 0x7F80U) {
+        return 0;
     }
-    return i;
+
+    const float as_float = __bfloat162float(h);
+    const int sat_max = (int)0x7fffffffU;
+    const int sat_min = (int)0x80000000U;
+
+    if (as_float >= static_cast<float>(sat_max)) {
+        return sat_max;
+    }
+    if (as_float < static_cast<float>(sat_min)) {
+        return sat_min;
+    }
+    return static_cast<int>(as_float);
 #endif
 }
 #if defined(__HGGCCC__) 
@@ -522,50 +527,45 @@ __HGGC_BF16_DECL__ int __bfloat162int_ru(const __ppu_bfloat16 h)
 #endif /* defined(__HGGCCC__) */ 
 __HGGC_HOSTDEVICE_BF16_DECL__ signed char __bfloat162char_rz(const __ppu_bfloat16 h)
 {
-    signed char i;
-    const float f = __bfloat162float(h);
-    const signed char max_val = (signed char)0x7fU;
-    const signed char min_val = (signed char)0x80U;
-    const unsigned short bits = static_cast<unsigned short>(static_cast<__ppu_bfloat16_raw>(h).x << 1U);
-    // saturation fixup
-    if (bits > (unsigned short)0xFF00U) {
-        // NaN
-        i = 0;
-    } else if (f > static_cast<float>(max_val)) {
-        // saturate maximum
-        i = max_val;
-    } else if (f < static_cast<float>(min_val)) {
-        // saturate minimum
-        i = min_val;
-    } else {
-        // normal value, conversion is well-defined
-        i = static_cast<signed char>(f);
+    const float fp_val = __bfloat162float(h);
+    const unsigned short doubled_bits = static_cast<unsigned short>(static_cast<__ppu_bfloat16_raw>(h).x << 1U);
+    const bool is_nan = doubled_bits > (unsigned short)0xFF00U;
+
+    if (is_nan) {
+        return static_cast<signed char>(0);
     }
-    return i;
+
+    const signed char upper_bound = (signed char)0x7fU;
+    const signed char lower_bound = (signed char)0x80U;
+
+    if (fp_val > static_cast<float>(upper_bound)) {
+        return upper_bound;
+    }
+    if (fp_val < static_cast<float>(lower_bound)) {
+        return lower_bound;
+    }
+    return static_cast<signed char>(fp_val);
 }
 
 __HGGC_HOSTDEVICE_BF16_DECL__ unsigned char __bfloat162uchar_rz(const __ppu_bfloat16 h)
 {
-    unsigned char i;
-    const float f = __bfloat162float(h);
-    const unsigned char max_val = 0xffU;
-    const unsigned char min_val = 0U;
-    const unsigned short bits = static_cast<unsigned short>(static_cast<__ppu_bfloat16_raw>(h).x << 1U);
-    // saturation fixup
-    if (bits > (unsigned short)0xFF00U) {
-        // NaN
-        i = 0U;
-    } else if (f > static_cast<float>(max_val)) {
-        // saturate maximum
-        i = max_val;
-    } else if (f < static_cast<float>(min_val)) {
-        // saturate minimum
-        i = min_val;
-    } else {
-        // normal value, conversion is well-defined
-        i = static_cast<unsigned char>(f);
+    const float fp_val = __bfloat162float(h);
+    const unsigned short doubled_bits = static_cast<unsigned short>(static_cast<__ppu_bfloat16_raw>(h).x << 1U);
+    const bool is_nan = doubled_bits > (unsigned short)0xFF00U;
+
+    if (is_nan) {
+        return static_cast<unsigned char>(0U);
     }
-    return i;
+
+    const unsigned char upper_bound = 0xffU;
+
+    if (fp_val > static_cast<float>(upper_bound)) {
+        return upper_bound;
+    }
+    if (fp_val < 0.0f) {
+        return static_cast<unsigned char>(0U);
+    }
+    return static_cast<unsigned char>(fp_val);
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __int2bfloat16_rn(const int i)
 {
@@ -600,26 +600,24 @@ __HGGC_HOSTDEVICE_BF16_DECL__ short int __bfloat162short_rz(const __ppu_bfloat16
 #if defined(__HGGC_ARCH__)
     return __ppukernel_bfloat162short_rz_bf16(__BF_AS_US(h));
 #else
-    short int val;
-    const float f = __bfloat162float(h);
-    val = static_cast<short int>(f);
-    const short int max_val = (short int)0x7fffU;
-    const short int min_val = (short int)0x8000U;
-    const unsigned short bits = static_cast<unsigned short>(static_cast<__ppu_bfloat16_raw>(h).x << 1U);
-    // saturation fixup
-    if (bits > (unsigned short)0xFF00U) {
-        // NaN
-        val = 0;
-    } else if (f > static_cast<float>(max_val)) {
-        // saturate maximum
-        val = max_val;
-    } else if (f < static_cast<float>(min_val)) {
-        // saturate minimum
-        val = min_val;
-    } else {
-        val = static_cast<short int>(f);
+    const float fp_val = __bfloat162float(h);
+    const unsigned short doubled_bits = static_cast<unsigned short>(static_cast<__ppu_bfloat16_raw>(h).x << 1U);
+    const bool is_nan = doubled_bits > (unsigned short)0xFF00U;
+
+    if (is_nan) {
+        return static_cast<short int>(0);
     }
-   return val;
+
+    const short int upper_bound = (short int)0x7fffU;
+    const short int lower_bound = (short int)0x8000U;
+
+    if (fp_val > static_cast<float>(upper_bound)) {
+        return upper_bound;
+    }
+    if (fp_val < static_cast<float>(lower_bound)) {
+        return lower_bound;
+    }
+    return static_cast<short int>(fp_val);
 #endif
 }
 #if defined(__HGGCCC__)
@@ -665,26 +663,21 @@ __HGGC_HOSTDEVICE_BF16_DECL__ unsigned int __bfloat162uint_rz(const __ppu_bfloat
 #if defined(__HGGC_ARCH__)
     return __ppukernel_bfloat162uint_rz_bf16(__BF_AS_US(h));
 #else
-    const float f = __bfloat162float(h);
-    unsigned int i;
-    i = static_cast<unsigned int>(f);
-    const unsigned int max_val = 0xffffffffU;
-    const unsigned int min_val = 0U;
-    const unsigned short bits = static_cast<unsigned short>(static_cast<__ppu_bfloat16_raw>(h).x << 1U);
-    // saturation fixup
-    if (bits > (unsigned short)0xFF00U) {
-        // NaN
-        i = 0U;
-    } else if (f >= static_cast<float>(max_val)) {
-        // saturate maximum
-        i = max_val;
-    } else if (f < static_cast<float>(min_val)) {
-        // saturate minimum
-        i = min_val;
-    } else {
-        i = static_cast<unsigned int>(f);
+    const unsigned short raw_val = static_cast<__ppu_bfloat16_raw>(h).x;
+    if ((raw_val & 0x7FFFU) > 0x7F80U) {
+        return 0U;
     }
-    return i;
+
+    const float as_float = __bfloat162float(h);
+    const unsigned int sat_max = 0xffffffffU;
+
+    if (as_float >= static_cast<float>(sat_max)) {
+        return sat_max;
+    }
+    if (as_float < 0.0f) {
+        return 0U;
+    }
+    return static_cast<unsigned int>(as_float);
 #endif
 }
 #if defined(__HGGCCC__)
@@ -730,26 +723,23 @@ __HGGC_HOSTDEVICE_BF16_DECL__ unsigned short int __bfloat162ushort_rz(const __pp
 #if defined(__HGGC_ARCH__)
     return __ppukernel_bfloat162ushort_rz_bf16(__BF_AS_US(h));
 #else
-    unsigned short int val;
-    const float f = __bfloat162float(h);
-    val = static_cast<unsigned short int>(f);
-    const unsigned short int max_val = 0xffffU;
-    const unsigned short int min_val = 0U;
-    const unsigned short bits = static_cast<unsigned short>(static_cast<__ppu_bfloat16_raw>(h).x << 1U);
-    // saturation fixup
-    if (bits > (unsigned short)0xFF00U) {
-        // NaN
-        val = 0U;
-    } else if (f > static_cast<float>(max_val)) {
-        // saturate maximum
-        val = max_val;
-    } else if (f < static_cast<float>(min_val)) {
-        // saturate minimum
-        val = min_val;
-    } else {
-        val = static_cast<unsigned short int>(f);
+    const float fp_val = __bfloat162float(h);
+    const unsigned short doubled_bits = static_cast<unsigned short>(static_cast<__ppu_bfloat16_raw>(h).x << 1U);
+    const bool is_nan = doubled_bits > (unsigned short)0xFF00U;
+
+    if (is_nan) {
+        return static_cast<unsigned short int>(0U);
     }
-   return val;
+
+    const unsigned short int upper_bound = 0xffffU;
+
+    if (fp_val > static_cast<float>(upper_bound)) {
+        return upper_bound;
+    }
+    if (fp_val < 0.0f) {
+        return static_cast<unsigned short int>(0U);
+    }
+    return static_cast<unsigned short int>(fp_val);
 #endif
 }
 #if defined(__HGGCCC__)
@@ -795,26 +785,21 @@ __HGGC_HOSTDEVICE_BF16_DECL__ unsigned long long int __bfloat162ull_rz(const __p
 #if defined(__HGGC_ARCH__)
     return __ppukernel_bfloat162ull_rz_bf16(__BF_AS_US(h));
 #else
-    const float f = __bfloat162float(h);
-    unsigned long long int i;
-    i = static_cast<unsigned long long int>(f);
-    const unsigned long long int max_val = 0xffffffffffffffffULL;
-    const unsigned long long int min_val = 0ULL;
-    const unsigned short bits = static_cast<unsigned short>(static_cast<__ppu_bfloat16_raw>(h).x << 1U);
-    // saturation fixup
-    if (bits > (unsigned short)0xFF00U) {
-        // NaN
-        i = 0x8000000000000000ULL;
-    } else if (f >= static_cast<float>(max_val)) {
-        // saturate maximum
-        i = max_val;
-    } else if (f < static_cast<float>(min_val)) {
-        // saturate minimum
-        i = min_val;
-    } else {
-        i = static_cast<unsigned long long int>(f);
+    const unsigned short raw_val = static_cast<__ppu_bfloat16_raw>(h).x;
+    if ((raw_val & 0x7FFFU) > 0x7F80U) {
+        return 0x8000000000000000ULL;
     }
-    return i;
+
+    const float as_float = __bfloat162float(h);
+    const unsigned long long int sat_max = 0xffffffffffffffffULL;
+
+    if (as_float >= static_cast<float>(sat_max)) {
+        return sat_max;
+    }
+    if (as_float < 0.0f) {
+        return 0ULL;
+    }
+    return static_cast<unsigned long long int>(as_float);
 #endif
 }
 #if defined(__HGGCCC__)
@@ -832,32 +817,30 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __ull2bfloat16_rn(const unsigned lo
 #if defined(__HGGC_ARCH__)
     return __US_AS_BF(__ppukernel_ull2bfloat16_rn_bf16(i));
 #else
-    float f = static_cast<float>(i);
-    const unsigned long long int uf = static_cast<unsigned long long int>(f);
-    unsigned int u;
+    float f32_intermediate = static_cast<float>(i);
+    unsigned int encoded;
 
     #if defined(__HGGCCC__)
-        (void)memcpy(&u, &f, sizeof(f));
+        (void)memcpy(&encoded, &f32_intermediate, sizeof(f32_intermediate));
     #else
-        (void)std::memcpy(&u, &f, sizeof(f));
+        (void)std::memcpy(&encoded, &f32_intermediate, sizeof(f32_intermediate));
     #endif
 
-    // round up happened here
-    // note: no need to handle round up to f == 0x1.p64 specially
-    if (uf > i) {
-        u--;
+    const unsigned long long int back_converted = static_cast<unsigned long long int>(f32_intermediate);
+    if (back_converted > i) {
+        encoded--;
     }
-    if (uf != i) {
-        u |= 1U;
+    if (back_converted != i) {
+        encoded |= 1U;
     }
 
     #if defined(__HGGCCC__)
-        (void)memcpy(&f, &u, sizeof(f));
+        (void)memcpy(&f32_intermediate, &encoded, sizeof(f32_intermediate));
     #else
-        (void)std::memcpy(&f, &u, sizeof(f));
+        (void)std::memcpy(&f32_intermediate, &encoded, sizeof(f32_intermediate));
     #endif
 
-    return __float2bfloat16_rn(f);
+    return __float2bfloat16_rn(f32_intermediate);
 #endif
 }
 #if defined(__HGGCCC__)
@@ -883,26 +866,22 @@ __HGGC_HOSTDEVICE_BF16_DECL__ long long int __bfloat162ll_rz(const __ppu_bfloat1
 #if defined(__HGGC_ARCH__)
     return __ppukernel_bfloat162ll_rz_bf16(__BF_AS_US(h));
 #else
-    const float f = __bfloat162float(h);
-    long long int i;
-    i = static_cast<long long int>(f);
-    const long long int max_val = (long long int)0x7fffffffffffffffULL;
-    const long long int min_val = (long long int)0x8000000000000000ULL;
-    const unsigned short bits = static_cast<unsigned short>(static_cast<__ppu_bfloat16_raw>(h).x << 1U);
-    // saturation fixup
-    if (bits > (unsigned short)0xFF00U) {
-        // NaN
-        i = min_val;
-    } else if (f >= static_cast<float>(max_val)) {
-        // saturate maximum
-        i = max_val;
-    } else if (f < static_cast<float>(min_val)) {
-        // saturate minimum
-        i = min_val;
-    } else {
-        i = static_cast<long long int>(f);
+    const unsigned short raw_val = static_cast<__ppu_bfloat16_raw>(h).x;
+    const long long int sat_max = (long long int)0x7fffffffffffffffULL;
+    const long long int sat_min = (long long int)0x8000000000000000ULL;
+
+    if ((raw_val & 0x7FFFU) > 0x7F80U) {
+        return sat_min;
     }
-    return i;
+
+    const float as_float = __bfloat162float(h);
+    if (as_float >= static_cast<float>(sat_max)) {
+        return sat_max;
+    }
+    if (as_float < static_cast<float>(sat_min)) {
+        return sat_min;
+    }
+    return static_cast<long long int>(as_float);
 #endif
 }
 #if defined(__HGGCCC__)
@@ -920,33 +899,32 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __ll2bfloat16_rn(const long long in
 #if defined(__HGGC_ARCH__)
     return __US_AS_BF(__ppukernel_ll2bfloat16_rn_bf16(i));
 #else
-    float f = static_cast<float>(i);
-    const long long int lf = static_cast<long long int>(f);
-    unsigned int u;
+    float f32_intermediate = static_cast<float>(i);
+    unsigned int encoded;
 
     #if defined(__HGGCCC__)
-        (void)memcpy(&u, &f, sizeof(f));
+        (void)memcpy(&encoded, &f32_intermediate, sizeof(f32_intermediate));
     #else
-        (void)std::memcpy(&u, &f, sizeof(f));
+        (void)std::memcpy(&encoded, &f32_intermediate, sizeof(f32_intermediate));
     #endif
 
-    if ((f > 0.0f) && (lf > i)) {
-        u--;
+    const long long int back_converted = static_cast<long long int>(f32_intermediate);
+    const bool overestimated = ((f32_intermediate > 0.0f) && (back_converted > i)) ||
+                               ((f32_intermediate < 0.0f) && (back_converted < i));
+    if (overestimated) {
+        encoded--;
     }
-    if ((f < 0.0f) && (lf < i)) {
-        u--;
-    }
-    if (lf != i) {
-        u |= 1U;
+    if (back_converted != i) {
+        encoded |= 1U;
     }
 
     #if defined(__HGGCCC__)
-        (void)memcpy(&f, &u, sizeof(f));
+        (void)memcpy(&f32_intermediate, &encoded, sizeof(f32_intermediate));
     #else
-        (void)std::memcpy(&f, &u, sizeof(f));
+        (void)std::memcpy(&f32_intermediate, &encoded, sizeof(f32_intermediate));
     #endif
 
-    return __float2bfloat16_rn(f);
+    return __float2bfloat16_rn(f32_intermediate);
 #endif
 }
 #if defined(__HGGCCC__)
@@ -1025,9 +1003,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __low2bfloat16(const __ppu_bfloat16
 #if defined(__HGGC_ARCH__)
     return __US_AS_BF(__ppukernel_low2bfloat16_2bf16(__BF2_AS_CUI(a)));
 #else
-    __ppu_bfloat16 ret;
-    ret = a.x;
-    return ret;
+    __ppu_bfloat16 prev_val;
+    prev_val = a.x;
+    return prev_val;
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ int __hisinf(const __ppu_bfloat16 a)
@@ -1035,16 +1013,10 @@ __HGGC_HOSTDEVICE_BF16_DECL__ int __hisinf(const __ppu_bfloat16 a)
 #if defined(__HGGC_ARCH__)
     return __ppumath_hisinf_bf16(__BF_AS_CUS(a));
 #else
-    int retval;
-    const __ppu_bfloat16_raw araw = __ppu_bfloat16_raw(a);
-    if (araw.x == 0xFF80U) {
-        retval = -1;
-    } else if (araw.x == 0x7F80U) {
-        retval = 1;
-    } else {
-        retval = 0;
-    }
-    return retval;
+    const unsigned short raw_bits = __ppu_bfloat16_raw(a).x;
+    const bool is_neg_inf = (raw_bits == 0xFF80U);
+    const bool is_pos_inf = (raw_bits == 0x7F80U);
+    return is_neg_inf ? -1 : (is_pos_inf ? 1 : 0);
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 __low2bfloat162(const __ppu_bfloat162 a)
@@ -1074,9 +1046,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __high2bfloat16(const __ppu_bfloat1
 #if defined(__HGGC_ARCH__)
     return __US_AS_BF(__ppukernel_high2bfloat16_2bf16(__BF2_AS_CUI(a)));
 #else
-    __ppu_bfloat16 ret;
-    ret = a.y;
-    return ret;
+    __ppu_bfloat16 prev_val;
+    prev_val = a.y;
+    return prev_val;
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 __halves2bfloat162(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -1149,9 +1121,6 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __ushort_as_bfloat16(const unsigned
 #endif
 }
 
-/******************************************************************************
-*                           __ppu_bfloat16, __ppu_bfloat162 warp shuffle                     *
-******************************************************************************/
 #if defined(__HGGCCC__)
 __HGGC_BF16_DECL__ __ppu_bfloat162 __shfl_sync(const unsigned mask, const __ppu_bfloat162 var, const int delta, const int width)
 {
@@ -1187,10 +1156,15 @@ __HGGC_BF16_DECL__ __ppu_bfloat16 __shfl_xor_sync(const unsigned mask, const __p
     return __US_AS_BF(__ppukernel_shfl_xor_sync_bf16(mask, __BF_AS_US(var), delta, width));
 }
 
-/******************************************************************************
-*               __ppu_bfloat16 and __ppu_bfloat162 __ldg,__ldcg,__ldca,__ldcs                *
-******************************************************************************/
 #if defined(__cplusplus)
+__HGGC_BF16_DECL__ __ppu_bfloat162 __ld_smem(const  __ppu_bfloat162 *const ptr)
+{
+    return __UI_AS_BF2(__ppukernel_ld_smem_2bf16(__PBF2_AS_PCUI(ptr)));
+}
+__HGGC_BF16_DECL__ __ppu_bfloat16 __ld_smem(const __ppu_bfloat16 *const ptr)
+{
+    return __US_AS_BF(__ppukernel_ld_smem_bf16(__PBF_AS_PCUS(ptr)));
+}
 __HGGC_BF16_DECL__ __ppu_bfloat162 __ldg(const  __ppu_bfloat162 *const ptr)
 {
     return __UI_AS_BF2(__ppukernel_ldg_2bf16(__PBF2_AS_PCUI(ptr)));
@@ -1274,9 +1248,6 @@ __HGGC_BF16_DECL__ void __stwt(__ppu_bfloat16 *const ptr, const __ppu_bfloat16 v
 }
 #endif /* defined(__HGGCCC__) */
 #endif /*defined(__cplusplus) */
-/******************************************************************************
-*                             __ppu_bfloat162 comparison                             *
-******************************************************************************/
 
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 __heq2(const __ppu_bfloat162 a, const __ppu_bfloat162 b)
 {
@@ -1410,6 +1381,170 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 __hgtu2(const __ppu_bfloat162 a, c
     return __ppu_bfloat162(val);
 #endif
 }
+#define __COMPARISON_OP_BFLOAT162_MACRO_MASK(name) {\
+   unsigned val; \
+   asm( "{ " __HGGC_BF16_STRINGIFY(name) ".u32.bf16x2 %0,%1,%2;\n}" \
+        :"=r"(__BFLOAT162_TO_UI(val)) : "r"(__BFLOAT162_TO_CUI(a)),"r"(__BFLOAT162_TO_CUI(b))); \
+   return val; \
+}
+
+__HGGC_HOSTDEVICE_BF16_DECL__ unsigned int __heq2_mask(const __ppu_bfloat162 a, const __ppu_bfloat162 b)
+{
+#if defined(__HGGC_ARCH__)
+    __COMPARISON_OP_BFLOAT162_MACRO_MASK(ppu.cmp.eq);
+#else
+    const unsigned short px = __heq(a.x, b.x) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    const unsigned short py = __heq(a.y, b.y) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    unsigned ur = (unsigned)py;
+             ur <<= (unsigned)16U;
+             ur |= (unsigned)px;
+    return ur;
+#endif
+}
+__HGGC_HOSTDEVICE_BF16_DECL__ unsigned int __hne2_mask(const __ppu_bfloat162 a, const __ppu_bfloat162 b)
+{
+#if defined(__HGGC_ARCH__)
+    __COMPARISON_OP_BFLOAT162_MACRO_MASK(ppu.cmp.ne);
+#else
+    const unsigned short px = __hne(a.x, b.x) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    const unsigned short py = __hne(a.y, b.y) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    unsigned ur = (unsigned)py;
+             ur <<= (unsigned)16U;
+             ur |= (unsigned)px;
+    return ur;
+#endif
+}
+__HGGC_HOSTDEVICE_BF16_DECL__ unsigned int __hle2_mask(const __ppu_bfloat162 a, const __ppu_bfloat162 b)
+{
+#if defined(__HGGC_ARCH__)
+    __COMPARISON_OP_BFLOAT162_MACRO_MASK(ppu.cmp.le);
+#else
+    const unsigned short px = __hle(a.x, b.x) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    const unsigned short py = __hle(a.y, b.y) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    unsigned ur = (unsigned)py;
+             ur <<= (unsigned)16U;
+             ur |= (unsigned)px;
+    return ur;
+#endif
+}
+__HGGC_HOSTDEVICE_BF16_DECL__ unsigned int __hge2_mask(const __ppu_bfloat162 a, const __ppu_bfloat162 b)
+{
+#if defined(__HGGC_ARCH__)
+    __COMPARISON_OP_BFLOAT162_MACRO_MASK(ppu.cmp.ge);
+#else
+    const unsigned short px = __hge(a.x, b.x) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    const unsigned short py = __hge(a.y, b.y) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    unsigned ur = (unsigned)py;
+             ur <<= (unsigned)16U;
+             ur |= (unsigned)px;
+    return ur;
+#endif
+}
+__HGGC_HOSTDEVICE_BF16_DECL__ unsigned int __hlt2_mask(const __ppu_bfloat162 a, const __ppu_bfloat162 b)
+{
+#if defined(__HGGC_ARCH__)
+    __COMPARISON_OP_BFLOAT162_MACRO_MASK(ppu.cmp.lt);
+#else
+    const unsigned short px = __hlt(a.x, b.x) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    const unsigned short py = __hlt(a.y, b.y) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    unsigned ur = (unsigned)py;
+             ur <<= (unsigned)16U;
+             ur |= (unsigned)px;
+    return ur;
+#endif
+}
+__HGGC_HOSTDEVICE_BF16_DECL__ unsigned int __hgt2_mask(const __ppu_bfloat162 a, const __ppu_bfloat162 b)
+{
+#if defined(__HGGC_ARCH__)
+    __COMPARISON_OP_BFLOAT162_MACRO_MASK(ppu.cmp.gt);
+#else
+    const unsigned short px = __hgt(a.x, b.x) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    const unsigned short py = __hgt(a.y, b.y) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    unsigned ur = (unsigned)py;
+             ur <<= (unsigned)16U;
+             ur |= (unsigned)px;
+    return ur;
+#endif
+}
+__HGGC_HOSTDEVICE_BF16_DECL__ unsigned int __hequ2_mask(const __ppu_bfloat162 a, const __ppu_bfloat162 b)
+{
+#if defined(__HGGC_ARCH__)
+    __COMPARISON_OP_BFLOAT162_MACRO_MASK(ppu.cmp.equ);
+#else
+    const unsigned short px = __hequ(a.x, b.x) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    const unsigned short py = __hequ(a.y, b.y) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    unsigned ur = (unsigned)py;
+             ur <<= (unsigned)16U;
+             ur |= (unsigned)px;
+    return ur;
+#endif
+}
+__HGGC_HOSTDEVICE_BF16_DECL__ unsigned int __hneu2_mask(const __ppu_bfloat162 a, const __ppu_bfloat162 b)
+{
+#if defined(__HGGC_ARCH__)
+    __COMPARISON_OP_BFLOAT162_MACRO_MASK(ppu.cmp.neu);
+#else
+    const unsigned short px = __hneu(a.x, b.x) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    const unsigned short py = __hneu(a.y, b.y) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    unsigned ur = (unsigned)py;
+             ur <<= (unsigned)16U;
+             ur |= (unsigned)px;
+    return ur;
+#endif
+}
+__HGGC_HOSTDEVICE_BF16_DECL__ unsigned int __hleu2_mask(const __ppu_bfloat162 a, const __ppu_bfloat162 b)
+{
+#if defined(__HGGC_ARCH__)
+    __COMPARISON_OP_BFLOAT162_MACRO_MASK(ppu.cmp.leu);
+#else
+    const unsigned short px = __hleu(a.x, b.x) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    const unsigned short py = __hleu(a.y, b.y) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    unsigned ur = (unsigned)py;
+             ur <<= (unsigned)16U;
+             ur |= (unsigned)px;
+    return ur;
+#endif
+}
+__HGGC_HOSTDEVICE_BF16_DECL__ unsigned int __hgeu2_mask(const __ppu_bfloat162 a, const __ppu_bfloat162 b)
+{
+#if defined(__HGGC_ARCH__)
+    __COMPARISON_OP_BFLOAT162_MACRO_MASK(ppu.cmp.geu);
+#else
+    const unsigned short px = __hgeu(a.x, b.x) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    const unsigned short py = __hgeu(a.y, b.y) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    unsigned ur = (unsigned)py;
+             ur <<= (unsigned)16U;
+             ur |= (unsigned)px;
+    return ur;
+#endif
+}
+__HGGC_HOSTDEVICE_BF16_DECL__ unsigned int __hltu2_mask(const __ppu_bfloat162 a, const __ppu_bfloat162 b)
+{
+#if defined(__HGGC_ARCH__)
+    __COMPARISON_OP_BFLOAT162_MACRO_MASK(ppu.cmp.ltu);
+#else
+    const unsigned short px = __hltu(a.x, b.x) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    const unsigned short py = __hltu(a.y, b.y) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    unsigned ur = (unsigned)py;
+             ur <<= (unsigned)16U;
+             ur |= (unsigned)px;
+    return ur;
+#endif
+}
+__HGGC_HOSTDEVICE_BF16_DECL__ unsigned int __hgtu2_mask(const __ppu_bfloat162 a, const __ppu_bfloat162 b)
+{
+#if defined(__HGGC_ARCH__)
+    __COMPARISON_OP_BFLOAT162_MACRO_MASK(ppu.cmp.gtu);
+#else
+    const unsigned short px = __hgtu(a.x, b.x) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    const unsigned short py = __hgtu(a.y, b.y) ? (unsigned short)0xFFFFU : (unsigned short)0U;
+    unsigned ur = (unsigned)py;
+             ur <<= (unsigned)16U;
+             ur |= (unsigned)px;
+    return ur;
+#endif
+}
+#undef __COMPARISON_OP_BFLOAT162_MACRO_MASK
 
 __HGGC_HOSTDEVICE_BF16_DECL__ bool __hbeq2(const __ppu_bfloat162 a, const __ppu_bfloat162 b)
 {
@@ -1507,17 +1642,14 @@ __HGGC_HOSTDEVICE_BF16_DECL__ bool __hbgtu2(const __ppu_bfloat162 a, const __ppu
     return (__hgtu(a.x, b.x) && __hgtu(a.y, b.y));
 #endif
 }
-/******************************************************************************
-*                             __ppu_bfloat16 comparison                              *
-******************************************************************************/
 __HGGC_HOSTDEVICE_BF16_DECL__ bool __heq(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
 {
 #if defined(__HGGC_ARCH__)
     return __ppumath_heq_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b));
 #else
-    const float fa = __bfloat162float(a);
-    const float fb = __bfloat162float(b);
-    return (fa == fb);
+    const float fval_a = __bfloat162float(a);
+    const float fval_b = __bfloat162float(b);
+    return (fval_a == fval_b);
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ bool __hne(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -1525,9 +1657,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ bool __hne(const __ppu_bfloat16 a, const __ppu_bfl
 #if defined(__HGGC_ARCH__)
     return __ppumath_hne_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b));
 #else
-    const float fa = __bfloat162float(a);
-    const float fb = __bfloat162float(b);
-    return (fa != fb) && (!__hisnan(a)) && (!__hisnan(b));
+    const float fval_a = __bfloat162float(a);
+    const float fval_b = __bfloat162float(b);
+    return (fval_a != fval_b) && (!__hisnan(a)) && (!__hisnan(b));
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ bool __hle(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -1535,9 +1667,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ bool __hle(const __ppu_bfloat16 a, const __ppu_bfl
 #if defined(__HGGC_ARCH__)
     return __ppumath_hle_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b));
 #else
-    const float fa = __bfloat162float(a);
-    const float fb = __bfloat162float(b);
-    return (fa <= fb);
+    const float fval_a = __bfloat162float(a);
+    const float fval_b = __bfloat162float(b);
+    return (fval_a <= fval_b);
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ bool __hge(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -1545,9 +1677,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ bool __hge(const __ppu_bfloat16 a, const __ppu_bfl
 #if defined(__HGGC_ARCH__)
     return __ppumath_hge_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b));
 #else
-    const float fa = __bfloat162float(a);
-    const float fb = __bfloat162float(b);
-    return (fa >= fb);
+    const float fval_a = __bfloat162float(a);
+    const float fval_b = __bfloat162float(b);
+    return (fval_a >= fval_b);
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ bool __hlt(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -1555,9 +1687,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ bool __hlt(const __ppu_bfloat16 a, const __ppu_bfl
 #if defined(__HGGC_ARCH__)
     return __ppumath_hlt_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b));
 #else
-    const float fa = __bfloat162float(a);
-    const float fb = __bfloat162float(b);
-    return (fa < fb);
+    const float fval_a = __bfloat162float(a);
+    const float fval_b = __bfloat162float(b);
+    return (fval_a < fval_b);
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ bool __hgt(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -1565,9 +1697,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ bool __hgt(const __ppu_bfloat16 a, const __ppu_bfl
 #if defined(__HGGC_ARCH__)
     return __ppumath_hgt_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b));
 #else
-    const float fa = __bfloat162float(a);
-    const float fb = __bfloat162float(b);
-    return (fa > fb);
+    const float fval_a = __bfloat162float(a);
+    const float fval_b = __bfloat162float(b);
+    return (fval_a > fval_b);
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ bool __hequ(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -1575,9 +1707,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ bool __hequ(const __ppu_bfloat16 a, const __ppu_bf
 #if defined(__HGGC_ARCH__)
     return __ppumath_hequ_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b));
 #else
-    const float fa = __bfloat162float(a);
-    const float fb = __bfloat162float(b);
-    return (fa == fb) || (__hisnan(a)) || (__hisnan(b));
+    const float fval_a = __bfloat162float(a);
+    const float fval_b = __bfloat162float(b);
+    return (fval_a == fval_b) || (__hisnan(a)) || (__hisnan(b));
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ bool __hneu(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -1585,9 +1717,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ bool __hneu(const __ppu_bfloat16 a, const __ppu_bf
 #if defined(__HGGC_ARCH__)
     return __ppumath_hneu_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b));
 #else
-    const float fa = __bfloat162float(a);
-    const float fb = __bfloat162float(b);
-    return (fa != fb);
+    const float fval_a = __bfloat162float(a);
+    const float fval_b = __bfloat162float(b);
+    return (fval_a != fval_b);
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ bool __hleu(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -1595,9 +1727,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ bool __hleu(const __ppu_bfloat16 a, const __ppu_bf
 #if defined(__HGGC_ARCH__)
     return __ppumath_hleu_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b));
 #else
-    const float fa = __bfloat162float(a);
-    const float fb = __bfloat162float(b);
-    return (fa <= fb) || (__hisnan(a)) || (__hisnan(b));
+    const float fval_a = __bfloat162float(a);
+    const float fval_b = __bfloat162float(b);
+    return (fval_a <= fval_b) || (__hisnan(a)) || (__hisnan(b));
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ bool __hgeu(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -1605,9 +1737,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ bool __hgeu(const __ppu_bfloat16 a, const __ppu_bf
 #if defined(__HGGC_ARCH__)
     return __ppumath_hgeu_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b));
 #else
-    const float fa = __bfloat162float(a);
-    const float fb = __bfloat162float(b);
-    return (fa >= fb) || (__hisnan(a)) || (__hisnan(b));
+    const float fval_a = __bfloat162float(a);
+    const float fval_b = __bfloat162float(b);
+    return (fval_a >= fval_b) || (__hisnan(a)) || (__hisnan(b));
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ bool __hltu(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -1615,9 +1747,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ bool __hltu(const __ppu_bfloat16 a, const __ppu_bf
 #if defined(__HGGC_ARCH__)
     return __ppumath_hltu_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b));
 #else
-    const float fa = __bfloat162float(a);
-    const float fb = __bfloat162float(b);
-    return (fa < fb) || (__hisnan(a)) || (__hisnan(b));
+    const float fval_a = __bfloat162float(a);
+    const float fval_b = __bfloat162float(b);
+    return (fval_a < fval_b) || (__hisnan(a)) || (__hisnan(b));
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ bool __hgtu(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -1625,14 +1757,11 @@ __HGGC_HOSTDEVICE_BF16_DECL__ bool __hgtu(const __ppu_bfloat16 a, const __ppu_bf
 #if defined(__HGGC_ARCH__)
     return __ppumath_hgtu_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b));
 #else
-    const float fa = __bfloat162float(a);
-    const float fb = __bfloat162float(b);
-    return (fa > fb) || (__hisnan(a)) || (__hisnan(b));
+    const float fval_a = __bfloat162float(a);
+    const float fval_b = __bfloat162float(b);
+    return (fval_a > fval_b) || (__hisnan(a)) || (__hisnan(b));
 #endif
 }
-/******************************************************************************
-*                            __ppu_bfloat162 arithmetic                             *
-******************************************************************************/
 
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 __hadd2(const __ppu_bfloat162 a, const __ppu_bfloat162 b)
 {
@@ -1748,33 +1877,26 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 __h2div(const __ppu_bfloat162 a, c
 #if defined(__HGGC_ARCH__)
     return __UI_AS_BF2(__ppumath_h2div_2bf16(__BF2_AS_CUI(a), __BF2_AS_CUI(b)));
 #else
-    __ppu_bfloat16 ha, hb;
+    const __ppu_bfloat16 numer_lo = __low2bfloat16(a);
+    const __ppu_bfloat16 denom_lo = __low2bfloat16(b);
+    const __ppu_bfloat16 quotient_lo = __hdiv(numer_lo, denom_lo);
 
-    ha = __low2bfloat16(a);
-    hb = __low2bfloat16(b);
+    const __ppu_bfloat16 numer_hi = __high2bfloat16(a);
+    const __ppu_bfloat16 denom_hi = __high2bfloat16(b);
+    const __ppu_bfloat16 quotient_hi = __hdiv(numer_hi, denom_hi);
 
-    const __ppu_bfloat16 v1 = __hdiv(ha, hb);
-
-    ha = __high2bfloat16(a);
-    hb = __high2bfloat16(b);
-
-    const __ppu_bfloat16 v2 = __hdiv(ha, hb);
-
-    return __halves2bfloat162(v1, v2);
+    return __halves2bfloat162(quotient_lo, quotient_hi);
 #endif
 }
-/******************************************************************************
-*                             __ppu_bfloat16 arithmetic                             *
-******************************************************************************/
 
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hadd(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
 {
 #if defined(__HGGC_ARCH__)
     return __US_AS_BF(__ppumath_hadd_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b)));
 #else
-    const float fa = __bfloat162float(a);
-    const float fb = __bfloat162float(b);
-    return __float2bfloat16(fa + fb);
+    const float fval_a = __bfloat162float(a);
+    const float fval_b = __bfloat162float(b);
+    return __float2bfloat16(fval_a + fval_b);
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hsub(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -1782,9 +1904,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hsub(const __ppu_bfloat16 a, cons
 #if defined(__HGGC_ARCH__)
     return __US_AS_BF(__ppumath_hsub_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b)));
 #else
-    const float fa = __bfloat162float(a);
-    const float fb = __bfloat162float(b);
-    return __float2bfloat16(fa - fb);
+    const float fval_a = __bfloat162float(a);
+    const float fval_b = __bfloat162float(b);
+    return __float2bfloat16(fval_a - fval_b);
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hmul(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -1792,9 +1914,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hmul(const __ppu_bfloat16 a, cons
 #if defined(__HGGC_ARCH__)
     return __US_AS_BF(__ppumath_hmul_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b)));
 #else
-    const float fa = __bfloat162float(a);
-    const float fb = __bfloat162float(b);
-    return __float2bfloat16(fa * fb);
+    const float fval_a = __bfloat162float(a);
+    const float fval_b = __bfloat162float(b);
+    return __float2bfloat16(fval_a * fval_b);
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hadd_rn(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -1826,9 +1948,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hadd_sat(const __ppu_bfloat16 a, 
 #if defined(__HGGC_ARCH__)
     return __US_AS_BF(__ppumath_hadd_sat_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b)));
 #else
-    __ppu_bfloat16 val;
-    val = __hmin(__hmax(__hadd(a, b), HGGCRT_ZERO_BF16), HGGCRT_ONE_BF16);
-    return val;
+    const __ppu_bfloat16 sum = __hadd(a, b);
+    const __ppu_bfloat16 clamped_lo = __hmax(sum, HGGCRT_ZERO_BF16);
+    return __hmin(clamped_lo, HGGCRT_ONE_BF16);
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hsub_sat(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -1836,9 +1958,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hsub_sat(const __ppu_bfloat16 a, 
 #if defined(__HGGC_ARCH__)
     return __US_AS_BF(__ppumath_hsub_sat_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b)));
 #else
-    __ppu_bfloat16 val;
-    val = __hmin(__hmax(__hsub(a, b), HGGCRT_ZERO_BF16), HGGCRT_ONE_BF16);
-    return val;
+    const __ppu_bfloat16 diff = __hsub(a, b);
+    const __ppu_bfloat16 clamped_lo = __hmax(diff, HGGCRT_ZERO_BF16);
+    return __hmin(clamped_lo, HGGCRT_ONE_BF16);
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hmul_sat(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -1846,9 +1968,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hmul_sat(const __ppu_bfloat16 a, 
 #if defined(__HGGC_ARCH__)
     return __US_AS_BF(__ppumath_hmul_sat_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b)));
 #else
-    __ppu_bfloat16 val;
-    val = __hmin(__hmax(__hmul(a, b), HGGCRT_ZERO_BF16), HGGCRT_ONE_BF16);
-    return val;
+    const __ppu_bfloat16 prod = __hmul(a, b);
+    const __ppu_bfloat16 clamped_lo = __hmax(prod, HGGCRT_ZERO_BF16);
+    return __hmin(clamped_lo, HGGCRT_ONE_BF16);
 #endif
 }
 #if defined(__HGGCCC__)
@@ -1866,15 +1988,12 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hdiv(const __ppu_bfloat16 a, cons
 #if defined(__HGGC_ARCH__)
     return __US_AS_BF(__ppumath_hdiv_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b)));
 #else
-    const float fa = __bfloat162float(a);
-    const float fb = __bfloat162float(b);
-    return __float2bfloat16(fa / fb);
+    const float fval_a = __bfloat162float(a);
+    const float fval_b = __bfloat162float(b);
+    return __float2bfloat16(fval_a / fval_b);
 #endif
 }
 
-/******************************************************************************
-*                             __ppu_bfloat162 functions                  *
-******************************************************************************/
 #if defined(__HGGCCC__)
 __HGGC_BF16_DECL__ __ppu_bfloat16 __hsin_internal(const __ppu_bfloat16 a) {
     float f = __bfloat162float(a);
@@ -1960,6 +2079,32 @@ __HGGC_BF16_DECL__ __ppu_bfloat162 h2sqrt(const __ppu_bfloat162 a) {
 __HGGC_BF16_DECL__ __ppu_bfloat16 hsqrt(const __ppu_bfloat16 a) {
     return __US_AS_BF(__ppumath_sqrt_bf16(__BF_AS_CUS(a)));
 }
+__HGGC_BF16_DECL__ __ppu_bfloat16 htanh(const __ppu_bfloat16 a) {
+    float f = __bfloat162float(a);
+    asm("{ ppu.tanh.approx.f32 %0, %0; }" : "+f"(f));
+    __ppu_bfloat16 h = __float2bfloat16_rn(f);
+    return h;
+}
+__HGGC_BF16_DECL__ __ppu_bfloat162 h2tanh(const __ppu_bfloat162 a) {
+    float2 f = __bfloat1622float2(a);
+    asm("{ ppu.tanh.approx.f32 %0, %0; }" : "+f"(f.x));
+    asm("{ ppu.tanh.approx.f32 %0, %0; }" : "+f"(f.y));
+    __ppu_bfloat162 h = __float22bfloat162_rn(f);
+    return h;
+}
+
+__HGGC_BF16_DECL__ __ppu_bfloat16 htanh_approx(const __ppu_bfloat16 a) {
+    __ppu_bfloat16 r;
+    __ppu_bfloat16_raw hr = (__ppu_bfloat16_raw)a;
+    asm("ppu.tanh.approx.bf16 %0, %0;" : "+h"(hr.x));
+    r = (__ppu_bfloat16)hr;
+    return r;
+}
+__HGGC_BF16_DECL__ __ppu_bfloat162 h2tanh_approx(const __ppu_bfloat162 a) {
+    __ppu_bfloat162 res;
+    asm("ppu.tanh.approx.bf16x2 %0, %1;" : "=r"(__BFLOAT162_TO_UI(res)) : "r"(__BFLOAT162_TO_CUI(a)));
+    return res;
+}
 #endif /* defined(__HGGCCC__) */
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 __hisnan2(const __ppu_bfloat162 a)
 {
@@ -1979,8 +2124,9 @@ __HGGC_HOSTDEVICE_BF16_DECL__ bool __hisnan(const __ppu_bfloat16 a)
 #if defined(__HGGC_ARCH__)
     return __ppumath_hisnan_bf16(__BF_AS_CUS(a));
 #else
-    const __ppu_bfloat16_raw hr = static_cast<__ppu_bfloat16_raw>(a);
-    return ((hr.x & 0x7FFFU) > 0x7F80U);
+    const unsigned short raw_val = static_cast<__ppu_bfloat16_raw>(a).x;
+    const unsigned short exp_frac = raw_val & 0x7FFFU;
+    return exp_frac > 0x7F80U;
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 __hneg2(const __ppu_bfloat162 a)
@@ -1999,8 +2145,8 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hneg(const __ppu_bfloat16 a)
 #if defined(__HGGC_ARCH__)
     return __US_AS_BF(__ppumath_hneg_bf16(__BF_AS_CUS(a)));
 #else
-    const float fa = __bfloat162float(a);
-    return __float2bfloat16(-fa);
+    const float fval = __bfloat162float(a);
+    return __float2bfloat16(-fval);
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 __habs2(const __ppu_bfloat162 a)
@@ -2019,43 +2165,38 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __habs(const __ppu_bfloat16 a)
 #if defined(__HGGC_ARCH__)
     return __US_AS_BF(__ppumath_habs_bf16(__BF_AS_CUS(a)));
 #else
-    __ppu_bfloat16_raw abs_a_raw = static_cast<__ppu_bfloat16_raw>(a);
-    abs_a_raw.x &= (unsigned short)0x7FFFU;
-    if (abs_a_raw.x > (unsigned short)0x7F80U)
+    __ppu_bfloat16_raw magnitude = static_cast<__ppu_bfloat16_raw>(a);
+    magnitude.x &= (unsigned short)0x7FFFU;
+    const bool is_nan = magnitude.x > (unsigned short)0x7F80U;
+    if (is_nan)
     {
-        // return canonical NaN
-        abs_a_raw.x = (unsigned short)0x7FFFU;
+        magnitude.x = (unsigned short)0x7FFFU;
     }
-    return static_cast<__ppu_bfloat16>(abs_a_raw);
+    return static_cast<__ppu_bfloat16>(magnitude);
 #endif
 }
-/******************************************************************************
-*                             __ppu_bfloat16 arithmetic                             *
-******************************************************************************/
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hmax(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
 {
 #if defined(__HGGC_ARCH__)
     return __US_AS_BF(__ppumath_hmax_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b)));
 #else
-    __ppu_bfloat16 maxval;
+    const bool a_is_nan = __hisnan(a);
+    const bool b_is_nan = __hisnan(b);
 
-    maxval = (__hge(a, b) || __hisnan(b)) ? a : b;
-
-    if (__hisnan(maxval))
-    {
-        // if both inputs are NaN, return canonical NaN
-        maxval = HGGCRT_NAN_BF16;
+    if (a_is_nan && b_is_nan) {
+        return HGGCRT_NAN_BF16;
     }
-    else if (__heq(a, b))
-    {
-        // hmax(+0.0, -0.0) = +0.0
-        // unsigned compare 0x8000U > 0x0000U
-        __ppu_bfloat16_raw ra = __ppu_bfloat16_raw(a);
-        __ppu_bfloat16_raw rb = __ppu_bfloat16_raw(b);
-        maxval = (ra.x > rb.x) ? b : a;
+    if (a_is_nan) {
+        return b;
     }
-
-    return maxval;
+    if (b_is_nan) {
+        return a;
+    }
+    if (__heq(a, b)) {
+        const unsigned short ua = static_cast<__ppu_bfloat16_raw>(a).x;
+        return (ua & 0x8000U) ? b : a;
+    }
+    return __hgt(a, b) ? a : b;
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hmin(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -2063,25 +2204,23 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hmin(const __ppu_bfloat16 a, cons
 #if defined(__HGGC_ARCH__)
     return __US_AS_BF(__ppumath_hmin_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b)));
 #else
-    __ppu_bfloat16 minval;
+    const bool a_is_nan = __hisnan(a);
+    const bool b_is_nan = __hisnan(b);
 
-    minval = (__hle(a, b) || __hisnan(b)) ? a : b;
-
-    if (__hisnan(minval))
-    {
-        // if both inputs are NaN, return canonical NaN
-        minval = HGGCRT_NAN_BF16;
+    if (a_is_nan && b_is_nan) {
+        return HGGCRT_NAN_BF16;
     }
-    else if (__heq(a, b))
-    {
-        // hmin(+0.0, -0.0) = -0.0
-        // unsigned compare 0x8000U > 0x0000U
-        __ppu_bfloat16_raw ra = __ppu_bfloat16_raw(a);
-        __ppu_bfloat16_raw rb = __ppu_bfloat16_raw(b);
-        minval = (ra.x > rb.x) ? a : b;
+    if (a_is_nan) {
+        return b;
     }
-
-    return minval;
+    if (b_is_nan) {
+        return a;
+    }
+    if (__heq(a, b)) {
+        const unsigned short ua = static_cast<__ppu_bfloat16_raw>(a).x;
+        return (ua & 0x8000U) ? a : b;
+    }
+    return __hlt(a, b) ? a : b;
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hmax_nan(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -2089,19 +2228,13 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hmax_nan(const __ppu_bfloat16 a, 
 #if defined(__HGGC_ARCH__)
     return __US_AS_BF(__ppumath_hmax_nan_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b)));
 #else
-    __ppu_bfloat16 maxval;
-
-    if (__hisnan(a) || __hisnan(b))
-    {
-        // if either input is NaN, return canonical NaN
-        maxval = HGGCRT_NAN_BF16;
+    if (__hisnan(a)) {
+        return HGGCRT_NAN_BF16;
     }
-    else
-    {
-        maxval = __hge(a, b) ? a : b;
+    if (__hisnan(b)) {
+        return HGGCRT_NAN_BF16;
     }
-
-    return maxval;
+    return __hge(a, b) ? a : b;
 #endif
 }
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hmin_nan(const __ppu_bfloat16 a, const __ppu_bfloat16 b)
@@ -2109,19 +2242,13 @@ __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat16 __hmin_nan(const __ppu_bfloat16 a, 
 #if defined(__HGGC_ARCH__)
     return __US_AS_BF(__ppumath_hmin_nan_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b)));
 #else
-    __ppu_bfloat16 minval;
-
-    if (__hisnan(a) || __hisnan(b))
-    {
-        // if either input is NaN, return canonical NaN
-        minval = HGGCRT_NAN_BF16;
+    if (__hisnan(a)) {
+        return HGGCRT_NAN_BF16;
     }
-    else
-    {
-        minval = __hle(a, b) ? a : b;
+    if (__hisnan(b)) {
+        return HGGCRT_NAN_BF16;
     }
-
-    return minval;
+    return __hle(a, b) ? a : b;
 #endif
 }
 #if defined(__HGGCCC__)
@@ -2130,9 +2257,6 @@ __HGGC_BF16_DECL__ __ppu_bfloat16 __hfma_relu(const __ppu_bfloat16 a, const __pp
     return __US_AS_BF(__ppumath_hfma_relu_bf16(__BF_AS_CUS(a), __BF_AS_CUS(b), __BF_AS_CUS(c)));
 }
 #endif
-/******************************************************************************
-*                            __ppu_bfloat162 arithmetic                             *
-******************************************************************************/
 __HGGC_HOSTDEVICE_BF16_DECL__ __ppu_bfloat162 __hmax2(const __ppu_bfloat162 a, const __ppu_bfloat162 b)
 {
 #if defined(__HGGC_ARCH__)
@@ -2185,15 +2309,12 @@ __HGGC_BF16_DECL__ __ppu_bfloat162 __hfma2_relu(const __ppu_bfloat162 a, const _
 
 __HGGC_BF16_DECL__ __ppu_bfloat162 __hcmadd(const __ppu_bfloat162 a, const __ppu_bfloat162 b, const __ppu_bfloat162 c)
 {
-    // fast version of complex multiply-accumulate
-    // (a.re, a.im) * (b.re, b.im) + (c.re, c.im)
-    // acc.re = (c.re + a.re*b.re) - a.im*b.im
-    // acc.im = (c.im + a.re*b.im) + a.im*b.re
-    __ppu_bfloat16 real_tmp = __hfma(a.x, b.x, c.x);
-    __ppu_bfloat16 img_tmp  = __hfma(a.x, b.y, c.y);
-    real_tmp = __hfma(__hneg(a.y), b.y, real_tmp);
-    img_tmp  = __hfma(a.y,         b.x, img_tmp);
-    return make_bfloat162(real_tmp, img_tmp);
+    __ppu_bfloat16 re_part = __hfma(a.x, b.x, c.x);
+    __ppu_bfloat16 im_part = __hfma(a.x, b.y, c.y);
+    const __ppu_bfloat16 neg_ai = __hneg(a.y);
+    re_part = __hfma(neg_ai, b.y, re_part);
+    im_part = __hfma(a.y, b.x, im_part);
+    return make_bfloat162(re_part, im_part);
 }
 
 __HGGC_BF16_DECL__ __ppu_bfloat162 atomicAdd(__ppu_bfloat162 *const address, const __ppu_bfloat162 val)
