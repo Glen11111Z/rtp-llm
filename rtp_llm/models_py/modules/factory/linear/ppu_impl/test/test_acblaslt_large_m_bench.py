@@ -143,5 +143,44 @@ class AcblasLtLargeMBench(unittest.TestCase):
                 sys.stderr.flush()
 
 
+    def test_host_stream_breakdown(self):
+        """Four paths at the same shape: BF16, DG raw, acb GEMM-only, acb fused."""
+        from rtp_llm.models_py.kernels.ppu.deepgemm_wrapper import int8_gemm_nt
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_acblaslt_backend import (
+            _acc_scratch,
+        )
+
+        torch.manual_seed(11)
+        for k, n in SHAPES:
+            dg, acb = self.make(k, n)
+            w_bf16 = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.02
+            for rows in (320, 640):
+                x = torch.randn(rows, k, dtype=torch.bfloat16, device="cuda")
+                q, s = self.quantize(x)
+                out = torch.empty((rows, n), dtype=torch.bfloat16, device="cuda")
+                acc = _acc_scratch(rows, n, x.device)
+                gemm = acb._acblas_state(q, acc)
+                paths = (
+                    ("bf16", lambda: torch.nn.functional.linear(x, w_bf16)),
+                    (
+                        "dg_raw",
+                        lambda: int8_gemm_nt(
+                            (q, s), (dg.weight, dg.weight_scale), out
+                        ),
+                    ),
+                    ("acb_gemm", lambda: gemm.run_gemm()),
+                    (
+                        "acb_fused",
+                        lambda: gemm.run(s, acb.weight_scale, out, rows, torch.Tensor()),
+                    ),
+                )
+                for tag, fn in paths:
+                    h, st = self._time(fn)
+                    sys.stderr.write(
+                        f"[break {rows}x{k}->{n} {tag}] host={h:.1f}us stream={st:.1f}us\n"
+                    )
+                    sys.stderr.flush()
+
+
 if __name__ == "__main__":
     unittest.main()
