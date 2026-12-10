@@ -101,12 +101,28 @@ class AcblasLtLargeMBench(unittest.TestCase):
                 )
                 for k, _ in SHAPES
             ]
-            for tag, idx in (("dg", 0), ("acb", 1)):
-                linears = [layer[idx] for layer in layers]
+            bf16_weights = [
+                torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.02
+                for k, n in SHAPES
+            ]
+            candidates = (
+                ("dg", 0),
+                ("acb", 1),
+                ("bf16", None),
+            )
+            for tag, idx in candidates:
+                if idx is None:
+                    linears = bf16_weights
+                else:
+                    linears = [layer[idx] for layer in layers]
+
                 def call():
                     for _ in range(28):
                         for (k, _n), (x, (q, s)), lin in zip(SHAPES, xs, linears):
-                            lin.forward_quantized(q, s, output_dtype=torch.bfloat16)
+                            if tag == "bf16":
+                                torch.nn.functional.linear(x, lin)
+                            else:
+                                lin.forward_quantized(q, s, output_dtype=torch.bfloat16)
                 # 112 launches per call; warmup once, then time 5 iterations.
                 call()
                 torch.cuda.synchronize()
