@@ -466,7 +466,14 @@ class AcblasLtBackendTest(unittest.TestCase):
         )
 
         _, acb = self.make_pair(1024, 4096)
-        states = lambda: len([k for k in getattr(acb, "_acblas_states", {}) if k[1] not in (8, 576)])
+
+        def states():
+            fast = getattr(acb, "_fast_linear", None)
+            if fast is not None:
+                return fast.num_plans()
+            return len(
+                [k for k in getattr(acb, "_acblas_states", {}) if k[1] not in (8, 576)]
+            )
         for rows in (22, 23, 24):
             x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
             q_buf, s_buf = _quant_scratch(rows, 1024, x.device)

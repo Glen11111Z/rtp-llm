@@ -28,6 +28,15 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
         .def(py::init<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int64_t>(),
              py::call_guard<py::gil_scoped_release>(),
              py::arg("A"), py::arg("W"), py::arg("acc"), py::arg("workspace"), py::arg("pick") = 0)
+        .def(py::init<torch::Tensor, torch::Tensor, int64_t>(),
+             py::call_guard<py::gil_scoped_release>(),
+             py::arg("W"), py::arg("workspace"), py::arg("pick") = 0)
+        .def("run_fast",
+             &rtp_llm::AcblasLtInt8Gemm::run_fast,
+             py::call_guard<py::gil_scoped_release>(),
+             py::arg("q"), py::arg("q_scale"), py::arg("w_scale"),
+             py::arg("acc"), py::arg("out") = torch::Tensor(),
+             py::arg("bias") = torch::Tensor())
         .def("run",
              &rtp_llm::AcblasLtInt8Gemm::run,
              py::call_guard<py::gil_scoped_release>(),
@@ -37,7 +46,8 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
              &rtp_llm::AcblasLtInt8Gemm::run_gemm,
              py::call_guard<py::gil_scoped_release>())
         .def("algo", &rtp_llm::AcblasLtInt8Gemm::algo)
-        .def("workspace_required", &rtp_llm::AcblasLtInt8Gemm::workspace_required);
+        .def("workspace_required", &rtp_llm::AcblasLtInt8Gemm::workspace_required)
+        .def("num_plans", &rtp_llm::AcblasLtInt8Gemm::num_plans);
 
     rtp_ops_m.def("ppu_silu_and_mul_post_quant_mxfp4",
                   [](torch::Tensor gate_up, py::object swiglu_limit) {

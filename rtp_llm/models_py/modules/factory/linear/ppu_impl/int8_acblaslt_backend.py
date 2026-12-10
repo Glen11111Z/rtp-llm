@@ -618,10 +618,9 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         self._acblas_states = {}
         _register_state_dict(self._acblas_states)
         self._acblas_disabled = False
-        # Per-thread staging for chunked calls: a fixed base pointer keeps the
-        # per-shape plan cache warm instead of rebuilding one per slice offset.
-        self._chunk_q_bufs = {}
-        _register_state_dict(self._chunk_q_bufs)
+        # Single-call path: one C++ object per layer caches plans per (thread, M)
+        # and pads/allocates internally, so Python only passes tensors.
+        self._fast_linear = None
         # Compile during model load, never on the first request: a ~40 s JIT
         # build inside a request can trip the worker watchdog.
         global _warm_failed_logged
@@ -647,6 +646,17 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
                 _diag(f"prealloc acc n={self.n} rows={_MAX_ROWS}")
         except Exception:
             _diag(f"prealloc acc FAILED n={self.n}: {traceback.format_exc()}")
+        try:
+            prebuilt = _load_prebuilt()
+            if prebuilt is not None and not self._acblas_disabled:
+                self._fast_linear = prebuilt(
+                    self.weight,
+                    _shared_workspace(self.weight.device),
+                    _ALGO_PICK,
+                )
+                _diag(f"fast linear ready n={self.n} k={self.k}")
+        except Exception:
+            _diag(f"fast linear init FAILED n={self.n}: {traceback.format_exc()}")
         self._warm_production_shapes()
 
     def _warm_production_shapes(self) -> None:
@@ -799,11 +809,6 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
     ) -> torch.Tensor:
         """Split M into acc-sized rows; each row is an independent GEMM output."""
         rows = input_q.shape[0]
-        key = (threading.get_ident(), str(input_q.device))
-        buf = self._chunk_q_bufs.get(key)
-        if buf is None:
-            buf = torch.empty((_MAX_ROWS, self.k), dtype=torch.int8, device=input_q.device)
-            self._chunk_q_bufs[key] = buf
         if (
             out is None
             or output_dtype != torch.bfloat16
@@ -816,10 +821,8 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         output = out
         for start in range(0, rows, _MAX_ROWS):
             end = min(start + _MAX_ROWS, rows)
-            chunk = buf[: end - start]
-            chunk.copy_(input_q[start:end], non_blocking=True)
             self._forward_one(
-                chunk,
+                input_q[start:end],
                 input_scale[start:end],
                 torch.bfloat16,
                 output[start:end],
@@ -857,8 +860,34 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             out = None
         bias = self.bias if self.bias is not None else None
 
-        # Precompiled op: one C++ call does matmul + dequant, skipping the
-        # Python/Triton epilogue launch entirely.
+        # Single C++ call: pads q, finds the cached plan, runs GEMM+dequant and
+        # allocates the output. Python performs no per-call state bookkeeping.
+        if (
+            self._fast_linear is not None
+            and output_dtype == torch.bfloat16
+            and (bias is None or bias.dtype == torch.bfloat16)
+        ):
+            _set_inflight(f"fast gemm n={self.n} k={self.k} rows={rows}")
+            try:
+                return self._fast_linear.run_fast(
+                    input_q,
+                    input_scale,
+                    self.weight_scale,
+                    acc,
+                    out if out is not None else torch.Tensor(),
+                    bias if bias is not None else _NO_BIAS,
+                )
+            except Exception:
+                self._acblas_disabled = True
+                _diag(
+                    f"fast gemm FAILED n={self.n} k={self.k} M={rows}: "
+                    f"{traceback.format_exc()}"
+                )
+                raise
+            finally:
+                _clear_inflight()
+
+        # Legacy fixed-shape op (older builds / JIT fallback).
         if (
             _load_prebuilt() is not None
             and output_dtype == torch.bfloat16

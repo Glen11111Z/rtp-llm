@@ -47,6 +47,10 @@ bool runPlan(Plan* plan,
              void* stream,
              std::string* err);
 
+// Updates the A/acc pointers before a run; descriptors stay valid for the
+// same (M, N, K), so one cached plan can serve every call.
+void updatePlanBuffers(Plan* plan, const void* a, void* acc);
+
 int64_t planAlgo(const Plan* plan);
 int64_t planWorkspaceRequired(const Plan* plan);
 

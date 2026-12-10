@@ -15,6 +15,9 @@ class AcblasLtInt8Gemm {
                    torch::Tensor acc,
                    torch::Tensor workspace,
                    int64_t pick);
+
+  // Linear mode: one instance per layer; plans are cached per (thread, M).
+  AcblasLtInt8Gemm(torch::Tensor W, torch::Tensor workspace, int64_t pick);
   ~AcblasLtInt8Gemm();
 
   AcblasLtInt8Gemm(const AcblasLtInt8Gemm&) = delete;
@@ -30,8 +33,17 @@ class AcblasLtInt8Gemm {
   // Matmul only; leaves the int32 accumulator live for a fused downstream kernel.
   void run_gemm();
 
+  // Single-call path: pads q, finds/creates the cached plan, runs GEMM+dequant.
+  torch::Tensor run_fast(torch::Tensor q,
+                         torch::Tensor q_scale,
+                         torch::Tensor w_scale,
+                         torch::Tensor acc,
+                         torch::Tensor out,
+                         torch::Tensor bias);
+
   int64_t algo() const;
   int64_t workspace_required() const;
+  int64_t num_plans() const;
 
  private:
   struct Impl;

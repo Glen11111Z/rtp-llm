@@ -4,17 +4,44 @@
 
 #ifdef USE_PPU
 #include <cstdint>
+#include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
 
 #include "rtp_llm/models_py/bindings/common/Torch_ext.h"
 #include "rtp_llm/models_py/bindings/ppu/acblaslt_runtime.h"
 
 namespace rtp_llm {
 
+namespace {
+int64_t padRows(int64_t rows) {
+  if (rows <= 64) {
+    return (rows + 7) / 8 * 8;
+  }
+  if (rows <= 256) {
+    return (rows + 15) / 16 * 16;
+  }
+  return (rows + 63) / 64 * 64;
+}
+}  // namespace
+
 struct AcblasLtInt8Gemm::Impl {
-  acblaslt::Plan* plan = nullptr;
+  bool linear = false;
+  acblaslt::Plan* plan = nullptr;  // fixed-shape mode
   torch::Tensor A, W, acc, ws;
-  int64_t M = 0, N = 0;
+  int64_t M = 0, N = 0, K = 0;
+
+  // Linear mode state.
+  torch::Tensor weight;
+  int64_t pick = 0;
+  void* ws_ptr = nullptr;
+  size_t ws_bytes = 0;
+  std::timed_mutex plan_mu;
+  std::unordered_map<uint64_t, acblaslt::Plan*> plans;
+  std::vector<acblaslt::Plan*> owned;
 };
 
 AcblasLtInt8Gemm::AcblasLtInt8Gemm(torch::Tensor A,
@@ -42,6 +69,7 @@ AcblasLtInt8Gemm::AcblasLtInt8Gemm(torch::Tensor A,
   impl_->ws = workspace;
   impl_->M = M;
   impl_->N = N;
+  impl_->K = K;
 
   std::string err;
   TORCH_CHECK(acblaslt::ensureLoaded(&err), "acblasLt unavailable: ", err);
@@ -58,8 +86,33 @@ AcblasLtInt8Gemm::AcblasLtInt8Gemm(torch::Tensor A,
   TORCH_CHECK(impl_->plan != nullptr, "acblasLt plan: ", err);
 }
 
+AcblasLtInt8Gemm::AcblasLtInt8Gemm(torch::Tensor W,
+                                   torch::Tensor workspace,
+                                   int64_t pick)
+    : impl_(new Impl()) {
+  TORCH_CHECK(W.is_cuda() && workspace.is_cuda(), "W/workspace must be CUDA");
+  TORCH_CHECK(W.scalar_type() == torch::kChar, "W must be int8");
+  TORCH_CHECK(W.dim() == 2 && W.is_contiguous(), "W must be contiguous 2D");
+  impl_->linear = true;
+  impl_->weight = W;
+  impl_->ws = workspace;
+  impl_->ws_ptr = workspace.data_ptr();
+  impl_->ws_bytes = static_cast<size_t>(workspace.numel());
+  impl_->N = W.size(0);
+  impl_->K = W.size(1);
+  impl_->pick = pick;
+  std::string err;
+  TORCH_CHECK(acblaslt::ensureLoaded(&err), "acblasLt unavailable: ", err);
+}
+
 AcblasLtInt8Gemm::~AcblasLtInt8Gemm() {
-  acblaslt::destroyPlan(impl_->plan);
+  if (impl_->linear) {
+    for (auto* p : impl_->owned) {
+      acblaslt::destroyPlan(p);
+    }
+  } else {
+    acblaslt::destroyPlan(impl_->plan);
+  }
   delete impl_;
 }
 
@@ -68,6 +121,7 @@ void AcblasLtInt8Gemm::run(torch::Tensor act_scale,
                            torch::Tensor out,
                            int64_t rows,
                            torch::Tensor bias) {
+  TORCH_CHECK(!impl_->linear, "run() is for fixed-shape mode");
   const int64_t n_cols = impl_->N;
   TORCH_CHECK(rows > 0 && rows <= impl_->M, "rows must be in (0, M], got ", rows,
               " M=", impl_->M);
@@ -101,17 +155,124 @@ void AcblasLtInt8Gemm::run(torch::Tensor act_scale,
 }
 
 void AcblasLtInt8Gemm::run_gemm() {
+  TORCH_CHECK(!impl_->linear, "run_gemm() is for fixed-shape mode");
   std::string err;
   const bool ok = acblaslt::runGemm(
       impl_->plan, reinterpret_cast<void*>(GET_CURRENT_STREAM()), &err);
   TORCH_CHECK(ok, err);
 }
 
+torch::Tensor AcblasLtInt8Gemm::run_fast(torch::Tensor q,
+                                         torch::Tensor q_scale,
+                                         torch::Tensor w_scale,
+                                         torch::Tensor acc,
+                                         torch::Tensor out,
+                                         torch::Tensor bias) {
+  TORCH_CHECK(impl_->linear, "run_fast() requires linear mode");
+  const int64_t n = impl_->N;
+  const int64_t k = impl_->K;
+  TORCH_CHECK(q.is_cuda() && q.scalar_type() == torch::kChar && q.dim() == 2 &&
+                  q.size(1) == k && q.is_contiguous(),
+              "q must be contiguous int8 [rows, K]");
+  TORCH_CHECK(q_scale.is_cuda() && q_scale.scalar_type() == torch::kFloat &&
+                  q_scale.is_contiguous() && q_scale.numel() == q.size(0),
+              "q_scale must be contiguous fp32 [rows]");
+  TORCH_CHECK(w_scale.is_cuda() && w_scale.scalar_type() == torch::kFloat &&
+                  w_scale.is_contiguous() && w_scale.numel() == n,
+              "w_scale must be contiguous fp32 [N]");
+  TORCH_CHECK(acc.is_cuda() && acc.scalar_type() == torch::kInt && acc.dim() == 2 &&
+                  acc.size(1) == n && acc.is_contiguous(),
+              "acc must be contiguous int32 [rows, N]");
+
+  const int64_t rows = q.size(0);
+  int64_t pad = padRows(rows);
+  torch::Tensor q_pad = q;
+  if (pad > rows) {
+    if (q.storage_offset() == 0 &&
+        q.storage().nbytes() >= static_cast<size_t>(pad * k)) {
+      q_pad = q.as_strided({pad, k}, {k, 1});
+    } else {
+      pad = rows;
+    }
+  }
+  TORCH_CHECK(acc.size(0) >= pad, "acc rows ", acc.size(0), " < padded M ", pad);
+
+  const uint64_t key =
+      (static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id())) << 32) ^
+      static_cast<uint64_t>(pad);
+  acblaslt::Plan* plan = nullptr;
+  {
+    std::lock_guard<std::timed_mutex> lock(impl_->plan_mu);
+    auto it = impl_->plans.find(key);
+    if (it != impl_->plans.end()) {
+      plan = it->second;
+    } else {
+      std::string err;
+      plan = acblaslt::createPlan(q_pad.data_ptr(),
+                                  impl_->weight.data_ptr(),
+                                  acc.data_ptr(),
+                                  pad,
+                                  n,
+                                  k,
+                                  impl_->ws_ptr,
+                                  impl_->ws_bytes,
+                                  impl_->pick,
+                                  &err);
+      TORCH_CHECK(plan != nullptr, "acblasLt plan: ", err);
+      impl_->plans.emplace(key, plan);
+      impl_->owned.push_back(plan);
+    }
+  }
+  acblaslt::updatePlanBuffers(plan, q_pad.data_ptr(), acc.data_ptr());
+
+  torch::Tensor output = out;
+  if (!output.defined() || output.numel() == 0) {
+    output = torch::empty({rows, n}, q.options().dtype(torch::kBFloat16));
+  } else {
+    TORCH_CHECK(output.is_cuda() && output.scalar_type() == torch::kBFloat16 &&
+                    output.is_contiguous() && output.numel() == rows * n,
+                "out must be contiguous bf16 [rows, N]");
+  }
+  const bool has_bias = bias.defined() && bias.numel() > 0;
+  if (has_bias) {
+    TORCH_CHECK(bias.is_cuda() && bias.scalar_type() == torch::kBFloat16 &&
+                    bias.is_contiguous() && bias.numel() == n,
+                "bias must be contiguous bf16 [N]");
+  }
+
+  std::string err;
+  const bool ok = acblaslt::runPlan(plan,
+                                    q_scale.data_ptr(),
+                                    w_scale.data_ptr(),
+                                    output.data_ptr(),
+                                    has_bias ? bias.data_ptr() : nullptr,
+                                    has_bias,
+                                    rows,
+                                    reinterpret_cast<void*>(GET_CURRENT_STREAM()),
+                                    &err);
+  TORCH_CHECK(ok, err);
+  return output;
+}
+
 int64_t AcblasLtInt8Gemm::algo() const {
+  if (impl_->linear) {
+    return -1;
+  }
   return acblaslt::planAlgo(impl_->plan);
 }
 
+int64_t AcblasLtInt8Gemm::num_plans() const {
+  if (!impl_->linear) {
+    return impl_->plan != nullptr ? 1 : 0;
+  }
+  std::lock_guard<std::timed_mutex> lock(impl_->plan_mu);
+  return static_cast<int64_t>(impl_->plans.size());
+}
+
 int64_t AcblasLtInt8Gemm::workspace_required() const {
+  if (impl_->linear) {
+    return 0;
+  }
   return acblaslt::planWorkspaceRequired(impl_->plan);
 }
 

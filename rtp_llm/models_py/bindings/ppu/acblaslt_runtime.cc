@@ -289,6 +289,11 @@ bool runPlan(Plan* p,
   return true;
 }
 
+void updatePlanBuffers(Plan* p, const void* a, void* acc) {
+  p->a = a;
+  p->acc = acc;
+}
+
 int64_t planAlgo(const Plan* p) {
   return p->algo;
 }
