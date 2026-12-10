@@ -542,6 +542,38 @@ def _dequant_kernel(
         tl.store(out_ptr + row * n_cols + cols, val.to(tl.bfloat16), mask=mask)
 
 
+@triton.jit
+def _dequant_add_kernel(
+    acc_ptr,
+    qs_ptr,
+    ws_ptr,
+    bias_ptr,
+    res_ptr,
+    out_ptr,
+    n_cols,
+    BLOCK: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+):
+    """out = bf16(residual + bf16(acc * qs * ws + bias)).
+
+    The inner bf16 rounding keeps this bit-compatible with "dequant, then add"
+    (dequant emits bf16, the residual add is done in fp32 and rounded once).
+    """
+    row = tl.program_id(0)
+    col_block = tl.program_id(1)
+    cols = col_block * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < n_cols
+    acc = tl.load(acc_ptr + row * n_cols + cols, mask=mask, other=0).to(tl.float32)
+    qs = tl.load(qs_ptr + row)
+    ws = tl.load(ws_ptr + cols, mask=mask, other=0.0)
+    val = acc * qs * ws
+    if HAS_BIAS:
+        val += tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    dq = val.to(tl.bfloat16).to(tl.float32)
+    res = tl.load(res_ptr + row * n_cols + cols, mask=mask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + row * n_cols + cols, (res + dq).to(tl.bfloat16), mask=mask)
+
+
 def _dequant(acc, q_scale, w_scale, out, bias=None, block=None, warps=None):
     rows, n = acc.shape
     block = _DEQUANT_BLOCK if block is None else block
@@ -975,7 +1007,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             _clear_inflight()
         return self._acc_result(q, scale)
 
-    def forward_silu_and_mul_from_acc(
+    def silu_and_mul_quant_int32_from_acc(
         self,
         acc: torch.Tensor,
         act_scale: torch.Tensor,
@@ -983,8 +1015,8 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         bias: Optional[torch.Tensor] = None,
         *,
         rows: Optional[int] = None,
-    ) -> torch.Tensor:
-        """Dequant+SiLU+mul+quant from the up-projection's int32 accumulator."""
+    ):
+        """Dequant+SiLU+mul+quant from the up-projection acc; returns (q, scale)."""
         width = 2 * self.k
         if acc.dtype != torch.int32 or acc.shape[-1] != width:
             raise ValueError(f"expected int32 gate|up [{width}], got {acc.shape}")
@@ -1008,4 +1040,68 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             )
         finally:
             _clear_inflight()
+        return q, scale
+
+    def forward_silu_and_mul_from_acc(
+        self,
+        acc: torch.Tensor,
+        act_scale: torch.Tensor,
+        w_scale: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+        *,
+        rows: Optional[int] = None,
+    ) -> torch.Tensor:
+        """Dequant+SiLU+mul+quant from the up-projection's int32 accumulator."""
+        q, scale = self.silu_and_mul_quant_int32_from_acc(
+            acc, act_scale, w_scale, bias, rows=rows
+        )
         return self.forward_quantized(q, scale, output_dtype=torch.bfloat16)
+
+    def forward_prequantized_int32(
+        self, input_q: torch.Tensor, input_scale: torch.Tensor
+    ):
+        """GEMM only on an already-quantised activation; returns (acc, scale, rows)."""
+        rows = input_q.shape[0]
+        if rows > _MAX_ROWS:
+            raise RuntimeError(
+                f"acblasLt int32 path expects <= {_MAX_ROWS} rows, got {rows}"
+            )
+        return self._acc_result(input_q, input_scale)
+
+    def dequant_add(
+        self,
+        acc: torch.Tensor,
+        act_scale: torch.Tensor,
+        w_scale: torch.Tensor,
+        residual: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+        *,
+        rows: Optional[int] = None,
+    ) -> torch.Tensor:
+        """out = residual + bf16(acc * act_scale * w_scale + bias)."""
+        rows = acc.shape[0] if rows is None else rows
+        if acc.dtype != torch.int32 or acc.shape[-1] != self.n:
+            raise ValueError(f"expected int32 acc [rows, {self.n}], got {acc.shape}")
+        if (
+            residual.dtype != torch.bfloat16
+            or residual.shape != (rows, self.n)
+            or not residual.is_contiguous()
+        ):
+            raise ValueError("residual must be contiguous bf16 [rows, N]")
+        out = torch.empty((rows, self.n), dtype=torch.bfloat16, device=acc.device)
+        block = _DEQUANT_BLOCK
+        grid = (rows, triton.cdiv(self.n, block))
+        _dequant_add_kernel[grid](
+            acc,
+            act_scale,
+            w_scale,
+            bias if bias is not None else acc,
+            residual,
+            out,
+            n_cols=self.n,
+            BLOCK=block,
+            HAS_BIAS=bias is not None,
+            num_warps=_DEQUANT_WARPS,
+            num_stages=1,
+        )
+        return out

@@ -334,7 +334,39 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
                     state = up_proj.forward_quantized_int32(
                         self.post_attention_layernorm(hidden_states)
                     )
-                down = self.mlp.down_proj.forward_silu_and_mul_from_acc(
+                down_proj = self.mlp.down_proj
+                fused_tail = (
+                    getattr(
+                        self.mlp.parallelism_config, "get_ffn_tp_size", lambda: 2
+                    )()
+                    == 1
+                    and residual.dtype == torch.bfloat16
+                    and residual.is_contiguous()
+                    and residual.shape == (state[2], up_proj.k)
+                    and hasattr(type(down_proj), "silu_and_mul_quant_int32_from_acc")
+                    and hasattr(type(down_proj), "forward_prequantized_int32")
+                    and hasattr(type(down_proj), "dequant_add")
+                    and state[2] <= getattr(down_proj, "max_int32_rows", 0)
+                )
+                if fused_tail:
+                    q, s = down_proj.silu_and_mul_quant_int32_from_acc(
+                        state[0],
+                        state[1],
+                        up_proj.weight_scale,
+                        up_proj.bias,
+                        rows=state[2],
+                    )
+                    dacc, _, drows = down_proj.forward_prequantized_int32(q, s)
+                    # TP=1: no allreduce, so the dequant can absorb the residual.
+                    return down_proj.dequant_add(
+                        dacc,
+                        s,
+                        down_proj.weight_scale,
+                        residual,
+                        down_proj.bias,
+                        rows=drows,
+                    )
+                down = down_proj.forward_silu_and_mul_from_acc(
                     state[0],
                     state[1],
                     up_proj.weight_scale,

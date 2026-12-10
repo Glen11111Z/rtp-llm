@@ -67,6 +67,31 @@ class AcblasLtBackendTest(unittest.TestCase):
                 self.assertLess(diff.mean().item(), 0.005)
                 self.assertGreater(cos.item(), 0.999)
 
+    def test_dequant_add_matches_two_step(self):
+        """down dequant+residual fusion equals dequant then bf16 add."""
+        torch.manual_seed(23)
+        bias = torch.randn(1024, dtype=torch.bfloat16, device="cuda") * 0.1
+        for rows in (45, 320):
+            up_base, up_acb = self.make_pair(1024, 6144)
+            down_base, down_acb = self.make_pair(3072, 1024, bias=bias)
+            x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
+            residual = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
+            acc, act_s, r = up_acb.forward_quantized_int32(x)
+            ref_down = down_acb.forward_silu_and_mul_from_acc(
+                acc, act_s, up_acb.weight_scale, up_acb.bias, rows=r
+            )
+            ref = residual + ref_down
+            q, s = down_acb.silu_and_mul_quant_int32_from_acc(
+                acc, act_s, up_acb.weight_scale, up_acb.bias, rows=r
+            )
+            dacc, _, drows = down_acb.forward_prequantized_int32(q, s)
+            got = down_acb.dequant_add(
+                dacc, s, down_acb.weight_scale, residual, down_acb.bias, rows=drows
+            )
+            diff = (got.float() - ref.float()).abs()
+            self.assertLess(diff.max().item(), 0.02)
+            self.assertLess(diff.mean().item(), 5e-4)
+
     def test_chunked_large_m_matches_deepgemm(self):
         """Rows above the acc budget are chunked inside acb, not sent to DG."""
         torch.manual_seed(17)
