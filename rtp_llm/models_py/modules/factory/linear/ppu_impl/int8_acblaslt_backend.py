@@ -29,8 +29,8 @@ from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_rmsnorm_int8_quant import (
     rmsnorm_per_token_quant_int8_dense,
 )
 
-from .int8_deepgemm_linear_fast import (
-    PpuInt8DeepGemmLinearFast,
+from .int8_custom_linear_base import (
+    PpuInt8CustomFastLinearBase,
     _per_token_quant_int8_2d,
     _quant_scratch,
 )
@@ -570,18 +570,26 @@ def _warm_guard():
     return _warm_guard_lock
 
 
-class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
-    """Fast linear with the GEMM swapped to acblasLt IMMA + dequant epilogue."""
+class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
+    """acblasLt IMMA GEMM + dequant epilogue; never runs DeepGEMM."""
 
-    # Batched prefill M can far exceed the reserved accumulator budget; callers
-    # must fall back to DeepGEMM above this, silently.
+    # int32-accumulator entry points need a resident acc row budget; above it
+    # the decoder uses the quant/SiLU path, which chunks inside acb.
     max_int32_rows = _MAX_ROWS
+
+    def _maybe_warmup(self) -> None:
+        # Isolation: the DeepGEMM backend's warmup must not run in acb mode.
+        _diag(f"skip deepgemm warmup n={self.n} k={self.k}")
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._acblas_states = {}
         _register_state_dict(self._acblas_states)
         self._acblas_disabled = False
+        # Per-thread staging for chunked calls: a fixed base pointer keeps the
+        # per-shape plan cache warm instead of rebuilding one per slice offset.
+        self._chunk_q_bufs = {}
+        _register_state_dict(self._chunk_q_bufs)
         # Compile during model load, never on the first request: a ~40 s JIT
         # build inside a request can trip the worker watchdog.
         global _warm_failed_logged
@@ -744,6 +752,58 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         if rows == 0:
             return input_q.new_empty(output_shape, dtype=output_dtype)
 
+        if rows > _MAX_ROWS:
+            return self._forward_chunked(input_q, input_scale, output_dtype, out)
+
+        output = self._forward_one(input_q, input_scale, output_dtype, out)
+        return output if output.shape == output_shape else output.view(output_shape)
+
+    def _forward_chunked(
+        self,
+        input_q: torch.Tensor,
+        input_scale: torch.Tensor,
+        output_dtype: torch.dtype,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Split M into acc-sized rows; each row is an independent GEMM output."""
+        rows = input_q.shape[0]
+        key = (threading.get_ident(), str(input_q.device))
+        buf = self._chunk_q_bufs.get(key)
+        if buf is None:
+            buf = torch.empty((_MAX_ROWS, self.k), dtype=torch.int8, device=input_q.device)
+            self._chunk_q_bufs[key] = buf
+        if (
+            out is None
+            or output_dtype != torch.bfloat16
+            or out.dtype != torch.bfloat16
+            or out.device != input_q.device
+            or out.shape != (rows, self.n)
+            or not out.is_contiguous()
+        ):
+            out = input_q.new_empty((rows, self.n), dtype=torch.bfloat16)
+        output = out
+        for start in range(0, rows, _MAX_ROWS):
+            end = min(start + _MAX_ROWS, rows)
+            chunk = buf[: end - start]
+            chunk.copy_(input_q[start:end], non_blocking=True)
+            self._forward_one(
+                chunk,
+                input_scale[start:end],
+                torch.bfloat16,
+                output[start:end],
+            )
+        if output.dtype != output_dtype:
+            output = output.to(output_dtype)
+        return output
+
+    def _forward_one(
+        self,
+        input_q: torch.Tensor,
+        input_scale: torch.Tensor,
+        output_dtype: torch.dtype,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        rows = input_q.shape[0]
         pad = _pad_rows(rows)
         input_q_gemm = input_q
         if pad > rows:
@@ -753,7 +813,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
                 pad = rows
         acc = None if self._acblas_disabled else _acc_scratch(pad, self.n, input_q.device)
         if acc is None:
-            return self._dg_forward(input_q, input_scale, output_dtype)
+            raise RuntimeError("acblasLt backend unavailable (DeepGEMM is not a fallback)")
 
         if out is not None and (
             output_dtype != torch.bfloat16
@@ -777,8 +837,8 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
                 if out is not None
                 else input_q.new_empty((rows, self.n), dtype=torch.bfloat16)
             )
+            _set_inflight(f"fused gemm n={self.n} k={self.k} rows={rows}")
             try:
-                _set_inflight(f"fused gemm n={self.n} k={self.k} rows={rows}")
                 gemm = self._acblas_state(input_q_gemm, acc)
                 gemm.run(
                     input_scale,
@@ -787,40 +847,26 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
                     rows,
                     bias if bias is not None else _NO_BIAS,
                 )
-                _clear_inflight()
             except Exception:
-                _clear_inflight()
                 self._acblas_disabled = True
                 _diag(
                     f"fused gemm FAILED n={self.n} k={self.k} M={rows}: "
                     f"{traceback.format_exc()}"
                 )
-                logger.exception("acblasLt fused INT8 GEMM failed; using DeepGEMM")
-                return self._dg_forward(input_q, input_scale, output_dtype)
-            return output if output.shape == output_shape else output.view(output_shape)
+                raise
+            finally:
+                _clear_inflight()
+            return output
 
         acc = self._gemm_into_acc(input_q)
-        if acc is None:
-            return self._dg_forward(input_q, input_scale, output_dtype)
         acc_rows = acc if acc.shape[0] == rows else _acc_scratch(rows, self.n, input_q.device)
         if acc_rows is None:
-            return self._dg_forward(input_q, input_scale, output_dtype)
-
+            raise RuntimeError("acblasLt acc scratch unavailable")
         output = out if out is not None else input_q.new_empty((rows, self.n), dtype=torch.bfloat16)
         _dequant(acc_rows, input_scale, self.weight_scale, output, bias=bias)
         if output.dtype != output_dtype:
             output = output.to(output_dtype)
-        return output if output.shape == output_shape else output.view(output_shape)
-
-    def _dg_forward(self, input_q, input_scale, output_dtype):
-        """DeepGEMM fallback, marked in-flight so the watchdog covers its JIT."""
-        _set_inflight(f"dg fallback n={self.n} k={self.k} rows={input_q.shape[0]}")
-        try:
-            return super().forward_quantized(
-                input_q, input_scale, output_dtype=output_dtype
-            )
-        finally:
-            _clear_inflight()
+        return output
 
     @staticmethod
     def _run_gemm_only(gemm) -> None:
@@ -850,7 +896,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
             input_q_gemm = input_q
         acc = _acc_scratch(pad, self.n, input_q.device)
         if acc is None or self._acblas_disabled:
-            return None
+            raise RuntimeError("acblasLt backend unavailable (DeepGEMM is not a fallback)")
         try:
             _set_inflight(f"gemm n={self.n} k={self.k} rows={rows}")
             gemm = self._acblas_state(input_q_gemm, acc)
@@ -860,8 +906,8 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
             _clear_inflight()
             self._acblas_disabled = True
             _diag(f"gemm run FAILED n={self.n} k={self.k} M={rows}: {traceback.format_exc()}")
-            logger.exception("acblasLt INT8 GEMM failed; falling back to DeepGEMM")
-            return None
+            logger.exception("acblasLt INT8 GEMM failed")
+            raise
         return acc
 
     def _quantize_2d(self, input_2d: torch.Tensor, reuse_scratch: bool):
@@ -889,6 +935,11 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         input_2d = input if input.ndim == 2 else input.reshape(-1, self.k)
         if input_2d.shape[0] == 0:
             raise RuntimeError("no tokens to fuse")
+        if input_2d.shape[0] > _MAX_ROWS:
+            raise RuntimeError(
+                f"acblasLt int32 path expects <= {_MAX_ROWS} rows; "
+                "the decoder should use the quant/SiLU path for larger batches"
+            )
         q, scale = self._quantize_2d(
             input_2d, reuse_scratch=input_2d is input and input_2d.is_contiguous()
         )
@@ -909,6 +960,11 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         ):
             raise RuntimeError("acblasLt int32 RMSNorm path unsupported for this input")
 
+        if x.shape[0] > _MAX_ROWS:
+            raise RuntimeError(
+                f"acblasLt int32 path expects <= {_MAX_ROWS} rows; "
+                "the decoder should use the quant/SiLU path for larger batches"
+            )
         q_buf, s_buf = _quant_scratch(x.shape[0], self.k, x.device)
         _set_inflight(f"rmsnorm_quant k={self.k} rows={x.shape[0]}")
         try:
@@ -936,7 +992,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8DeepGemmLinearFast):
         from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_dense_silu_mul_int8_quant import (
             silu_mul_per_token_quant_int8_dense_from_acc,
         )
-        from .int8_deepgemm_linear_fast import _quant_scratch
+        from .int8_custom_linear_base import _quant_scratch
 
         q_buf, s_buf = _quant_scratch(rows, self.k, acc.device)
         _set_inflight(f"silu_from_acc k={self.k} rows={rows}")

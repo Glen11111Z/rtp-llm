@@ -67,6 +67,20 @@ class AcblasLtBackendTest(unittest.TestCase):
                 self.assertLess(diff.mean().item(), 0.005)
                 self.assertGreater(cos.item(), 0.999)
 
+    def test_chunked_large_m_matches_deepgemm(self):
+        """Rows above the acc budget are chunked inside acb, not sent to DG."""
+        torch.manual_seed(17)
+        base, acb = self.make_pair(1024, 1024)
+        for rows in (641, 1000, 1520):
+            x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
+            q, s = self.quantize(x)
+            with self.subTest(rows=rows):
+                expected = base.forward_quantized(q, s, output_dtype=x.dtype)
+                actual = acb.forward_quantized(q, s, output_dtype=x.dtype)
+                diff = (actual.float() - expected.float()).abs()
+                self.assertLess(diff.max().item(), 0.05)
+                self.assertLess(diff.mean().item(), 0.005)
+
     def test_matches_with_bias_and_fp16_output(self):
         torch.manual_seed(13)
         bias = torch.linspace(-0.7, 1.1, 1024, device="cuda")
@@ -337,7 +351,7 @@ class AcblasLtBackendTest(unittest.TestCase):
                 self.assertTrue(torch.equal(out, ref))
 
     def test_large_m_all_projection_shapes(self):
-        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear_fast import (
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_custom_linear_base import (
             _per_token_quant_int8_2d,
             _quant_scratch,
         )
@@ -394,7 +408,7 @@ class AcblasLtBackendTest(unittest.TestCase):
         self.assertEqual(errors, [])
 
     def test_padded_m_buckets_are_bitwise_equivalent(self):
-        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear_fast import (
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_custom_linear_base import (
             _per_token_quant_int8_2d,
             _quant_scratch,
         )
@@ -421,7 +435,7 @@ class AcblasLtBackendTest(unittest.TestCase):
                 self.assertTrue(torch.equal(acb(x), expected) or diff.max().item() < 0.05)
 
     def test_padding_reuses_state_across_nearby_m(self):
-        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear_fast import (
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_custom_linear_base import (
             _per_token_quant_int8_2d,
             _quant_scratch,
         )

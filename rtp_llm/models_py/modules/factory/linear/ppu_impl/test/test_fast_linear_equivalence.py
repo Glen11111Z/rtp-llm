@@ -33,10 +33,12 @@ class FastLinearEquivalenceTest(unittest.TestCase):
         from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear import (
             PpuInt8DeepGemmLinear,
         )
-        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear_fast import (
-            PpuInt8DeepGemmLinearFast,
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_custom_linear_base import (
             _per_token_quant_int8_2d,
             _quant_scratch,
+        )
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear_fast import (
+            PpuInt8DeepGemmLinearFast,
         )
 
         cls.quantize = staticmethod(per_token_quant_int8)
