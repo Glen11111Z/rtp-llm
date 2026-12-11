@@ -79,12 +79,6 @@ def _diag(msg: str) -> None:
                     import faulthandler
 
                     faulthandler.enable(file=_diag_fp, all_threads=True)
-                    # A vendor call can block with the GIL held (plan build),
-                    # which starves our Python watchdog; this timer is backed
-                    # by a C thread and repeats so the last dump shows the hang.
-                    faulthandler.dump_traceback_later(
-                        120, repeat=True, file=_diag_fp
-                    )
                 except Exception:
                     pass
             _diag_fp.write(
@@ -401,13 +395,6 @@ def _ensure_watchdog() -> None:
                 continue
             for tid, lbl, age in stuck:
                 _diag(f"WATCHDOG thread={tid} stuck {age:.1f}s in {lbl}")
-            try:
-                import faulthandler
-
-                if _diag_fp is not None:
-                    faulthandler.dump_traceback(file=_diag_fp, all_threads=True)
-            except Exception:
-                pass
 
     threading.Thread(target=_watch, name="acblas-watchdog", daemon=True).start()
 
