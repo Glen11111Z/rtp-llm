@@ -106,6 +106,29 @@ class AcblasLtBackendTest(unittest.TestCase):
                 self.assertLess(diff.max().item(), 0.05)
                 self.assertLess(diff.mean().item(), 0.005)
 
+    def test_int32_gemm_reuses_cached_plan(self):
+        """Fresh q/acc pointers must reuse the plan instead of rebuilding it."""
+        torch.manual_seed(37)
+        base, acb = self.make_pair(1024, 4096)
+        fast = getattr(acb, "_fast_linear", None)
+        if fast is None:
+            self.skipTest("prebuilt acblasLt op unavailable")
+        x = torch.randn(37, 1024, dtype=torch.bfloat16, device="cuda")
+        expected = base.forward_quantized(*self.quantize(x), output_dtype=x.dtype)
+        plans = fast.num_plans()
+        weight = acb.weight.double()
+        for _ in range(6):
+            # A fresh quantize call moves q/acc data_ptr every round.
+            q, s = self.quantize(x.clone())
+            acc, _, rows = acb.forward_prequantized_int32(q)
+            ref = q.double() @ weight
+            self.assertEqual(rows, 37)
+            self.assertTrue(torch.equal(acc[:rows].to(torch.float64), ref))
+        self.assertEqual(fast.num_plans(), plans + 1)
+        out = acb.forward_quantized(*self.quantize(x), output_dtype=x.dtype)
+        self.assertEqual(fast.num_plans(), plans + 1)
+        self.assertLess((out.float() - expected.float()).abs().max().item(), 0.05)
+
     def test_matches_with_bias_and_fp16_output(self):
         torch.manual_seed(13)
         bias = torch.linspace(-0.7, 1.1, 1024, device="cuda")
