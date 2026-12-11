@@ -31,22 +31,17 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
              py::arg("W"), py::arg("workspace"), py::arg("pick") = 0)
         .def("run_fast",
              &rtp_llm::AcblasLtInt8Gemm::run_fast,
-             py::call_guard<py::gil_scoped_release>(),
              py::arg("q"), py::arg("q_scale"), py::arg("w_scale"),
              py::arg("acc"), py::arg("out") = torch::Tensor(),
              py::arg("bias") = torch::Tensor(),
              py::arg("workspace") = torch::Tensor())
         .def("run",
              &rtp_llm::AcblasLtInt8Gemm::run,
-             py::call_guard<py::gil_scoped_release>(),
              py::arg("act_scale"), py::arg("w_scale"), py::arg("out"),
              py::arg("rows"), py::arg("bias") = torch::Tensor())
-        .def("run_gemm",
-             &rtp_llm::AcblasLtInt8Gemm::run_gemm,
-             py::call_guard<py::gil_scoped_release>())
+        .def("run_gemm", &rtp_llm::AcblasLtInt8Gemm::run_gemm)
         .def("run_gemm_fast",
              &rtp_llm::AcblasLtInt8Gemm::run_gemm_fast,
-             py::call_guard<py::gil_scoped_release>(),
              py::arg("q"), py::arg("acc"),
              py::arg("workspace") = torch::Tensor())
         .def("algo", &rtp_llm::AcblasLtInt8Gemm::algo)
