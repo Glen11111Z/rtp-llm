@@ -121,8 +121,8 @@ class AcblasLtBackendTest(unittest.TestCase):
         for _ in range(6):
             # A fresh quantize call moves q/acc data_ptr every round.
             q, s = self.quantize(x.clone())
-            acc, _, rows = acb.forward_prequantized_int32(q)
-            ref = q.double() @ weight
+            acc, _, rows = acb.forward_prequantized_int32(q, s)
+            ref = q.double() @ weight.t()
             self.assertEqual(rows, 37)
             self.assertTrue(torch.equal(acc[:rows].to(torch.float64), ref))
         self.assertEqual(fast.num_plans(), plans + 1)
@@ -307,7 +307,7 @@ class AcblasLtBackendTest(unittest.TestCase):
         torch.manual_seed(31)
         x = torch.randn(22, 1024, dtype=torch.bfloat16, device="cuda")
         gamma = torch.randn(1024, dtype=torch.bfloat16, device="cuda")
-        for bias in (None, torch.linspace(-0.3, 0.5, 6144, device="cuda")):
+        for bias in (None, torch.linspace(-0.3, 0.5, 6144, device="cuda").to(torch.bfloat16)):
             up_base, up_acb = self.make_pair(1024, 6144, bias=bias)
             down_base, down_acb = self.make_pair(3072, 1024)
             with self.subTest(bias=bias is not None, path="plain"):
@@ -317,7 +317,10 @@ class AcblasLtBackendTest(unittest.TestCase):
                 out = down_acb.forward_silu_and_mul_from_acc(
                     acc, act_scale, up_acb.weight_scale, up_acb.bias, rows=rows
                 )
-                self.assertTrue(torch.equal(out, ref))
+                self.assertTrue(
+                    torch.equal(out, ref),
+                    f"maxdiff={(out.float() - ref.float()).abs().max().item()}",
+                )
                 ref_dg = down_base.forward_silu_and_mul_quantized(up_base(x))
                 self.assertLess(
                     (out.float() - ref_dg.float()).abs().max().item(), 0.05
@@ -332,7 +335,10 @@ class AcblasLtBackendTest(unittest.TestCase):
                 out = down_acb.forward_silu_and_mul_from_acc(
                     acc, act_scale, up_acb.weight_scale, up_acb.bias, rows=rows
                 )
-                self.assertTrue(torch.equal(out, ref))
+                self.assertTrue(
+                    torch.equal(out, ref),
+                    f"maxdiff={(out.float() - ref.float()).abs().max().item()}",
+                )
 
     def test_fused_mlp_host_and_stream(self):
         torch.manual_seed(37)
@@ -414,7 +420,10 @@ class AcblasLtBackendTest(unittest.TestCase):
                 out = down.forward_silu_and_mul_from_acc(
                     acc, s, up.weight_scale, up.bias, rows=r
                 )
-                self.assertTrue(torch.equal(out, ref))
+                self.assertTrue(
+                    torch.equal(out, ref),
+                    f"maxdiff={(out.float() - ref.float()).abs().max().item()}",
+                )
                 ref_dg = down_base.forward_silu_and_mul_quantized(up_base(x))
                 self.assertLess(
                     (out.float() - ref_dg.float()).abs().max().item(), 0.05
