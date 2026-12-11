@@ -26,6 +26,23 @@ int64_t padRows(int64_t rows) {
   }
   return (rows + 63) / 64 * 64;
 }
+
+void resolveWorkspace(const torch::Tensor& ws_in,
+                      void* default_ptr,
+                      size_t default_bytes,
+                      void** ws_ptr,
+                      size_t* ws_bytes) {
+  if (ws_in.defined() && ws_in.numel() > 0) {
+    TORCH_CHECK(ws_in.is_cuda() && ws_in.scalar_type() == torch::kByte &&
+                    ws_in.is_contiguous(),
+                "workspace must be a contiguous uint8 CUDA tensor");
+    *ws_ptr = ws_in.data_ptr();
+    *ws_bytes = static_cast<size_t>(ws_in.numel());
+  } else {
+    *ws_ptr = default_ptr;
+    *ws_bytes = default_bytes;
+  }
+}
 }  // namespace
 
 struct AcblasLtInt8Gemm::Impl {
@@ -167,7 +184,8 @@ torch::Tensor AcblasLtInt8Gemm::run_fast(torch::Tensor q,
                                          torch::Tensor w_scale,
                                          torch::Tensor acc,
                                          torch::Tensor out,
-                                         torch::Tensor bias) {
+                                         torch::Tensor bias,
+                                         torch::Tensor workspace) {
   TORCH_CHECK(impl_->linear, "run_fast() requires linear mode");
   const int64_t n = impl_->N;
   const int64_t k = impl_->K;
@@ -197,6 +215,10 @@ torch::Tensor AcblasLtInt8Gemm::run_fast(torch::Tensor q,
   }
   TORCH_CHECK(acc.size(0) >= pad, "acc rows ", acc.size(0), " < padded M ", pad);
 
+  void* ws_ptr = nullptr;
+  size_t ws_bytes = 0;
+  resolveWorkspace(workspace, impl_->ws_ptr, impl_->ws_bytes, &ws_ptr, &ws_bytes);
+
   const uint64_t key =
       (static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id())) << 32) ^
       static_cast<uint64_t>(pad);
@@ -214,8 +236,8 @@ torch::Tensor AcblasLtInt8Gemm::run_fast(torch::Tensor q,
                                   pad,
                                   n,
                                   k,
-                                  impl_->ws_ptr,
-                                  impl_->ws_bytes,
+                                  ws_ptr,
+                                  ws_bytes,
                                   impl_->pick,
                                   &err);
       TORCH_CHECK(plan != nullptr, "acblasLt plan: ", err);
@@ -223,7 +245,7 @@ torch::Tensor AcblasLtInt8Gemm::run_fast(torch::Tensor q,
       impl_->owned.push_back(plan);
     }
   }
-  acblaslt::updatePlanBuffers(plan, q_pad.data_ptr(), acc.data_ptr());
+  acblaslt::updatePlanBuffers(plan, q_pad.data_ptr(), acc.data_ptr(), ws_ptr, ws_bytes);
 
   torch::Tensor output = out;
   if (!output.defined() || output.numel() == 0) {
@@ -254,7 +276,9 @@ torch::Tensor AcblasLtInt8Gemm::run_fast(torch::Tensor q,
   return output;
 }
 
-void AcblasLtInt8Gemm::run_gemm_fast(torch::Tensor q, torch::Tensor acc) {
+void AcblasLtInt8Gemm::run_gemm_fast(torch::Tensor q,
+                                    torch::Tensor acc,
+                                    torch::Tensor workspace) {
   TORCH_CHECK(impl_->linear, "run_gemm_fast() requires linear mode");
   const int64_t n = impl_->N;
   const int64_t k = impl_->K;
@@ -278,6 +302,10 @@ void AcblasLtInt8Gemm::run_gemm_fast(torch::Tensor q, torch::Tensor acc) {
   }
   TORCH_CHECK(acc.size(0) >= pad, "acc rows ", acc.size(0), " < padded M ", pad);
 
+  void* ws_ptr = nullptr;
+  size_t ws_bytes = 0;
+  resolveWorkspace(workspace, impl_->ws_ptr, impl_->ws_bytes, &ws_ptr, &ws_bytes);
+
   const uint64_t key =
       (static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id())) << 32) ^
       static_cast<uint64_t>(pad);
@@ -295,8 +323,8 @@ void AcblasLtInt8Gemm::run_gemm_fast(torch::Tensor q, torch::Tensor acc) {
                                   pad,
                                   n,
                                   k,
-                                  impl_->ws_ptr,
-                                  impl_->ws_bytes,
+                                  ws_ptr,
+                                  ws_bytes,
                                   impl_->pick,
                                   &err);
       TORCH_CHECK(plan != nullptr, "acblasLt plan: ", err);
@@ -304,7 +332,7 @@ void AcblasLtInt8Gemm::run_gemm_fast(torch::Tensor q, torch::Tensor acc) {
       impl_->owned.push_back(plan);
     }
   }
-  acblaslt::updatePlanBuffers(plan, q_pad.data_ptr(), acc.data_ptr());
+  acblaslt::updatePlanBuffers(plan, q_pad.data_ptr(), acc.data_ptr(), ws_ptr, ws_bytes);
 
   std::string err;
   const bool ok =

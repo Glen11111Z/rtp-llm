@@ -2,6 +2,7 @@
 
 import os
 import statistics
+import threading
 import time
 import unittest
 from importlib.util import find_spec
@@ -128,6 +129,36 @@ class AcblasLtBackendTest(unittest.TestCase):
         out = acb.forward_quantized(*self.quantize(x), output_dtype=x.dtype)
         self.assertEqual(fast.num_plans(), plans + 1)
         self.assertLess((out.float() - expected.float()).abs().max().item(), 0.05)
+
+    def test_concurrent_plan_creation_stress(self):
+        """ACB_STRESS=1: several threads hit one layer with fresh buffers."""
+        if os.environ.get("ACB_STRESS") != "1":
+            self.skipTest("set ACB_STRESS=1 to run the concurrency stress")
+        torch.manual_seed(41)
+        base, acb = self.make_pair(1024, 4096)
+        if getattr(acb, "_fast_linear", None) is None:
+            self.skipTest("prebuilt acblasLt op unavailable")
+        errors = []
+
+        def worker(tid):
+            try:
+                x = torch.randn(16 + 8 * tid, 1024, dtype=torch.bfloat16, device="cuda")
+                for _ in range(20):
+                    q, s = self.quantize(x.clone())
+                    out = acb.forward_quantized(q, s, output_dtype=torch.bfloat16)
+                    ref = base.forward_quantized(q, s, output_dtype=torch.bfloat16)
+                    err = (out.float() - ref.float()).abs().max().item()
+                    if err > 0.05:
+                        errors.append((tid, f"max_abs={err}"))
+            except Exception as exc:  # noqa: BLE001 - surfaced via assert
+                errors.append((tid, repr(exc)))
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(errors, [])
 
     def test_matches_with_bias_and_fp16_output(self):
         torch.manual_seed(13)

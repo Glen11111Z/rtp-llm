@@ -151,7 +151,6 @@ _WORKSPACE_BYTES = 1 << 20
 # engine's KV sizing accounts for it. Requests above this M fall back to DeepGEMM.
 _MAX_ROWS = 640
 _ACC_BASES = {}
-_ACC_VIEWS = {}
 _BASES_LOCK = threading.Lock()
 # Use the library's top heuristic candidate. The 4th candidate was slightly
 # faster in microbenchmarks but selects different algos at some M and was not
@@ -464,6 +463,25 @@ _workspaces = {}
 _workspace_lock = threading.Lock()
 
 
+def _thread_workspace(device: torch.device) -> torch.Tensor:
+    """Per-thread vendor scratch.
+
+    Concurrent GEMMs share the same device but not the same scratch: the
+    vendor kernel writes the workspace while the launch is in flight, so one
+    buffer per thread is required for correctness.
+    """
+    store = getattr(_scratch_local, "ws", None)
+    if store is None:
+        store = {}
+        _scratch_local.ws = store
+    key = str(device)
+    ws = store.get(key)
+    if ws is None:
+        ws = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+        store[key] = ws
+    return ws
+
+
 def _shared_workspace(device: torch.device) -> torch.Tensor:
     ws = _workspaces.get(device)
     if ws is not None:
@@ -513,13 +531,18 @@ def _can_extend(t: torch.Tensor, rows: int) -> bool:
 
 
 def _acc_scratch(rows: int, width: int, device: torch.device):
+    """Per-thread int32 accumulator: concurrent GEMMs must not share it."""
     if rows > _MAX_ROWS:
         return None
-    view_key = (str(device), width, rows)
-    view = _ACC_VIEWS.get(view_key)
+    store = getattr(_scratch_local, "acc", None)
+    if store is None:
+        store = {}
+        _scratch_local.acc = store
+    key = (str(device), width, rows)
+    view = store.get(key)
     if view is None:
-        view = _acc_base(width, device)[:rows]
-        _ACC_VIEWS[view_key] = view
+        view = torch.empty((rows, width), dtype=torch.int32, device=device)
+        store[key] = view
     return view
 
 
@@ -755,7 +778,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
                 q,
                 self.weight,
                 acc,
-                _shared_workspace(q.device),
+                _thread_workspace(q.device),
                 _ALGO_PICK,
             )
         else:
@@ -764,7 +787,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
                 q,
                 self.weight,
                 acc,
-                _shared_workspace(q.device),
+                _thread_workspace(q.device),
                 _ALGO_PICK,
             )
         states[key] = (ptrs, gemm)
@@ -893,6 +916,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
                     acc,
                     out if out is not None else torch.Tensor(),
                     bias if bias is not None else _NO_BIAS,
+                    _thread_workspace(input_q.device),
                 )
             except Exception:
                 self._acblas_disabled = True
@@ -981,7 +1005,9 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             if fast is not None:
                 # Reuses run_fast's plan cache and refreshes the A/acc pointers
                 # in place; never constructs/destroys a plan per call.
-                fast.run_gemm_fast(input_q_gemm, acc)
+                fast.run_gemm_fast(
+                    input_q_gemm, acc, _thread_workspace(input_q.device)
+                )
             else:
                 gemm = self._acblas_state(input_q_gemm, acc)
                 self._run_gemm_only(gemm)

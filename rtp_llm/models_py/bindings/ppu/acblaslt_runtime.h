@@ -47,9 +47,10 @@ bool runPlan(Plan* plan,
              void* stream,
              std::string* err);
 
-// Updates the A/acc pointers before a run; descriptors stay valid for the
-// same (M, N, K), so one cached plan can serve every call.
-void updatePlanBuffers(Plan* plan, const void* a, void* acc);
+// Updates the A/acc/workspace pointers before a run; descriptors stay valid
+// for the same (M, N, K), so one cached plan can serve every call. Threads
+// must not share a workspace: the kernel touches it while in flight.
+void updatePlanBuffers(Plan* plan, const void* a, void* acc, void* ws, size_t ws_bytes);
 
 int64_t planAlgo(const Plan* plan);
 int64_t planWorkspaceRequired(const Plan* plan);

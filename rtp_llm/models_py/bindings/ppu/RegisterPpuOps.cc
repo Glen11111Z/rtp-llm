@@ -34,7 +34,8 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
              py::call_guard<py::gil_scoped_release>(),
              py::arg("q"), py::arg("q_scale"), py::arg("w_scale"),
              py::arg("acc"), py::arg("out") = torch::Tensor(),
-             py::arg("bias") = torch::Tensor())
+             py::arg("bias") = torch::Tensor(),
+             py::arg("workspace") = torch::Tensor())
         .def("run",
              &rtp_llm::AcblasLtInt8Gemm::run,
              py::call_guard<py::gil_scoped_release>(),
@@ -46,7 +47,8 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
         .def("run_gemm_fast",
              &rtp_llm::AcblasLtInt8Gemm::run_gemm_fast,
              py::call_guard<py::gil_scoped_release>(),
-             py::arg("q"), py::arg("acc"))
+             py::arg("q"), py::arg("acc"),
+             py::arg("workspace") = torch::Tensor())
         .def("algo", &rtp_llm::AcblasLtInt8Gemm::algo)
         .def("workspace_required", &rtp_llm::AcblasLtInt8Gemm::workspace_required)
         .def("num_plans", &rtp_llm::AcblasLtInt8Gemm::num_plans);

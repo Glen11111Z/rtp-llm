@@ -34,16 +34,19 @@ class AcblasLtInt8Gemm {
   void run_gemm();
 
   // Single-call path: pads q, finds/creates the cached plan, runs GEMM+dequant.
+  // The optional workspace overrides the one captured at construction so each
+  // calling thread can keep its own vendor scratch buffer.
   torch::Tensor run_fast(torch::Tensor q,
                          torch::Tensor q_scale,
                          torch::Tensor w_scale,
                          torch::Tensor acc,
                          torch::Tensor out,
-                         torch::Tensor bias);
+                         torch::Tensor bias,
+                         torch::Tensor workspace);
 
   // Same plan cache as run_fast(), but stops after the matmul so a fused
   // downstream kernel can consume the int32 accumulator.
-  void run_gemm_fast(torch::Tensor q, torch::Tensor acc);
+  void run_gemm_fast(torch::Tensor q, torch::Tensor acc, torch::Tensor workspace);
 
   int64_t algo() const;
   int64_t workspace_required() const;
