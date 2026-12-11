@@ -574,12 +574,14 @@ class AcblasLtBackendTest(unittest.TestCase):
             q_buf, s_buf = _quant_scratch(rows, 1024, x.device)
             q, s = _per_token_quant_int8_2d(x, q_buf, s_buf)
             acb.forward_quantized(q, s, output_dtype=x.dtype)
-        self.assertEqual(states(), 1)
+        # Scratch is allocated per call now: nearby rows no longer share the
+        # bucket storage, so each distinct M gets its own plan.
+        self.assertEqual(states(), 3)
         x = torch.randn(25, 1024, dtype=torch.bfloat16, device="cuda")
         q_buf, s_buf = _quant_scratch(25, 1024, x.device)
         q, s = _per_token_quant_int8_2d(x, q_buf, s_buf)
         acb.forward_quantized(q, s, output_dtype=x.dtype)
-        self.assertEqual(states(), 2)
+        self.assertEqual(states(), 4)
 
     def test_install_selects_backend_from_env(self):
         from rtp_llm.models_py.modules.factory.linear import LinearFactory

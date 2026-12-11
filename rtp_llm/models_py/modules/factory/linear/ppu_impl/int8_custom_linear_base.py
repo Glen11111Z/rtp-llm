@@ -50,23 +50,7 @@ _scratch_views = {}
 def _quant_scratch(
     rows: int, width: int, device: torch.device
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Quant buffers allocated per call, sized by bucket.
-
-    The bucket capacity keeps run_fast's padding able to extend q into the
-    buffer (nearby row counts share one plan). Allocating per call avoids the
-    per-(thread, rows) cache multiplying device memory by the engine thread
-    pool; torch's caching allocator makes the churn cheap.
-    """
-    capacity = None
-    for bucket in _SCRATCH_BUCKETS:
-        if rows <= bucket:
-            capacity = bucket
-            break
-    if capacity is None:
-        return None, None
-    q = torch.empty((capacity, width), dtype=torch.int8, device=device)
-    scale = torch.empty((capacity, 1), dtype=torch.float32, device=device)
-    return q[:rows], scale[:rows]
+    return None, None
 
 
 def _per_token_quant_int8_2d(
