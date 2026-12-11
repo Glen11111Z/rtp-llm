@@ -41,6 +41,10 @@ class AcblasLtInt8Gemm {
                          torch::Tensor out,
                          torch::Tensor bias);
 
+  // Same plan cache as run_fast(), but stops after the matmul so a fused
+  // downstream kernel can consume the int32 accumulator.
+  void run_gemm_fast(torch::Tensor q, torch::Tensor acc);
+
   int64_t algo() const;
   int64_t workspace_required() const;
   int64_t num_plans() const;

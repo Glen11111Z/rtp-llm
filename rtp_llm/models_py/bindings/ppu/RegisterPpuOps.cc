@@ -43,6 +43,10 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
         .def("run_gemm",
              &rtp_llm::AcblasLtInt8Gemm::run_gemm,
              py::call_guard<py::gil_scoped_release>())
+        .def("run_gemm_fast",
+             &rtp_llm::AcblasLtInt8Gemm::run_gemm_fast,
+             py::call_guard<py::gil_scoped_release>(),
+             py::arg("q"), py::arg("acc"))
         .def("algo", &rtp_llm::AcblasLtInt8Gemm::algo)
         .def("workspace_required", &rtp_llm::AcblasLtInt8Gemm::workspace_required)
         .def("num_plans", &rtp_llm::AcblasLtInt8Gemm::num_plans);

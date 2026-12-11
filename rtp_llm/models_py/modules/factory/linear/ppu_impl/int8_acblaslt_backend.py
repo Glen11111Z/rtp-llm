@@ -617,6 +617,10 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         super().__init__(*args, **kwargs)
         self._acblas_states = {}
         _register_state_dict(self._acblas_states)
+        # Replaced legacy states retire here instead of being dropped: the
+        # vendor handle teardown must not run while the stream still references
+        # an earlier launch of the same shape.
+        self._acblas_retired = []
         self._acblas_disabled = False
         # Single-call path: one C++ object per layer caches plans per (thread, M)
         # and pads/allocates internally, so Python only passes tensors.
@@ -719,7 +723,9 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             )
             _selftest_shapes.add((self.n, self.k))
             key = (threading.get_ident(), 8, self.n, self.k)
-            self._acblas_states.pop(key, None)  # free the probe buffers
+            probe = self._acblas_states.pop(key, None)  # free the probe buffers
+            if probe is not None:
+                self._acblas_retired.append(probe[1])
         except Exception:
             self._acblas_disabled = True
             _diag(f"selftest FAILED n={self.n} k={self.k}: {traceback.format_exc()}")
@@ -753,6 +759,8 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
                 _ALGO_PICK,
             )
         states[key] = (ptrs, gemm)
+        if state is not None and state[1] is not gemm:
+            self._acblas_retired.append(state[1])
         if key not in _diag_states:
             _diag_states.add(key)
             _diag(
@@ -960,8 +968,14 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             raise RuntimeError("acblasLt backend unavailable (DeepGEMM is not a fallback)")
         try:
             _set_inflight(f"gemm n={self.n} k={self.k} rows={rows}")
-            gemm = self._acblas_state(input_q_gemm, acc)
-            self._run_gemm_only(gemm)
+            fast = self._fast_linear
+            if fast is not None:
+                # Reuses run_fast's plan cache and refreshes the A/acc pointers
+                # in place; never constructs/destroys a plan per call.
+                fast.run_gemm_fast(input_q_gemm, acc)
+            else:
+                gemm = self._acblas_state(input_q_gemm, acc)
+                self._run_gemm_only(gemm)
             _clear_inflight()
         except Exception:
             _clear_inflight()

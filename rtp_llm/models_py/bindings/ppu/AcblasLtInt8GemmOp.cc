@@ -254,6 +254,64 @@ torch::Tensor AcblasLtInt8Gemm::run_fast(torch::Tensor q,
   return output;
 }
 
+void AcblasLtInt8Gemm::run_gemm_fast(torch::Tensor q, torch::Tensor acc) {
+  TORCH_CHECK(impl_->linear, "run_gemm_fast() requires linear mode");
+  const int64_t n = impl_->N;
+  const int64_t k = impl_->K;
+  TORCH_CHECK(q.is_cuda() && q.scalar_type() == torch::kChar && q.dim() == 2 &&
+                  q.size(1) == k && q.is_contiguous(),
+              "q must be contiguous int8 [rows, K]");
+  TORCH_CHECK(acc.is_cuda() && acc.scalar_type() == torch::kInt && acc.dim() == 2 &&
+                  acc.size(1) == n && acc.is_contiguous(),
+              "acc must be contiguous int32 [rows, N]");
+
+  const int64_t rows = q.size(0);
+  int64_t pad = padRows(rows);
+  torch::Tensor q_pad = q;
+  if (pad > rows) {
+    if (q.storage_offset() == 0 &&
+        q.storage().nbytes() >= static_cast<size_t>(pad * k)) {
+      q_pad = q.as_strided({pad, k}, {k, 1});
+    } else {
+      pad = rows;
+    }
+  }
+  TORCH_CHECK(acc.size(0) >= pad, "acc rows ", acc.size(0), " < padded M ", pad);
+
+  const uint64_t key =
+      (static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id())) << 32) ^
+      static_cast<uint64_t>(pad);
+  acblaslt::Plan* plan = nullptr;
+  {
+    std::lock_guard<std::timed_mutex> lock(impl_->plan_mu);
+    auto it = impl_->plans.find(key);
+    if (it != impl_->plans.end()) {
+      plan = it->second;
+    } else {
+      std::string err;
+      plan = acblaslt::createPlan(q_pad.data_ptr(),
+                                  impl_->weight.data_ptr(),
+                                  acc.data_ptr(),
+                                  pad,
+                                  n,
+                                  k,
+                                  impl_->ws_ptr,
+                                  impl_->ws_bytes,
+                                  impl_->pick,
+                                  &err);
+      TORCH_CHECK(plan != nullptr, "acblasLt plan: ", err);
+      impl_->plans.emplace(key, plan);
+      impl_->owned.push_back(plan);
+    }
+  }
+  acblaslt::updatePlanBuffers(plan, q_pad.data_ptr(), acc.data_ptr());
+
+  std::string err;
+  const bool ok =
+      acblaslt::runGemm(plan, reinterpret_cast<void*>(GET_CURRENT_STREAM()), &err);
+  TORCH_CHECK(ok, err);
+}
+
 int64_t AcblasLtInt8Gemm::algo() const {
   if (impl_->linear) {
     return -1;
