@@ -169,9 +169,15 @@ _ABL8_CORE_SRC = r"""
 
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <new>
 
 namespace {
+
+std::mutex& vendor_mutex() {
+  static std::mutex mu;
+  return mu;
+}
 
 struct State {
   acblasLtHandle_t handle = nullptr;
@@ -209,6 +215,7 @@ void* abl8_create(void* W, void* A, void* D, void* ws, size_t ws_bytes,
                   int* status, char* err, int errlen) {
   auto* st = new (std::nothrow) State();
   if (!st) { *status = -1; return nullptr; }
+  std::lock_guard<std::mutex> vendor_guard(vendor_mutex());
   st->W = W; st->A = A; st->D = D; st->ws = ws; st->ws_bytes = ws_bytes;
 
   acblasStatus_t s = acblasLtCreate(&st->handle);
@@ -272,6 +279,7 @@ int abl8_run(void* h, void* stream) {
 void abl8_destroy(void* h) {
   auto* st = static_cast<State*>(h);
   if (!st) return;
+  std::lock_guard<std::mutex> vendor_guard(vendor_mutex());
   if (st->pref) acblasLtMatmulPreferenceDestroy(st->pref);
   if (st->Wd) acblasLtMatrixLayoutDestroy(st->Wd);
   if (st->Ad) acblasLtMatrixLayoutDestroy(st->Ad);

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 #include <dlfcn.h>
 
@@ -21,6 +22,15 @@ namespace acblaslt {
 namespace {
 
 constexpr int kMaxCandidates = 8;
+
+// Plan creation touches vendor-global heuristic state that is not thread-safe:
+// two executor threads warming up at once corrupt the heap (tcache double
+// free). Creation is rare, so one process-wide lock is enough. Recursive so
+// the failure path can call destroyPlan() while still holding it.
+std::recursive_mutex& vendorMutex() {
+  static std::recursive_mutex mu;
+  return mu;
+}
 
 const char* statusName(acblasStatus_t s) {
   switch (s) {
@@ -157,6 +167,7 @@ Plan* createPlan(const void* a,
     *err = api_.error;
     return nullptr;
   }
+  std::lock_guard<std::recursive_mutex> vendor_guard(vendorMutex());
   std::fprintf(stderr, "[acblaslt-int8] createPlan begin M=%lld N=%lld K=%lld\n",
                static_cast<long long>(m), static_cast<long long>(n),
                static_cast<long long>(k));
@@ -228,6 +239,7 @@ void destroyPlan(Plan* p) {
   if (p == nullptr) {
     return;
   }
+  std::lock_guard<std::recursive_mutex> vendor_guard(vendorMutex());
   const Api& a = api();
   if (p->pref) a.prefDestroy(p->pref);
   if (p->wd) a.layoutDestroy(p->wd);
