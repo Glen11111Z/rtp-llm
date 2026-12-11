@@ -269,6 +269,7 @@ void* abl8_create(void* W, void* A, void* D, void* ws, size_t ws_bytes,
 int abl8_run(void* h, void* stream) {
   auto* st = static_cast<State*>(h);
   hggcStream_t s = reinterpret_cast<hggcStream_t>(stream);
+  std::lock_guard<std::mutex> vendor_guard(vendor_mutex());
   void* wp = st->ws_bytes > 0 ? st->ws : nullptr;
   int32_t alpha = 1, beta = 0;
   return static_cast<int>(acblasLtMatmul(

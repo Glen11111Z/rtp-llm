@@ -254,7 +254,12 @@ bool runGemm(Plan* p, void* stream, std::string* err) {
   const Api& a = api();
   int32_t alpha = 1, beta = 0;
   void* wp = p->ws_bytes > 0 ? p->ws : nullptr;
-  acblasStatus_t s = a.matmul(p->handle,
+  acblasStatus_t s;
+  {
+    // The vendor keeps process-global state behind the matmul entry point as
+    // well; hold the same lock until the launch is enqueued.
+    std::lock_guard<std::recursive_mutex> vendor_guard(vendorMutex());
+    s = a.matmul(p->handle,
                               p->op,
                               &alpha,
                               p->w,
@@ -270,6 +275,7 @@ bool runGemm(Plan* p, void* stream, std::string* err) {
                               wp,
                               p->ws_bytes,
                               reinterpret_cast<hggcStream_t>(stream));
+  }
   if (s != ACBLAS_STATUS_SUCCESS) {
     *err = std::string("acblasLtMatmul: ") + statusName(s);
     return false;
