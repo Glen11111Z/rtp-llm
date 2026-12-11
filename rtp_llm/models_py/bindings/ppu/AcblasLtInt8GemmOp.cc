@@ -4,6 +4,7 @@
 
 #ifdef USE_PPU
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -25,6 +26,14 @@ int64_t padRows(int64_t rows) {
     return (rows + 15) / 16 * 16;
   }
   return (rows + 63) / 64 * 64;
+}
+
+bool traceEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("PPU_ACB_TRACE");
+    return v != nullptr && v[0] != '0';
+  }();
+  return on;
 }
 
 void resolveWorkspace(const torch::Tensor& ws_in,
@@ -218,6 +227,13 @@ torch::Tensor AcblasLtInt8Gemm::run_fast(torch::Tensor q,
   void* ws_ptr = nullptr;
   size_t ws_bytes = 0;
   resolveWorkspace(workspace, impl_->ws_ptr, impl_->ws_bytes, &ws_ptr, &ws_bytes);
+  if (traceEnabled()) {
+    std::fprintf(stderr,
+                 "[acb-trace] gemm_begin n=%lld k=%lld rows=%lld pad=%lld q=%p acc=%p ws=%p stream=%lld\n",
+                 (long long)n, (long long)k, (long long)rows, (long long)pad,
+                 q_pad.data_ptr(), acc.data_ptr(), ws_ptr,
+                 (long long)GET_CURRENT_STREAM());
+  }
 
   const uint64_t key =
       (static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id())) << 32) ^
@@ -273,6 +289,9 @@ torch::Tensor AcblasLtInt8Gemm::run_fast(torch::Tensor q,
                                     reinterpret_cast<void*>(GET_CURRENT_STREAM()),
                                     &err);
   TORCH_CHECK(ok, err);
+  if (traceEnabled()) {
+    std::fprintf(stderr, "[acb-trace] fast_done rows=%lld\n", static_cast<long long>(rows));
+  }
   return output;
 }
 
@@ -305,6 +324,13 @@ void AcblasLtInt8Gemm::run_gemm_fast(torch::Tensor q,
   void* ws_ptr = nullptr;
   size_t ws_bytes = 0;
   resolveWorkspace(workspace, impl_->ws_ptr, impl_->ws_bytes, &ws_ptr, &ws_bytes);
+  if (traceEnabled()) {
+    std::fprintf(stderr,
+                 "[acb-trace] gemm_begin n=%lld k=%lld rows=%lld pad=%lld q=%p acc=%p ws=%p stream=%lld\n",
+                 (long long)n, (long long)k, (long long)rows, (long long)pad,
+                 q_pad.data_ptr(), acc.data_ptr(), ws_ptr,
+                 (long long)GET_CURRENT_STREAM());
+  }
 
   const uint64_t key =
       (static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id())) << 32) ^
@@ -338,6 +364,9 @@ void AcblasLtInt8Gemm::run_gemm_fast(torch::Tensor q,
   const bool ok =
       acblaslt::runGemm(plan, reinterpret_cast<void*>(GET_CURRENT_STREAM()), &err);
   TORCH_CHECK(ok, err);
+  if (traceEnabled()) {
+    std::fprintf(stderr, "[acb-trace] gemm_done rows=%lld\n", static_cast<long long>(rows));
+  }
 }
 
 int64_t AcblasLtInt8Gemm::algo() const {

@@ -27,6 +27,14 @@ constexpr int kMaxCandidates = 8;
 // two executor threads warming up at once corrupt the heap (tcache double
 // free). Creation is rare, so one process-wide lock is enough. Recursive so
 // the failure path can call destroyPlan() while still holding it.
+bool traceEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("PPU_ACB_TRACE");
+    return v != nullptr && v[0] != '0';
+  }();
+  return on;
+}
+
 std::recursive_mutex& vendorMutex() {
   static std::recursive_mutex mu;
   return mu;
@@ -255,6 +263,9 @@ bool runGemm(Plan* p, void* stream, std::string* err) {
   int32_t alpha = 1, beta = 0;
   void* wp = p->ws_bytes > 0 ? p->ws : nullptr;
   acblasStatus_t s;
+  if (traceEnabled()) {
+    std::fprintf(stderr, "[acb-trace] matmul_begin plan=%p\n", static_cast<void*>(p));
+  }
   {
     // The vendor keeps process-global state behind the matmul entry point as
     // well; hold the same lock until the launch is enqueued.
@@ -276,6 +287,9 @@ bool runGemm(Plan* p, void* stream, std::string* err) {
                               p->ws_bytes,
                               reinterpret_cast<hggcStream_t>(stream));
   }
+  if (traceEnabled()) {
+    std::fprintf(stderr, "[acb-trace] matmul_ret st=%d\n", static_cast<int>(s));
+  }
   if (s != ACBLAS_STATUS_SUCCESS) {
     *err = std::string("acblasLtMatmul: ") + statusName(s);
     return false;
@@ -295,6 +309,10 @@ bool runPlan(Plan* p,
   if (!runGemm(p, stream, err)) {
     return false;
   }
+  if (traceEnabled()) {
+    std::fprintf(stderr, "[acb-trace] dequant_launch rows=%lld n=%lld\n",
+                 static_cast<long long>(rows), static_cast<long long>(p->n));
+  }
   invokeAcblasltInt8Dequant(reinterpret_cast<const int32_t*>(p->acc),
                             reinterpret_cast<const float*>(act_scale),
                             reinterpret_cast<const float*>(w_scale),
@@ -304,6 +322,9 @@ bool runPlan(Plan* p,
                             static_cast<int>(p->n),
                             has_bias,
                             reinterpret_cast<cudaStream_t>(stream));
+  if (traceEnabled()) {
+    std::fprintf(stderr, "[acb-trace] dequant_ret\n");
+  }
   return true;
 }
 
