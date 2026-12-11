@@ -39,48 +39,24 @@ _IS_PPU = is_ppu()
 # because every consumer is enqueued on the same stream right after the write.
 _SCRATCH_BUCKETS = (64, 128, 256, 512, 1024, 2048, 4096)
 _SCRATCH_MAX_ENTRIES = 64
-_scratch_local = threading.local()
+# Keyed by (thread id, ...) instead of threading.local: tensors dropped by a
+# TLS destructor are freed on a C++ engine thread without the GIL, which
+# crashes torch's pyobject decref (tstate_delete_common).
+_scratch_lock = threading.Lock()
+_scratch_bases = {}
+_scratch_views = {}
 
 
 def _quant_scratch(
     rows: int, width: int, device: torch.device
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    capacity = None
-    for bucket in _SCRATCH_BUCKETS:
-        if rows <= bucket:
-            capacity = bucket
-            break
-    if capacity is None:
-        return None, None
+    """Per-call quant buffers.
 
-    state = getattr(_scratch_local, "state", None)
-    if state is None:
-        state = _scratch_local.state = {"bases": {}, "views": {}}
-    bases, views = state["bases"], state["views"]
-
-    base_key = (str(device), width, capacity)
-    base = bases.get(base_key)
-    if base is None:
-        base = (
-            torch.empty((capacity, width), dtype=torch.int8, device=device),
-            torch.empty((capacity, 1), dtype=torch.float32, device=device),
-        )
-        bases[base_key] = base
-        if len(bases) > _SCRATCH_MAX_ENTRIES:
-            bases.pop(next(iter(bases)))
-
-    # Cache the row-shaped views too: every layer in a step calls with the same
-    # rows, and a fresh slice would otherwise cost as much as the allocation it
-    # replaced.
-    view_key = (str(device), width, capacity, rows)
-    entry = views.get(view_key)
-    if entry is None:
-        q_base, scale_base = base
-        entry = (q_base[:rows], scale_base[:rows])
-        views[view_key] = entry
-        if len(views) > _SCRATCH_MAX_ENTRIES:
-            views.pop(next(iter(views)))
-    return entry
+    Caching quant scratch per (thread, rows) multiplies device memory by the
+    engine thread pool; return None so callers allocate through the caching
+    allocator, which is thread-safe and bounded by live tensors.
+    """
+    return None, None
 
 
 def _per_token_quant_int8_2d(

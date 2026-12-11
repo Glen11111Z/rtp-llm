@@ -445,7 +445,12 @@ def _load_ext():
         return _ext
 
 
-_scratch_local = threading.local()
+# Per-thread buffers keyed by thread id. threading.local is unusable here:
+# the engine destroys it on C++ threads without the GIL, which crashes torch's
+# pyobject decref (tstate_delete_common).
+_scratch_lock = threading.Lock()
+_thread_ws = {}
+_thread_acc = {}
 _workspaces = {}
 _workspace_lock = threading.Lock()
 
@@ -457,15 +462,12 @@ def _thread_workspace(device: torch.device) -> torch.Tensor:
     vendor kernel writes the workspace while the launch is in flight, so one
     buffer per thread is required for correctness.
     """
-    store = getattr(_scratch_local, "ws", None)
-    if store is None:
-        store = {}
-        _scratch_local.ws = store
-    key = str(device)
-    ws = store.get(key)
-    if ws is None:
-        ws = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
-        store[key] = ws
+    key = (threading.get_ident(), str(device))
+    with _scratch_lock:
+        ws = _thread_ws.get(key)
+        if ws is None:
+            ws = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+            _thread_ws[key] = ws
     return ws
 
 
@@ -518,19 +520,14 @@ def _can_extend(t: torch.Tensor, rows: int) -> bool:
 
 
 def _acc_scratch(rows: int, width: int, device: torch.device):
-    """Per-thread int32 accumulator: concurrent GEMMs must not share it."""
+    """int32 accumulator, allocated per call.
+
+    Caching by (thread, rows) blows up device memory with the engine thread
+    pool and row buckets; torch's allocator already reuses freed blocks.
+    """
     if rows > _MAX_ROWS:
         return None
-    store = getattr(_scratch_local, "acc", None)
-    if store is None:
-        store = {}
-        _scratch_local.acc = store
-    key = (str(device), width, rows)
-    view = store.get(key)
-    if view is None:
-        view = torch.empty((rows, width), dtype=torch.int32, device=device)
-        store[key] = view
-    return view
+    return torch.empty((rows, width), dtype=torch.int32, device=device)
 
 
 @triton.jit
