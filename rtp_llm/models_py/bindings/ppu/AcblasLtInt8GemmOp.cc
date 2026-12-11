@@ -168,7 +168,7 @@ void AcblasLtInt8Gemm::run(torch::Tensor act_scale,
   }
 
   std::string err;
-  const bool ok = acblaslt::runPlan(impl_->plan,
+  const bool ok = acblaslt::runPlanStored(impl_->plan,
                                     act_scale.data_ptr(),
                                     w_scale.data_ptr(),
                                     out.data_ptr(),
@@ -235,9 +235,9 @@ torch::Tensor AcblasLtInt8Gemm::run_fast(torch::Tensor q,
                  (long long)GET_CURRENT_STREAM());
   }
 
-  const uint64_t key =
-      (static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id())) << 32) ^
-      static_cast<uint64_t>(pad);
+  // Plans are shared by every thread: the vendor object count must stay
+  // bounded by (layers x pads), not (layers x pads x engine threads).
+  const uint64_t key = static_cast<uint64_t>(pad);
   acblaslt::Plan* plan = nullptr;
   {
     std::lock_guard<std::timed_mutex> lock(impl_->plan_mu);
@@ -261,8 +261,6 @@ torch::Tensor AcblasLtInt8Gemm::run_fast(torch::Tensor q,
       impl_->owned.push_back(plan);
     }
   }
-  acblaslt::updatePlanBuffers(plan, q_pad.data_ptr(), acc.data_ptr(), ws_ptr, ws_bytes);
-
   torch::Tensor output = out;
   if (!output.defined() || output.numel() == 0) {
     output = torch::empty({rows, n}, q.options().dtype(torch::kBFloat16));
@@ -286,6 +284,10 @@ torch::Tensor AcblasLtInt8Gemm::run_fast(torch::Tensor q,
                                     has_bias ? bias.data_ptr() : nullptr,
                                     has_bias,
                                     rows,
+                                    q_pad.data_ptr(),
+                                    acc.data_ptr(),
+                                    ws_ptr,
+                                    ws_bytes,
                                     reinterpret_cast<void*>(GET_CURRENT_STREAM()),
                                     &err);
   TORCH_CHECK(ok, err);
@@ -332,9 +334,9 @@ void AcblasLtInt8Gemm::run_gemm_fast(torch::Tensor q,
                  (long long)GET_CURRENT_STREAM());
   }
 
-  const uint64_t key =
-      (static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id())) << 32) ^
-      static_cast<uint64_t>(pad);
+  // Plans are shared by every thread: the vendor object count must stay
+  // bounded by (layers x pads), not (layers x pads x engine threads).
+  const uint64_t key = static_cast<uint64_t>(pad);
   acblaslt::Plan* plan = nullptr;
   {
     std::lock_guard<std::timed_mutex> lock(impl_->plan_mu);
@@ -358,11 +360,14 @@ void AcblasLtInt8Gemm::run_gemm_fast(torch::Tensor q,
       impl_->owned.push_back(plan);
     }
   }
-  acblaslt::updatePlanBuffers(plan, q_pad.data_ptr(), acc.data_ptr(), ws_ptr, ws_bytes);
-
   std::string err;
-  const bool ok =
-      acblaslt::runGemm(plan, reinterpret_cast<void*>(GET_CURRENT_STREAM()), &err);
+  const bool ok = acblaslt::runGemmWith(plan,
+                                        q_pad.data_ptr(),
+                                        acc.data_ptr(),
+                                        ws_ptr,
+                                        ws_bytes,
+                                        reinterpret_cast<void*>(GET_CURRENT_STREAM()),
+                                        &err);
   TORCH_CHECK(ok, err);
   if (traceEnabled()) {
     std::fprintf(stderr, "[acb-trace] gemm_done rows=%lld\n", static_cast<long long>(rows));

@@ -140,16 +140,26 @@ class AcblasLtBackendTest(unittest.TestCase):
             self.skipTest("prebuilt acblasLt op unavailable")
         errors = []
 
+        rows_pool = [40, 48, 49, 56, 64, 70, 80]
+
         def worker(tid):
             try:
-                x = torch.randn(16 + 8 * tid, 1024, dtype=torch.bfloat16, device="cuda")
-                for _ in range(20):
-                    q, s = self.quantize(x.clone())
+                for i in range(40):
+                    # Same rows on every thread for half the rounds so all
+                    # threads contend on the same shared plan.
+                    rows = 70 if i % 2 == 0 else rows_pool[(i + tid) % len(rows_pool)]
+                    x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
+                    q, s = self.quantize(x)
                     out = acb.forward_quantized(q, s, output_dtype=torch.bfloat16)
                     ref = base.forward_quantized(q, s, output_dtype=torch.bfloat16)
                     err = (out.float() - ref.float()).abs().max().item()
                     if err > 0.05:
-                        errors.append((tid, f"max_abs={err}"))
+                        errors.append((tid, f"rows={rows} max_abs={err}"))
+                    acc, act_scale, nrows = acb.forward_quantized_int32(x)
+                    q2, s2 = acb.silu_and_mul_quant_int32_from_acc(
+                        acc, act_scale, acb.weight_scale, None, rows=nrows
+                    ) if False else (None, None)
+                    del q2, s2
             except Exception as exc:  # noqa: BLE001 - surfaced via assert
                 errors.append((tid, repr(exc)))
 
@@ -339,6 +349,28 @@ class AcblasLtBackendTest(unittest.TestCase):
                     torch.equal(out, ref),
                     f"maxdiff={(out.float() - ref.float()).abs().max().item()}",
                 )
+
+    def test_plan_pointer_update_distinct_buffers(self):
+        """Reusing one plan with two distinct q/acc buffers must stay correct."""
+        torch.manual_seed(53)
+        base, acb = self.make_pair(1024, 4096)
+        fast = getattr(acb, "_fast_linear", None)
+        if fast is None:
+            self.skipTest("prebuilt acblasLt op unavailable")
+        rows = 45
+        qs = [torch.randint(-127, 128, (rows, 1024), dtype=torch.int8, device="cuda") for _ in range(2)]
+        ss = [torch.rand((rows, 1), dtype=torch.float32, device="cuda") * 0.01 + 1e-3 for _ in range(2)]
+        accs = [torch.empty((64, 4096), dtype=torch.int32, device="cuda") for _ in range(2)]
+        refs = [
+            (q.double() @ acb.weight.double().t())
+            for q in qs
+        ]
+        for it in range(20):
+            i = it % 2
+            fast.run_gemm_fast(qs[i], accs[i], torch.Tensor())
+            got = accs[i][:rows].double()
+            err = (got - refs[i]).abs().max().item()
+            self.assertEqual(err, 0.0, f"iter={it} buf={i} max_abs={err}")
 
     def test_fused_mlp_host_and_stream(self):
         torch.manual_seed(37)

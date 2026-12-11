@@ -258,34 +258,45 @@ void destroyPlan(Plan* p) {
   delete p;
 }
 
-bool runGemm(Plan* p, void* stream, std::string* err) {
+bool runGemmWith(Plan* p,
+                 const void* a_ptr,
+                 void* acc_ptr,
+                 void* ws_ptr,
+                 size_t ws_bytes,
+                 void* stream,
+                 std::string* err) {
   const Api& a = api();
   int32_t alpha = 1, beta = 0;
-  void* wp = p->ws_bytes > 0 ? p->ws : nullptr;
   acblasStatus_t s;
   if (traceEnabled()) {
-    std::fprintf(stderr, "[acb-trace] matmul_begin plan=%p\n", static_cast<void*>(p));
+    std::fprintf(stderr, "[acb-trace] matmul_begin plan=%p a=%p acc=%p ws=%p\n",
+                 static_cast<void*>(p), a_ptr, acc_ptr, ws_ptr);
   }
   {
-    // The vendor keeps process-global state behind the matmul entry point as
-    // well; hold the same lock until the launch is enqueued.
+    // Plans are shared across threads now, so the pointer refresh must happen
+    // under the same lock as the launch.
     std::lock_guard<std::recursive_mutex> vendor_guard(vendorMutex());
+    p->a = a_ptr;
+    p->acc = acc_ptr;
+    p->ws = ws_ptr;
+    p->ws_bytes = ws_bytes;
+    void* wp = ws_bytes > 0 ? ws_ptr : nullptr;
     s = a.matmul(p->handle,
-                              p->op,
-                              &alpha,
-                              p->w,
-                              p->wd,
-                              p->a,
-                              p->ad,
-                              &beta,
-                              p->acc,
-                              p->dd,
-                              p->acc,
-                              p->dd,
-                              &p->res.algo,
-                              wp,
-                              p->ws_bytes,
-                              reinterpret_cast<hggcStream_t>(stream));
+                 p->op,
+                 &alpha,
+                 p->w,
+                 p->wd,
+                 a_ptr,
+                 p->ad,
+                 &beta,
+                 acc_ptr,
+                 p->dd,
+                 acc_ptr,
+                 p->dd,
+                 &p->res.algo,
+                 wp,
+                 ws_bytes,
+                 reinterpret_cast<hggcStream_t>(stream));
   }
   if (traceEnabled()) {
     std::fprintf(stderr, "[acb-trace] matmul_ret st=%d\n", static_cast<int>(s));
@@ -297,6 +308,23 @@ bool runGemm(Plan* p, void* stream, std::string* err) {
   return true;
 }
 
+bool runGemm(Plan* p, void* stream, std::string* err) {
+  return runGemmWith(p, p->a, p->acc, p->ws, p->ws_bytes, stream, err);
+}
+
+bool runPlanStored(Plan* p,
+                   const void* act_scale,
+                   const void* w_scale,
+                   void* out,
+                   const void* bias,
+                   bool has_bias,
+                   int64_t rows,
+                   void* stream,
+                   std::string* err) {
+  return runPlan(p, act_scale, w_scale, out, bias, has_bias, rows, p->a, p->acc,
+                 p->ws, p->ws_bytes, stream, err);
+}
+
 bool runPlan(Plan* p,
              const void* act_scale,
              const void* w_scale,
@@ -304,9 +332,13 @@ bool runPlan(Plan* p,
              const void* bias,
              bool has_bias,
              int64_t rows,
+             const void* a_ptr,
+             void* acc_ptr,
+             void* ws_ptr,
+             size_t ws_bytes,
              void* stream,
              std::string* err) {
-  if (!runGemm(p, stream, err)) {
+  if (!runGemmWith(p, a_ptr, acc_ptr, ws_ptr, ws_bytes, stream, err)) {
     return false;
   }
   if (traceEnabled()) {
