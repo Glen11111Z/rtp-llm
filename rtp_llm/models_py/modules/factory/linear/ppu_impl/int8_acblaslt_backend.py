@@ -804,7 +804,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             rows = 8
             x = torch.randn((rows, self.k), dtype=torch.bfloat16, device=dev) * 0.5
             gamma = (torch.randn(self.k, dtype=torch.bfloat16, device=dev) * 0.1 + 1.0)
-            ref_acc, ref_s, ref_rows = super().forward_rmsnorm_quantized_int32(
+            ref_acc, ref_s, ref_rows = self._forward_rmsnorm_quantized_int32_impl(
                 x, gamma, 1e-6
             )
             acc, act_s, got_rows = fast.forward_rmsnorm_int32(
@@ -929,7 +929,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
                     f"forward_rmsnorm_int32 FAILED n={self.n} k={self.k}: "
                     f"{traceback.format_exc()}"
                 )
-        return super().forward_rmsnorm_quantized_int32(x, weight, eps)
+        return self._forward_rmsnorm_quantized_int32_impl(x, weight, eps)
 
     def mlp_tail(self, acc, act_scale, up_w_scale, up_bias, residual,
                  down_w_scale, down_bias, rows):
@@ -1361,7 +1361,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         )
         return self._acc_result(q, scale)
 
-    def forward_rmsnorm_quantized_int32(
+    def _forward_rmsnorm_quantized_int32_impl(
         self, x: torch.Tensor, weight: torch.Tensor, eps: float
     ):
         """RMSNorm+quant+GEMM returning ``(acc, act_scale, rows)``."""
