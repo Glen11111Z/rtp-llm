@@ -97,7 +97,7 @@ class AcblasLtBackendTest(unittest.TestCase):
         """Rows above the acc budget are chunked inside acb, not sent to DG."""
         torch.manual_seed(17)
         base, acb = self.make_pair(1024, 1024)
-        for rows in (641, 1000, 1520):
+        for rows in (641, 880, 1000, 1520):
             x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
             q, s = self.quantize(x)
             with self.subTest(rows=rows):
@@ -441,7 +441,7 @@ class AcblasLtBackendTest(unittest.TestCase):
 
     def test_large_m_fused_and_plain(self):
         torch.manual_seed(41)
-        for rows in (256, 512, 569, 600):
+        for rows in (256, 512, 569, 600, 880):
             x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
             gamma = torch.randn(1024, dtype=torch.bfloat16, device="cuda")
             up_base, up = self.make_pair(1024, 6144)

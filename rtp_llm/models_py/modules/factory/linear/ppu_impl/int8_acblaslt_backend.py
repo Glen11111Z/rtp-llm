@@ -142,8 +142,9 @@ _SDK_LDFLAGS = [
 ]
 _WORKSPACE_BYTES = 1 << 20
 # One fixed accumulator base per (device, N), allocated during model load so the
-# engine's KV sizing accounts for it. Requests above this M fall back to DeepGEMM.
-_MAX_ROWS = 640
+# engine's KV sizing accounts for it. Rows above this are processed in chunks;
+# the base covers the production prefill batch (batch x input_len) without chunking.
+_MAX_ROWS = 1024
 _ACC_BASES = {}
 _BASES_LOCK = threading.Lock()
 # Use the library's top heuristic candidate. The 4th candidate was slightly
@@ -366,10 +367,9 @@ _inflight_lock = threading.Lock()
 _watchdog_started = False
 
 
-def _set_inflight(label: str) -> None:
+def _set_inflight(label: str, rows: int) -> None:
     with _inflight_lock:
-        _inflight[threading.get_ident()] = (label, time.time())
-    _ensure_watchdog()
+        _inflight[threading.get_ident()] = (label, rows, time.time())
 
 
 def _clear_inflight() -> None:
@@ -390,11 +390,15 @@ def _ensure_watchdog() -> None:
         while True:
             time.sleep(5.0)
             now = time.time()
-            stuck = [(tid, lbl, now - t0) for tid, (lbl, t0) in list(_inflight.items()) if now - t0 > 15.0]
+            stuck = [
+                (tid, lbl, rows, now - t0)
+                for tid, (lbl, rows, t0) in list(_inflight.items())
+                if now - t0 > 15.0
+            ]
             if not stuck:
                 continue
-            for tid, lbl, age in stuck:
-                _diag(f"WATCHDOG thread={tid} stuck {age:.1f}s in {lbl}")
+            for tid, lbl, rows, age in stuck:
+                _diag(f"WATCHDOG thread={tid} stuck {age:.1f}s in {lbl} rows={rows}")
 
     threading.Thread(target=_watch, name="acblas-watchdog", daemon=True).start()
 
@@ -629,6 +633,20 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         # Isolation: the DeepGEMM backend's warmup must not run in acb mode.
         _diag(f"skip deepgemm warmup n={self.n} k={self.k}")
 
+    def _quant_buffers(self, rows, width, device):
+        """Per-call pad-sized quant scratch returned as ``[rows]`` views.
+
+        The spare storage lets the C++ op key its plan cache on padded M, so a
+        new exact M no longer creates 112 vendor plans. Nothing is cached: peak
+        device memory stays ``pad x K`` int8 per call.
+        """
+        if rows <= 0:
+            return None, None
+        pad = _pad_rows(rows)
+        q = torch.empty((pad, width), dtype=torch.int8, device=device)
+        s = torch.empty((pad, 1), dtype=torch.float32, device=device)
+        return q[:rows], s[:rows]
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._acblas_states = {}
@@ -641,6 +659,12 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         # Single-call path: one C++ object per layer caches plans per (thread, M)
         # and pads/allocates internally, so Python only passes tensors.
         self._fast_linear = None
+        # Preformatted watchdog labels: the hot path must not build strings per call.
+        self._inflight_fast = f"fast gemm n={self.n} k={self.k}"
+        self._inflight_fused = f"fused gemm n={self.n} k={self.k}"
+        self._inflight_gemm = f"gemm n={self.n} k={self.k}"
+        self._inflight_rmsnorm = f"rmsnorm_quant k={self.k}"
+        self._inflight_silu = f"silu_from_acc k={self.k}"
         # Compile during model load, never on the first request: a ~40 s JIT
         # build inside a request can trip the worker watchdog.
         global _warm_failed_logged
@@ -891,7 +915,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             and output_dtype == torch.bfloat16
             and (bias is None or bias.dtype == torch.bfloat16)
         ):
-            _set_inflight(f"fast gemm n={self.n} k={self.k} rows={rows}")
+            _set_inflight(self._inflight_fast, rows)
             try:
                 return self._fast_linear.run_fast(
                     input_q,
@@ -923,7 +947,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
                 if out is not None
                 else input_q.new_empty((rows, self.n), dtype=torch.bfloat16)
             )
-            _set_inflight(f"fused gemm n={self.n} k={self.k} rows={rows}")
+            _set_inflight(self._inflight_fused, rows)
             try:
                 gemm = self._acblas_state(input_q_gemm, acc)
                 gemm.run(
@@ -984,7 +1008,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         if acc is None or self._acblas_disabled:
             raise RuntimeError("acblasLt backend unavailable (DeepGEMM is not a fallback)")
         try:
-            _set_inflight(f"gemm n={self.n} k={self.k} rows={rows}")
+            _set_inflight(self._inflight_gemm, rows)
             fast = self._fast_linear
             if fast is not None:
                 # Reuses run_fast's plan cache and refreshes the A/acc pointers
@@ -1007,7 +1031,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
     def _quantize_2d(self, input_2d: torch.Tensor, reuse_scratch: bool):
         q_buf = scale_buf = None
         if reuse_scratch:
-            q_buf, scale_buf = _quant_scratch(
+            q_buf, scale_buf = self._quant_buffers(
                 input_2d.shape[0], self.k, input_2d.device
             )
         return _per_token_quant_int8_2d(input_2d, q_buf, scale_buf)
@@ -1059,8 +1083,8 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
                 f"acblasLt int32 path expects <= {_MAX_ROWS} rows; "
                 "the decoder should use the quant/SiLU path for larger batches"
             )
-        q_buf, s_buf = _quant_scratch(x.shape[0], self.k, x.device)
-        _set_inflight(f"rmsnorm_quant k={self.k} rows={x.shape[0]}")
+        q_buf, s_buf = self._quant_buffers(x.shape[0], self.k, x.device)
+        _set_inflight(self._inflight_rmsnorm, x.shape[0])
         try:
             q, scale = rmsnorm_per_token_quant_int8_dense(
                 x, weight, eps, out_q=q_buf, out_scale=s_buf
@@ -1088,8 +1112,8 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         )
         from .int8_custom_linear_base import _quant_scratch
 
-        q_buf, s_buf = _quant_scratch(rows, self.k, acc.device)
-        _set_inflight(f"silu_from_acc k={self.k} rows={rows}")
+        q_buf, s_buf = self._quant_buffers(rows, self.k, acc.device)
+        _set_inflight(self._inflight_silu, rows)
         try:
             q, scale = silu_mul_per_token_quant_int8_dense_from_acc(
                 acc,

@@ -94,6 +94,11 @@ def _per_token_quant_int8_2d(
 class PpuInt8CustomFastLinearBase(PpuInt8DeepGemmLinear):
     """Shared host fast paths; subclasses only implement ``forward_quantized``."""
 
+    def _quant_buffers(
+        self, rows: int, width: int, device: torch.device
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        return _quant_scratch(rows, width, device)
+
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         if input.shape[-1] != self.k:
             raise ValueError(
@@ -105,7 +110,7 @@ class PpuInt8CustomFastLinearBase(PpuInt8DeepGemmLinear):
 
         q_buf = scale_buf = None
         if input_2d is input and input_2d.is_contiguous():
-            q_buf, scale_buf = _quant_scratch(
+            q_buf, scale_buf = self._quant_buffers(
                 input_2d.shape[0], self.k, input_2d.device
             )
         input_q, input_scale = _per_token_quant_int8_2d(input_2d, q_buf, scale_buf)
@@ -125,7 +130,9 @@ class PpuInt8CustomFastLinearBase(PpuInt8DeepGemmLinear):
 
         q_buf = scale_buf = None
         if gate_up.ndim == 2:
-            q_buf, scale_buf = _quant_scratch(gate_up.shape[0], self.k, gate_up.device)
+            q_buf, scale_buf = self._quant_buffers(
+                gate_up.shape[0], self.k, gate_up.device
+            )
         if q_buf is None:
             q, scale = silu_mul_per_token_quant_int8_dense(gate_up)
         else:
@@ -152,7 +159,7 @@ class PpuInt8CustomFastLinearBase(PpuInt8DeepGemmLinear):
 
         q_buf, scale_buf = None, None
         if x.ndim == 2:
-            q_buf, scale_buf = _quant_scratch(x.shape[0], self.k, x.device)
+            q_buf, scale_buf = self._quant_buffers(x.shape[0], self.k, x.device)
         if q_buf is None:
             q, scale = rmsnorm_per_token_quant_int8_dense(x, weight, eps)
         else:
