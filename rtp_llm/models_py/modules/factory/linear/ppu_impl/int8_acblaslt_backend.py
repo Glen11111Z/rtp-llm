@@ -458,6 +458,13 @@ _thread_acc = {}
 _workspaces = {}
 _workspace_lock = threading.Lock()
 
+# Bounded pad-sized quant scratch: one `_MAX_ROWS`-row buffer per
+# (thread, device, K). Reusing it removes two allocations and two slices per
+# linear call while the thread cap keeps extra device memory flat (~8 MiB).
+_PADDED_QUANT = {}
+_PADDED_QUANT_LOCK = threading.Lock()
+_PADDED_QUANT_MAX_THREADS = 2
+
 
 def _thread_workspace(device: torch.device) -> torch.Tensor:
     """Per-thread vendor scratch.
@@ -634,17 +641,37 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         _diag(f"skip deepgemm warmup n={self.n} k={self.k}")
 
     def _quant_buffers(self, rows, width, device):
-        """Per-call pad-sized quant scratch returned as ``[rows]`` views.
+        """Pad-sized quant scratch, reused per (thread, device, K).
 
-        The spare storage lets the C++ op key its plan cache on padded M, so a
-        new exact M no longer creates 112 vendor plans. Nothing is cached: peak
-        device memory stays ``pad x K`` int8 per call.
+        The buffer has ``_MAX_ROWS`` rows so the C++ op can keep its plan cache
+        keyed on padded M while only real rows are written/read. Reuse is safe
+        because a thread runs one forward at a time and the quant kernel and
+        GEMM are issued on the same stream; the 2-thread cap bounds the extra
+        device memory (~8 MiB total).
         """
         if rows <= 0:
             return None, None
-        pad = _pad_rows(rows)
-        q = torch.empty((pad, width), dtype=torch.int8, device=device)
-        s = torch.empty((pad, 1), dtype=torch.float32, device=device)
+        if rows > _MAX_ROWS:
+            q = torch.empty((rows, width), dtype=torch.int8, device=device)
+            s = torch.empty((rows, 1), dtype=torch.float32, device=device)
+            return q, s
+        key = (threading.get_ident(), str(device), width)
+        buf = _PADDED_QUANT.get(key)
+        if buf is None:
+            with _PADDED_QUANT_LOCK:
+                buf = _PADDED_QUANT.get(key)
+                if buf is None:
+                    threads = {k[0] for k in _PADDED_QUANT}
+                    if len(threads) >= _PADDED_QUANT_MAX_THREADS:
+                        q = torch.empty((_MAX_ROWS, width), dtype=torch.int8, device=device)
+                        s = torch.empty((_MAX_ROWS, 1), dtype=torch.float32, device=device)
+                        return q[:rows], s[:rows]
+                    buf = (
+                        torch.empty((_MAX_ROWS, width), dtype=torch.int8, device=device),
+                        torch.empty((_MAX_ROWS, 1), dtype=torch.float32, device=device),
+                    )
+                    _PADDED_QUANT[key] = buf
+        q, s = buf
         return q[:rows], s[:rows]
 
     def __init__(self, *args, **kwargs):
@@ -888,12 +915,8 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
     ) -> torch.Tensor:
         rows = input_q.shape[0]
         pad = _pad_rows(rows)
-        input_q_gemm = input_q
-        if pad > rows:
-            if _can_extend(input_q, pad):
-                input_q_gemm = input_q.as_strided((pad, self.k), (self.k, 1))
-            else:
-                pad = rows
+        if pad > rows and not _can_extend(input_q, pad):
+            pad = rows
         acc = None if self._acblas_disabled else _acc_scratch(pad, self.n, input_q.device)
         if acc is None:
             raise RuntimeError("acblasLt backend unavailable (DeepGEMM is not a fallback)")
@@ -949,7 +972,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             )
             _set_inflight(self._inflight_fused, rows)
             try:
-                gemm = self._acblas_state(input_q_gemm, acc)
+                gemm = self._acblas_state(input_q, acc)
                 gemm.run(
                     input_scale,
                     self.weight_scale,
@@ -996,14 +1019,8 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         """
         rows = input_q.shape[0]
         pad = _pad_rows(rows)
-        if pad > rows:
-            if _can_extend(input_q, pad):
-                input_q_gemm = input_q.as_strided((pad, self.k), (self.k, 1))
-            else:
-                pad = rows
-                input_q_gemm = input_q
-        else:
-            input_q_gemm = input_q
+        if pad > rows and not _can_extend(input_q, pad):
+            pad = rows
         acc = _acc_scratch(pad, self.n, input_q.device)
         if acc is None or self._acblas_disabled:
             raise RuntimeError("acblasLt backend unavailable (DeepGEMM is not a fallback)")
@@ -1014,10 +1031,10 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
                 # Reuses run_fast's plan cache and refreshes the A/acc pointers
                 # in place; never constructs/destroys a plan per call.
                 fast.run_gemm_fast(
-                    input_q_gemm, acc, _thread_workspace(input_q.device)
+                    input_q, acc, _thread_workspace(input_q.device)
                 )
             else:
-                gemm = self._acblas_state(input_q_gemm, acc)
+                gemm = self._acblas_state(input_q, acc)
                 self._run_gemm_only(gemm)
             _clear_inflight()
         except Exception:
