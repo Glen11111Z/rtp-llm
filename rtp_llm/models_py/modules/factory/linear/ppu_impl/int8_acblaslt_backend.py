@@ -635,6 +635,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
     # int32-accumulator entry points need a resident acc row budget; above it
     # the decoder uses the quant/SiLU path, which chunks inside acb.
     max_int32_rows = _MAX_ROWS
+    supports_mlp_tail = True
 
     def _maybe_warmup(self) -> None:
         # Isolation: the DeepGEMM backend's warmup must not run in acb mode.
@@ -689,6 +690,9 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         # C++-allocated accumulator entry points; disabled automatically if the
         # prebuilt library predates them, so the proven run_fast path takes over.
         self._alloc_op = False
+        self._rmsnorm_op = False
+        self._rmsnorm_int32_op = False
+        self._mlp_tail_op = False
         # Preformatted watchdog labels: the hot path must not build strings per call.
         self._inflight_fast = f"fast gemm n={self.n} k={self.k}"
         self._inflight_fused = f"fused gemm n={self.n} k={self.k}"
@@ -734,6 +738,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             _diag(f"fast linear init FAILED n={self.n}: {traceback.format_exc()}")
         self._warm_production_shapes()
         self._selftest_bf16_op()
+        self._selftest_fused_ops()
 
     def _selftest_bf16_op(self) -> None:
         """Compare the fused quant+GEMM+dequant op with the existing path.
@@ -766,6 +771,178 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         except Exception:
             self._bf16_op = False
             _diag(f"bf16 op selftest FAILED n={self.n} k={self.k}: {traceback.format_exc()}")
+
+    def _selftest_fused_ops(self) -> None:
+        """Validate the rmsnorm / MLP-tail entries against the Python paths."""
+        fast = self._fast_linear
+        if fast is None or self._acblas_disabled:
+            return
+        if os.environ.get("PPU_ACB_FUSED_OPS", "1") == "0":
+            _diag(f"fused ops disabled by env n={self.n} k={self.k}")
+            return
+        dev = self.weight.device
+        try:
+            rows = 8
+            x = torch.randn((rows, self.k), dtype=torch.bfloat16, device=dev) * 0.5
+            gamma = (torch.randn(self.k, dtype=torch.bfloat16, device=dev) * 0.1 + 1.0)
+            # The Python reference path is the same one the decoder uses.
+            ref = super().forward_rmsnorm_quantized(x, gamma, 1e-6)
+            got = fast.forward_rmsnorm_bf16(
+                x, gamma, 1e-6, self.weight_scale, _NO_BIAS,
+                _thread_workspace(dev),
+            )
+            diff = (got.float() - ref.float()).abs().max().item()
+            self._rmsnorm_op = diff <= 0.05
+            _diag(
+                f"rmsnorm op selftest n={self.n} k={self.k} maxdiff={diff:.6f} "
+                f"enabled={self._rmsnorm_op}"
+            )
+        except Exception:
+            self._rmsnorm_op = False
+            _diag(f"rmsnorm op selftest FAILED n={self.n} k={self.k}: {traceback.format_exc()}")
+        try:
+            rows = 8
+            x = torch.randn((rows, self.k), dtype=torch.bfloat16, device=dev) * 0.5
+            gamma = (torch.randn(self.k, dtype=torch.bfloat16, device=dev) * 0.1 + 1.0)
+            ref_acc, ref_s, ref_rows = super().forward_rmsnorm_quantized_int32(
+                x, gamma, 1e-6
+            )
+            acc, act_s, got_rows = fast.forward_rmsnorm_int32(
+                x, gamma, 1e-6, _thread_workspace(dev)
+            )
+            # Only the int8 quantiser differs (tie rounding): compare the
+            # decoded values, not the raw int32 accumulators.
+            a = acc[:got_rows].float() * act_s[:got_rows] * self.weight_scale
+            b = ref_acc[:ref_rows].float() * ref_s[:ref_rows] * self.weight_scale
+            diff = (a - b).abs().max().item()
+            self._rmsnorm_int32_op = got_rows == ref_rows and diff <= 0.05
+            _diag(
+                f"rmsnorm int32 op selftest n={self.n} k={self.k} "
+                f"maxdiff={diff:.6f} enabled={self._rmsnorm_int32_op}"
+            )
+        except Exception:
+            self._rmsnorm_int32_op = False
+            _diag(
+                f"rmsnorm int32 op selftest FAILED n={self.n} k={self.k}: "
+                f"{traceback.format_exc()}"
+            )
+        try:
+            rows = 8
+            acc = torch.randint(
+                -2048, 2048, (rows, 2 * self.k), dtype=torch.int32, device=dev
+            )
+            act_scale = torch.rand((rows, 1), device=dev) * 0.002 + 1e-4
+            up_w_scale = torch.rand((2 * self.k,), device=dev) * 0.002 + 1e-4
+            up_bias = torch.randn((2 * self.k,), dtype=torch.bfloat16, device=dev) * 0.1
+            residual = torch.randn((rows, self.n), dtype=torch.bfloat16, device=dev) * 0.5
+            q, s = self.silu_and_mul_quant_int32_from_acc(
+                acc, act_scale, up_w_scale, up_bias, rows=rows
+            )
+            dacc, _, drows = self.forward_prequantized_int32(q, s)
+            ref = self.dequant_add(
+                dacc, s, self.weight_scale, residual, self.bias, rows=drows
+            )
+            got = fast.mlp_tail(
+                acc, act_scale, up_w_scale, up_bias, residual,
+                self.weight_scale,
+                self.bias if self.bias is not None else _NO_BIAS,
+                rows, _thread_workspace(dev),
+            )
+            diff = (got.float() - ref.float()).abs().max().item()
+            self._mlp_tail_op = diff <= 0.05
+            _diag(
+                f"mlp tail op selftest n={self.n} k={self.k} maxdiff={diff:.6f} "
+                f"enabled={self._mlp_tail_op}"
+            )
+        except Exception:
+            self._mlp_tail_op = False
+            _diag(
+                f"mlp tail op selftest FAILED n={self.n} k={self.k}: "
+                f"{traceback.format_exc()}"
+            )
+
+    def forward_rmsnorm_quantized(self, x, weight, eps):
+        fast = self._fast_linear
+        if (
+            fast is not None
+            and self._rmsnorm_op
+            and not self._acblas_disabled
+            and isinstance(x, torch.Tensor)
+            and x.dim() == 2
+            and x.dtype == torch.bfloat16
+            and x.shape[-1] == self.k
+            and x.is_contiguous()
+            and x.shape[0] <= _MAX_ROWS
+            and weight is not None
+            and weight.dtype == torch.bfloat16
+            and weight.device == x.device
+            and weight.shape == (self.k,)
+            and weight.is_contiguous()
+            and (self.bias is None or self.bias.dtype == torch.bfloat16)
+        ):
+            bias = self.bias if self.bias is not None else _NO_BIAS
+            _set_inflight(self._inflight_rmsnorm, x.shape[0])
+            try:
+                out = fast.forward_rmsnorm_bf16(
+                    x, weight, eps, self.weight_scale, bias,
+                    _thread_workspace(x.device),
+                )
+                _clear_inflight()
+                return out
+            except Exception:
+                _clear_inflight()
+                self._rmsnorm_op = False
+                _diag(
+                    f"forward_rmsnorm_bf16 FAILED n={self.n} k={self.k}: "
+                    f"{traceback.format_exc()}"
+                )
+        return super().forward_rmsnorm_quantized(x, weight, eps)
+
+    def forward_rmsnorm_quantized_int32(self, x, weight, eps):
+        fast = self._fast_linear
+        if (
+            fast is not None
+            and self._rmsnorm_int32_op
+            and not self._acblas_disabled
+            and isinstance(x, torch.Tensor)
+            and x.dim() == 2
+            and x.dtype == torch.bfloat16
+            and x.shape[-1] == self.k
+            and x.is_contiguous()
+            and x.shape[0] <= _MAX_ROWS
+            and weight.dtype == torch.bfloat16
+            and weight.device == x.device
+            and weight.shape == (self.k,)
+            and weight.is_contiguous()
+        ):
+            _set_inflight(self._inflight_rmsnorm, x.shape[0])
+            try:
+                state = fast.forward_rmsnorm_int32(
+                    x, weight, eps, _thread_workspace(x.device)
+                )
+                _clear_inflight()
+                return state
+            except Exception:
+                _clear_inflight()
+                self._rmsnorm_int32_op = False
+                _diag(
+                    f"forward_rmsnorm_int32 FAILED n={self.n} k={self.k}: "
+                    f"{traceback.format_exc()}"
+                )
+        return super().forward_rmsnorm_quantized_int32(x, weight, eps)
+
+    def mlp_tail(self, acc, act_scale, up_w_scale, up_bias, residual,
+                 down_w_scale, down_bias, rows):
+        fast = self._fast_linear
+        if fast is None or not self._mlp_tail_op or self._acblas_disabled:
+            raise RuntimeError("mlp_tail unavailable")
+        return fast.mlp_tail(
+            acc, act_scale, up_w_scale,
+            up_bias if up_bias is not None else _NO_BIAS,
+            residual, down_w_scale,
+            down_bias if down_bias is not None else _NO_BIAS,
+            rows, _thread_workspace(residual.device),
+        )
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         """BF16 input: one C++ call does quant + GEMM + dequant."""

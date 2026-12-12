@@ -54,6 +54,22 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
              py::arg("x"), py::arg("w_scale"),
              py::arg("bias") = torch::Tensor(),
              py::arg("workspace") = torch::Tensor())
+        .def("forward_rmsnorm_bf16",
+             &rtp_llm::AcblasLtInt8Gemm::forward_rmsnorm_bf16,
+             py::arg("x"), py::arg("gamma"), py::arg("eps"),
+             py::arg("w_scale"), py::arg("bias") = torch::Tensor(),
+             py::arg("workspace") = torch::Tensor())
+        .def("forward_rmsnorm_int32",
+             &rtp_llm::AcblasLtInt8Gemm::forward_rmsnorm_int32,
+             py::arg("x"), py::arg("gamma"), py::arg("eps"),
+             py::arg("workspace") = torch::Tensor())
+        .def("mlp_tail",
+             &rtp_llm::AcblasLtInt8Gemm::mlp_tail,
+             py::arg("acc"), py::arg("act_scale"), py::arg("up_w_scale"),
+             py::arg("up_bias") = torch::Tensor(),
+             py::arg("residual"), py::arg("down_w_scale"),
+             py::arg("down_bias") = torch::Tensor(),
+             py::arg("rows"), py::arg("workspace") = torch::Tensor())
         .def("algo", &rtp_llm::AcblasLtInt8Gemm::algo)
         .def("workspace_required", &rtp_llm::AcblasLtInt8Gemm::workspace_required)
         .def("num_plans", &rtp_llm::AcblasLtInt8Gemm::num_plans);

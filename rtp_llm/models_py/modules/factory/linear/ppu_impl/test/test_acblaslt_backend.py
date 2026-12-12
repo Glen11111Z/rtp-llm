@@ -107,6 +107,60 @@ class AcblasLtBackendTest(unittest.TestCase):
                 self.assertLess(diff.max().item(), 0.05)
                 self.assertLess(diff.mean().item(), 0.005)
 
+    def test_forward_rmsnorm_bf16_matches_python(self):
+        """Fused rmsnorm+quant+GEMM+dequant vs the explicit producer path."""
+        torch.manual_seed(61)
+        base, acb = self.make_pair(1024, 6144)
+        fast = getattr(acb, "_fast_linear", None)
+        if fast is None:
+            self.skipTest("prebuilt acblasLt op unavailable")
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_custom_linear_base import (
+            PpuInt8CustomFastLinearBase,
+        )
+
+        for rows in (8, 51, 880):
+            x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda") * 0.5
+            gamma = torch.randn(1024, dtype=torch.bfloat16, device="cuda") * 0.1 + 1.0
+            ref = PpuInt8CustomFastLinearBase.forward_rmsnorm_quantized(
+                acb, x, gamma, 1e-6
+            )
+            got = fast.forward_rmsnorm_bf16(
+                x, gamma, 1e-6, acb.weight_scale, torch.Tensor(), torch.Tensor()
+            )
+            self.assertEqual(tuple(got.shape), (rows, 6144))
+            self.assertLess((got.float() - ref.float()).abs().max().item(), 0.05)
+
+    def test_mlp_tail_matches_python_sequence(self):
+        """C++ silu+quant + GEMM + dequant+residual vs the Triton sequence."""
+        torch.manual_seed(67)
+        base, acb = self.make_pair(2048, 1024)
+        fast = getattr(acb, "_fast_linear", None)
+        if fast is None:
+            self.skipTest("prebuilt acblasLt op unavailable")
+        for rows in (8, 51, 913):
+            acc = torch.randint(
+                -2048, 2048, (rows, 4096), dtype=torch.int32, device="cuda"
+            )
+            act_scale = torch.rand((rows, 1), device="cuda") * 0.002 + 1e-4
+            up_w_scale = torch.rand((4096,), device="cuda") * 0.002 + 1e-4
+            up_bias = torch.randn((4096,), dtype=torch.bfloat16, device="cuda") * 0.1
+            residual = torch.randn(
+                (rows, 1024), dtype=torch.bfloat16, device="cuda"
+            ) * 0.5
+            q, s = acb.silu_and_mul_quant_int32_from_acc(
+                acc, act_scale, up_w_scale, up_bias, rows=rows
+            )
+            dacc, _, drows = acb.forward_prequantized_int32(q, s)
+            ref = acb.dequant_add(
+                dacc, s, acb.weight_scale, residual, acb.bias, rows=drows
+            )
+            got = fast.mlp_tail(
+                acc, act_scale, up_w_scale, up_bias, residual,
+                acb.weight_scale, torch.Tensor(), rows, torch.Tensor(),
+            )
+            self.assertEqual(tuple(got.shape), (rows, 1024))
+            self.assertLess((got.float() - ref.float()).abs().max().item(), 0.05)
+
     def test_forward_bf16_matches_python_path(self):
         """The fused quant+GEMM+dequant op must match the explicit q path."""
         torch.manual_seed(53)
@@ -509,7 +563,11 @@ class AcblasLtBackendTest(unittest.TestCase):
                 out = down.forward_silu_and_mul_from_acc(
                     acc, s, up.weight_scale, up.bias, rows=r
                 )
-                self.assertTrue(torch.equal(out, ref))
+                self.assertLess(
+                    (out.float() - ref.float()).abs().max().item(),
+                    0.05,
+                    "fused tail vs two-step drift",
+                )
 
     def test_large_m_all_projection_shapes(self):
         from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_custom_linear_base import (

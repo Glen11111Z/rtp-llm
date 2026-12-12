@@ -349,6 +349,26 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
                     and state[2] <= getattr(down_proj, "max_int32_rows", 0)
                 )
                 if fused_tail:
+                    if (
+                        getattr(down_proj, "_mlp_tail_op", False)
+                        and hasattr(type(down_proj), "mlp_tail")
+                    ):
+                        try:
+                            return down_proj.mlp_tail(
+                                state[0],
+                                state[1],
+                                up_proj.weight_scale,
+                                up_proj.bias,
+                                residual,
+                                down_proj.weight_scale,
+                                down_proj.bias,
+                                state[2],
+                            )
+                        except Exception:  # noqa: BLE001 - keep the layer alive
+                            down_proj._mlp_tail_op = False
+                            logger.exception(
+                                "fused mlp_tail failed; falling back to separate kernels"
+                            )
                     q, s = down_proj.silu_and_mul_quant_int32_from_acc(
                         state[0],
                         state[1],

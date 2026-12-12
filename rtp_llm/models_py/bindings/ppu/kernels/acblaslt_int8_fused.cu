@@ -1,0 +1,252 @@
+// Copyright 2026 Alibaba Group Holding Limited.
+// SPDX-License-Identifier: Apache-2.0
+#include "rtp_llm/models_py/bindings/ppu/kernels/acblaslt_int8_fused.h"
+
+#include <cuda_bf16.h>
+
+namespace rtp_llm {
+namespace {
+
+__device__ __forceinline__ float bf16_round(float v) {
+  return __bfloat162float(__float2bfloat16_rn(v));
+}
+
+__device__ __forceinline__ float block_reduce_max(float v, float* smem) {
+  smem[threadIdx.x] = v;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) {
+      smem[threadIdx.x] = fmaxf(smem[threadIdx.x], smem[threadIdx.x + s]);
+    }
+    __syncthreads();
+  }
+  return smem[0];
+}
+
+__device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
+  smem[threadIdx.x] = v;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) {
+      smem[threadIdx.x] += smem[threadIdx.x + s];
+    }
+    __syncthreads();
+  }
+  return smem[0];
+}
+
+// Same per-row arithmetic as `_quantize_dense_row` in Triton.
+__device__ __forceinline__ int8_t quantise_value(float v, float absmax) {
+  float qv = (v / absmax) * 127.0f;
+  qv = fminf(fmaxf(qv, -128.0f), 127.0f);
+  return static_cast<int8_t>(roundf(qv));
+}
+
+// One block per row: (1) sum of squares, (2) absmax of the bf16-rounded
+// normalised row, (3) quantise. Recomputes the normalisation instead of
+// keeping the whole row in registers.
+__global__ void rmsnorm_quant_kernel(const __nv_bfloat16* __restrict__ x,
+                                     const __nv_bfloat16* __restrict__ gamma,
+                                     int8_t* __restrict__ q,
+                                     float* __restrict__ scale,
+                                     float eps,
+                                     int n_cols) {
+  const int row = blockIdx.x;
+  const __nv_bfloat16* xr = x + static_cast<int64_t>(row) * n_cols;
+  int8_t* qr = q + static_cast<int64_t>(row) * n_cols;
+  __shared__ float smem[256];
+
+  float ss = 0.0f;
+  for (int i = threadIdx.x; i < n_cols; i += blockDim.x) {
+    float v = __bfloat162float(xr[i]);
+    ss += v * v;
+  }
+  ss = block_reduce_sum(ss, smem);
+  __shared__ float s_rstd;
+  if (threadIdx.x == 0) {
+    s_rstd = rsqrtf(ss / static_cast<float>(n_cols) + eps);
+  }
+  __syncthreads();
+  const float rstd = s_rstd;
+
+  float local_abs = 0.0f;
+  for (int i = threadIdx.x; i < n_cols; i += blockDim.x) {
+    float v = __bfloat162float(xr[i]);
+    float w = __bfloat162float(gamma[i]);
+    float r = bf16_round((v * rstd) * w);
+    local_abs = fmaxf(local_abs, fabsf(r));
+  }
+  local_abs = block_reduce_max(local_abs, smem);
+  __shared__ float s_absmax;
+  if (threadIdx.x == 0) {
+    s_absmax = fmaxf(local_abs, 1e-10f);
+    scale[row] = s_absmax / 127.0f;
+  }
+  __syncthreads();
+  const float absmax = s_absmax;
+
+  for (int i = threadIdx.x; i < n_cols; i += blockDim.x) {
+    float v = __bfloat162float(xr[i]);
+    float w = __bfloat162float(gamma[i]);
+    float r = bf16_round((v * rstd) * w);
+    qr[i] = quantise_value(r, absmax);
+  }
+}
+
+__device__ __forceinline__ float silu_mul_from_acc(float gate_f,
+                                                   float up_f,
+                                                   bool round_bf16) {
+  float g = bf16_round(gate_f);
+  float u = bf16_round(up_f);
+  if (round_bf16) {
+    float sig = bf16_round(1.0f / (1.0f + expf(-g)));
+    float act = bf16_round(sig * g);
+    act = bf16_round(act * u);
+    return act;
+  }
+  return bf16_round((g / (1.0f + expf(-g))) * u);
+}
+
+// One block per row over the gate half; `acc` is int32 [rows, 2K].
+__global__ void silu_mul_quant_from_acc_kernel(const int32_t* __restrict__ acc,
+                                               const float* __restrict__ act_scale,
+                                               const float* __restrict__ w_scale,
+                                               const __nv_bfloat16* __restrict__ bias,
+                                               int8_t* __restrict__ q,
+                                               float* __restrict__ scale,
+                                               int n_cols,
+                                               bool has_bias,
+                                               bool round_bf16) {
+  const int row = blockIdx.x;
+  const int32_t* ar = acc + static_cast<int64_t>(row) * 2 * n_cols;
+  int8_t* qr = q + static_cast<int64_t>(row) * n_cols;
+  const float gs = act_scale[row];
+  __shared__ float smem[256];
+
+  float local_abs = 0.0f;
+  for (int i = threadIdx.x; i < n_cols; i += blockDim.x) {
+    float gate_f = static_cast<float>(ar[i]) * gs * w_scale[i];
+    float up_f = static_cast<float>(ar[n_cols + i]) * gs * w_scale[n_cols + i];
+    if (has_bias) {
+      gate_f += __bfloat162float(bias[i]);
+      up_f += __bfloat162float(bias[n_cols + i]);
+    }
+    local_abs = fmaxf(local_abs, fabsf(silu_mul_from_acc(gate_f, up_f, round_bf16)));
+  }
+  local_abs = block_reduce_max(local_abs, smem);
+  __shared__ float s_absmax;
+  if (threadIdx.x == 0) {
+    s_absmax = fmaxf(local_abs, 1e-10f);
+    scale[row] = s_absmax / 127.0f;
+  }
+  __syncthreads();
+  const float absmax = s_absmax;
+
+  for (int i = threadIdx.x; i < n_cols; i += blockDim.x) {
+    float gate_f = static_cast<float>(ar[i]) * gs * w_scale[i];
+    float up_f = static_cast<float>(ar[n_cols + i]) * gs * w_scale[n_cols + i];
+    if (has_bias) {
+      gate_f += __bfloat162float(bias[i]);
+      up_f += __bfloat162float(bias[n_cols + i]);
+    }
+    qr[i] = quantise_value(silu_mul_from_acc(gate_f, up_f, round_bf16), absmax);
+  }
+}
+
+__global__ void dequant_add_kernel(const int32_t* __restrict__ acc,
+                                   const float* __restrict__ act_scale,
+                                   const float* __restrict__ w_scale,
+                                   const __nv_bfloat16* __restrict__ bias,
+                                   const __nv_bfloat16* __restrict__ residual,
+                                   __nv_bfloat16* __restrict__ out,
+                                   int n_cols,
+                                   bool has_bias) {
+  const int row = blockIdx.y;
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col >= n_cols) {
+    return;
+  }
+  const int64_t idx = static_cast<int64_t>(row) * n_cols + col;
+  float val = static_cast<float>(acc[idx]) * act_scale[row] * w_scale[col];
+  if (has_bias) {
+    val += __bfloat162float(bias[col]);
+  }
+  const float dq = bf16_round(val);
+  out[idx] = __float2bfloat16_rn(static_cast<float>(residual[idx]) + dq);
+}
+
+}  // namespace
+
+void invokeAcblasltInt8RmsnormQuant(const void*  x_bf16,
+                                    const void*  gamma_bf16,
+                                    int8_t*      out_q,
+                                    float*       out_scale,
+                                    float        eps,
+                                    int          rows,
+                                    int          n_cols,
+                                    cudaStream_t stream) {
+  if (rows <= 0 || n_cols <= 0) {
+    return;
+  }
+  rmsnorm_quant_kernel<<<rows, 256, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(x_bf16),
+      static_cast<const __nv_bfloat16*>(gamma_bf16),
+      out_q,
+      out_scale,
+      eps,
+      n_cols);
+}
+
+void invokeAcblasltInt8SiluMulQuantFromAcc(const int32_t* acc,
+                                           const float*   act_scale,
+                                           const float*   w_scale,
+                                           const void*    bias,
+                                           int8_t*        out_q,
+                                           float*         out_scale,
+                                           int            rows,
+                                           int            gate_up_cols,
+                                           bool           has_bias,
+                                           bool           bf16_round,
+                                           cudaStream_t   stream) {
+  if (rows <= 0 || gate_up_cols <= 0) {
+    return;
+  }
+  silu_mul_quant_from_acc_kernel<<<rows, 256, 0, stream>>>(
+      acc,
+      act_scale,
+      w_scale,
+      static_cast<const __nv_bfloat16*>(bias),
+      out_q,
+      out_scale,
+      gate_up_cols / 2,
+      has_bias,
+      bf16_round);
+}
+
+void invokeAcblasltInt8DequantAdd(const int32_t* acc,
+                                  const float*   act_scale,
+                                  const float*   w_scale,
+                                  const void*    bias,
+                                  const void*    residual,
+                                  void*          out,
+                                  int            rows,
+                                  int            n_cols,
+                                  bool           has_bias,
+                                  cudaStream_t   stream) {
+  if (rows <= 0 || n_cols <= 0) {
+    return;
+  }
+  const int threads = 256;
+  const dim3 grid((n_cols + threads - 1) / threads, rows);
+  dequant_add_kernel<<<grid, threads, 0, stream>>>(
+      acc,
+      act_scale,
+      w_scale,
+      static_cast<const __nv_bfloat16*>(bias),
+      static_cast<const __nv_bfloat16*>(residual),
+      static_cast<__nv_bfloat16*>(out),
+      n_cols,
+      has_bias);
+}
+
+}  // namespace rtp_llm

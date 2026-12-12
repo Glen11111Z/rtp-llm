@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "rtp_llm/models_py/bindings/ppu/AcblasLtInt8GemmOp.h"
 
+#include "rtp_llm/models_py/bindings/ppu/kernels/acblaslt_int8_fused.h"
 #include "rtp_llm/models_py/bindings/ppu/kernels/acblaslt_int8_quant.h"
 
 #ifdef USE_PPU
@@ -423,6 +424,147 @@ torch::Tensor AcblasLtInt8Gemm::forward_bf16(torch::Tensor x,
                         w_scale,
                         bias,
                         workspace);
+}
+
+torch::Tensor AcblasLtInt8Gemm::forward_rmsnorm_bf16(torch::Tensor x,
+                                                   torch::Tensor gamma,
+                                                   double        eps,
+                                                   torch::Tensor w_scale,
+                                                   torch::Tensor bias,
+                                                   torch::Tensor workspace) {
+  TORCH_CHECK(impl_->linear, "forward_rmsnorm_bf16() requires linear mode");
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.dim() == 2 &&
+                  x.size(1) == impl_->K && x.is_contiguous(),
+              "x must be contiguous bf16 [rows, K]");
+  TORCH_CHECK(gamma.is_cuda() && gamma.scalar_type() == torch::kBFloat16 &&
+                  gamma.dim() == 1 && gamma.size(0) == impl_->K &&
+                  gamma.is_contiguous(),
+              "gamma must be contiguous bf16 [K]");
+  const int64_t rows = x.size(0);
+  if (rows == 0) {
+    return torch::empty({0, impl_->N}, x.options().dtype(torch::kBFloat16));
+  }
+  const int64_t pad = padRows(rows);
+  auto q = torch::empty({pad, impl_->K}, x.options().dtype(torch::kChar));
+  auto q_scale = torch::empty({pad, 1}, x.options().dtype(torch::kFloat));
+  invokeAcblasltInt8RmsnormQuant(x.data_ptr(),
+                                 gamma.data_ptr(),
+                                 static_cast<int8_t*>(q.data_ptr()),
+                                 static_cast<float*>(q_scale.data_ptr()),
+                                 static_cast<float>(eps),
+                                 static_cast<int>(rows),
+                                 static_cast<int>(impl_->K),
+                                 reinterpret_cast<cudaStream_t>(GET_CURRENT_STREAM()));
+  return run_fast_alloc(q.narrow(0, 0, rows),
+                        q_scale.narrow(0, 0, rows),
+                        w_scale,
+                        bias,
+                        workspace);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, int64_t>
+AcblasLtInt8Gemm::forward_rmsnorm_int32(torch::Tensor x,
+                                        torch::Tensor gamma,
+                                        double        eps,
+                                        torch::Tensor workspace) {
+  TORCH_CHECK(impl_->linear, "forward_rmsnorm_int32() requires linear mode");
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.dim() == 2 &&
+                  x.size(1) == impl_->K && x.is_contiguous(),
+              "x must be contiguous bf16 [rows, K]");
+  TORCH_CHECK(gamma.is_cuda() && gamma.scalar_type() == torch::kBFloat16 &&
+                  gamma.dim() == 1 && gamma.size(0) == impl_->K &&
+                  gamma.is_contiguous(),
+              "gamma must be contiguous bf16 [K]");
+  const int64_t rows = x.size(0);
+  TORCH_CHECK(rows > 0, "no tokens to fuse");
+  const int64_t pad = padRows(rows);
+  auto q = torch::empty({pad, impl_->K}, x.options().dtype(torch::kChar));
+  auto q_scale = torch::empty({pad, 1}, x.options().dtype(torch::kFloat));
+  auto acc = torch::empty({pad, impl_->N}, x.options().dtype(torch::kInt));
+  invokeAcblasltInt8RmsnormQuant(x.data_ptr(),
+                                 gamma.data_ptr(),
+                                 static_cast<int8_t*>(q.data_ptr()),
+                                 static_cast<float*>(q_scale.data_ptr()),
+                                 static_cast<float>(eps),
+                                 static_cast<int>(rows),
+                                 static_cast<int>(impl_->K),
+                                 reinterpret_cast<cudaStream_t>(GET_CURRENT_STREAM()));
+  run_gemm_fast(q.narrow(0, 0, rows), acc, workspace);
+  return {acc, q_scale.narrow(0, 0, rows), rows};
+}
+
+torch::Tensor AcblasLtInt8Gemm::mlp_tail(torch::Tensor acc,
+                                         torch::Tensor act_scale,
+                                         torch::Tensor up_w_scale,
+                                         torch::Tensor up_bias,
+                                         torch::Tensor residual,
+                                         torch::Tensor down_w_scale,
+                                         torch::Tensor down_bias,
+                                         int64_t       rows,
+                                         torch::Tensor workspace) {
+  TORCH_CHECK(impl_->linear, "mlp_tail() requires linear mode");
+  const int64_t n = impl_->N;
+  const int64_t k = impl_->K;
+  TORCH_CHECK(rows > 0, "rows must be positive");
+  TORCH_CHECK(acc.is_cuda() && acc.scalar_type() == torch::kInt && acc.dim() == 2 &&
+                  acc.size(1) == 2 * k && acc.size(0) >= rows && acc.is_contiguous(),
+              "acc must be contiguous int32 [>=rows, 2K]");
+  TORCH_CHECK(act_scale.is_cuda() && act_scale.scalar_type() == torch::kFloat &&
+                  act_scale.is_contiguous() && act_scale.numel() >= rows,
+              "act_scale must be contiguous fp32 [rows]");
+  TORCH_CHECK(up_w_scale.is_cuda() && up_w_scale.scalar_type() == torch::kFloat &&
+                  up_w_scale.is_contiguous() && up_w_scale.numel() == 2 * k,
+              "up_w_scale must be contiguous fp32 [2K]");
+  const bool has_up_bias = up_bias.defined() && up_bias.numel() > 0;
+  if (has_up_bias) {
+    TORCH_CHECK(up_bias.is_cuda() && up_bias.scalar_type() == torch::kBFloat16 &&
+                    up_bias.is_contiguous() && up_bias.numel() == 2 * k,
+                "up_bias must be contiguous bf16 [2K]");
+  }
+  TORCH_CHECK(residual.is_cuda() && residual.scalar_type() == torch::kBFloat16 &&
+                  residual.dim() == 2 && residual.size(0) == rows &&
+                  residual.size(1) == n && residual.is_contiguous(),
+              "residual must be contiguous bf16 [rows, N]");
+  TORCH_CHECK(down_w_scale.is_cuda() && down_w_scale.scalar_type() == torch::kFloat &&
+                  down_w_scale.is_contiguous() && down_w_scale.numel() == n,
+              "down_w_scale must be contiguous fp32 [N]");
+  const bool has_down_bias = down_bias.defined() && down_bias.numel() > 0;
+  if (has_down_bias) {
+    TORCH_CHECK(down_bias.is_cuda() && down_bias.scalar_type() == torch::kBFloat16 &&
+                    down_bias.is_contiguous() && down_bias.numel() == n,
+                "down_bias must be contiguous bf16 [N]");
+  }
+
+  const int64_t pad = padRows(rows);
+  auto q = torch::empty({pad, k}, acc.options().dtype(torch::kChar));
+  auto q_scale = torch::empty({pad, 1}, acc.options().dtype(torch::kFloat));
+  auto acc2 = torch::empty({pad, n}, acc.options());
+  auto out = torch::empty({rows, n}, residual.options());
+  invokeAcblasltInt8SiluMulQuantFromAcc(
+      acc.data_ptr<int32_t>(),
+      act_scale.data_ptr<float>(),
+      up_w_scale.data_ptr<float>(),
+      has_up_bias ? up_bias.data_ptr() : nullptr,
+      static_cast<int8_t*>(q.data_ptr()),
+      static_cast<float*>(q_scale.data_ptr()),
+      static_cast<int>(rows),
+      static_cast<int>(2 * k),
+      has_up_bias,
+      (k % 8) != 0,
+      reinterpret_cast<cudaStream_t>(GET_CURRENT_STREAM()));
+  run_gemm_fast(q.narrow(0, 0, rows), acc2, workspace);
+  invokeAcblasltInt8DequantAdd(
+      acc2.data_ptr<int32_t>(),
+      q_scale.data_ptr<float>(),
+      down_w_scale.data_ptr<float>(),
+      has_down_bias ? down_bias.data_ptr() : nullptr,
+      residual.data_ptr(),
+      out.data_ptr(),
+      static_cast<int>(rows),
+      static_cast<int>(n),
+      has_down_bias,
+      reinterpret_cast<cudaStream_t>(GET_CURRENT_STREAM()));
+  return out;
 }
 
 int64_t AcblasLtInt8Gemm::algo() const {

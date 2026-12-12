@@ -62,6 +62,30 @@ class AcblasLtInt8Gemm {
                              torch::Tensor w_scale,
                              torch::Tensor bias,
                              torch::Tensor workspace);
+  // RMSNorm+quant fused with GEMM+dequant (QKV / up projections).
+  torch::Tensor forward_rmsnorm_bf16(torch::Tensor x,
+                                     torch::Tensor gamma,
+                                     double        eps,
+                                     torch::Tensor w_scale,
+                                     torch::Tensor bias,
+                                     torch::Tensor workspace);
+
+  // RMSNorm+quant fused with the matmul only; the int32 accumulator feeds the
+  // fused MLP tail.
+  std::tuple<torch::Tensor, torch::Tensor, int64_t> forward_rmsnorm_int32(
+      torch::Tensor x, torch::Tensor gamma, double eps, torch::Tensor workspace);
+
+  // MLP tail on the down projection: SiLU*mul+quant from the up accumulator,
+  // down GEMM and dequant+residual, all in one host call.
+  torch::Tensor mlp_tail(torch::Tensor acc,
+                         torch::Tensor act_scale,
+                         torch::Tensor up_w_scale,
+                         torch::Tensor up_bias,
+                         torch::Tensor residual,
+                         torch::Tensor down_w_scale,
+                         torch::Tensor down_bias,
+                         int64_t       rows,
+                         torch::Tensor workspace);
 
   int64_t algo() const;
   int64_t workspace_required() const;

@@ -69,6 +69,7 @@ cc_library(
         "//rtp_llm/models_py/bindings/common:common",
         "//rtp_llm/models_py/bindings/ppu/kernels:ppu_acblaslt_int8_dequant",
         "//rtp_llm/models_py/bindings/ppu/kernels:ppu_acblaslt_int8_quant",
+        "//rtp_llm/models_py/bindings/ppu/kernels:ppu_acblaslt_int8_fused",
     ] + torch_deps(),
     target_compatible_with = select({
         "@//:using_ppu": [],
