@@ -812,8 +812,9 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             )
             # Only the int8 quantiser differs (tie rounding): compare the
             # decoded values, not the raw int32 accumulators.
-            a = acc[:got_rows].float() * act_s[:got_rows] * self.weight_scale
-            b = ref_acc[:ref_rows].float() * ref_s[:ref_rows] * self.weight_scale
+            ws = self.weight_scale.reshape(-1)
+            a = acc[:got_rows].float() * act_s[:got_rows] * ws
+            b = ref_acc[:ref_rows].float() * ref_s[:ref_rows] * ws
             diff = (a - b).abs().max().item()
             self._rmsnorm_int32_op = got_rows == ref_rows and diff <= 0.05
             _diag(
