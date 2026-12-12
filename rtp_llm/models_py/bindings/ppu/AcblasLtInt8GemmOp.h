@@ -48,6 +48,21 @@ class AcblasLtInt8Gemm {
   // downstream kernel can consume the int32 accumulator.
   void run_gemm_fast(torch::Tensor q, torch::Tensor acc, torch::Tensor workspace);
 
+  // Like run_fast(), but allocates the int32 accumulator in C++ so Python does
+  // not create/slice a transient tensor per call.
+  torch::Tensor run_fast_alloc(torch::Tensor q,
+                               torch::Tensor q_scale,
+                               torch::Tensor w_scale,
+                               torch::Tensor bias,
+                               torch::Tensor workspace);
+
+  // INT8 linear with activation quantization fused in: one host call performs
+  // per-token quantization, GEMM and dequant, returning bf16 [rows, N].
+  torch::Tensor forward_bf16(torch::Tensor x,
+                             torch::Tensor w_scale,
+                             torch::Tensor bias,
+                             torch::Tensor workspace);
+
   int64_t algo() const;
   int64_t workspace_required() const;
   int64_t num_plans() const;

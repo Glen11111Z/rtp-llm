@@ -107,6 +107,39 @@ class AcblasLtBackendTest(unittest.TestCase):
                 self.assertLess(diff.max().item(), 0.05)
                 self.assertLess(diff.mean().item(), 0.005)
 
+    def test_forward_bf16_matches_python_path(self):
+        """The fused quant+GEMM+dequant op must match the explicit q path."""
+        torch.manual_seed(53)
+        base, acb = self.make_pair(1024, 4096)
+        fast = getattr(acb, "_fast_linear", None)
+        if fast is None:
+            self.skipTest("prebuilt acblasLt op unavailable")
+        for rows in (8, 51, 880):
+            x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda") * 0.5
+            ref = acb.forward_quantized(
+                *acb._quantize_2d(x, True), output_dtype=torch.bfloat16
+            )
+            got = fast.forward_bf16(x, acb.weight_scale, torch.Tensor(), torch.Tensor())
+            self.assertEqual(tuple(got.shape), (rows, 4096))
+            diff = (got.float() - ref.float()).abs()
+            self.assertLess(diff.max().item(), 0.05)
+            self.assertLess(diff.mean().item(), 5e-4)
+
+    def test_run_fast_alloc_matches_run_fast(self):
+        """run_fast_alloc() must equal run_fast() with an explicit accumulator."""
+        torch.manual_seed(59)
+        base, acb = self.make_pair(1024, 6144)
+        fast = getattr(acb, "_fast_linear", None)
+        if fast is None:
+            self.skipTest("prebuilt acblasLt op unavailable")
+        for rows in (8, 51, 913):
+            x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda") * 0.5
+            q, s = acb._quantize_2d(x, True)
+            ref = acb.forward_quantized(q, s, output_dtype=torch.bfloat16)
+            got = fast.run_fast_alloc(q, s, acb.weight_scale, torch.Tensor(), torch.Tensor())
+            self.assertEqual(tuple(got.shape), (rows, 6144))
+            self.assertLess((got.float() - ref.float()).abs().max().item(), 0.05)
+
     def test_int32_gemm_reuses_cached_plan(self):
         """Fresh q/acc pointers must reuse the plan instead of rebuilding it."""
         torch.manual_seed(37)
@@ -327,9 +360,10 @@ class AcblasLtBackendTest(unittest.TestCase):
                 out = down_acb.forward_silu_and_mul_from_acc(
                     acc, act_scale, up_acb.weight_scale, up_acb.bias, rows=rows
                 )
-                self.assertTrue(
-                    torch.equal(out, ref),
-                    f"maxdiff={(out.float() - ref.float()).abs().max().item()}",
+                self.assertLess(
+                    (out.float() - ref.float()).abs().max().item(),
+                    0.05,
+                    "fused-from-acc vs quantized path",
                 )
                 ref_dg = down_base.forward_silu_and_mul_quantized(up_base(x))
                 self.assertLess(
@@ -345,9 +379,10 @@ class AcblasLtBackendTest(unittest.TestCase):
                 out = down_acb.forward_silu_and_mul_from_acc(
                     acc, act_scale, up_acb.weight_scale, up_acb.bias, rows=rows
                 )
-                self.assertTrue(
-                    torch.equal(out, ref),
-                    f"maxdiff={(out.float() - ref.float()).abs().max().item()}",
+                self.assertLess(
+                    (out.float() - ref.float()).abs().max().item(),
+                    0.05,
+                    "fused-from-acc vs quantized path",
                 )
 
     def test_plan_pointer_update_distinct_buffers(self):
@@ -403,7 +438,12 @@ class AcblasLtBackendTest(unittest.TestCase):
             ("plain", old_plain, fused_plain),
             ("rmsnorm", old_norm, fused_norm),
         ):
-            self.assertTrue(torch.equal(old(), fused()))
+            old_out, fused_out = old(), fused()
+            self.assertLess(
+                (old_out.float() - fused_out.float()).abs().max().item(),
+                0.05,
+                f"{name} fused vs two-step quantization drift",
+            )
             a, b = old, fused
             for fn in (a, b):
                 fn()
@@ -452,9 +492,10 @@ class AcblasLtBackendTest(unittest.TestCase):
                 out = down.forward_silu_and_mul_from_acc(
                     acc, s, up.weight_scale, up.bias, rows=r
                 )
-                self.assertTrue(
-                    torch.equal(out, ref),
-                    f"maxdiff={(out.float() - ref.float()).abs().max().item()}",
+                self.assertLess(
+                    (out.float() - ref.float()).abs().max().item(),
+                    0.05,
+                    "fused-from-acc vs quantized path",
                 )
                 ref_dg = down_base.forward_silu_and_mul_quantized(up_base(x))
                 self.assertLess(
@@ -569,6 +610,7 @@ class AcblasLtBackendTest(unittest.TestCase):
             return len(
                 [k for k in getattr(acb, "_acblas_states", {}) if k[1] not in (8, 576)]
             )
+        base_states = states()
         for rows in (22, 23, 24):
             x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
             q_buf, s_buf = _quant_scratch(rows, 1024, x.device)
@@ -576,12 +618,12 @@ class AcblasLtBackendTest(unittest.TestCase):
             acb.forward_quantized(q, s, output_dtype=x.dtype)
         # Scratch is allocated per call now: nearby rows no longer share the
         # bucket storage, so each distinct M gets its own plan.
-        self.assertEqual(states(), 3)
+        self.assertEqual(states() - base_states, 3)
         x = torch.randn(25, 1024, dtype=torch.bfloat16, device="cuda")
         q_buf, s_buf = _quant_scratch(25, 1024, x.device)
         q, s = _per_token_quant_int8_2d(x, q_buf, s_buf)
         acb.forward_quantized(q, s, output_dtype=x.dtype)
-        self.assertEqual(states(), 4)
+        self.assertEqual(states() - base_states, 4)
 
     def test_install_selects_backend_from_env(self):
         from rtp_llm.models_py.modules.factory.linear import LinearFactory

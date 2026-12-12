@@ -686,6 +686,9 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         # Single-call path: one C++ object per layer caches plans per (thread, M)
         # and pads/allocates internally, so Python only passes tensors.
         self._fast_linear = None
+        # C++-allocated accumulator entry points; disabled automatically if the
+        # prebuilt library predates them, so the proven run_fast path takes over.
+        self._alloc_op = False
         # Preformatted watchdog labels: the hot path must not build strings per call.
         self._inflight_fast = f"fast gemm n={self.n} k={self.k}"
         self._inflight_fused = f"fused gemm n={self.n} k={self.k}"
@@ -725,10 +728,82 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
                     _shared_workspace(self.weight.device),
                     _ALGO_PICK,
                 )
+                self._alloc_op = True
                 _diag(f"fast linear ready n={self.n} k={self.k}")
         except Exception:
             _diag(f"fast linear init FAILED n={self.n}: {traceback.format_exc()}")
         self._warm_production_shapes()
+        self._selftest_bf16_op()
+
+    def _selftest_bf16_op(self) -> None:
+        """Compare the fused quant+GEMM+dequant op with the existing path.
+
+        Runs once per layer at load time; disables the new entry point on any
+        mismatch or failure so a bad kernel never reaches a request.
+        """
+        self._bf16_op = False
+        fast = self._fast_linear
+        if fast is None or self._acblas_disabled:
+            return
+        if os.environ.get("PPU_ACB_BF16_OP", "1") == "0":
+            _diag(f"bf16 op disabled by env n={self.n} k={self.k}")
+            return
+        try:
+            dev = self.weight.device
+            x = torch.randn((8, self.k), dtype=torch.bfloat16, device=dev) * 0.5
+            ref = self._forward_one(
+                *self._quantize_2d(x, True), output_dtype=torch.bfloat16
+            )
+            got = fast.forward_bf16(
+                x, self.weight_scale, _NO_BIAS, _thread_workspace(dev)
+            )
+            diff = (got.float() - ref.float()).abs().max().item()
+            self._bf16_op = diff <= 0.05
+            _diag(
+                f"bf16 op selftest n={self.n} k={self.k} maxdiff={diff:.6f} "
+                f"enabled={self._bf16_op}"
+            )
+        except Exception:
+            self._bf16_op = False
+            _diag(f"bf16 op selftest FAILED n={self.n} k={self.k}: {traceback.format_exc()}")
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        """BF16 input: one C++ call does quant + GEMM + dequant."""
+        fast = self._fast_linear
+        if (
+            fast is not None
+            and self._bf16_op
+            and not self._acblas_disabled
+            and input.dtype == torch.bfloat16
+            and input.device == self.weight.device
+            and input.shape[-1] == self.k
+            and (self.bias is None or self.bias.dtype == torch.bfloat16)
+        ):
+            input_2d = input if input.ndim == 2 else input.reshape(-1, self.k)
+            if input_2d.is_contiguous() and input_2d.shape[0] <= _MAX_ROWS:
+                bias = self.bias if self.bias is not None else _NO_BIAS
+                _set_inflight(self._inflight_fast, input_2d.shape[0])
+                try:
+                    out = fast.forward_bf16(
+                        input_2d,
+                        self.weight_scale,
+                        bias,
+                        _thread_workspace(input_2d.device),
+                    )
+                    _clear_inflight()
+                    return (
+                        out
+                        if input.ndim == 2
+                        else out.view(*input.shape[:-1], self.n)
+                    )
+                except Exception:
+                    _clear_inflight()
+                    self._bf16_op = False
+                    _diag(
+                        f"forward_bf16 FAILED n={self.n} k={self.k}: "
+                        f"{traceback.format_exc()}"
+                    )
+        return super().forward(input)
 
     def _warm_production_shapes(self) -> None:
         """Trigger first-use costs at load: big-M GEMM + acb-only Triton kernels.
@@ -917,10 +992,6 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         pad = _pad_rows(rows)
         if pad > rows and not _can_extend(input_q, pad):
             pad = rows
-        acc = None if self._acblas_disabled else _acc_scratch(pad, self.n, input_q.device)
-        if acc is None:
-            raise RuntimeError("acblasLt backend unavailable (DeepGEMM is not a fallback)")
-
         if out is not None and (
             output_dtype != torch.bfloat16
             or out.dtype != torch.bfloat16
@@ -930,6 +1001,39 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         ):
             out = None
         bias = self.bias if self.bias is not None else None
+
+        # One C++ call that also allocates the int32 accumulator and the output:
+        # removes the per-call Python tensor churn for the common no-`out` case.
+        if (
+            self._fast_linear is not None
+            and self._alloc_op
+            and output_dtype == torch.bfloat16
+            and (bias is None or bias.dtype == torch.bfloat16)
+            and out is None
+        ):
+            _set_inflight(self._inflight_fast, rows)
+            try:
+                return self._fast_linear.run_fast_alloc(
+                    input_q,
+                    input_scale,
+                    self.weight_scale,
+                    bias if bias is not None else _NO_BIAS,
+                    _thread_workspace(input_q.device),
+                )
+            except Exception:
+                # Never fail a request on the newer entry point: disable it and
+                # fall through to the proven run_fast path below.
+                self._alloc_op = False
+                _diag(
+                    f"run_fast_alloc unavailable n={self.n} k={self.k} M={rows}: "
+                    f"{traceback.format_exc()}"
+                )
+            finally:
+                _clear_inflight()
+
+        acc = None if self._acblas_disabled else _acc_scratch(pad, self.n, input_q.device)
+        if acc is None:
+            raise RuntimeError("acblasLt backend unavailable (DeepGEMM is not a fallback)")
 
         # Single C++ call: pads q, finds the cached plan, runs GEMM+dequant and
         # allocates the output. Python performs no per-call state bookkeeping.

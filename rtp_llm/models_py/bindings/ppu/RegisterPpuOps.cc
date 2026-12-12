@@ -44,6 +44,16 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
              &rtp_llm::AcblasLtInt8Gemm::run_gemm_fast,
              py::arg("q"), py::arg("acc"),
              py::arg("workspace") = torch::Tensor())
+        .def("run_fast_alloc",
+             &rtp_llm::AcblasLtInt8Gemm::run_fast_alloc,
+             py::arg("q"), py::arg("q_scale"), py::arg("w_scale"),
+             py::arg("bias") = torch::Tensor(),
+             py::arg("workspace") = torch::Tensor())
+        .def("forward_bf16",
+             &rtp_llm::AcblasLtInt8Gemm::forward_bf16,
+             py::arg("x"), py::arg("w_scale"),
+             py::arg("bias") = torch::Tensor(),
+             py::arg("workspace") = torch::Tensor())
         .def("algo", &rtp_llm::AcblasLtInt8Gemm::algo)
         .def("workspace_required", &rtp_llm::AcblasLtInt8Gemm::workspace_required)
         .def("num_plans", &rtp_llm::AcblasLtInt8Gemm::num_plans);

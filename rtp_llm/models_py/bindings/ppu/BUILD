@@ -68,6 +68,7 @@ cc_library(
         "//3rdparty/ppu_sdk:ppu_sdk_hdrs",
         "//rtp_llm/models_py/bindings/common:common",
         "//rtp_llm/models_py/bindings/ppu/kernels:ppu_acblaslt_int8_dequant",
+        "//rtp_llm/models_py/bindings/ppu/kernels:ppu_acblaslt_int8_quant",
     ] + torch_deps(),
     target_compatible_with = select({
         "@//:using_ppu": [],

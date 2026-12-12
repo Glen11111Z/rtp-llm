@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "rtp_llm/models_py/bindings/ppu/AcblasLtInt8GemmOp.h"
 
+#include "rtp_llm/models_py/bindings/ppu/kernels/acblaslt_int8_quant.h"
+
 #ifdef USE_PPU
 #include <cstdint>
 #include <cstdlib>
@@ -372,6 +374,55 @@ void AcblasLtInt8Gemm::run_gemm_fast(torch::Tensor q,
   if (traceEnabled()) {
     std::fprintf(stderr, "[acb-trace] gemm_done rows=%lld\n", static_cast<long long>(rows));
   }
+}
+
+torch::Tensor AcblasLtInt8Gemm::run_fast_alloc(torch::Tensor q,
+                                               torch::Tensor q_scale,
+                                               torch::Tensor w_scale,
+                                               torch::Tensor bias,
+                                               torch::Tensor workspace) {
+  TORCH_CHECK(impl_->linear, "run_fast_alloc() requires linear mode");
+  TORCH_CHECK(q.is_cuda() && q.scalar_type() == torch::kChar && q.dim() == 2 &&
+                  q.size(1) == impl_->K && q.is_contiguous(),
+              "q must be contiguous int8 [rows, K]");
+  const int64_t rows = q.size(0);
+  int64_t pad = padRows(rows);
+  if (pad > rows) {
+    if (!(q.storage_offset() == 0 &&
+          q.storage().nbytes() >= static_cast<size_t>(pad * impl_->K))) {
+      pad = rows;
+    }
+  }
+  auto acc = torch::empty({pad, impl_->N}, q.options().dtype(torch::kInt));
+  return run_fast(q, q_scale, w_scale, acc, torch::Tensor(), bias, workspace);
+}
+
+torch::Tensor AcblasLtInt8Gemm::forward_bf16(torch::Tensor x,
+                                             torch::Tensor w_scale,
+                                             torch::Tensor bias,
+                                             torch::Tensor workspace) {
+  TORCH_CHECK(impl_->linear, "forward_bf16() requires linear mode");
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.dim() == 2 &&
+                  x.size(1) == impl_->K && x.is_contiguous(),
+              "x must be contiguous bf16 [rows, K]");
+  const int64_t rows = x.size(0);
+  if (rows == 0) {
+    return torch::empty({0, impl_->N}, x.options().dtype(torch::kBFloat16));
+  }
+  const int64_t pad = padRows(rows);
+  auto q = torch::empty({pad, impl_->K}, x.options().dtype(torch::kChar));
+  auto q_scale = torch::empty({pad, 1}, x.options().dtype(torch::kFloat));
+  invokeAcblasltInt8Quant(x.data_ptr(),
+                          static_cast<int8_t*>(q.data_ptr()),
+                          static_cast<float*>(q_scale.data_ptr()),
+                          static_cast<int>(rows),
+                          static_cast<int>(impl_->K),
+                          reinterpret_cast<cudaStream_t>(GET_CURRENT_STREAM()));
+  return run_fast_alloc(q.narrow(0, 0, rows),
+                        q_scale.narrow(0, 0, rows),
+                        w_scale,
+                        bias,
+                        workspace);
 }
 
 int64_t AcblasLtInt8Gemm::algo() const {
