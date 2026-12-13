@@ -144,7 +144,7 @@ _WORKSPACE_BYTES = 1 << 20
 # One fixed accumulator base per (device, N), allocated during model load so the
 # engine's KV sizing accounts for it. Rows above this are processed in chunks;
 # the base covers the production prefill batch (batch x input_len) without chunking.
-_MAX_ROWS = 1024
+_MAX_ROWS = 2048
 _ACC_BASES = {}
 _BASES_LOCK = threading.Lock()
 # Use the library's top heuristic candidate. The 4th candidate was slightly

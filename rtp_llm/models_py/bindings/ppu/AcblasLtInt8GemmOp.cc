@@ -43,7 +43,7 @@ bool traceEnabled() {
 // purpose: torch storages must not be released on a C++ thread without the GIL
 // during process teardown. Views are made with from_blob so they own nothing
 // and merely borrow the cached storage.
-constexpr int64_t kScratchMaxRows    = 1024;
+constexpr int64_t kScratchMaxRows    = 2048;
 constexpr int64_t kScratchMaxK       = 4096;
 constexpr int64_t kScratchMaxN       = 6144;
 constexpr size_t  kScratchMaxThreads = 2;
