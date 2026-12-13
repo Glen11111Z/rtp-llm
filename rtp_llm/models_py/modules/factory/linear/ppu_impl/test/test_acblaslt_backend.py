@@ -161,6 +161,56 @@ class AcblasLtBackendTest(unittest.TestCase):
             self.assertEqual(tuple(got.shape), (rows, 1024))
             self.assertLess((got.float() - ref.float()).abs().max().item(), 0.05)
 
+    def test_fused_ops_host_cost(self):
+        """Print the host cost of each fused entry (diagnostic, no assertion)."""
+        torch.manual_seed(71)
+        up_base, up = self.make_pair(1024, 6144)
+        down_base, down = self.make_pair(2048, 1024)
+        fast_up = getattr(up, "_fast_linear", None)
+        fast_down = getattr(down, "_fast_linear", None)
+        if fast_up is None or fast_down is None:
+            self.skipTest("prebuilt acblasLt op unavailable")
+        rows = 22
+        x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda") * 0.5
+        gamma = torch.randn(1024, dtype=torch.bfloat16, device="cuda") * 0.1 + 1.0
+        acc = torch.randint(-1024, 1024, (rows, 4096), dtype=torch.int32, device="cuda")
+        s = torch.rand((rows, 1), device="cuda") * 0.002 + 1e-4
+        up_ws = torch.rand((4096,), device="cuda") * 0.002 + 1e-4
+        up_b = torch.randn((4096,), dtype=torch.bfloat16, device="cuda") * 0.1
+        res = torch.randn((rows, 1024), dtype=torch.bfloat16, device="cuda") * 0.5
+        empty = torch.Tensor()
+
+        def timeit(fn, iters=200):
+            for _ in range(10):
+                fn()
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                fn()
+            torch.cuda.synchronize()
+            return (time.perf_counter() - t0) * 1e6 / iters
+
+        t_bf16 = timeit(lambda: fast_up.forward_bf16(x, up.weight_scale, empty, empty))
+        t_rms = timeit(
+            lambda: fast_up.forward_rmsnorm_bf16(
+                x, gamma, 1e-6, up.weight_scale, empty, empty
+            )
+        )
+        t_rmsi = timeit(
+            lambda: fast_up.forward_rmsnorm_int32(x, gamma, 1e-6, empty)
+        )
+        t_tail = timeit(
+            lambda: fast_down.mlp_tail(
+                acc, s, up_ws, up_b, res, down.weight_scale, empty, rows, empty
+            )
+        )
+        print(
+            f"\n[host us/call rows={rows}] forward_bf16={t_bf16:.1f} "
+            f"rmsnorm_bf16={t_rms:.1f} rmsnorm_int32={t_rmsi:.1f} "
+            f"mlp_tail={t_tail:.1f} sum={t_bf16 + t_rms + t_rmsi + t_tail:.1f}",
+            flush=True,
+        )
+
     def test_forward_bf16_matches_python_path(self):
         """The fused quant+GEMM+dequant op must match the explicit q path."""
         torch.manual_seed(53)

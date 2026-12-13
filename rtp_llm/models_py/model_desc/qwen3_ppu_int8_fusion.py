@@ -212,10 +212,13 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
             projection_signature.append(
                 (id(projection), getattr(projection, "k", None), getattr(projection, "n", None))
             )
+        # Weights do not change after load; checking requires_grad here walked
+        # every parameter on every forward. Keep the module/type/hook/gamma
+        # signature (enough to detect module swaps) and leave the parameter
+        # check to _build_plan, which runs only when this signature changes.
         return (
             _global_hooks_present(),
             torch.is_grad_enabled(),
-            tuple((id(p), p.requires_grad) for p in self.parameters()),
             tuple(modules),
             tuple(gamma_signature),
             tuple(projection_signature),
