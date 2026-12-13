@@ -713,6 +713,70 @@ torch::Tensor AcblasLtInt8Gemm::mlp_block(AcblasLtInt8Gemm& up,
                   workspace);
 }
 
+std::tuple<torch::Tensor, torch::Tensor, int64_t, torch::Tensor>
+AcblasLtInt8Gemm::add_rmsnorm_int32(torch::Tensor residual,
+                                    torch::Tensor x,
+                                    torch::Tensor gamma,
+                                    double        eps,
+                                    torch::Tensor workspace) {
+  TORCH_CHECK(impl_->linear, "add_rmsnorm_int32() requires linear mode");
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.dim() == 2 &&
+                  x.size(1) == impl_->K && x.is_contiguous(),
+              "x must be contiguous bf16 [rows, K]");
+  TORCH_CHECK(residual.is_cuda() && residual.scalar_type() == torch::kBFloat16 &&
+                  residual.dim() == 2 && residual.is_contiguous() &&
+                  residual.sizes() == x.sizes(),
+              "residual must be contiguous bf16 [rows, K]");
+  TORCH_CHECK(gamma.is_cuda() && gamma.scalar_type() == torch::kBFloat16 &&
+                  gamma.dim() == 1 && gamma.size(0) == impl_->K &&
+                  gamma.is_contiguous(),
+              "gamma must be contiguous bf16 [K]");
+  const int64_t rows = x.size(0);
+  TORCH_CHECK(rows > 0, "no tokens to fuse");
+  const int64_t pad = padRows(rows);
+  torch::Tensor q, q_scale, scratch_acc;
+  if (!acquire_scratch(pad, impl_->K, impl_->N, x.options(), &q, &q_scale, &scratch_acc)) {
+    q = torch::empty({pad, impl_->K}, x.options().dtype(torch::kChar));
+    q_scale = torch::empty({pad, 1}, x.options().dtype(torch::kFloat));
+  }
+  auto hidden = torch::empty({rows, impl_->K}, x.options());
+  auto acc = torch::empty({pad, impl_->N}, x.options().dtype(torch::kInt));
+  invokeAcblasltInt8AddRmsnormQuant(residual.data_ptr(),
+                                    x.data_ptr(),
+                                    gamma.data_ptr(),
+                                    hidden.data_ptr(),
+                                    static_cast<int8_t*>(q.data_ptr()),
+                                    static_cast<float*>(q_scale.data_ptr()),
+                                    static_cast<float>(eps),
+                                    static_cast<int>(rows),
+                                    static_cast<int>(impl_->K),
+                                    reinterpret_cast<cudaStream_t>(GET_CURRENT_STREAM()));
+  run_gemm_fast(q.narrow(0, 0, rows), acc, workspace);
+  return {acc, q_scale.narrow(0, 0, rows), rows, hidden};
+}
+
+torch::Tensor AcblasLtInt8Gemm::mlp_block_add(AcblasLtInt8Gemm& up,
+                                              torch::Tensor     residual,
+                                              torch::Tensor     x,
+                                              torch::Tensor     gamma,
+                                              double            eps,
+                                              torch::Tensor     up_w_scale,
+                                              torch::Tensor     up_bias,
+                                              torch::Tensor     down_w_scale,
+                                              torch::Tensor     down_bias,
+                                              torch::Tensor     workspace) {
+  auto state = up.add_rmsnorm_int32(residual, x, gamma, eps, workspace);
+  return mlp_tail(std::get<0>(state),
+                  std::get<1>(state),
+                  up_w_scale,
+                  up_bias,
+                  std::get<3>(state),
+                  down_w_scale,
+                  down_bias,
+                  std::get<2>(state),
+                  workspace);
+}
+
 int64_t AcblasLtInt8Gemm::algo() const {
   if (impl_->linear) {
     return -1;

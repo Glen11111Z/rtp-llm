@@ -109,6 +109,7 @@ class _MlpAccPlan:
     tail_ok: bool
     mlp_tail_available: bool
     mlp_block_available: bool
+    mlp_block_add_available: bool
 
 
 def _projection_supports(op: str, projection) -> bool:
@@ -327,6 +328,7 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
             tail_ok=tail_ok,
             mlp_tail_available=hasattr(type(down), "mlp_tail"),
             mlp_block_available=hasattr(type(down), "mlp_block"),
+            mlp_block_add_available=hasattr(type(down), "mlp_block_add"),
         )
 
     def _refresh_fusion_plan_if_modules_changed(self) -> Optional[_FusionPlan]:
@@ -371,15 +373,49 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
                 hidden_states = self.input_layernorm(hidden_states)
                 qkv = self.self_attn.qkv_proj(hidden_states)
         with _mark("acb.attn"):
-            hidden_states = self.self_attn._forward_from_qkv(
+            attn_out = self.self_attn._forward_from_qkv(
                 qkv, hidden_states.shape[:-1], fmha_impl, kv_cache
             )
-        hidden_states = residual + hidden_states
+
+        ma = self._mlp_acc
+        if (
+            ma is not None
+            and not self._acc_fusion_broken
+            and plan.mlp_norm
+            and ma.mlp_block_add_available
+            and attn_out.ndim == 2
+            and attn_out.shape[0] <= ma.max_rows
+            and residual.dtype == torch.bfloat16
+            and residual.is_contiguous()
+            and residual.shape == (attn_out.shape[0], ma.up_k)
+            and ma.tp1
+            and ma.tail_ok
+            and getattr(ma.down, "_mlp_block_add_op", True)
+        ):
+            try:
+                with _mark("acb.mlp_block_add"):
+                    out = ma.down.mlp_block_add(
+                        ma.up,
+                        residual,
+                        attn_out,
+                        self.post_attention_layernorm.weight,
+                        self.post_attention_layernorm.variance_epsilon,
+                        ma.up.weight_scale,
+                        ma.up.bias,
+                        ma.down.weight_scale,
+                        ma.down.bias,
+                    )
+                return out
+            except Exception:  # noqa: BLE001 - keep the layer alive
+                ma.down._mlp_block_add_op = False
+                logger.exception(
+                    "fused mlp_block_add failed; falling back to separate kernels"
+                )
+        hidden_states = residual + attn_out
 
         residual = hidden_states
         up = None
         down = None
-        ma = self._mlp_acc
         acc_fused = (
             ma is not None
             and hidden_states.ndim == 2

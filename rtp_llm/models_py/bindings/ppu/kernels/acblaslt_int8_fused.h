@@ -18,6 +18,19 @@ void invokeAcblasltInt8RmsnormQuant(const void*  x_bf16,
                                     int          n_cols,
                                     cudaStream_t stream);
 
+// h = bf16(residual + x) written to out_h, then per-row RMSNorm(h) * gamma
+// quantised to INT8 with the same arithmetic as invokeAcblasltInt8RmsnormQuant.
+void invokeAcblasltInt8AddRmsnormQuant(const void*  residual_bf16,
+                                       const void*  x_bf16,
+                                       const void*  gamma_bf16,
+                                       void*        out_h_bf16,
+                                       int8_t*      out_q,
+                                       float*       out_scale,
+                                       float        eps,
+                                       int          rows,
+                                       int          n_cols,
+                                       cudaStream_t stream);
+
 // Dequantise a gate|up int32 accumulator, apply SiLU(gate) * up and quantise
 // per row, matching `silu_mul_per_token_quant_int8_dense_from_acc`.
 void invokeAcblasltInt8SiluMulQuantFromAcc(const int32_t* acc,

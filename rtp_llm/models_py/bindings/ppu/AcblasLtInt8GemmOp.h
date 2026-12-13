@@ -100,6 +100,28 @@ class AcblasLtInt8Gemm {
                           torch::Tensor     down_bias,
                           torch::Tensor     workspace);
 
+  // residual-add + RMSNorm+quant fused with the matmul; returns
+  // (acc, act_scale, rows, hidden_bf16) where hidden is bf16(residual + x).
+  std::tuple<torch::Tensor, torch::Tensor, int64_t, torch::Tensor>
+  add_rmsnorm_int32(torch::Tensor residual,
+                    torch::Tensor x,
+                    torch::Tensor gamma,
+                    double        eps,
+                    torch::Tensor workspace);
+
+  // Whole MLP block when the attention residual has not been added yet:
+  // add + RMSNorm + up GEMM + tail in one host call.
+  torch::Tensor mlp_block_add(AcblasLtInt8Gemm& up,
+                              torch::Tensor     residual,
+                              torch::Tensor     x,
+                              torch::Tensor     gamma,
+                              double            eps,
+                              torch::Tensor     up_w_scale,
+                              torch::Tensor     up_bias,
+                              torch::Tensor     down_w_scale,
+                              torch::Tensor     down_bias,
+                              torch::Tensor     workspace);
+
   int64_t algo() const;
   int64_t workspace_required() const;
   int64_t num_plans() const;

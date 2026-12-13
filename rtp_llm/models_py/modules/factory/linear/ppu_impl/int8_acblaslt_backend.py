@@ -368,13 +368,13 @@ _watchdog_started = False
 
 
 def _set_inflight(label: str, rows: int) -> None:
-    with _inflight_lock:
-        _inflight[threading.get_ident()] = (label, rows, time.time())
+    # Plain dict writes are atomic under the GIL; taking a lock here ran on the
+    # hot path of every fused op call for no safety gain.
+    _inflight[threading.get_ident()] = (label, rows, time.time())
 
 
 def _clear_inflight() -> None:
-    with _inflight_lock:
-        _inflight.pop(threading.get_ident(), None)
+    _inflight.pop(threading.get_ident(), None)
 
 
 def _ensure_watchdog() -> None:
@@ -452,8 +452,7 @@ def _load_ext():
 # Per-thread buffers keyed by thread id. threading.local is unusable here:
 # the engine destroys it on C++ threads without the GIL, which crashes torch's
 # pyobject decref (tstate_delete_common).
-_scratch_lock = threading.Lock()
-_thread_ws = {}
+_thread_ws_local = threading.local()
 _thread_acc = {}
 _workspaces = {}
 _workspace_lock = threading.Lock()
@@ -473,12 +472,15 @@ def _thread_workspace(device: torch.device) -> torch.Tensor:
     vendor kernel writes the workspace while the launch is in flight, so one
     buffer per thread is required for correctness.
     """
-    key = (threading.get_ident(), str(device))
-    with _scratch_lock:
-        ws = _thread_ws.get(key)
-        if ws is None:
-            ws = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
-            _thread_ws[key] = ws
+    cache = getattr(_thread_ws_local, "by_device", None)
+    if cache is None:
+        cache = {}
+        _thread_ws_local.by_device = cache
+    key = device.index if device.index is not None else -1
+    ws = cache.get(key)
+    if ws is None:
+        ws = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+        cache[key] = ws
     return ws
 
 
@@ -961,6 +963,21 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             up_w_scale,
             up_bias if up_bias is not None else _NO_BIAS,
             residual, down_w_scale,
+            down_bias if down_bias is not None else _NO_BIAS,
+            _thread_workspace(residual.device),
+        )
+
+    def mlp_block_add(self, up, residual, x, weight, eps, up_w_scale, up_bias,
+                      down_w_scale, down_bias):
+        fast = self._fast_linear
+        up_fast = getattr(up, "_fast_linear", None)
+        if fast is None or up_fast is None or self._acblas_disabled:
+            raise RuntimeError("mlp_block_add unavailable")
+        return fast.mlp_block_add(
+            up_fast, residual, x, weight, eps,
+            up_w_scale,
+            up_bias if up_bias is not None else _NO_BIAS,
+            down_w_scale,
             down_bias if down_bias is not None else _NO_BIAS,
             _thread_workspace(residual.device),
         )
