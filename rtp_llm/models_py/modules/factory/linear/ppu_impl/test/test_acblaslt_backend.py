@@ -769,6 +769,96 @@ class AcblasLtBackendTest(unittest.TestCase):
             )
             del x
 
+    def test_wrapper_vs_raw_host_cost(self):
+        """Diagnostic: wrapper vs raw pybind cost, against a plain BF16 matmul."""
+        torch.manual_seed(101)
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_acblaslt_backend import (
+            _WORKSPACE_BYTES,
+        )
+
+        _, qkv = self.make_pair(1024, 4096)
+        _, up = self.make_pair(1024, 6144)
+        _, down = self.make_pair(3072, 1024)
+        fast_qkv = getattr(qkv, "_fast_linear", None)
+        fast_up = getattr(up, "_fast_linear", None)
+        fast_down = getattr(down, "_fast_linear", None)
+        if fast_qkv is None or fast_up is None or fast_down is None:
+            self.skipTest("prebuilt acblasLt op unavailable")
+        rows = 48
+        x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda") * 0.5
+        gamma = torch.randn(1024, dtype=torch.bfloat16, device="cuda") * 0.1 + 1.0
+        res = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda") * 0.5
+        empty = torch.Tensor()
+        ws = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device="cuda")
+        state = up.forward_rmsnorm_quantized_int32(x, gamma, 1e-6)
+        acc, ascale, srows = state
+        ub = up.bias if up.bias is not None else empty
+        db = down.bias if down.bias is not None else empty
+
+        def timeit(fn, iters=400):
+            for _ in range(20):
+                fn()
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                fn()
+            torch.cuda.synchronize()
+            return (time.perf_counter() - t0) * 1e6 / iters
+
+        w = torch.randn(4096, 1024, dtype=torch.bfloat16, device="cuda") * 0.02
+        print("[wrapper cost by M]", flush=True)
+        for rows in (48, 512, 2048):
+            x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda") * 0.5
+            it = 200 if rows <= 512 else 60
+            t_mm = timeit(lambda: torch.matmul(x, w.t()), it)
+            t_wrap_qkv = timeit(lambda: qkv.forward_rmsnorm_quantized(x, gamma, 1e-6), it)
+            t_raw_qkv = timeit(
+                lambda: fast_qkv.forward_rmsnorm_bf16(
+                    x, gamma, 1e-6, qkv.weight_scale, empty, ws
+                ), it)
+            print(
+                "  M=%4d mm=%.1f qkv_wrap=%.1f qkv_raw=%.1f"
+                % (rows, t_mm, t_wrap_qkv, t_raw_qkv), flush=True)
+        x = torch.randn(48, 1024, dtype=torch.bfloat16, device="cuda") * 0.5
+        t_wrap_i32 = timeit(lambda: up.forward_rmsnorm_quantized_int32(x, gamma, 1e-6))
+        t_raw_i32 = timeit(
+            lambda: fast_up.forward_rmsnorm_int32(x, gamma, 1e-6, ws)
+        )
+        t_wrap_tail = timeit(
+            lambda: down.mlp_tail(
+                acc, ascale, up.weight_scale, up.bias, res,
+                down.weight_scale, down.bias, srows,
+            )
+        )
+        t_raw_tail = timeit(
+            lambda: fast_down.mlp_tail(
+                acc, ascale, up.weight_scale, ub, res,
+                down.weight_scale, db, srows, ws,
+            )
+        )
+        t_wrap_block = timeit(
+            lambda: down.mlp_block(
+                up, x, gamma, 1e-6, up.weight_scale, up.bias, res,
+                down.weight_scale, down.bias,
+            )
+        )
+        t_raw_block = timeit(
+            lambda: fast_down.mlp_block(
+                fast_up, x, gamma, 1e-6, up.weight_scale, ub, res,
+                down.weight_scale, db, ws,
+            )
+        )
+        print(
+            "\n[wrapper cost] mm=%.1fus qkv_wrap=%.1f qkv_raw=%.1f "
+            "up_wrap=%.1f up_raw=%.1f tail_wrap=%.1f tail_raw=%.1f "
+            "block_wrap=%.1f block_raw=%.1f"
+            % (
+                t_mm, t_wrap_qkv, t_raw_qkv, t_wrap_i32, t_raw_i32,
+                t_wrap_tail, t_raw_tail, t_wrap_block, t_raw_block,
+            ),
+            flush=True,
+        )
+
     def test_mlp_block_matches_two_call_path(self):
         """One-call mlp_block equals rmsnorm_int32 + mlp_tail."""
         torch.manual_seed(79)
