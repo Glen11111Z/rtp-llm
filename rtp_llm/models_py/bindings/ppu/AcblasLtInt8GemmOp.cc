@@ -21,6 +21,9 @@
 namespace rtp_llm {
 
 namespace {
+// Keep in sync with _pad_rows in int8_acblaslt_backend.py. Plans are cached
+// per padded M; buckets coarsen with M because a new bucket costs 448 plan
+// creations and, above ~1536 rows, ~40MB of vendor workspace per linear.
 int64_t padRows(int64_t rows) {
   if (rows <= 64) {
     return (rows + 7) / 8 * 8;
@@ -28,7 +31,13 @@ int64_t padRows(int64_t rows) {
   if (rows <= 256) {
     return (rows + 15) / 16 * 16;
   }
-  return (rows + 63) / 64 * 64;
+  if (rows <= 1024) {
+    return (rows + 63) / 64 * 64;
+  }
+  if (rows <= 1536) {
+    return (rows + 127) / 128 * 128;
+  }
+  return (rows + 255) / 256 * 256;
 }
 
 bool traceEnabled() {

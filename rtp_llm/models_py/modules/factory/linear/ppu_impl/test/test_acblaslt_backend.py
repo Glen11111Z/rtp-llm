@@ -733,6 +733,60 @@ class AcblasLtBackendTest(unittest.TestCase):
         acb.forward_quantized(q, s, output_dtype=x.dtype)
         self.assertEqual(states() - base_states, 4)
 
+    def test_plan_creation_cost_and_memory(self):
+        """Diagnostic: cost of one plan per padded-M bucket, and its device cost."""
+        torch.manual_seed(83)
+        _, up = self.make_pair(1024, 6144)
+        fast = getattr(up, "_fast_linear", None)
+        if fast is None:
+            self.skipTest("prebuilt acblasLt op unavailable")
+        rows_list = [320, 384, 448, 512, 576, 640, 704, 768, 832, 896, 960, 1024,
+                     1088, 1152, 1216, 1280, 1344, 1408, 1472, 1536, 1600, 1664,
+                     1728, 1792, 1856, 1920, 1984, 2048]
+        torch.cuda.synchronize()
+        free0, _total = torch.cuda.mem_get_info()
+        print("\n[plan budget] rows first_ms cached_ms plans free_delta_MB", flush=True)
+        for r in rows_list:
+            x = torch.randn(r, 1024, dtype=torch.bfloat16, device="cuda") * 0.5
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            up.forward_quantized_int32(x)
+            t1 = time.perf_counter()
+            up.forward_quantized_int32(x)
+            t2 = time.perf_counter()
+            torch.cuda.synchronize()
+            free_now, _ = torch.cuda.mem_get_info()
+            print(
+                "[plan budget] %4d %8.3f %9.3f %5d %8.2f"
+                % (
+                    r,
+                    (t1 - t0) * 1e3,
+                    (t2 - t1) * 1e3,
+                    fast.num_plans(),
+                    (free0 - free_now) / 2**20,
+                ),
+                flush=True,
+            )
+            del x
+
+    def test_padded_m_device_cost(self):
+        """Diagnostic: synced cost per padded M for up/qkv and down shapes."""
+        torch.manual_seed(97)
+        for k, n, label in ((1024, 6144, "up"), (3072, 1024, "down")):
+            _, acb = self.make_pair(k, n)
+            for r in (512, 1024, 1088, 1152, 1280, 1536, 1792, 2048):
+                x = torch.randn(r, k, dtype=torch.bfloat16, device="cuda") * 0.5
+                for _ in range(3):
+                    acb.forward_quantized_int32(x)
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                for _ in range(20):
+                    acb.forward_quantized_int32(x)
+                torch.cuda.synchronize()
+                ms = (time.perf_counter() - t0) * 1e3 / 20
+                print("[pad device] %-4s M=%4d %.3fms" % (label, r, ms), flush=True)
+                del x
+
     def test_install_selects_backend_from_env(self):
         from rtp_llm.models_py.modules.factory.linear import LinearFactory
         from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_acblaslt_backend import (

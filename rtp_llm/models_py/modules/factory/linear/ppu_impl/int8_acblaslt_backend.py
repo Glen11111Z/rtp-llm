@@ -510,15 +510,20 @@ def _acc_base(width: int, device: torch.device):
 def _pad_rows(rows: int) -> int:
     """Round M up so nearby prompt lengths share one acblasLt state.
 
-    A shape the vendor has not seen pays a ~40 us heuristic; with 112 linears
-    that is ~5 ms whenever prefill M changes. 8/16/64-row granularity keeps the
-    number of distinct M small at a few percent of extra GEMM work.
+    A new shape costs 60-90 us per linear, and above ~1536 rows each bucket
+    also retains ~40MB of vendor workspace, so the buckets coarsen as M grows:
+    8/16/64/128/256-row steps. Extra GEMM rows cost ~0.06 us per row, orders of
+    magnitude below the host-side plan burst they avoid.
     """
     if rows <= 64:
         return (rows + 7) // 8 * 8
     if rows <= 256:
         return (rows + 15) // 16 * 16
-    return (rows + 63) // 64 * 64
+    if rows <= 1024:
+        return (rows + 63) // 64 * 64
+    if rows <= 1536:
+        return (rows + 127) // 128 * 128
+    return (rows + 255) // 256 * 256
 
 
 def _can_extend(t: torch.Tensor, rows: int) -> bool:
