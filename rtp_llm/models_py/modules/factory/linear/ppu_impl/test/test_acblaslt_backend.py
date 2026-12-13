@@ -769,6 +769,32 @@ class AcblasLtBackendTest(unittest.TestCase):
             )
             del x
 
+    def test_mlp_block_matches_two_call_path(self):
+        """One-call mlp_block equals rmsnorm_int32 + mlp_tail."""
+        torch.manual_seed(79)
+        _, up = self.make_pair(1024, 6144)
+        _, down = self.make_pair(3072, 1024)
+        fast_down = getattr(down, "_fast_linear", None)
+        if fast_down is None or not hasattr(type(down), "mlp_block"):
+            self.skipTest("prebuilt mlp_block unavailable")
+        gamma = torch.randn(1024, dtype=torch.bfloat16, device="cuda") * 0.1 + 1.0
+        for rows in (22, 574, 1600):
+            x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda") * 0.5
+            res = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda") * 0.5
+            state = up.forward_rmsnorm_quantized_int32(x, gamma, 1e-6)
+            ref = down.mlp_tail(
+                state[0], state[1], up.weight_scale, up.bias, res,
+                down.weight_scale, down.bias, state[2],
+            )
+            got = down.mlp_block(
+                up, x, gamma, 1e-6, up.weight_scale, up.bias, res,
+                down.weight_scale, down.bias,
+            )
+            diff = (got.float() - ref.float()).abs().max().item()
+            print(f"[mlp_block] rows={rows} maxdiff={diff:.6f}", flush=True)
+            self.assertEqual(tuple(got.shape), (rows, 1024))
+            self.assertLess(diff, 0.01)
+
     def test_heuristic_cache_shared_across_ops(self):
         """Diagnostic: a new (M,N,K) costs one heuristic, later ops reuse it."""
         torch.manual_seed(89)

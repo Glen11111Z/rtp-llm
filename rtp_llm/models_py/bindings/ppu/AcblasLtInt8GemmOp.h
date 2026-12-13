@@ -87,6 +87,19 @@ class AcblasLtInt8Gemm {
                          int64_t       rows,
                          torch::Tensor workspace);
 
+  // Whole MLP block in one host call: rmsnorm+quant+up GEMM on `up`, then the
+  // tail on this (down) op. Saves one Python/pybind round trip per layer.
+  torch::Tensor mlp_block(AcblasLtInt8Gemm& up,
+                          torch::Tensor     x,
+                          torch::Tensor     gamma,
+                          double            eps,
+                          torch::Tensor     up_w_scale,
+                          torch::Tensor     up_bias,
+                          torch::Tensor     residual,
+                          torch::Tensor     down_w_scale,
+                          torch::Tensor     down_bias,
+                          torch::Tensor     workspace);
+
   int64_t algo() const;
   int64_t workspace_required() const;
   int64_t num_plans() const;

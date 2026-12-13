@@ -98,6 +98,7 @@ class _MlpAccPlan:
     up_k: int
     tail_ok: bool
     mlp_tail_available: bool
+    mlp_block_available: bool
 
 
 def _projection_supports(op: str, projection) -> bool:
@@ -315,6 +316,7 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
             up_k=getattr(up, "k", -1),
             tail_ok=tail_ok,
             mlp_tail_available=hasattr(type(down), "mlp_tail"),
+            mlp_block_available=hasattr(type(down), "mlp_block"),
         )
 
     def _refresh_fusion_plan_if_modules_changed(self) -> Optional[_FusionPlan]:
@@ -373,6 +375,34 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
         if acc_fused:
             try:
                 up_proj = ma.up
+                down_proj = ma.down
+                if (
+                    plan.mlp_norm
+                    and ma.mlp_block_available
+                    and ma.tp1
+                    and ma.tail_ok
+                    and residual.dtype == torch.bfloat16
+                    and residual.is_contiguous()
+                    and residual.shape == (hidden_states.shape[0], ma.up_k)
+                    and getattr(down_proj, "_mlp_block_op", True)
+                ):
+                    try:
+                        return down_proj.mlp_block(
+                            up_proj,
+                            hidden_states,
+                            self.post_attention_layernorm.weight,
+                            self.post_attention_layernorm.variance_epsilon,
+                            up_proj.weight_scale,
+                            up_proj.bias,
+                            residual,
+                            down_proj.weight_scale,
+                            down_proj.bias,
+                        )
+                    except Exception:  # noqa: BLE001 - keep the layer alive
+                        down_proj._mlp_block_op = False
+                        logger.exception(
+                            "fused mlp_block failed; falling back to separate kernels"
+                        )
                 if plan.mlp_norm:
                     state = up_proj.forward_rmsnorm_quantized_int32(
                         hidden_states,
@@ -383,7 +413,6 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
                     state = up_proj.forward_quantized_int32(
                         self.post_attention_layernorm(hidden_states)
                     )
-                down_proj = ma.down
                 fused_tail = (
                     ma.tp1
                     and residual.dtype == torch.bfloat16

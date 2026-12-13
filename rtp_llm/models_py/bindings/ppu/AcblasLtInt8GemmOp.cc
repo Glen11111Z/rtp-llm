@@ -6,6 +6,7 @@
 #include "rtp_llm/models_py/bindings/ppu/kernels/acblaslt_int8_quant.h"
 
 #ifdef USE_PPU
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -61,6 +62,10 @@ struct AcbScratchBuffers {
   torch::Tensor q;
   torch::Tensor q_scale;
   torch::Tensor acc;
+  // pad-sized views keyed by (pad, k, n). Building them with view/narrow cost
+  // ~9 dispatcher calls per op invocation; the same few shapes recur, so the
+  // metadata is cached instead of rebuilt on every forward.
+  std::unordered_map<uint64_t, std::array<torch::Tensor, 3>> views;
 };
 
 struct AcbScratchKey {
@@ -125,9 +130,21 @@ bool acquire_scratch(int64_t                      pad,
   // asked the CUDA runtime about the pointer on every call (visible as ~500
   // cudaPointerGetAttributes per forward), and the flattened packed region is
   // exactly the contiguous [pad, k] / [pad, n] layout the GEMM expects.
-  *q       = buf->q.view({-1}).narrow(0, 0, pad * k).view({pad, k});
-  *q_scale = buf->q_scale.view({-1}).narrow(0, 0, pad).view({pad, 1});
-  *acc     = buf->acc.view({-1}).narrow(0, 0, pad * n).view({pad, n});
+  const uint64_t view_key = static_cast<uint64_t>(pad) |
+                            (static_cast<uint64_t>(k) << 24) |
+                            (static_cast<uint64_t>(n) << 48);
+  auto vit = buf->views.find(view_key);
+  if (vit == buf->views.end()) {
+    std::array<torch::Tensor, 3> made{
+        buf->q.view({-1}).narrow(0, 0, pad * k).view({pad, k}),
+        buf->q_scale.view({-1}).narrow(0, 0, pad).view({pad, 1}),
+        buf->acc.view({-1}).narrow(0, 0, pad * n).view({pad, n}),
+    };
+    vit = buf->views.emplace(view_key, std::move(made)).first;
+  }
+  *q       = vit->second[0];
+  *q_scale = vit->second[1];
+  *acc     = vit->second[2];
   return true;
 }
 
@@ -672,6 +689,28 @@ torch::Tensor AcblasLtInt8Gemm::mlp_tail(torch::Tensor acc,
       has_down_bias,
       reinterpret_cast<cudaStream_t>(GET_CURRENT_STREAM()));
   return out;
+}
+
+torch::Tensor AcblasLtInt8Gemm::mlp_block(AcblasLtInt8Gemm& up,
+                                          torch::Tensor     x,
+                                          torch::Tensor     gamma,
+                                          double            eps,
+                                          torch::Tensor     up_w_scale,
+                                          torch::Tensor     up_bias,
+                                          torch::Tensor     residual,
+                                          torch::Tensor     down_w_scale,
+                                          torch::Tensor     down_bias,
+                                          torch::Tensor     workspace) {
+  auto state = up.forward_rmsnorm_int32(x, gamma, eps, workspace);
+  return mlp_tail(std::get<0>(state),
+                  std::get<1>(state),
+                  up_w_scale,
+                  up_bias,
+                  residual,
+                  down_w_scale,
+                  down_bias,
+                  std::get<2>(state),
+                  workspace);
 }
 
 int64_t AcblasLtInt8Gemm::algo() const {

@@ -70,6 +70,13 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
              py::arg("residual"), py::arg("down_w_scale"),
              py::arg("down_bias") = torch::Tensor(),
              py::arg("rows"), py::arg("workspace") = torch::Tensor())
+        .def("mlp_block",
+             &rtp_llm::AcblasLtInt8Gemm::mlp_block,
+             py::arg("up"), py::arg("x"), py::arg("gamma"), py::arg("eps"),
+             py::arg("up_w_scale"), py::arg("up_bias") = torch::Tensor(),
+             py::arg("residual"), py::arg("down_w_scale"),
+             py::arg("down_bias") = torch::Tensor(),
+             py::arg("workspace") = torch::Tensor())
         .def("algo", &rtp_llm::AcblasLtInt8Gemm::algo)
         .def("workspace_required", &rtp_llm::AcblasLtInt8Gemm::workspace_required)
         .def("num_plans", &rtp_llm::AcblasLtInt8Gemm::num_plans);

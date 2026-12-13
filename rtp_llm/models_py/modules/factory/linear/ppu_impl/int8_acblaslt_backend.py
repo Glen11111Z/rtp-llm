@@ -950,6 +950,21 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             rows, _thread_workspace(residual.device),
         )
 
+    def mlp_block(self, up, x, weight, eps, up_w_scale, up_bias, residual,
+                  down_w_scale, down_bias):
+        fast = self._fast_linear
+        up_fast = getattr(up, "_fast_linear", None)
+        if fast is None or up_fast is None or self._acblas_disabled:
+            raise RuntimeError("mlp_block unavailable")
+        return fast.mlp_block(
+            up_fast, x, weight, eps,
+            up_w_scale,
+            up_bias if up_bias is not None else _NO_BIAS,
+            residual, down_w_scale,
+            down_bias if down_bias is not None else _NO_BIAS,
+            _thread_workspace(residual.device),
+        )
+
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         """BF16 input: one C++ call does quant + GEMM + dequant."""
         fast = self._fast_linear
