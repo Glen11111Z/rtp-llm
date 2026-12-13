@@ -41,17 +41,18 @@ _FUSION_MODES = ("silu", "norm", "all")
 _W8A8_INT8_METHOD = "W8A8_INT8_PER_CHANNEL_COMPRESSED"
 
 
-def _hook_items(module: nn.Module):
-    return (
-        tuple(id(h) for h in getattr(module, "_forward_pre_hooks", {}).values()),
-        tuple(id(h) for h in getattr(module, "_forward_hooks", {}).values()),
-        tuple(id(h) for h in getattr(module, "_backward_pre_hooks", {}).values()),
-        tuple(id(h) for h in getattr(module, "_backward_hooks", {}).values()),
+def _hooks_present(module: nn.Module) -> bool:
+    # Only presence matters: any hook makes _can_use_original_semantics fall
+    # back, so a hook swap while non-empty cannot need a different plan.
+    return bool(
+        module._forward_pre_hooks
+        or module._forward_hooks
+        or module._backward_pre_hooks
+        or module._backward_hooks
     )
 
 
-def _has_hooks(module: nn.Module) -> bool:
-    return any(_hook_items(module))
+
 
 
 def _global_hooks_present() -> bool:
@@ -72,7 +73,7 @@ def _module_is_standard(module: nn.Module, expected_type: type, expected_forward
         type(module) is expected_type
         and id(type(module).forward) == expected_forward
         and "forward" not in module.__dict__
-        and not _has_hooks(module)
+        and not _hooks_present(module)
     )
 
 
@@ -181,6 +182,15 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
         return True
 
     def _structure_signature(self):
+        # Training/eval toggles and new trainable parameters must invalidate the
+        # plan, but serving runs with grad disabled: skip the parameter walk
+        # there so it costs nothing on the hot path.
+        grad_enabled = torch.is_grad_enabled()
+        trainable = (
+            sum(1 for parameter in self.parameters() if parameter.requires_grad)
+            if grad_enabled
+            else None
+        )
         modules = []
         for name in self._baseline:
             try:
@@ -195,16 +205,14 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
                     type(module),
                     id(type(module).forward),
                     "forward" in module.__dict__,
-                    _hook_items(module),
+                    _hooks_present(module),
                 )
             )
         gamma_signature = []
         for name in ("input_layernorm", "post_attention_layernorm"):
             gamma = getattr(self._module(name), "weight", None)
             gamma_signature.append(
-                None
-                if gamma is None
-                else (id(gamma), tuple(gamma.shape), gamma.dtype, gamma.is_contiguous())
+                None if gamma is None else (id(gamma), tuple(gamma.shape))
             )
         projection_signature = []
         for name in ("qkv_proj", "up_proj", "down_proj"):
@@ -218,7 +226,8 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
         # check to _build_plan, which runs only when this signature changes.
         return (
             _global_hooks_present(),
-            torch.is_grad_enabled(),
+            grad_enabled,
+            trainable,
             tuple(modules),
             tuple(gamma_signature),
             tuple(projection_signature),
