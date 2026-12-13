@@ -87,6 +87,19 @@ class _FusionPlan:
         return self.attention_norm or self.mlp_norm or self.silu
 
 
+@dataclass(frozen=True)
+class _MlpAccPlan:
+    """Static facts for the int32-accumulator MLP path, resolved at build time."""
+
+    up: nn.Module
+    down: nn.Module
+    tp1: bool
+    max_rows: int
+    up_k: int
+    tail_ok: bool
+    mlp_tail_available: bool
+
+
 def _projection_supports(op: str, projection) -> bool:
     k = getattr(projection, "k", None)
     if k is None:
@@ -120,6 +133,7 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
         self.fusion_mode = fusion_mode
         self._fusion_plan: Optional[_FusionPlan] = None
         self._plan_signature = None
+        self._mlp_acc: Optional[_MlpAccPlan] = None
         self._acc_fusion_broken = False
         self._slot_types = {
             "input_layernorm": (self.input_layernorm,),
@@ -234,6 +248,7 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
         )
 
     def _build_plan(self) -> Optional[_FusionPlan]:
+        self._mlp_acc = None
         if not self._can_use_original_semantics():
             return None
         if not self.mlp.is_gated:
@@ -273,7 +288,34 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
                 and getattr(up, "n", 2 * down_k) == 2 * down_k
             )
         plan = _FusionPlan(attention_norm, mlp_norm, silu)
+        self._mlp_acc = self._build_mlp_acc(plan, up, down)
         return plan if plan.any() else None
+
+    def _build_mlp_acc(self, plan: _FusionPlan, up, down) -> Optional[_MlpAccPlan]:
+        if not (plan.silu and _supports_acc_fusion(up, down)):
+            return None
+        try:
+            tp1 = self.mlp.parallelism_config.get_ffn_tp_size() == 1
+        except (AttributeError, TypeError):
+            tp1 = False
+        max_rows = min(
+            getattr(up, "max_int32_rows", 0),
+            getattr(down, "max_int32_rows", 0),
+        )
+        tail_ok = (
+            hasattr(type(down), "silu_and_mul_quant_int32_from_acc")
+            and hasattr(type(down), "forward_prequantized_int32")
+            and hasattr(type(down), "dequant_add")
+        )
+        return _MlpAccPlan(
+            up=up,
+            down=down,
+            tp1=tp1,
+            max_rows=max_rows,
+            up_k=getattr(up, "k", -1),
+            tail_ok=tail_ok,
+            mlp_tail_available=hasattr(type(down), "mlp_tail"),
+        )
 
     def _refresh_fusion_plan_if_modules_changed(self) -> Optional[_FusionPlan]:
         signature = self._structure_signature()
@@ -321,21 +363,16 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
         residual = hidden_states
         up = None
         down = None
-        acc_rows = hidden_states.shape[0] if hidden_states.ndim == 2 else -1
+        ma = self._mlp_acc
         acc_fused = (
-            plan.silu
+            ma is not None
             and hidden_states.ndim == 2
             and not self._acc_fusion_broken
-            and _supports_acc_fusion(self.mlp.up_proj, self.mlp.down_proj)
-            and acc_rows
-            <= min(
-                getattr(self.mlp.up_proj, "max_int32_rows", 0),
-                getattr(self.mlp.down_proj, "max_int32_rows", 0),
-            )
+            and hidden_states.shape[0] <= ma.max_rows
         )
         if acc_fused:
             try:
-                up_proj = self.mlp.up_proj
+                up_proj = ma.up
                 if plan.mlp_norm:
                     state = up_proj.forward_rmsnorm_quantized_int32(
                         hidden_states,
@@ -346,24 +383,19 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
                     state = up_proj.forward_quantized_int32(
                         self.post_attention_layernorm(hidden_states)
                     )
-                down_proj = self.mlp.down_proj
+                down_proj = ma.down
                 fused_tail = (
-                    getattr(
-                        self.mlp.parallelism_config, "get_ffn_tp_size", lambda: 2
-                    )()
-                    == 1
+                    ma.tp1
                     and residual.dtype == torch.bfloat16
                     and residual.is_contiguous()
-                    and residual.shape == (state[2], up_proj.k)
-                    and hasattr(type(down_proj), "silu_and_mul_quant_int32_from_acc")
-                    and hasattr(type(down_proj), "forward_prequantized_int32")
-                    and hasattr(type(down_proj), "dequant_add")
-                    and state[2] <= getattr(down_proj, "max_int32_rows", 0)
+                    and residual.shape == (state[2], ma.up_k)
+                    and ma.tail_ok
+                    and state[2] <= ma.max_rows
                 )
                 if fused_tail:
                     if (
-                        getattr(down_proj, "_mlp_tail_op", False)
-                        and hasattr(type(down_proj), "mlp_tail")
+                        ma.mlp_tail_available
+                        and getattr(down_proj, "_mlp_tail_op", False)
                     ):
                         try:
                             return down_proj.mlp_tail(
