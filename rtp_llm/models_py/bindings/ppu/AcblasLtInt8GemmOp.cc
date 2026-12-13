@@ -39,6 +39,86 @@ bool traceEnabled() {
   return on;
 }
 
+// Bounded per-thread scratch shared by every layer. The cache is leaked on
+// purpose: torch storages must not be released on a C++ thread without the GIL
+// during process teardown. Views are made with from_blob so they own nothing
+// and merely borrow the cached storage.
+constexpr int64_t kScratchMaxRows    = 1024;
+constexpr int64_t kScratchMaxK       = 4096;
+constexpr int64_t kScratchMaxN       = 6144;
+constexpr size_t  kScratchMaxThreads = 2;
+
+struct AcbScratchBuffers {
+  torch::Tensor q;
+  torch::Tensor q_scale;
+  torch::Tensor acc;
+};
+
+struct AcbScratchKey {
+  int               device = 0;
+  std::thread::id   thread;
+  bool operator==(const AcbScratchKey& o) const {
+    return device == o.device && thread == o.thread;
+  }
+};
+
+struct AcbScratchKeyHash {
+  size_t operator()(const AcbScratchKey& k) const {
+    return std::hash<int>()(k.device) ^
+           (std::hash<std::thread::id>()(k.thread) << 1);
+  }
+};
+
+std::unordered_map<AcbScratchKey, AcbScratchBuffers*, AcbScratchKeyHash>&
+scratch_cache() {
+  static auto* cache =
+      new std::unordered_map<AcbScratchKey, AcbScratchBuffers*, AcbScratchKeyHash>();
+  return *cache;
+}
+
+std::mutex& scratch_mutex() {
+  static auto* mu = new std::mutex();
+  return *mu;
+}
+
+// Fills pad-sized from_blob views when the shape fits the caps. Returns false
+// when the caller must fall back to per-call allocations.
+bool acquire_scratch(int64_t                      pad,
+                     int64_t                      k,
+                     int64_t                      n,
+                     const torch::TensorOptions&  options,
+                     torch::Tensor*               q,
+                     torch::Tensor*               q_scale,
+                     torch::Tensor*               acc) {
+  if (pad <= 0 || pad > kScratchMaxRows || k > kScratchMaxK || n > kScratchMaxN) {
+    return false;
+  }
+  const int          device = options.device().has_index() ? options.device().index() : 0;
+  AcbScratchKey      key{device, std::this_thread::get_id()};
+  std::lock_guard<std::mutex> lock(scratch_mutex());
+  auto&              cache = scratch_cache();
+  auto               it    = cache.find(key);
+  AcbScratchBuffers* buf   = nullptr;
+  if (it != cache.end()) {
+    buf = it->second;
+  } else {
+    if (cache.size() >= kScratchMaxThreads) {
+      return false;
+    }
+    const auto dev_opt = options.device(options.device());
+    buf                = new AcbScratchBuffers();
+    buf->q             = torch::empty({kScratchMaxRows, kScratchMaxK}, dev_opt.dtype(torch::kChar));
+    buf->q_scale       = torch::empty({kScratchMaxRows, 1}, dev_opt.dtype(torch::kFloat));
+    buf->acc           = torch::empty({kScratchMaxRows, kScratchMaxN}, dev_opt.dtype(torch::kInt));
+    cache.emplace(key, buf);
+  }
+  const auto view_opt = options.device(options.device());
+  *q       = torch::from_blob(buf->q.data_ptr(), {pad, k}, view_opt.dtype(torch::kChar));
+  *q_scale = torch::from_blob(buf->q_scale.data_ptr(), {pad, 1}, view_opt.dtype(torch::kFloat));
+  *acc     = torch::from_blob(buf->acc.data_ptr(), {pad, n}, view_opt.dtype(torch::kInt));
+  return true;
+}
+
 void resolveWorkspace(const torch::Tensor& ws_in,
                       void* default_ptr,
                       size_t default_bytes,
@@ -394,7 +474,10 @@ torch::Tensor AcblasLtInt8Gemm::run_fast_alloc(torch::Tensor q,
       pad = rows;
     }
   }
-  auto acc = torch::empty({pad, impl_->N}, q.options().dtype(torch::kInt));
+  torch::Tensor acc, scratch_q, scratch_scale;
+  if (!acquire_scratch(pad, impl_->K, impl_->N, q.options(), &scratch_q, &scratch_scale, &acc)) {
+    acc = torch::empty({pad, impl_->N}, q.options().dtype(torch::kInt));
+  }
   return run_fast(q, q_scale, w_scale, acc, torch::Tensor(), bias, workspace);
 }
 
@@ -411,8 +494,11 @@ torch::Tensor AcblasLtInt8Gemm::forward_bf16(torch::Tensor x,
     return torch::empty({0, impl_->N}, x.options().dtype(torch::kBFloat16));
   }
   const int64_t pad = padRows(rows);
-  auto q = torch::empty({pad, impl_->K}, x.options().dtype(torch::kChar));
-  auto q_scale = torch::empty({pad, 1}, x.options().dtype(torch::kFloat));
+  torch::Tensor q, q_scale, scratch_acc;
+  if (!acquire_scratch(pad, impl_->K, impl_->N, x.options(), &q, &q_scale, &scratch_acc)) {
+    q = torch::empty({pad, impl_->K}, x.options().dtype(torch::kChar));
+    q_scale = torch::empty({pad, 1}, x.options().dtype(torch::kFloat));
+  }
   invokeAcblasltInt8Quant(x.data_ptr(),
                           static_cast<int8_t*>(q.data_ptr()),
                           static_cast<float*>(q_scale.data_ptr()),
@@ -445,8 +531,11 @@ torch::Tensor AcblasLtInt8Gemm::forward_rmsnorm_bf16(torch::Tensor x,
     return torch::empty({0, impl_->N}, x.options().dtype(torch::kBFloat16));
   }
   const int64_t pad = padRows(rows);
-  auto q = torch::empty({pad, impl_->K}, x.options().dtype(torch::kChar));
-  auto q_scale = torch::empty({pad, 1}, x.options().dtype(torch::kFloat));
+  torch::Tensor q, q_scale, scratch_acc;
+  if (!acquire_scratch(pad, impl_->K, impl_->N, x.options(), &q, &q_scale, &scratch_acc)) {
+    q = torch::empty({pad, impl_->K}, x.options().dtype(torch::kChar));
+    q_scale = torch::empty({pad, 1}, x.options().dtype(torch::kFloat));
+  }
   invokeAcblasltInt8RmsnormQuant(x.data_ptr(),
                                  gamma.data_ptr(),
                                  static_cast<int8_t*>(q.data_ptr()),
@@ -478,8 +567,11 @@ AcblasLtInt8Gemm::forward_rmsnorm_int32(torch::Tensor x,
   const int64_t rows = x.size(0);
   TORCH_CHECK(rows > 0, "no tokens to fuse");
   const int64_t pad = padRows(rows);
-  auto q = torch::empty({pad, impl_->K}, x.options().dtype(torch::kChar));
-  auto q_scale = torch::empty({pad, 1}, x.options().dtype(torch::kFloat));
+  torch::Tensor q, q_scale, scratch_acc;
+  if (!acquire_scratch(pad, impl_->K, impl_->N, x.options(), &q, &q_scale, &scratch_acc)) {
+    q = torch::empty({pad, impl_->K}, x.options().dtype(torch::kChar));
+    q_scale = torch::empty({pad, 1}, x.options().dtype(torch::kFloat));
+  }
   auto acc = torch::empty({pad, impl_->N}, x.options().dtype(torch::kInt));
   invokeAcblasltInt8RmsnormQuant(x.data_ptr(),
                                  gamma.data_ptr(),
@@ -536,9 +628,12 @@ torch::Tensor AcblasLtInt8Gemm::mlp_tail(torch::Tensor acc,
   }
 
   const int64_t pad = padRows(rows);
-  auto q = torch::empty({pad, k}, acc.options().dtype(torch::kChar));
-  auto q_scale = torch::empty({pad, 1}, acc.options().dtype(torch::kFloat));
-  auto acc2 = torch::empty({pad, n}, acc.options());
+  torch::Tensor q, q_scale, acc2;
+  if (!acquire_scratch(pad, k, n, acc.options(), &q, &q_scale, &acc2)) {
+    q = torch::empty({pad, k}, acc.options().dtype(torch::kChar));
+    q_scale = torch::empty({pad, 1}, acc.options().dtype(torch::kFloat));
+    acc2 = torch::empty({pad, n}, acc.options());
+  }
   auto out = torch::empty({rows, n}, residual.options());
   invokeAcblasltInt8SiluMulQuantFromAcc(
       acc.data_ptr<int32_t>(),
