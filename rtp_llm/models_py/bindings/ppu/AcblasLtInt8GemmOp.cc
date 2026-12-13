@@ -112,10 +112,13 @@ bool acquire_scratch(int64_t                      pad,
     buf->acc           = torch::empty({kScratchMaxRows, kScratchMaxN}, dev_opt.dtype(torch::kInt));
     cache.emplace(key, buf);
   }
-  const auto view_opt = options.device(options.device());
-  *q       = torch::from_blob(buf->q.data_ptr(), {pad, k}, view_opt.dtype(torch::kChar));
-  *q_scale = torch::from_blob(buf->q_scale.data_ptr(), {pad, 1}, view_opt.dtype(torch::kFloat));
-  *acc     = torch::from_blob(buf->acc.data_ptr(), {pad, n}, view_opt.dtype(torch::kInt));
+  // Views are built with metadata-only ops on the cached tensors. from_blob
+  // asked the CUDA runtime about the pointer on every call (visible as ~500
+  // cudaPointerGetAttributes per forward), and the flattened packed region is
+  // exactly the contiguous [pad, k] / [pad, n] layout the GEMM expects.
+  *q       = buf->q.view({-1}).narrow(0, 0, pad * k).view({pad, k});
+  *q_scale = buf->q_scale.view({-1}).narrow(0, 0, pad).view({pad, 1});
+  *acc     = buf->acc.view({-1}).narrow(0, 0, pad * n).view({pad, n});
   return true;
 }
 
