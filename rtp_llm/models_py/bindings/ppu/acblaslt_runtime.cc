@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 
 #include <dlfcn.h>
 
@@ -38,6 +39,47 @@ bool traceEnabled() {
 std::recursive_mutex& vendorMutex() {
   static std::recursive_mutex mu;
   return mu;
+}
+
+// The vendor heuristic depends only on the problem shape and workspace budget,
+// but every 4 layer weights of a model only form 4 distinct (N, K) shapes. A
+// new M bucket otherwise re-runs it 448 times (~66ms for large M, mostly
+// cudaOccupancyMaxActiveBlocksPerMultiprocessor). Cache the usable results per
+// solved problem so later layers build their plans from the same algo.
+struct HeuristicKey {
+  int64_t m = 0;
+  int64_t n = 0;
+  int64_t k = 0;
+  size_t  ws_bytes = 0;
+  bool operator==(const HeuristicKey& o) const {
+    return m == o.m && n == o.n && k == o.k && ws_bytes == o.ws_bytes;
+  }
+};
+
+struct HeuristicKeyHash {
+  size_t operator()(const HeuristicKey& key) const {
+    return std::hash<int64_t>()(key.m) * 1000003u ^
+           std::hash<int64_t>()(key.n) * 10007u ^
+           std::hash<int64_t>()(key.k) * 131u ^
+           std::hash<size_t>()(key.ws_bytes);
+  }
+};
+
+struct CachedHeuristics {
+  int                                 n = 0;
+  acblasLtMatmulHeuristicResult_t     results[kMaxCandidates];
+};
+
+std::unordered_map<HeuristicKey, CachedHeuristics, HeuristicKeyHash>&
+heuristicCache() {
+  static auto* cache = new std::unordered_map<HeuristicKey, CachedHeuristics,
+                                              HeuristicKeyHash>();
+  return *cache;
+}
+
+std::mutex& heuristicCacheMutex() {
+  static auto* mu = new std::mutex();
+  return *mu;
 }
 
 const char* statusName(acblasStatus_t s) {
@@ -215,27 +257,50 @@ Plan* createPlan(const void* a,
   if (s != ACBLAS_STATUS_SUCCESS) return fail("prefSetAttr", s);
 
   acblasLtMatmulHeuristicResult_t results[kMaxCandidates];
-  int nres = 0;
-  s = api_.heuristic(p->handle, p->op, p->wd, p->ad, p->dd, p->dd, p->pref, kMaxCandidates,
-                     results, &nres);
-  if (s != ACBLAS_STATUS_SUCCESS) return fail("heuristic", s);
-  int idx[kMaxCandidates];
   int usable = 0;
-  for (int i = 0; i < nres; ++i) {
-    if (results[i].state == ACBLAS_STATUS_SUCCESS) {
-      idx[usable++] = i;
+  const HeuristicKey hkey{m, n, k, workspace_bytes};
+  {
+    std::lock_guard<std::mutex> lock(heuristicCacheMutex());
+    auto it = heuristicCache().find(hkey);
+    if (it != heuristicCache().end()) {
+      usable = it->second.n;
+      std::memcpy(results, it->second.results, sizeof(results));
     }
   }
   if (usable == 0) {
-    *err = "no usable IMMA algo (nres=" + std::to_string(nres) + ")";
-    destroyPlan(p);
-    return nullptr;
+    int nres = 0;
+    s = api_.heuristic(p->handle, p->op, p->wd, p->ad, p->dd, p->dd, p->pref,
+                       kMaxCandidates, results, &nres);
+    if (s != ACBLAS_STATUS_SUCCESS) return fail("heuristic", s);
+    acblasLtMatmulHeuristicResult_t usable_results[kMaxCandidates];
+    for (int i = 0; i < nres; ++i) {
+      if (results[i].state == ACBLAS_STATUS_SUCCESS) {
+        usable_results[usable++] = results[i];
+      }
+    }
+    if (usable == 0) {
+      *err = "no usable IMMA algo (nres=" + std::to_string(nres) + ")";
+      destroyPlan(p);
+      return nullptr;
+    }
+    std::memcpy(results, usable_results, sizeof(results));
+    CachedHeuristics cached;
+    cached.n = usable;
+    std::memcpy(cached.results, usable_results, sizeof(cached.results));
+    std::lock_guard<std::mutex> lock(heuristicCacheMutex());
+    heuristicCache().emplace(hkey, cached);
+    if (traceEnabled()) {
+      std::fprintf(stderr,
+                   "[acblaslt-int8] heuristic solved M=%lld N=%lld K=%lld usable=%d\n",
+                   static_cast<long long>(m), static_cast<long long>(n),
+                   static_cast<long long>(k), usable);
+    }
   }
   int eff = pick < 0 ? 0 : static_cast<int>(pick);
   if (eff >= usable) {
     eff = 0;
   }
-  p->res = results[idx[eff]];
+  p->res = results[eff];
   p->algo = static_cast<int64_t>(p->res.algo.data[0]);
   p->ws_required = static_cast<int64_t>(p->res.workspaceSize);
   std::fprintf(stderr, "[acblaslt-int8] createPlan done M=%lld algo=%lld\n",

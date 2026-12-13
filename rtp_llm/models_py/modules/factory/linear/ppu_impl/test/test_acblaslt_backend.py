@@ -769,6 +769,28 @@ class AcblasLtBackendTest(unittest.TestCase):
             )
             del x
 
+    def test_heuristic_cache_shared_across_ops(self):
+        """Diagnostic: a new (M,N,K) costs one heuristic, later ops reuse it."""
+        torch.manual_seed(89)
+        rows = 1792
+        pairs = [self.make_pair(1024, 6144) for _ in range(4)]
+        torch.cuda.synchronize()
+        for i, (_, acb) in enumerate(pairs):
+            x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda") * 0.5
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            acb.forward_quantized_int32(x)
+            t1 = time.perf_counter()
+            acb.forward_quantized_int32(x)
+            t2 = time.perf_counter()
+            torch.cuda.synchronize()
+            print(
+                "[heur cache] op%d first=%.3fms cached=%.3fms"
+                % (i, (t1 - t0) * 1e3, (t2 - t1) * 1e3),
+                flush=True,
+            )
+            del x
+
     def test_padded_m_device_cost(self):
         """Diagnostic: synced cost per padded M for up/qkv and down shapes."""
         torch.manual_seed(97)
