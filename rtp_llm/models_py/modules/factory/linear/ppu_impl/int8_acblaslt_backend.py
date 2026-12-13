@@ -145,8 +145,6 @@ _WORKSPACE_BYTES = 1 << 20
 # engine's KV sizing accounts for it. Rows above this are processed in chunks;
 # the base covers the production prefill batch (batch x input_len) without chunking.
 _MAX_ROWS = 2048
-_ACC_BASES = {}
-_BASES_LOCK = threading.Lock()
 # Use the library's top heuristic candidate. The 4th candidate was slightly
 # faster in microbenchmarks but selects different algos at some M and was not
 # stable on the pod driver.
@@ -453,7 +451,6 @@ def _load_ext():
 # the engine destroys it on C++ threads without the GIL, which crashes torch's
 # pyobject decref (tstate_delete_common).
 _thread_ws_local = threading.local()
-_thread_acc = {}
 _workspaces = {}
 _workspace_lock = threading.Lock()
 
@@ -494,19 +491,6 @@ def _shared_workspace(device: torch.device) -> torch.Tensor:
             ws = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
             _workspaces[device] = ws
     return ws
-
-
-def _acc_base(width: int, device: torch.device):
-    key = (str(device), width)
-    base = _ACC_BASES.get(key)
-    if base is not None:
-        return base
-    with _BASES_LOCK:
-        base = _ACC_BASES.get(key)
-        if base is None:
-            base = torch.empty((_MAX_ROWS, width), dtype=torch.int32, device=device)
-            _ACC_BASES[key] = base
-    return base
 
 
 def _pad_rows(rows: int) -> int:
@@ -725,12 +709,6 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
                     "acblasLt INT8 extension unavailable; using DeepGEMM"
                 )
         self._selftest()
-        try:
-            if not self._acblas_disabled:
-                _acc_base(self.n, self.weight.device)
-                _diag(f"prealloc acc n={self.n} rows={_MAX_ROWS}")
-        except Exception:
-            _diag(f"prealloc acc FAILED n={self.n}: {traceback.format_exc()}")
         try:
             prebuilt = _load_prebuilt()
             if prebuilt is not None and not self._acblas_disabled:

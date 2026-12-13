@@ -5,9 +5,7 @@ constructor, enters these kernels.  The generic ``DenseMLP`` and
 ``CausalAttention`` keep their original call semantics.
 """
 
-import contextlib
 import logging
-import os
 from dataclasses import dataclass
 from typing import Optional
 
@@ -38,14 +36,6 @@ except Exception:  # noqa: BLE001 - model load must fall back, not fail
     )
 
 logger = logging.getLogger(__name__)
-
-# Segment markers for the step-window profiler; off unless explicitly enabled.
-_RECORD = os.environ.get("RTP_PPU_FUSION_RECORD") == "1"
-
-
-def _mark(name: str):
-    return torch.profiler.record_function(name) if _RECORD else contextlib.nullcontext()
-
 
 _FUSION_MODES = ("silu", "norm", "all")
 _W8A8_INT8_METHOD = "W8A8_INT8_PER_CHANNEL_COMPRESSED"
@@ -350,8 +340,7 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
         fmha_impl,
         kv_cache: Optional[LayerKVCache] = None,
     ) -> torch.Tensor:
-        with _mark("acb.sig"):
-            plan = self._refresh_fusion_plan_if_modules_changed()
+        plan = self._refresh_fusion_plan_if_modules_changed()
         if plan is None:
             return super().forward(hidden_states, fmha_impl, kv_cache)
         return self._forward_qwen3_ppu_fused(hidden_states, fmha_impl, kv_cache)
@@ -362,20 +351,18 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
         plan = self._fusion_plan
         residual = hidden_states
         qkv = None
-        with _mark("acb.qkv"):
-            if plan.attention_norm:
-                qkv = self.self_attn.qkv_proj.forward_rmsnorm_quantized(
-                    hidden_states,
-                    self.input_layernorm.weight,
-                    self.input_layernorm.variance_epsilon,
-                )
-            if qkv is None:
-                hidden_states = self.input_layernorm(hidden_states)
-                qkv = self.self_attn.qkv_proj(hidden_states)
-        with _mark("acb.attn"):
-            attn_out = self.self_attn._forward_from_qkv(
-                qkv, hidden_states.shape[:-1], fmha_impl, kv_cache
+        if plan.attention_norm:
+            qkv = self.self_attn.qkv_proj.forward_rmsnorm_quantized(
+                hidden_states,
+                self.input_layernorm.weight,
+                self.input_layernorm.variance_epsilon,
             )
+        if qkv is None:
+            hidden_states = self.input_layernorm(hidden_states)
+            qkv = self.self_attn.qkv_proj(hidden_states)
+        attn_out = self.self_attn._forward_from_qkv(
+            qkv, hidden_states.shape[:-1], fmha_impl, kv_cache
+        )
 
         ma = self._mlp_acc
         if (
@@ -393,18 +380,17 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
             and getattr(ma.down, "_mlp_block_add_op", True)
         ):
             try:
-                with _mark("acb.mlp_block_add"):
-                    out = ma.down.mlp_block_add(
-                        ma.up,
-                        residual,
-                        attn_out,
-                        self.post_attention_layernorm.weight,
-                        self.post_attention_layernorm.variance_epsilon,
-                        ma.up.weight_scale,
-                        ma.up.bias,
-                        ma.down.weight_scale,
-                        ma.down.bias,
-                    )
+                out = ma.down.mlp_block_add(
+                    ma.up,
+                    residual,
+                    attn_out,
+                    self.post_attention_layernorm.weight,
+                    self.post_attention_layernorm.variance_epsilon,
+                    ma.up.weight_scale,
+                    ma.up.bias,
+                    ma.down.weight_scale,
+                    ma.down.bias,
+                )
                 return out
             except Exception:  # noqa: BLE001 - keep the layer alive
                 ma.down._mlp_block_add_op = False
@@ -437,35 +423,33 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
                     and getattr(down_proj, "_mlp_block_op", True)
                 ):
                     try:
-                        with _mark("acb.mlp_block"):
-                            out = down_proj.mlp_block(
-                                up_proj,
-                                hidden_states,
-                                self.post_attention_layernorm.weight,
-                                self.post_attention_layernorm.variance_epsilon,
-                                up_proj.weight_scale,
-                                up_proj.bias,
-                                residual,
-                                down_proj.weight_scale,
-                                down_proj.bias,
-                            )
+                        out = down_proj.mlp_block(
+                            up_proj,
+                            hidden_states,
+                            self.post_attention_layernorm.weight,
+                            self.post_attention_layernorm.variance_epsilon,
+                            up_proj.weight_scale,
+                            up_proj.bias,
+                            residual,
+                            down_proj.weight_scale,
+                            down_proj.bias,
+                        )
                         return out
                     except Exception:  # noqa: BLE001 - keep the layer alive
                         down_proj._mlp_block_op = False
                         logger.exception(
                             "fused mlp_block failed; falling back to separate kernels"
                         )
-                with _mark("acb.up"):
-                    if plan.mlp_norm:
-                        state = up_proj.forward_rmsnorm_quantized_int32(
-                            hidden_states,
-                            self.post_attention_layernorm.weight,
-                            self.post_attention_layernorm.variance_epsilon,
-                        )
-                    else:
-                        state = up_proj.forward_quantized_int32(
-                            self.post_attention_layernorm(hidden_states)
-                        )
+                if plan.mlp_norm:
+                    state = up_proj.forward_rmsnorm_quantized_int32(
+                        hidden_states,
+                        self.post_attention_layernorm.weight,
+                        self.post_attention_layernorm.variance_epsilon,
+                    )
+                else:
+                    state = up_proj.forward_quantized_int32(
+                        self.post_attention_layernorm(hidden_states)
+                    )
                 fused_tail = (
                     ma.tp1
                     and residual.dtype == torch.bfloat16
@@ -480,17 +464,16 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
                         and getattr(down_proj, "_mlp_tail_op", False)
                     ):
                         try:
-                            with _mark("acb.tail"):
-                                out = down_proj.mlp_tail(
-                                    state[0],
-                                    state[1],
-                                    up_proj.weight_scale,
-                                    up_proj.bias,
-                                    residual,
-                                    down_proj.weight_scale,
-                                    down_proj.bias,
-                                    state[2],
-                                )
+                            out = down_proj.mlp_tail(
+                                state[0],
+                                state[1],
+                                up_proj.weight_scale,
+                                up_proj.bias,
+                                residual,
+                                down_proj.weight_scale,
+                                down_proj.bias,
+                                state[2],
+                            )
                             return out
                         except Exception:  # noqa: BLE001 - keep the layer alive
                             down_proj._mlp_tail_op = False
