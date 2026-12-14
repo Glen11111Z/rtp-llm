@@ -627,6 +627,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
     # the decoder uses the quant/SiLU path, which chunks inside acb.
     max_int32_rows = _MAX_ROWS
     supports_mlp_tail = True
+    supports_attn_block = True
 
     def _maybe_warmup(self) -> None:
         # Isolation: the DeepGEMM backend's warmup must not run in acb mode.
@@ -954,6 +955,23 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         return fast.mlp_block_add(
             up_fast, residual, x, weight, eps,
             up_w_scale,
+            up_bias if up_bias is not None else _NO_BIAS,
+            down_w_scale,
+            down_bias if down_bias is not None else _NO_BIAS,
+            _thread_workspace(residual.device),
+        )
+
+    def mlp_block_from_attn(self, o, up, x, o_w_scale, o_bias, residual, weight,
+                            eps, up_w_scale, up_bias, down_w_scale, down_bias):
+        fast = self._fast_linear
+        o_fast = getattr(o, "_fast_linear", None)
+        up_fast = getattr(up, "_fast_linear", None)
+        if fast is None or o_fast is None or up_fast is None or self._acblas_disabled:
+            raise RuntimeError("mlp_block_from_attn unavailable")
+        return fast.mlp_block_from_attn(
+            o_fast, up_fast, x, o_w_scale,
+            o_bias if o_bias is not None else _NO_BIAS,
+            residual, weight, eps, up_w_scale,
             up_bias if up_bias is not None else _NO_BIAS,
             down_w_scale,
             down_bias if down_bias is not None else _NO_BIAS,

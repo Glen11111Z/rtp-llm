@@ -100,6 +100,7 @@ class _MlpAccPlan:
     mlp_tail_available: bool
     mlp_block_available: bool
     mlp_block_add_available: bool
+    o_attn_block_available: bool
 
 
 def _projection_supports(op: str, projection) -> bool:
@@ -319,6 +320,15 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
             mlp_tail_available=hasattr(type(down), "mlp_tail"),
             mlp_block_available=hasattr(type(down), "mlp_block"),
             mlp_block_add_available=hasattr(type(down), "mlp_block_add"),
+            o_attn_block_available=(
+                hasattr(type(down), "mlp_block_from_attn")
+                and callable(
+                    getattr(self.self_attn, "_forward_from_qkv_attn_only", None)
+                )
+                and getattr(
+                    type(self.self_attn.o_proj), "supports_attn_block", False
+                )
+            ),
         )
 
     def _refresh_fusion_plan_if_modules_changed(self) -> Optional[_FusionPlan]:
@@ -360,11 +370,59 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
         if qkv is None:
             hidden_states = self.input_layernorm(hidden_states)
             qkv = self.self_attn.qkv_proj(hidden_states)
-        attn_out = self.self_attn._forward_from_qkv(
-            qkv, hidden_states.shape[:-1], fmha_impl, kv_cache
-        )
-
         ma = self._mlp_acc
+        attn_out = None
+        if (
+            ma is not None
+            and not self._acc_fusion_broken
+            and plan.mlp_norm
+            and ma.o_attn_block_available
+            and residual.ndim == 2
+            and residual.dtype == torch.bfloat16
+            and residual.is_contiguous()
+            and residual.shape[0] <= ma.max_rows
+            and ma.tp1
+            and ma.tail_ok
+            and getattr(ma.down, "_mlp_o_attn_op", True)
+        ):
+            try:
+                attn_out = self.self_attn._forward_from_qkv_attn_only(
+                    qkv, hidden_states.shape[:-1], fmha_impl, kv_cache
+                )
+            except Exception:  # noqa: BLE001 - keep the layer alive
+                attn_out = None
+            if attn_out is not None:
+                try:
+                    o_proj = self.self_attn.o_proj
+                    out = ma.down.mlp_block_from_attn(
+                        o_proj,
+                        ma.up,
+                        attn_out,
+                        o_proj.weight_scale,
+                        o_proj.bias,
+                        residual,
+                        self.post_attention_layernorm.weight,
+                        self.post_attention_layernorm.variance_epsilon,
+                        ma.up.weight_scale,
+                        ma.up.bias,
+                        ma.down.weight_scale,
+                        ma.down.bias,
+                    )
+                    return out
+                except Exception:  # noqa: BLE001 - keep the layer alive
+                    ma.down._mlp_o_attn_op = False
+                    logger.exception(
+                        "fused mlp_block_from_attn failed; falling back"
+                    )
+                    try:
+                        attn_out = self.self_attn.o_proj(attn_out)
+                    except Exception:  # noqa: BLE001
+                        attn_out = None
+        if attn_out is None:
+            attn_out = self.self_attn._forward_from_qkv(
+                qkv, hidden_states.shape[:-1], fmha_impl, kv_cache
+            )
+
         if (
             ma is not None
             and not self._acc_fusion_broken

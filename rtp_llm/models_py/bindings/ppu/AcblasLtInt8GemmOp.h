@@ -122,6 +122,23 @@ class AcblasLtInt8Gemm {
                               torch::Tensor     down_bias,
                               torch::Tensor     workspace);
 
+  // Entire post-attention path in one host call: o_proj quant + int32 GEMM,
+  // fused dequant + residual add + RMSNorm + quant, up GEMM, SiLU*up + quant,
+  // down GEMM and dequant + residual.
+  torch::Tensor mlp_block_from_attn(AcblasLtInt8Gemm& o,
+                                    AcblasLtInt8Gemm& up,
+                                    torch::Tensor     x,
+                                    torch::Tensor     o_w_scale,
+                                    torch::Tensor     o_bias,
+                                    torch::Tensor     residual,
+                                    torch::Tensor     gamma,
+                                    double            eps,
+                                    torch::Tensor     up_w_scale,
+                                    torch::Tensor     up_bias,
+                                    torch::Tensor     down_w_scale,
+                                    torch::Tensor     down_bias,
+                                    torch::Tensor     workspace);
+
   int64_t algo() const;
   int64_t workspace_required() const;
   int64_t num_plans() const;
