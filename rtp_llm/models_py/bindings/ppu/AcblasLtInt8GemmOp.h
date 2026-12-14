@@ -122,6 +122,22 @@ class AcblasLtInt8Gemm {
                               torch::Tensor     down_bias,
                               torch::Tensor     workspace);
 
+  // Post-attention path from the o_proj int32 accumulator: dequant + residual
+  // add + RMSNorm + quant fused into one kernel, then the whole MLP block.
+  torch::Tensor mlp_block_from_o_acc(AcblasLtInt8Gemm& up,
+                                     torch::Tensor     o_acc,
+                                     torch::Tensor     o_act_scale,
+                                     torch::Tensor     o_w_scale,
+                                     torch::Tensor     o_bias,
+                                     torch::Tensor     residual,
+                                     torch::Tensor     gamma,
+                                     double            eps,
+                                     torch::Tensor     up_w_scale,
+                                     torch::Tensor     up_bias,
+                                     torch::Tensor     down_w_scale,
+                                     torch::Tensor     down_bias,
+                                     torch::Tensor     workspace);
+
   int64_t algo() const;
   int64_t workspace_required() const;
   int64_t num_plans() const;

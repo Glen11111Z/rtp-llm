@@ -103,3 +103,38 @@ class CausalAttention(nn.Module):
         if self.tp_size > 1:
             output = all_reduce(output, group=Group.TP)
         return output
+
+    def _forward_from_qkv_o_acc(
+        self,
+        qkv: torch.Tensor,
+        input_shape: torch.Size,
+        fmha_impl: FMHAImplBase,
+        kv_cache: Optional[LayerKVCache],
+    ) -> "tuple[bool, object, object]":
+        """Attention plus an o_proj int32 accumulator path.
+
+        Returns ``(True, acc, act_scale)`` when the output projection exposes
+        ``forward_quantized_int32`` (no dequant), otherwise ``(False, output)``
+        with the normal bf16 projection output.
+        """
+        if self.qk_fuse_norm is not None:
+            qkv = self.qk_fuse_norm(qkv)
+        attn_output = fmha_impl.forward(qkv, kv_cache, self.layer_idx)
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        use_acc = (
+            getattr(type(self.o_proj), "supports_int32_out", False)
+            and self.tp_size == 1
+            and attn_output.ndim == 2
+        )
+        if use_acc:
+            try:
+                acc, act_scale, _rows = self.o_proj.forward_quantized_int32(
+                    attn_output
+                )
+                return True, acc, act_scale
+            except Exception:  # noqa: BLE001 - keep the layer alive
+                pass
+        output = self.o_proj(attn_output)
+        if self.tp_size > 1:
+            output = all_reduce(output, group=Group.TP)
+        return False, output
