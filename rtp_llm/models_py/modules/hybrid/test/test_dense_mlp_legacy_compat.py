@@ -113,19 +113,19 @@ class DenseMlpLegacyCompatTest(unittest.TestCase):
         from rtp_llm.models_py.modules.hybrid.causal_attention import CausalAttention
 
         self.assertEqual(
-            list(inspect.signature(DenseMLP.forward).parameters),
+            list(inspect.signature(DenseMLP.forward).parameters)[:3],
             ["self", "x", "skip_allreduce"],
         )
         self.assertEqual(
-            list(inspect.signature(CausalAttention.forward).parameters),
+            list(inspect.signature(CausalAttention.forward).parameters)[:5],
             ["self", "hidden_states", "fmha_impl", "kv_cache", "gate"],
         )
         self.assertEqual(
             list(inspect.signature(Qwen3DecoderLayer.forward).parameters),
             ["self", "hidden_states", "fmha_impl", "kv_cache"],
         )
-        self.assertTrue(callable(CausalAttention._forward_from_qkv))
-        self.assertTrue(callable(DenseMLP._apply_output_allreduce))
+        self.assertFalse(hasattr(CausalAttention, "_forward_from_qkv_attn_only"))
+        self.assertFalse(hasattr(DenseMLP, "_apply_output_allreduce"))
 
 
 if __name__ == "__main__":

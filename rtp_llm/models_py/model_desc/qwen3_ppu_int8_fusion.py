@@ -17,28 +17,45 @@ from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_rmsnorm_int8_quant import (
     dense_fusion_supported_width,
 )
 from rtp_llm.models_py.model_desc.qwen3 import Qwen3DecoderLayer
+from rtp_llm.models_py.modules.hybrid import causal_attention as _causal_attention
+from rtp_llm.models_py.modules.hybrid import dense_mlp as _dense_mlp
 from rtp_llm.ops.compute_ops import LayerKVCache
 from rtp_llm.utils.model_weight import W
-
-
-# Swap the registered W8A8 Linear for the branch-local host-fast subclass.
-# Done here (a branch-only module imported before any decoder layer is built)
-# so the migrated linear/quant files stay untouched.
-try:
-    from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_deepgemm_linear_fast import (
-        install_fast_linear,
-    )
-
-    install_fast_linear()
-except Exception:  # noqa: BLE001 - model load must fall back, not fail
-    logging.getLogger(__name__).exception(
-        "PPU INT8 fast linear install failed; using the migrated implementation"
-    )
 
 logger = logging.getLogger(__name__)
 
 _FUSION_MODES = ("silu", "norm", "all")
 _W8A8_INT8_METHOD = "W8A8_INT8_PER_CHANNEL_COMPRESSED"
+
+
+def _attention_from_qkv_attn_only(attn, qkv, input_shape, fmha_impl, kv_cache):
+    if attn.qk_fuse_norm is not None:
+        qkv = attn.qk_fuse_norm(qkv)
+    attn_output = fmha_impl.forward(qkv, kv_cache, attn.layer_idx)
+    return attn_output.reshape(*input_shape, -1).contiguous()
+
+
+def _attention_from_qkv(
+    attn, qkv, input_shape, fmha_impl, kv_cache, gate: Optional[torch.Tensor] = None
+):
+    if attn.qk_fuse_norm is not None:
+        qkv = attn.qk_fuse_norm(qkv)
+    attn_output = fmha_impl.forward(qkv, kv_cache, attn.layer_idx)
+    attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+    if gate is not None:
+        attn_output = attn_output * torch.sigmoid(gate)
+    output = attn.o_proj(attn_output)
+    if attn.tp_size > 1:
+        output = _causal_attention.all_reduce(
+            output, group=_causal_attention.Group.TP
+        )
+    return output
+
+
+def _apply_output_allreduce(mlp, output: torch.Tensor) -> torch.Tensor:
+    if mlp.parallelism_config.get_ffn_tp_size() > 1:
+        output = _dense_mlp.all_reduce(output, group=_dense_mlp.Group.TP)
+    return output
 
 
 def _hooks_present(module: nn.Module) -> bool:
@@ -192,9 +209,13 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
                 return False
         attn = self.self_attn
         mlp = self.mlp
-        if not callable(getattr(type(attn), "_forward_from_qkv", None)):
+        if not all(
+            hasattr(attn, name)
+            for name in ("qk_fuse_norm", "layer_idx", "o_proj", "tp_size")
+        ):
             return False
-        if not callable(getattr(type(mlp), "_apply_output_allreduce", None)):
+        parallelism_config = getattr(mlp, "parallelism_config", None)
+        if not callable(getattr(parallelism_config, "get_ffn_tp_size", None)):
             return False
         return True
 
@@ -322,9 +343,6 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
             mlp_block_add_available=hasattr(type(down), "mlp_block_add"),
             o_attn_block_available=(
                 hasattr(type(down), "mlp_block_from_attn")
-                and callable(
-                    getattr(self.self_attn, "_forward_from_qkv_attn_only", None)
-                )
                 and getattr(
                     type(self.self_attn.o_proj), "supports_attn_block", False
                 )
@@ -386,8 +404,8 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
             and getattr(ma.down, "_mlp_o_attn_op", True)
         ):
             try:
-                attn_out = self.self_attn._forward_from_qkv_attn_only(
-                    qkv, hidden_states.shape[:-1], fmha_impl, kv_cache
+                attn_out = _attention_from_qkv_attn_only(
+                    self.self_attn, qkv, hidden_states.shape[:-1], fmha_impl, kv_cache
                 )
             except Exception:  # noqa: BLE001 - keep the layer alive
                 attn_out = None
@@ -419,8 +437,8 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
                     except Exception:  # noqa: BLE001
                         attn_out = None
         if attn_out is None:
-            attn_out = self.self_attn._forward_from_qkv(
-                qkv, hidden_states.shape[:-1], fmha_impl, kv_cache
+            attn_out = _attention_from_qkv(
+                self.self_attn, qkv, hidden_states.shape[:-1], fmha_impl, kv_cache
             )
 
         if (
@@ -584,7 +602,7 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
                 down = self.mlp.down_proj.forward_silu_and_mul_quantized(up)
             if down is None:
                 down = self.mlp.down_proj(self.mlp.act_fn(up))
-        down = self.mlp._apply_output_allreduce(down)
+        down = _apply_output_allreduce(self.mlp, down)
         return residual + down
 
 

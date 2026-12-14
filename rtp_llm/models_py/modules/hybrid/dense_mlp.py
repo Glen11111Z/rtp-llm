@@ -107,13 +107,9 @@ class DenseMLP(nn.Module):
             if output is None:
                 activated = self.act_fn(up)
 
+        ffn_tp_size = self.parallelism_config.get_ffn_tp_size()
         if output is None:
             output = self.down_proj(activated)
-        return self._apply_output_allreduce(output, skip_allreduce)
-
-    def _apply_output_allreduce(
-        self, output: torch.Tensor, skip_allreduce: bool = False
-    ) -> torch.Tensor:
-        if not skip_allreduce and self.parallelism_config.get_ffn_tp_size() > 1:
+        if not skip_allreduce and ffn_tp_size > 1:
             output = all_reduce(output, group=Group.TP)
         return output

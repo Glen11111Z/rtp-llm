@@ -109,11 +109,13 @@ class Qwen3Model(GptModelBase):
         select_layer_class = None
         if is_ppu():
             from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_fusion_config import (
+                enable_ppu_int8_host_opt,
                 get_int8_quant_fusion_mode,
             )
 
             fusion_mode = get_int8_quant_fusion_mode()
             if fusion_mode != "off":
+                enable_ppu_int8_host_opt(fusion_mode)
                 from rtp_llm.models_py.model_desc.qwen3_ppu_int8_fusion import (
                     select_ppu_qwen3_layer_class,
                 )

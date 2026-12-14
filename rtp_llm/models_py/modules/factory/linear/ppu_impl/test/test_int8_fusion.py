@@ -36,6 +36,9 @@ class FusionConfigTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "PPU_INT8_QUANT_FUSION"):
                     self.config.get_int8_quant_fusion_mode()
 
+    def test_host_opt_off_has_no_side_effect(self):
+        self.assertFalse(self.config.enable_ppu_int8_host_opt("off"))
+
 
 if find_spec("torch") is not None:
     import torch

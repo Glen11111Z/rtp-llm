@@ -83,16 +83,6 @@ class CausalAttention(nn.Module):
     ) -> torch.Tensor:
         input_shape = hidden_states.shape[:-1]
         qkv = self.qkv_proj(hidden_states)
-        return self._forward_from_qkv(qkv, input_shape, fmha_impl, kv_cache, gate)
-
-    def _forward_from_qkv(
-        self,
-        qkv: torch.Tensor,
-        input_shape: torch.Size,
-        fmha_impl: FMHAImplBase,
-        kv_cache: Optional[LayerKVCache],
-        gate: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
         if self.qk_fuse_norm is not None:
             qkv = self.qk_fuse_norm(qkv)
         attn_output = fmha_impl.forward(qkv, kv_cache, self.layer_idx)
@@ -103,16 +93,3 @@ class CausalAttention(nn.Module):
         if self.tp_size > 1:
             output = all_reduce(output, group=Group.TP)
         return output
-
-    def _forward_from_qkv_attn_only(
-        self,
-        qkv: torch.Tensor,
-        input_shape: torch.Size,
-        fmha_impl: FMHAImplBase,
-        kv_cache: Optional[LayerKVCache],
-    ) -> torch.Tensor:
-        """Attention output without the projection (TP1 fused block path)."""
-        if self.qk_fuse_norm is not None:
-            qkv = self.qk_fuse_norm(qkv)
-        attn_output = fmha_impl.forward(qkv, kv_cache, self.layer_idx)
-        return attn_output.reshape(*input_shape, -1).contiguous()
