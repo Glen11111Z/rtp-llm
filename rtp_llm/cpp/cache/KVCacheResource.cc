@@ -435,8 +435,6 @@ void KVCacheResource::swapBlocks(std::string_view group_tag, size_t rhs, size_t 
 
 KVCacheResource KVCacheResource::prefixCopy(size_t n_blocks) const {
     KVCacheResource copy;
-    copy.topology_                    = topology_;
-    copy.layer_group_tags_            = layer_group_tags_;
     copy.cache_keys_are_cp_canonical_ = cache_keys_are_cp_canonical_;
     copy.device_reuse_block_num_      = device_reuse_block_num_;
     copy.memory_reuse_block_num_      = memory_reuse_block_num_;
