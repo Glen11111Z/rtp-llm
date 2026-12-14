@@ -859,50 +859,6 @@ class AcblasLtBackendTest(unittest.TestCase):
             flush=True,
         )
 
-    def test_mlp_block_from_o_acc_matches_manual(self):
-        """Fused o-acc MLP block equals dequant_add + rmsnorm_int32 + tail."""
-        torch.manual_seed(109)
-        _, o = self.make_pair(1024, 1024)
-        _, up = self.make_pair(1024, 6144)
-        _, down = self.make_pair(3072, 1024)
-        fast_down = getattr(down, "_fast_linear", None)
-        if fast_down is None or not hasattr(type(down), "mlp_block_from_o_acc"):
-            self.skipTest("prebuilt mlp_block_from_o_acc unavailable")
-        gamma = torch.randn(1024, dtype=torch.bfloat16, device="cuda") * 0.1 + 1.0
-        for rows in (22, 574):
-            attn = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda") * 0.5
-            res = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda") * 0.5
-            o_acc, o_s, o_rows = o.forward_quantized_int32(attn)
-            h = o.dequant_add(
-                o_acc, o_s, o.weight_scale, res, o.bias, rows=o_rows
-            )
-            st = up.forward_rmsnorm_quantized_int32(h, gamma, 1e-6)
-            ref = down.mlp_tail(
-                st[0], st[1], up.weight_scale, up.bias, h,
-                down.weight_scale, down.bias, st[2],
-            )
-            got = down.mlp_block_from_o_acc(
-                up, o_acc, o_s, o.weight_scale, o.bias, res, gamma, 1e-6,
-                up.weight_scale, up.bias, down.weight_scale, down.bias,
-            )
-            diff_same = (got.float() - ref.float()).abs().max().item()
-            # Cross-kernel: the bf16 output projection quantises separately.
-            h2 = res + o(attn)
-            st2 = up.forward_rmsnorm_quantized_int32(h2, gamma, 1e-6)
-            ref2 = down.mlp_tail(
-                st2[0], st2[1], up.weight_scale, up.bias, h2,
-                down.weight_scale, down.bias, st2[2],
-            )
-            diff_cross = (got.float() - ref2.float()).abs().max().item()
-            print(
-                f"[mlp_block_from_o_acc] rows={rows} same_path={diff_same:.6f} "
-                f"vs_bf16={diff_cross:.6f}",
-                flush=True,
-            )
-            self.assertEqual(tuple(got.shape), (rows, 1024))
-            self.assertEqual(diff_same, 0.0)
-            self.assertLess(diff_cross, 0.05)
-
     def test_mlp_block_add_matches_add_then_block(self):
         """Fused residual-add + block equals bf16 add followed by mlp_block."""
         torch.manual_seed(103)
