@@ -72,7 +72,6 @@ bool runPlan(Plan* plan,
              std::string* err);
 
 // Legacy helper kept for callers that run the stored pointers.
-void updatePlanBuffers(Plan* plan, const void* a, void* acc, void* ws, size_t ws_bytes);
 
 int64_t planAlgo(const Plan* plan);
 int64_t planWorkspaceRequired(const Plan* plan);

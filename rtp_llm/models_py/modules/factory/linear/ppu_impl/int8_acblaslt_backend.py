@@ -32,7 +32,6 @@ from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_rmsnorm_int8_quant import (
 from .int8_custom_linear_base import (
     PpuInt8CustomFastLinearBase,
     _per_token_quant_int8_2d,
-    _quant_scratch,
 )
 
 logger = logging.getLogger(__name__)
@@ -1439,11 +1438,6 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         if acc.dtype != torch.int32 or acc.shape[-1] != width:
             raise ValueError(f"expected int32 gate|up [{width}], got {acc.shape}")
         rows = acc.shape[0] if rows is None else rows
-        from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_dense_silu_mul_int8_quant import (
-            silu_mul_per_token_quant_int8_dense_from_acc,
-        )
-        from .int8_custom_linear_base import _quant_scratch
-
         q_buf, s_buf = self._quant_buffers(rows, self.k, acc.device)
         _set_inflight(self._inflight_silu, rows)
         try:

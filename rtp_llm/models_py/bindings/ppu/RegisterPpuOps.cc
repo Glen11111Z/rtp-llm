@@ -77,10 +77,6 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
              py::arg("residual"), py::arg("down_w_scale"),
              py::arg("down_bias") = torch::Tensor(),
              py::arg("workspace") = torch::Tensor())
-        .def("add_rmsnorm_int32",
-             &rtp_llm::AcblasLtInt8Gemm::add_rmsnorm_int32,
-             py::arg("residual"), py::arg("x"), py::arg("gamma"),
-             py::arg("eps"), py::arg("workspace") = torch::Tensor())
         .def("mlp_block_add",
              &rtp_llm::AcblasLtInt8Gemm::mlp_block_add,
              py::arg("up"), py::arg("residual"), py::arg("x"), py::arg("gamma"),
