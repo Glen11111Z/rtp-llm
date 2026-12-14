@@ -1,5 +1,8 @@
 load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
 load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
+load("@arch_config//:arch_select.bzl", "requirement")
+
+requirement(["numpy"])
 
 test_envs = {}
 
@@ -267,4 +270,56 @@ py_library(
     srcs = ["residual_fixtures.py"],
     visibility = ["//visibility:public"],
     deps = ["//rtp_llm:testlib"],
+)
+
+_ppu_int8_fusion_deps = [
+    "//rtp_llm/models_py:models",
+    "//rtp_llm/models_py:ppu_modules",
+    "//rtp_llm:torch",
+]
+
+py_library(
+    name = "ppu_int8_fusion_fixtures",
+    testonly = True,
+    srcs = ["ppu_int8_fusion_fixtures.py"],
+    visibility = ["//visibility:public"],
+    deps = _ppu_int8_fusion_deps,
+)
+
+py_test(
+    name = "test_qwen3_ppu_int8_fusion",
+    srcs = ["test_qwen3_ppu_int8_fusion.py"],
+    tags = ["manual"],
+    deps = _ppu_int8_fusion_deps + [":ppu_int8_fusion_fixtures"],
+)
+
+py_test(
+    name = "test_qwen3_ppu_int8_fusion_semantics",
+    srcs = ["test_qwen3_ppu_int8_fusion_semantics.py"],
+    tags = ["manual"],
+    deps = _ppu_int8_fusion_deps + [":ppu_int8_fusion_fixtures"],
+)
+
+py_test(
+    name = "test_dense_mlp_legacy_compat",
+    srcs = ["test_dense_mlp_legacy_compat.py"],
+    tags = ["manual"],
+    deps = _ppu_int8_fusion_deps,
+)
+
+py_test(
+    name = "test_qwen3_ppu_int8_fusion_baseline_consistency",
+    srcs = ["test_qwen3_ppu_int8_fusion_baseline_consistency.py"],
+    tags = ["manual"],
+    deps = ["//rtp_llm:torch", ":numpy"],
+)
+
+py_binary(
+    name = "dump_qwen3_ppu_int8_baseline",
+    srcs = ["dump_qwen3_ppu_int8_baseline.py"],
+    tags = ["manual"],
+    deps = _ppu_int8_fusion_deps + [
+        "//rtp_llm/models_py/standalone:auto_model",
+        ":numpy",
+    ],
 )

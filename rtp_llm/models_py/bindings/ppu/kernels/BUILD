@@ -41,3 +41,51 @@ cc_library(
     }),
     visibility = ["//rtp_llm/models_py/bindings/ppu:__pkg__"],
 )
+
+cc_library(
+    name = "ppu_acblaslt_int8_fused",
+    srcs = ["acblaslt_int8_fused.cu"],
+    hdrs = ["acblaslt_int8_fused.h"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    copts = cuda_copts(),
+    target_compatible_with = select({
+        "@//:using_ppu": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//rtp_llm/models_py/bindings/ppu:__pkg__"],
+)
+
+cc_library(
+    name = "ppu_acblaslt_int8_quant",
+    srcs = ["acblaslt_int8_quant.cu"],
+    hdrs = ["acblaslt_int8_quant.h"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    copts = cuda_copts(),
+    target_compatible_with = select({
+        "@//:using_ppu": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//rtp_llm/models_py/bindings/ppu:__pkg__"],
+)
+
+cc_library(
+    name = "ppu_acblaslt_int8_dequant",
+    srcs = ["acblaslt_int8_dequant.cu"],
+    hdrs = ["acblaslt_int8_dequant.h"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    copts = cuda_copts(),
+    target_compatible_with = select({
+        "@//:using_ppu": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//rtp_llm/models_py/bindings/ppu:__pkg__"],
+)

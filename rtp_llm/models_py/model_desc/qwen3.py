@@ -1,9 +1,11 @@
+import logging
 from typing import Any, Dict, Optional
 
 import torch
 from torch import nn
 
 from rtp_llm.config.model_config import ModelConfig
+from rtp_llm.device.device_type import is_ppu
 from rtp_llm.model_loader.model_weight_info import ModelWeights
 from rtp_llm.models_py.model_desc.block_map import select_fmha_impl_for_layer
 from rtp_llm.models_py.model_desc.module_base import GptModelBase
@@ -17,6 +19,9 @@ from rtp_llm.models_py.modules import (
 from rtp_llm.ops import HWKernelConfig, ParallelismConfig
 from rtp_llm.ops.compute_ops import LayerKVCache, PyModelInputs, PyModelOutputs
 from rtp_llm.utils.model_weight import W
+
+
+logger = logging.getLogger(__name__)
 
 
 class Qwen3DecoderLayer(nn.Module):
@@ -100,6 +105,23 @@ class Qwen3Model(GptModelBase):
             py_hw_kernel_config=py_hw_kernel_config,
         )
 
+        fusion_mode = None
+        select_layer_class = None
+        if is_ppu():
+            from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_fusion_config import (
+                enable_ppu_int8_host_opt,
+                get_int8_quant_fusion_mode,
+            )
+
+            fusion_mode = get_int8_quant_fusion_mode()
+            if fusion_mode != "off":
+                enable_ppu_int8_host_opt(fusion_mode)
+                from rtp_llm.models_py.model_desc.qwen3_ppu_int8_fusion import (
+                    select_ppu_qwen3_layer_class,
+                )
+
+                select_layer_class = select_ppu_qwen3_layer_class
+
         layer_ids = self.layer_ids()
         self.embed_tokens = (
             Embedding(
@@ -108,9 +130,19 @@ class Qwen3Model(GptModelBase):
             if self.owns_model_input
             else None
         )
-        self.layers = nn.ModuleList(
-            [
-                Qwen3DecoderLayer(
+
+        def build_layer(idx):
+            layer_class = Qwen3DecoderLayer
+            if select_layer_class is not None:
+                layer_class = select_layer_class(
+                    config,
+                    parallelism_config,
+                    weights.weights[idx],
+                    quant_config,
+                    fusion_mode,
+                )
+            if layer_class is Qwen3DecoderLayer:
+                return layer_class(
                     config,
                     parallelism_config,
                     idx,
@@ -118,9 +150,35 @@ class Qwen3Model(GptModelBase):
                     quant_config,
                     py_hw_kernel_config,
                 )
-                for idx in layer_ids
+            return layer_class(
+                config,
+                parallelism_config,
+                idx,
+                weights.weights[idx],
+                quant_config,
+                py_hw_kernel_config,
+                fusion_mode=fusion_mode,
+            )
+
+        self.layers = nn.ModuleList([build_layer(idx) for idx in layer_ids])
+        if fusion_mode is not None:
+            summaries = [
+                layer.fusion_summary()
+                for layer in self.layers
+                if hasattr(layer, "fusion_summary")
             ]
-        )
+            logger.info(
+                "PPU INT8 quant fusion mode=%s layers=%d fused_layers=%d "
+                "attention_norm=%d mlp_norm=%d silu=%d attention_tp=%d ffn_tp=%d",
+                fusion_mode,
+                len(self.layers),
+                len(summaries),
+                sum(plan[0] for plan in summaries),
+                sum(plan[1] for plan in summaries),
+                sum(plan[2] for plan in summaries),
+                parallelism_config.get_attn_tp_size(),
+                parallelism_config.get_ffn_tp_size(),
+            )
         self.norm = (
             RMSNorm(
                 weights.get_global_weight(W.final_ln_gamma), eps=config.layernorm_eps
