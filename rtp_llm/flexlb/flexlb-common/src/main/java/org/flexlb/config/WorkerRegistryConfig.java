@@ -19,20 +19,29 @@ public final class WorkerRegistryConfig {
     @Getter
     @Setter
     public static final class HealthConfig {
-        private long statusPollIntervalMs = 20;
+        private long statusPollIntervalMs = 50;
         private long statusRpcTimeoutMs = 5000;
-        private long statusStaleAfterMs = 10_000;
+        private Long statusStaleAfterMs;
+
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        public long staleTimeoutUs() {
+            return statusStaleAfterMs == null ? Long.MAX_VALUE
+                    : java.util.concurrent.TimeUnit.MILLISECONDS.toMicros(statusStaleAfterMs);
+        }
         private long cleanupIntervalMs = 3000;
     }
 
     /**
-     * Bounds adaptive cache refresh intervals and the target size of metadata diffs.
+     * Configures cache poll submission, adaptive refresh and local metadata diffs.
      */
     @Getter
     @Setter
     public static final class CacheStatusConfig {
         private int targetDiffSize = 30;
-        private long minRefreshIntervalMs = 50;
+        private int diffParallelism = 16;
+        private int pollExecutorThreads = 32;
+        private int pollExecutorQueueCapacity = 15_000;
+        private long minRefreshIntervalMs = 200;
         private long maxRefreshIntervalMs = 3000;
         private boolean fullSnapshotDebugMode;
     }

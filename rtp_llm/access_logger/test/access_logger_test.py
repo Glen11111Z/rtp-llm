@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import torch
 
-from rtp_llm.access_logger import access_logger
+from rtp_llm.access_logger import access_logger, log_utils
 from rtp_llm.access_logger.access_logger import AccessLogger, MMAccessLogger
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.py_config_modules import PyEnvConfigs
@@ -107,54 +107,65 @@ class MMLogFormattingTest(unittest.TestCase):
 
 class AccessLoggerTest(unittest.TestCase):
     def test_disable_access_log(self):
-        for logger_type in (AccessLogger, MMAccessLogger):
-            for value, disabled in [
-                ("0", False),
-                ("1", True),
-                ("true", True),
-                ("YES", True),
-                ("On", True),
-                ("t", True),
-                ("false", False),
-                ("NO", False),
-                ("Off", False),
-                ("f", False),
-            ]:
-                with self.subTest(logger=logger_type, value=value):
-                    with tempfile.TemporaryDirectory() as directory, patch.dict(
-                        os.environ, {"DISABLE_ACCESS_LOG": value}
-                    ):
-                        logger = logger_type(directory, 1, async_mode=True)
-                        sinks = [
-                            sink
-                            for sink in (logger.logger, logger.query_logger)
-                            if sink is not None
-                        ]
-                        for sink in sinks:
-                            sink.setLevel(logging.INFO)
-                        request = (
-                            {request_id_field_name: 1, "prompt": "hello"}
-                            if logger_type is AccessLogger
-                            else []
-                        )
-                        logger.log_query_access(request)
-                        logger.log_success_access(request, {"response": "hello"})
-                        logger.log_exception_access(request, RuntimeError("failure"))
-                        for sink in sinks:
-                            for handler in sink.handlers:
-                                handler.close()
-                        files = list(Path(directory).glob("*.log"))
-                        if disabled:
-                            self.assertEqual(files, [])
-                        else:
-                            contents = "".join(p.read_text() for p in files)
-                            self.assertIn("hello", contents)
-                            self.assertIn("failure", contents)
-                        for sink in sinks:
-                            for handler in sink.handlers[:]:
-                                sink.removeHandler(handler)
-                                handler.close()
-                            sink.disabled = False
+        real_async_handler = log_utils.AsyncRotatingFileHandler
+
+        def fast_async_handler(*args, **kwargs):
+            kwargs["flush_interval"] = 0.01
+            return real_async_handler(*args, **kwargs)
+
+        with patch.object(
+            log_utils, "AsyncRotatingFileHandler", side_effect=fast_async_handler
+        ):
+            for logger_type in (AccessLogger, MMAccessLogger):
+                for value, disabled in [
+                    ("0", False),
+                    ("1", True),
+                    ("true", True),
+                    ("YES", True),
+                    ("On", True),
+                    ("t", True),
+                    ("false", False),
+                    ("NO", False),
+                    ("Off", False),
+                    ("f", False),
+                ]:
+                    with self.subTest(logger=logger_type, value=value):
+                        with tempfile.TemporaryDirectory() as directory, patch.dict(
+                            os.environ, {"DISABLE_ACCESS_LOG": value}
+                        ):
+                            logger = logger_type(directory, 1, async_mode=True)
+                            sinks = [
+                                sink
+                                for sink in (logger.logger, logger.query_logger)
+                                if sink is not None
+                            ]
+                            for sink in sinks:
+                                sink.setLevel(logging.INFO)
+                            request = (
+                                {request_id_field_name: 1, "prompt": "hello"}
+                                if logger_type is AccessLogger
+                                else []
+                            )
+                            logger.log_query_access(request)
+                            logger.log_success_access(request, {"response": "hello"})
+                            logger.log_exception_access(
+                                request, RuntimeError("failure")
+                            )
+                            for sink in sinks:
+                                for handler in sink.handlers:
+                                    handler.close()
+                            files = list(Path(directory).glob("*.log"))
+                            if disabled:
+                                self.assertEqual(files, [])
+                            else:
+                                contents = "".join(p.read_text() for p in files)
+                                self.assertIn("hello", contents)
+                                self.assertIn("failure", contents)
+                            for sink in sinks:
+                                for handler in sink.handlers[:]:
+                                    sink.removeHandler(handler)
+                                    handler.close()
+                                sink.disabled = False
 
     def test_disabled_skips_handlers_objects_and_serialization(self):
         for disabled, env_value in [

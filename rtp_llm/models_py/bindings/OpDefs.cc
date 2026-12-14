@@ -3,8 +3,8 @@
 
 namespace torch_ext {
 
-size_t KVCache::getEntriesPerBlock(const std::string& tag) const {
-    const auto& group = grouped_layout_.topology().group(tag);
+size_t KVCache::getEntriesPerBlock(const std::string& spec_tag) const {
+    const auto& group = grouped_layout_.topology().groupForSpec(spec_tag);
     const auto* spec  = dynamic_cast<const rtp_llm::OpaqueKVCacheSpec*>(group.spec.get());
     if (!spec) {
         return 0;
@@ -13,7 +13,7 @@ size_t KVCache::getEntriesPerBlock(const std::string& tag) const {
     if (group.policy.group_type == rtp_llm::CacheGroupType::FULL && spec->type == rtp_llm::KVCacheSpecType::OpaqueKV) {
         const auto pages = group.kernelBlocksPerKvBlock();
         RTP_LLM_CHECK_WITH_INFO(
-            pages > 0 && entries % pages == 0, "opaque entries must divide kernel pages for tag=%s", tag.c_str());
+            pages > 0 && entries % pages == 0, "opaque entries must divide kernel pages for tag=%s", spec_tag.c_str());
         entries /= pages;
     }
     return entries;
@@ -44,6 +44,7 @@ void registerPyOpDefs(pybind11::module& m) {
 
     pybind11::class_<rtp_llm::LinearReplayInputs>(m, "LinearReplayInputs")
         .def(pybind11::init<>())
+        .def_readonly("pool_tags", &rtp_llm::LinearReplayInputs::pool_tags)
         .def_readwrite("slot_ids", &rtp_llm::LinearReplayInputs::slot_ids)
         .def_readwrite("active_block_ids", &rtp_llm::LinearReplayInputs::active_block_ids)
         .def_readwrite("prev_accept_lengths", &rtp_llm::LinearReplayInputs::prev_accept_lengths)
@@ -65,14 +66,14 @@ void registerPyOpDefs(pybind11::module& m) {
         .def(pybind11::init([](torch::Tensor    kv_cache_base,
                                int              seq_size_per_block,
                                int              layer_id,
-                               std::string      tag,
+                               std::string      spec_tag,
                                pybind11::object kv_scale_base) {
                  torch::Tensor scale;
                  if (!kv_scale_base.is_none()) {
                      scale = kv_scale_base.cast<torch::Tensor>();
                  }
                  return LayerKVCache(
-                     std::move(kv_cache_base), seq_size_per_block, layer_id, std::move(tag), std::move(scale));
+                     std::move(kv_cache_base), seq_size_per_block, layer_id, std::move(spec_tag), std::move(scale));
              }),
              pybind11::arg("kv_cache_base"),
              pybind11::arg("seq_size_per_block"),
@@ -84,12 +85,37 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readwrite("linear_replay", &LayerKVCache::linear_replay)
         .def_readonly("seq_size_per_block", &LayerKVCache::seq_size_per_block, "Sequence size per block")
         .def_readonly("layer_id", &LayerKVCache::layer_id, "Model-local (stage-local) layer id")
-        .def_readonly("group_id", &LayerKVCache::group_id, "Physical cache group index")
-        .def_readonly("tag", &LayerKVCache::tag, "Cache group tag");
+        .def_readonly("tag", &LayerKVCache::tag, "Module-local cache spec tag");
+
+    using OffloadStorage    = rtp_llm::OffloadStorage;
+    const auto planes_tuple = [](const std::vector<torch::Tensor>& planes) {
+        pybind11::tuple result(planes.size());
+        for (size_t i = 0; i < planes.size(); ++i) {
+            result[i] = pybind11::cast(planes[i]);
+        }
+        return result;
+    };
+    pybind11::class_<OffloadStorage, std::shared_ptr<OffloadStorage>>(m, "OffloadStorage")
+        .def_readonly("hbm_blocks", &OffloadStorage::hbm_blocks)
+        .def_readonly("rows_per_block", &OffloadStorage::rows_per_block)
+        .def_readonly("generations", &OffloadStorage::generations)
+        .def_property_readonly(
+            "host_planes", [planes_tuple](const OffloadStorage& storage) { return planes_tuple(storage.host_planes); })
+        .def_property_readonly("resident_planes", [planes_tuple](const OffloadStorage& storage) {
+            return planes_tuple(storage.resident_planes);
+        });
 
     pybind11::class_<KVCache>(m, "KVCache")
         .def_property_readonly("group_tags", &KVCache::groupTags, "Cache group tags in topology publication order")
         .def_property_readonly("layer_count", &KVCache::layerCount, "Number of model-local cache layers")
+        .def(
+            "get_offload_storage",
+            [](const KVCache& cache, int layer_id, const std::string& tag) {
+                // Python gets read-only properties; ownership remains in the C++ layout.
+                return std::const_pointer_cast<OffloadStorage>(cache.getOffloadStorage(layer_id, tag));
+            },
+            pybind11::arg("layer_id"),
+            pybind11::arg("tag"))
         .def("get_layer_cache",
              static_cast<LayerKVCache (KVCache::*)(int) const>(&KVCache::getLayerCache),
              "Return a per-layer LayerKVCache for the given model-local layer id")
@@ -114,6 +140,7 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readonly("kv_cache", &PyModelInitResources::kv_cache, "KV cache for all layers")
         .def_readonly("is_speculative", &PyModelInitResources::is_speculative)
         .def_readonly("is_decode_role", &PyModelInitResources::is_decode_role)
+        .def_readonly("packed_mtp_draft_update", &PyModelInitResources::packed_mtp_draft_update)
         .def_readonly("max_context_batch_size", &PyModelInitResources::max_context_batch_size);
 
     pybind11::class_<caffe2::TypeMeta>(m, "TypeMeta").def(pybind11::init<>());
@@ -177,8 +204,12 @@ void registerPyOpDefs(pybind11::module& m) {
         .def(pybind11::init<>())
         .def_readwrite("is_prefill", &PyAttentionInputs::is_prefill)
         .def_readwrite("is_cuda_graph", &PyAttentionInputs::is_cuda_graph)
+        .def_readwrite("uniform_verify_lengths", &PyAttentionInputs::uniform_verify_lengths)
+        .def_readwrite("requires_uniform_verify_lengths", &PyAttentionInputs::requires_uniform_verify_lengths)
         .def_readwrite("is_target_verify", &PyAttentionInputs::is_target_verify)
         .def_readwrite("is_draft_extend", &PyAttentionInputs::is_draft_extend)
+        .def_readwrite("valid_token_mask", &PyAttentionInputs::valid_token_mask)
+        .def_readwrite("valid_token_count", &PyAttentionInputs::valid_token_count)
         .def_readwrite("linear_replay", &PyAttentionInputs::linear_replay)
         .def_readwrite("is_packed_target_verify", &PyAttentionInputs::is_packed_target_verify)
         .def_readwrite("prefix_lengths", &PyAttentionInputs::prefix_lengths)
@@ -197,6 +228,7 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readwrite("total_tokens", &PyAttentionInputs::total_tokens)
         .def_readwrite("padding_offset", &PyAttentionInputs::padding_offset)
         .def_readwrite("is_s_padded", &PyAttentionInputs::is_s_padded)
+        .def_readwrite("is_warmup", &PyAttentionInputs::is_warmup)
         .def_readonly("prefix_lengths_device", &PyAttentionInputs::prefix_lengths_device)
         .def_readwrite("sequence_lengths_plus_1_device", &PyAttentionInputs::sequence_lengths_plus_1_device)
         .def_readonly("input_lengths_device", &PyAttentionInputs::input_lengths_device)
@@ -321,6 +353,12 @@ void registerPyOpDefs(pybind11::module& m) {
             "A PyAttentionInputs value or a tag-to-PyAttentionInputs mapping")
         .def_readwrite(
             "bert_embedding_inputs", &PyModelInputs::bert_embedding_inputs, "BERT embedding inputs structure")
+        .def_property_readonly("prefill_layer_progress", [](const PyModelInputs& inputs) -> pybind11::object {
+            if (inputs.prefill_layer_progress) {
+                return pybind11::cpp_function(inputs.prefill_layer_progress);
+            }
+            return pybind11::none();
+        })
         .def_readwrite("capture_hidden_states",
                        &PyModelInputs::capture_hidden_states,
                        "Capture configured hidden states for this homogeneous target-prefill batch")

@@ -1,5 +1,7 @@
+#include "rtp_llm/cpp/models/prefill_progress/PrefillProgress.h"
 #include "rtp_llm/cpp/observability/ExecutionRecorder.h"
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
+#include "rtp_llm/cpp/normal_engine/AsyncEnv.h"
 #include "rtp_llm/cpp/metrics/ServiceStatus.h"
 #include "rtp_llm/cpp/normal_engine/HiddenStateCapturePolicy.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
@@ -75,7 +77,6 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
                                const std::shared_ptr<KVCacheManager>& cache_manager,
                                bool                                   warm_up,
                                bool                                   is_propose,
-                               int                                    propose_model_index,
                                std::function<void()>                  profile_step_start,
                                std::function<void()>                  profile_step_finish,
                                bool                                   allow_cuda_graph,
@@ -92,11 +93,14 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     wall_tps_reporter_(WallClockMetricsLoopReporter<RtpLLMWallClockTokenPSMetrics, RtpLLMTokenPSMetricsCollector>(
         params.parallelism_config.tp_rank == 0 && !warm_up && !accuracy_check_mode ? metrics_reporter_ : nullptr)),
     is_propose_(is_propose),
-    propose_model_index_(propose_model_index),
     profile_step_start_(std::move(profile_step_start)),
     profile_step_finish_(std::move(profile_step_finish)),
     dispatch_runner_(cuda_graph::graphGetStreamFromPool(true)) {
     has_engram_        = !params.model_config_.attn_config.v41_kv_source_layer_ids.empty();
+    if (!params.model_config_.output_vocab_ids.empty() && isDeviceInputSupported()) {
+        output_vocab_ids_gpu_ = torch::tensor(params.model_config_.output_vocab_ids, torch::kInt64)
+                                    .to(torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+    }
     enable_detail_log_ = params.profiling_debug_logging_config.enable_detail_log;
     // Defensively clamp values arriving outside the arg parser (direct C++
     // construction or older pickles use the config default).
@@ -149,10 +153,7 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     GptModelInitParams model_init_params(
         {params.gpt_weights,
          genModelDescription(params.model_config_, params.parallelism_config, params.eplb_config, params.moe_config),
-         cache_manager ?
-             std::make_optional(is_propose_ ? cache_manager->getMTPModuleGroupedCacheLayerLayout(propose_model_index_) :
-                                              cache_manager->getMainModelGroupedCacheLayerLayout()) :
-             std::nullopt,
+         cache_manager ? std::make_optional(cache_manager->getGroupedCacheLayerLayout(params.model_id)) : std::nullopt,
          params.model_id,
          params.parallelism_config,
          params.hw_kernel_config,
@@ -163,7 +164,6 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
          params.model_config_.max_seq_len,
          params.model_config_.hidden_size,
          cache_manager,
-         is_propose_ ? std::make_optional(propose_model_index_) : std::nullopt,
          params.model_config_.hc_mult});
     model_init_params.owns_py_model = !warm_up_ && !accuracy_check_mode_;
     model_init_params.metrics_reporter = metrics_reporter_;
@@ -197,9 +197,7 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
         params.model_config_.hidden_state_capture_poll_interval_ms;
 #if USING_CUDA || USING_ROCM
     if (params.hw_kernel_config.enable_cuda_graph && model_init_params.kv_cache_layer_layout.has_value()) {
-        const auto& model_cache_config =
-            is_propose_ ? cache_manager->getMTPModuleCacheConfig(propose_model_index_) : cache_manager->cacheConfig();
-        const size_t runtime_tokens_per_block = model_cache_config.seq_size_per_block;
+        const size_t runtime_tokens_per_block = cache_manager->cacheConfig().seq_size_per_block;
         const size_t max_reserved_step        = params.sp_config.speculativeReserveStep();
         const auto&  topology                 = model_init_params.kv_cache_layer_layout->topology();
         RTP_LLM_CHECK_WITH_INFO(params.model_config_.max_seq_len > 0,
@@ -251,10 +249,7 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     }
 
     // when warmup, cache manager maybe nullptr
-    const auto& cache_config = cache_manager ?
-                                   (is_propose_ ? cache_manager->getMTPModuleCacheConfig(propose_model_index_) :
-                                                  cache_manager->cacheConfig()) :
-                                   CacheConfig();
+    const auto& cache_config = cache_manager ? cache_manager->cacheConfig() : CacheConfig();
 
     const int async_worker_count = tp_rank_ > 0 || warm_up_ || is_propose_ || accuracy_check_mode ?
                                        0 :
@@ -295,11 +290,6 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
     // The gatherer owns the eligibility predicate, including position IDs;
     // grouping and gathering must never independently choose different paths.
     bool worker_synced = false;
-    if (useStreamAsync() && !useDropBroadSync()) {
-        RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.wait_prev_dispatch(stream_count=%zu)", streams.size());
-        dispatch_runner_.sync(cuda_graph::graphGetCurrentStream());
-        worker_synced = true;
-    }
 
     prepareGrpcNormalDeviceState(streams);
     auto normal_device_states = batch_stream_processor_->prepareDeviceStateInputs(streams);
@@ -363,6 +353,9 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         RTP_LLM_PROFILE_SCOPE("executor.tp_sync_input");
         int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
         model_input.skip_run  = streams.empty();
+        if (!model_input.skip_run && tp_rank_ == 0 && cache_manager_ && cache_manager_->hasSparseKvOffload()) {
+            model_input.kv_cache_generation_updates = cache_manager_->takeOffloadVersionUpdates();
+        }
 
         // Move metadata to CUDA before tpSyncModelInputs so broadcasts use the
         // GPU packed-buffer path instead of CPU execBroadcastCpu/unpack loops.
@@ -394,6 +387,8 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         }
     }
 
+    PrefillProgressScope prefill_progress(role_type_ == RoleType::PREFILL && !warm_up_
+                                          && PrefillProgressScope::enabled() && hasRealPdPrefillRequest(model_input));
     // make sure last model input is released before forward
     // TensorHolder release point (NormalExecutor): after current TP sync has
     // consumed model-input H2D staging, advance the one-extra-round hold window
@@ -410,6 +405,12 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
             cache_manager_->blockBatchCopyForForward(model_input.kv_cache_update_mapping,
                                                      model_input.kv_cache_group_tags,
                                                      model_input.kv_cache_copy_token_lengths);
+        }
+        if (model_input.kv_cache_generation_updates.defined()) {
+            RTP_LLM_CHECK_WITH_INFO(static_cast<bool>(cache_manager_), "offload versions require a cache manager");
+            buffer_holder_.hold_host(model_input.kv_cache_generation_updates);
+            cache_manager_->publishOffloadVersions(model_input.kv_cache_generation_updates,
+                                                   model_input.kv_cache_group_tags);
         }
     }
     {
@@ -452,7 +453,9 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
 
     if (tp_rank_ > 0 || warm_up_ || streams.size() == 0) {
         // Make all model streams quiescent before releasing borrowed buffers.
+        PrefillProgressScope::mark(PrefillPhase::GPU_WAIT);
         cudaSyncAndCheck();
+        PrefillProgressScope::mark(PrefillPhase::GPU_DONE);
         if (writeback_step != 0) {
             cache_manager_->publishWritebackStep(writeback_step);
         }
@@ -475,9 +478,9 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
 
         // Sampler input still reads CPU stream state mutated by the previous
-        // worker. DROP_BROAD_SYNC therefore needs this narrow sync unless an
+        // worker. Stream-async therefore needs this narrow sync unless an
         // earlier host-fallback gather already waited.
-        if (useStreamAsync() && useDropBroadSync() && !worker_synced) {
+        if (useStreamAsync() && !worker_synced) {
             RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.wait_prev_dispatch_pre_sampler(stream_count=%zu)", streams.size());
             dispatch_runner_.sync(cuda_graph::graphGetCurrentStream());
             worker_synced = true;
@@ -631,29 +634,21 @@ bool NormalExecutor::useStreamAsync() const {
     return enabled;
 }
 
-bool NormalExecutor::useDropBroadSync() const {
-    static const bool enabled = []() {
-        return readEnvFlagOnce("RTP_LLM_DROP_BROAD_SYNC", "normal-drop-broad-sync", "enabled");
-    }();
-    return enabled;
-}
-
 bool NormalExecutor::useDeviceInput() const {
-    static const bool enabled = []() {
-        return readEnvFlagOnce("RTP_LLM_DEVICE_INPUT", "normal-device-input", "enabled");
-    }();
-    return enabled;
-}
-
-bool NormalExecutor::checkDeviceInput() const {
-    static const bool enabled = []() {
-        return readEnvFlagOnce("RTP_LLM_DEVICE_INPUT_CHECK", "normal-device-input", "enabled");
-    }();
-    return enabled;
+    return isDeviceInputSupported();
 }
 
 void NormalExecutor::ensureModelInputsOnCuda(GptModelInputs& model_input, const char* tag) {
     if (!useDeviceInput()) {
+        return;
+    }
+    // Pure prefill keeps host-resident metadata (tokens, lengths, block tables)
+    // as gathered by NormalModelInputGatherer: CP planning, cache-store, and
+    // generation-prefill CUDA graph replay require host input/prefix lengths,
+    // while PyWrappedModel stages device views asynchronously before forward.
+    // Match MtpExecutor::prefillStep by only enforcing device residency when
+    // decode streams are present.
+    if (!model_input.sequence_lengths.defined() || model_input.sequence_lengths.numel() == 0) {
         return;
     }
 
@@ -688,31 +683,6 @@ void NormalExecutor::ensureModelInputsOnCuda(GptModelInputs& model_input, const 
     to_cuda(model_input.sequence_lengths_plus_1, "sequence_lengths_plus_1");
     to_cuda(model_input.lm_output_indexes, "lm_output_indexes");
     to_cuda(model_input.custom_output_indexes, "custom_output_indexes");
-    checkModelInputsOnCuda(model_input, tag);
-}
-
-void NormalExecutor::checkModelInputsOnCuda(const GptModelInputs& model_input, const char* tag) const {
-    if (!checkDeviceInput()) {
-        return;
-    }
-    auto check = [tag](const torch::Tensor& tensor, const char* name) {
-        if (!tensor.defined()) {
-            return;
-        }
-        RTP_LLM_CHECK_WITH_INFO(tensor.is_cuda(),
-                                "[normal-device-input] %s.%s expected CUDA tensor, got device=%s numel=%ld",
-                                tag,
-                                name,
-                                tensor.device().str().c_str(),
-                                tensor.numel());
-    };
-    check(model_input.combo_tokens, "combo_tokens");
-    check(model_input.input_lengths, "input_lengths");
-    check(model_input.sequence_lengths, "sequence_lengths");
-    check(model_input.prefix_lengths, "prefix_lengths");
-    check(model_input.sequence_lengths_plus_1, "sequence_lengths_plus_1");
-    check(model_input.lm_output_indexes, "lm_output_indexes");
-    check(model_input.custom_output_indexes, "custom_output_indexes");
 }
 
 void NormalExecutor::prepareGrpcNormalDeviceState(const std::list<GenerateStreamPtr>& streams) {
@@ -834,6 +804,13 @@ void NormalExecutor::publishNormalDeviceState(const StreamGroups& stream_groups,
             last_sample_token_gpu =
                 token_ids_gpu.narrow(0, batch_idx_out, 1).select(-1, last_col).reshape({1}).to(torch::kInt32);
         }
+        if (output_vocab_ids_gpu_.defined()) {
+            // Sampler outputs compact pruned-vocab indices; restore them to
+            // canonical token IDs before embedding/engram/logits-processor state.
+            const int64_t vocab_len = output_vocab_ids_gpu_.numel();
+            auto          safe_idx  = last_sample_token_gpu.to(torch::kInt64).clamp(0, vocab_len - 1);
+            last_sample_token_gpu   = output_vocab_ids_gpu_.index_select(0, safe_idx);
+        }
 
         // The pre-sampler join has committed the previous round. Publish the
         // next epoch before launching this round's worker, while host history
@@ -900,46 +877,58 @@ absl::Status NormalExecutor::dispatchOutputAsync(const StreamGroups&            
     auto  model_output_copy   = std::move(model_output);
     auto  sampler_output_copy = std::move(sampler_output);
 
-    // Claim each stream's KV resource before handing work to the runner so
-    // releaseResource defers while the worker reads/updates those blocks.
-    auto streams_for_inc = stream_groups_copy.allStreams();
-    for (auto& s : streams_for_inc) {
-        s->incPendingAsyncBookkeeping();
-    }
+    struct PendingDispatch {
+        std::list<GenerateStreamPtr> streams;
+        std::shared_ptr<torch::Event> sampler_event;
+        bool                          sampler_done = false;
 
+        PendingDispatch(std::list<GenerateStreamPtr> streams, std::shared_ptr<torch::Event> sampler_event):
+            streams(std::move(streams)), sampler_event(std::move(sampler_event)) {
+            for (const auto& stream : this->streams) {
+                stream->incPendingAsyncBookkeeping();
+            }
+        }
+
+        ~PendingDispatch() {
+            if (!sampler_done && sampler_event) {
+                try {
+                    sampler_event->synchronize();
+                } catch (const std::exception& e) {
+                    RTP_LLM_LOG_ERROR("[normal-stream-async] sampler event sync failed during unwind: %s", e.what());
+                } catch (...) {
+                    RTP_LLM_LOG_ERROR("[normal-stream-async] sampler event sync failed during unwind");
+                }
+            }
+            for (const auto& stream : streams) {
+                stream->decPendingAsyncBookkeepingAndMaybeRelease();
+            }
+        }
+    };
+    auto pending = std::make_shared<PendingDispatch>(stream_groups_copy.allStreams(), std::move(sampler_event));
+    // Own the pending counts even if launch rethrows a previous worker error.
     dispatch_runner_.launch([processor,
                              stream_groups_copy  = std::move(stream_groups_copy),
                              model_output_copy   = std::move(model_output_copy),
                              sampler_output_copy = std::move(sampler_output_copy),
-                             sampler_event,
+                             pending             = std::move(pending),
                              recorded_batch = std::move(recorded_batch)]() mutable {
         RTP_LLM_PROFILE_SCOPE("executor.dispatch_output_worker");
+        auto batch_record = std::move(recorded_batch);
+        // Release before the runner marks the task done, including on exceptions.
+        auto bookkeeping = std::move(pending);
 
-        // Local ownership submits on normal return and on worker exceptions,
-        // without retaining the snapshot in AsyncRunner's stored callback.
-        auto batch_record   = std::move(recorded_batch);
-        auto worker_streams = stream_groups_copy.allStreams();
-
-        // RAII: every captured stream is decremented exactly once, and the
-        // value capture keeps GenerateStreamPtr alive until after dec runs.
-        auto dec_guard = std::shared_ptr<void>(nullptr, [worker_streams](void*) {
-            for (auto& s : worker_streams) {
-                s->decPendingAsyncBookkeepingAndMaybeRelease();
-            }
-        });
-
-        // Queue a stream wait, then do pinned D2H on the worker stream while
-        // the main thread continues to the next gather.
-        if (sampler_event) {
-            sampler_event->block(cuda_graph::graphGetCurrentStream());
+        if (bookkeeping->sampler_event) {
+            bookkeeping->sampler_event->block(cuda_graph::graphGetCurrentStream());
         }
 
+        // A successful dispatch waits for the CUDA token IDs' D2H on this stream.
+        const bool waits_for_tokens = sampler_output_copy.token_ids.defined() && sampler_output_copy.token_ids.is_cuda();
         auto status = processor->dispatch(stream_groups_copy,
                                           {std::move(model_output_copy), std::move(sampler_output_copy), batch_record});
+        bookkeeping->sampler_done = status.ok() && waits_for_tokens;
         if (!status.ok()) {
             RTP_LLM_LOG_ERROR("[normal-stream-async] dispatch (worker) failed: %s", status.ToString().c_str());
         }
-        // dec_guard destructs here, dec'ing each stream's pending count.
     });
 
     // Kineto requires profiler enable/disable on the same thread. Keep finish

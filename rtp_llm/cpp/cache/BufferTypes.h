@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
@@ -14,9 +15,24 @@
 
 namespace rtp_llm {
 
+struct OffloadStorage {
+    uint32_t                   hbm_blocks     = 0;
+    uint32_t                   rows_per_block = 0;
+    std::vector<torch::Tensor> host_planes;
+    std::vector<torch::Tensor> resident_planes;
+    torch::Tensor              generations;
+
+    uint32_t totalBlocks() const {
+        return generations.defined() ? static_cast<uint32_t>(generations.size(0)) : 0;
+    }
+};
+
+using OffloadStoragePtr = std::shared_ptr<const OffloadStorage>;
+
 struct BlockBufferPtrInfo {
     torch::Tensor kv_addr;
     torch::Tensor kv_scale_addr;
+    OffloadStoragePtr offload;
 };
 
 // Dense, immutable all-layer view for one cache group. A group that does not
@@ -28,7 +44,7 @@ public:
 
     explicit CacheLayerLayout(std::vector<BlockBufferPtrInfo> layers): layers_(std::move(layers)) {
         for (const auto& layer : layers_) {
-            active_layer_count_ += layer.kv_addr.defined() ? 1 : 0;
+            active_layer_count_ += layer.kv_addr.defined() || layer.offload != nullptr ? 1 : 0;
         }
     }
 
@@ -47,7 +63,7 @@ public:
     bool hasLayer(size_t layer_id) const {
         RTP_LLM_CHECK_WITH_INFO(
             layer_id < layers_.size(), "CacheLayerLayout invalid layer_id=%zu size=%zu", layer_id, layers_.size());
-        return layers_[layer_id].kv_addr.defined();
+        return layers_[layer_id].kv_addr.defined() || layers_[layer_id].offload != nullptr;
     }
 
     const BlockBufferPtrInfo& at(size_t layer_id) const {
@@ -65,13 +81,10 @@ private:
     size_t                          active_layer_count_ = 0;
 };
 
-// Canonical KV-cache buffer layout: semantic group tag -> dense all-layer
-// layout. CacheTopology is the sole owner of group metadata and numeric group ids.
+// A module layout binds its pool-tagged buffers to one topology.
 class GroupedCacheLayerLayout {
 public:
     using GroupLayouts = std::map<std::string, CacheLayerLayout>;
-
-    GroupedCacheLayerLayout() = default;
 
     GroupedCacheLayerLayout(std::shared_ptr<const CacheTopology> topology, GroupLayouts groups):
         topology_(std::move(topology)), groups_(std::move(groups)) {
@@ -80,15 +93,18 @@ public:
                                 "GroupedCacheLayerLayout group count=%zu topology count=%zu",
                                 groups_.size(),
                                 topology_->groups().size());
+        // Both containers are ordered by group tag.
+        auto it = groups_.begin();
         for (const auto& group_config : topology_->groups()) {
-            const auto it = groups_.find(group_config.tag);
+            const auto& tag = group_config.tag;
             RTP_LLM_CHECK_WITH_INFO(
-                it != groups_.end(), "GroupedCacheLayerLayout missing topology tag=%s", group_config.tag.c_str());
+                it->first == tag, "GroupedCacheLayerLayout missing topology tag=%s", tag.c_str());
             RTP_LLM_CHECK_WITH_INFO(it->second.size() == topology_->layers().size(),
                                     "GroupedCacheLayerLayout tag=%s layer count=%zu topology count=%zu",
                                     group_config.tag.c_str(),
                                     it->second.size(),
                                     topology_->layers().size());
+            ++it;
         }
     }
 

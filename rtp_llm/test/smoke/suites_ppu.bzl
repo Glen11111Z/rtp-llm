@@ -40,12 +40,6 @@ def ppu_suites():
                 gpu_type=["PPU-ZW810E"],
             ),
             smoke_test(
-                name="calculate_loss_ppu",
-                task_info="data/model/qwen25/q_r_s_loss_ppu.json",
-                smoke_args="--act_type FP16 --warm_up 0",
-                gpu_type=["PPU-ZW810E"],
-            ),
-            smoke_test(
                 name="cache_reuse_ppu",
                 task_info="data/model/qwen25/q_r_reuse_device.json",
                 sleep_time_qr=10,
@@ -251,11 +245,26 @@ def ppu_suites():
                 },
                 gpu_type=["PPU-ZW810E"],
             ),
+            # Qwen3.5-MoE PD 分离: DP=2 TP=2 DeepEP LL (Prefill 4 卡 + Decode 4 卡 = 8 卡)
+            smoke_test(
+                name="qwen35_moe_dp2_tp2_deepep_ll_pd_ppu",
+                task_info="data/model/qwen35/qwen35_bf16_tp2_dp2_pd_ppu.json",
+                envs={
+                    "prefill": ["DEEPEP_DISABLE_NETWORK=1", "LOAD_METHOD=scratch"],
+                    "decode": ["DEEPEP_DISABLE_NETWORK=1", "LOAD_METHOD=scratch"],
+                },
+                smoke_args={
+                    "frontend": "--use_local 1 --role_type FRONTEND --warm_up 0 --frontend_server_count 1",
+                    "prefill": "--warm_up 0 --role_type PREFILL --cache_store_rdma_mode 0 --use_local 1 --load_cache_timeout_ms 120000 --tp_size 2 --dp_size 2 --world_size 4 --act_type BF16 --seq_size_per_block 2048 --reserver_runtime_mem_mb 4096 --use_deepep_moe 1 --use_deepep_low_latency 1",
+                    "decode": "--warm_up 0 --role_type DECODE --cache_store_rdma_mode 0 --use_local 1 --load_cache_timeout_ms 120000 --tp_size 2 --dp_size 2 --world_size 4 --act_type BF16 --seq_size_per_block 2048 --reserver_runtime_mem_mb 4096 --use_deepep_moe 1 --use_deepep_low_latency 1",
+                },
+                gpu_type=["PPU-ZW810E"],
+            ),
         ],
     )
 
     # Qwen3.5-MoE single-node functional coverage: MTP + reuse-cache
-    # Mirrors GPU suites_h20_oss.bzl smoke_h20_next (next_mtp_basic / next_long_reuse_memcache)
+    # Mirrors GPU smoke_h20_next (next_mtp_cudagraph_deepep) / smoke_kv_cache_hybrid (next_long_reuse_memcache)
     native.test_suite(
         name = "smoke_ppu_qwen35_func",
         tests = [

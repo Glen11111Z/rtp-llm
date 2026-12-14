@@ -11,11 +11,14 @@ import json
 import logging
 import multiprocessing
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+from unittest import mock
 
 from rtp_llm.test.utils.port_util import PortManager
 from rtp_llm.utils.backend_restart import (
@@ -28,17 +31,26 @@ from rtp_llm.utils.process_lifecycle import arm_parent_death_sigkill
 from rtp_llm.utils.process_manager import ProcessManager
 
 CTX = multiprocessing.get_context("spawn")
+FORK_CTX = multiprocessing.get_context("fork")
+_SLEEP_BIN = shutil.which("sleep") or "/bin/sleep"
+
+
+def _publish_backend_state(path, state):
+    # Readers glob *.json concurrently; publish only after the file is complete.
+    temporary_path = f"{path}.tmp"
+    with open(temporary_path, "w") as f:
+        json.dump(state, f)
+    os.replace(temporary_path, path)
 
 
 def _fake_backend(workdir, node, parent_pid, pipe_writer):
     arm_parent_death_sigkill(parent_pid)
     os.setpgid(0, 0)
-    ranks = [
-        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)"])
-        for _ in range(2)
-    ]
-    with open(os.path.join(workdir, f"backend_{node}_{os.getpid()}.json"), "w") as f:
-        json.dump({"pgid": os.getpgrp(), "ranks": [r.pid for r in ranks]}, f)
+    ranks = [subprocess.Popen([_SLEEP_BIN, "3600"]) for _ in range(2)]
+    _publish_backend_state(
+        os.path.join(workdir, f"backend_{node}_{os.getpid()}.json"),
+        {"pgid": os.getpgrp(), "ranks": [r.pid for r in ranks]},
+    )
     stop = []
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
     signal.signal(signal.SIGTERM, signal.SIG_IGN)  # like the real backend's deferral
@@ -53,19 +65,24 @@ def _fake_backend(workdir, node, parent_pid, pipe_writer):
             for r in ranks:
                 r.kill()
             os._exit(1)
-        time.sleep(0.05)
+        time.sleep(0.01)
 
 
 def _fake_frontend(workdir, node):
     with open(os.path.join(workdir, f"frontend_{node}.pid"), "w") as f:
         f.write(str(os.getpid()))
     while True:
-        time.sleep(1)
+        time.sleep(0.1)
 
 
 def _supervisor(workdir, node, num_nodes, port, limit, backoff_s):
     logging.basicConfig(level=logging.INFO)
-    pm = ProcessManager(shutdown_timeout=10, backend_post_frontend_drain_seconds=0)
+    pm = ProcessManager(
+        shutdown_timeout=10,
+        monitor_interval=0.05,
+        backend_post_frontend_drain_seconds=0,
+    )
+    pm.POST_KILL_REAP_WINDOW = 0.2
     gate = os.path.join(workdir, f"gate_{node}")
     coordinator = RowCoordinator(
         num_nodes,
@@ -73,10 +90,10 @@ def _supervisor(workdir, node, num_nodes, port, limit, backoff_s):
         "127.0.0.1",
         port,
         connect_timeout_s=30,
-        heartbeat_interval_s=0.2,
-        heartbeat_timeout_s=3.0,
+        heartbeat_interval_s=0.1,
+        heartbeat_timeout_s=1.0,
         barrier_timeout_s=20.0,
-        store_op_timeout_s=3.0,
+        store_op_timeout_s=1.0,
     )
     open(os.path.join(workdir, f"connecting_{node}"), "w").close()
     try:
@@ -111,7 +128,7 @@ def _supervisor(workdir, node, num_nodes, port, limit, backoff_s):
     backend, ready = spawn()
     pm.add_process(backend, shutdown_group="backend")
     while not ready():
-        time.sleep(0.05)
+        time.sleep(0.01)
     open(gate, "w").close()
     restarter.arm()
     pm.monitor_and_release_processes()  # exits 1 itself on failure
@@ -134,7 +151,7 @@ def _wait(predicate, timeout=60.0):
     while time.monotonic() < deadline:
         if predicate():
             return True
-        time.sleep(0.1)
+        time.sleep(0.02)
     return False
 
 
@@ -150,10 +167,37 @@ def _alive(pid):
         return False
 
 
-class BackendRestartProcessTest(unittest.TestCase):
-    def setUp(self):
-        import tempfile
+class BackendStatePublicationTest(unittest.TestCase):
+    def test_readers_only_see_complete_backend_state(self):
+        state = {"pgid": 123, "ranks": [124, 125]}
+        with tempfile.TemporaryDirectory() as workdir:
+            path = os.path.join(workdir, "backend_0_123.json")
 
+            def dump_in_parts(value, output):
+                self.assertEqual(glob.glob(os.path.join(workdir, "backend_*.json")), [])
+                encoded = json.dumps(value)
+                output.write(encoded[:1])
+                output.flush()
+                self.assertEqual(glob.glob(os.path.join(workdir, "backend_*.json")), [])
+                output.write(encoded[1:])
+
+            with mock.patch.object(json, "dump", side_effect=dump_in_parts):
+                _publish_backend_state(path, state)
+            self.assertEqual(glob.glob(os.path.join(workdir, "backend_*.json")), [path])
+            with open(path) as published:
+                self.assertEqual(json.load(published), state)
+
+
+class BackendRestartProcessTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # Pre-import TCPStore once before forking supervisors so each forked
+        # supervisor inherits it without repeating `import torch`, while spawned
+        # fake backends/frontends stay lightweight.
+        from torch.distributed import TCPStore  # noqa: F401
+
+    def setUp(self):
         self.workdir = tempfile.mkdtemp()
         self.supervisors = []
 
@@ -180,10 +224,10 @@ class BackendRestartProcessTest(unittest.TestCase):
                 except ProcessLookupError:
                     pass
 
-    def start_row(self, num_nodes=1, limit=2, backoff_s=0.1):
+    def start_row(self, num_nodes=1, limit=2, backoff_s=0.05):
         port = _free_port()
         for node in range(num_nodes):
-            sup = CTX.Process(
+            sup = FORK_CTX.Process(
                 target=_supervisor,
                 args=(self.workdir, node, num_nodes, port, limit, backoff_s),
             )
@@ -254,7 +298,7 @@ class BackendRestartProcessTest(unittest.TestCase):
         (sup,) = self.start_row(backoff_s=30)
         self.kill_rank(0, 0)
         self.assertTrue(_wait(lambda: not os.path.exists(self.path("gate_0")), 15))
-        time.sleep(1)
+        time.sleep(0.15)
         os.kill(sup.pid, signal.SIGTERM)
         sup.join(60)
         self.assertEqual(sup.exitcode, 0)
@@ -306,14 +350,14 @@ class BackendRestartProcessTest(unittest.TestCase):
 
     def test_sigterm_while_waiting_for_part0_exits_zero_without_a_backend(self):
         # part1 starts first and waits for a part0 that never comes; the operator stops it.
-        sup1 = CTX.Process(
+        sup1 = FORK_CTX.Process(
             target=_supervisor,
-            args=(self.workdir, 1, 2, _free_port(), 2, 0.1),
+            args=(self.workdir, 1, 2, _free_port(), 2, 0.05),
         )
         sup1.start()
         self.supervisors.append(sup1)
         self.assertTrue(_wait(lambda: os.path.exists(self.path("connecting_1"))))
-        time.sleep(1.0)  # inside a connect attempt
+        time.sleep(0.2)  # inside a connect attempt
         start = time.monotonic()
         os.kill(sup1.pid, signal.SIGTERM)
         sup1.join(20)

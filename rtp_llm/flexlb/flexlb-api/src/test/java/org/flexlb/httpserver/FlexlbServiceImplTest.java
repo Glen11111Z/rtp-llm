@@ -1,14 +1,17 @@
 package org.flexlb.httpserver;
 
+import org.flexlb.config.KvcmCacheMatchingConfig;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.CodedOutputStream;
 import io.grpc.Context;
 import io.grpc.Status;
+import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import org.flexlb.balance.scheduler.CancelReason;
 import org.flexlb.balance.scheduler.DeliveryClaimKind;
+import org.flexlb.balance.scheduler.RequestScheduler;
 import org.flexlb.balance.scheduler.RequestState;
 import org.flexlb.config.ConfigService;
 import org.flexlb.config.DispatcherConfig;
@@ -26,9 +29,11 @@ import org.flexlb.dao.route.ServiceRoute;
 import org.flexlb.engine.grpc.EngineRpcService;
 import org.flexlb.schedule.grpc.FlexlbScheduleProtocol;
 import org.flexlb.service.RouteService;
+import org.flexlb.service.TheoryCacheHitReporter;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
 import org.flexlb.service.monitor.EngineHealthReporter;
 import org.flexlb.service.monitor.RequestSchedulerReporter;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -61,6 +66,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
@@ -95,7 +102,7 @@ class FlexlbServiceImplTest {
     @ValueSource(strings = {"007", "+7", "-0", "request-a", "9223372036854775808", "8"})
     void rejectsBatchIdsThatCannotMatchTheEngineBeforeRouting(String requestId) {
         FlexlbConfig config = routingConfig();
-        config.setDispatcher(new DispatcherConfig());
+        config.setDispatcher(DispatcherConfig.batch());
         when(configService.loadBalanceConfig()).thenReturn(config);
         StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer =
                 mock(StreamObserver.class);
@@ -123,32 +130,85 @@ class FlexlbServiceImplTest {
     }
 
     @Test
-    void batchGenerationRejectsMissingOrMalformedInputBeforeRouting() {
+    void batchGenerationRequestsMissingInputBeforeSubmittingTheResentRequest() {
         FlexlbConfig config = routingConfig();
-        config.setDispatcher(new DispatcherConfig());
+        config.setDispatcher(DispatcherConfig.batch());
         when(configService.loadBalanceConfig()).thenReturn(config);
+        var scheduler = mock(RequestScheduler.class);
+        when(scheduler.submit(any()))
+                .thenReturn(
+                        CompletableFuture.completedFuture(
+                                Response.buildSuccessResponse(new Response(), true)));
+        var batchService =
+                new FlexlbServiceImpl(
+                        new RouteService(scheduler, mock(TheoryCacheHitReporter.class)),
+                        lbStatusConsistencyService,
+                        engineHealthReporter,
+                        grpcForwarder,
+                        configService,
+                        batchSchedulerReporter,
+                        serverLatencyRecorder,
+                        mock(RequestSchedulerReporter.class));
+        var request = FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder().setRequestId(7L);
+        StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> first =
+                mock(StreamObserver.class);
+        batchService.schedule(request.build(), first);
+        var rejection =
+                ArgumentCaptor.forClass(FlexlbScheduleProtocol.FlexlbScheduleResponsePB.class);
+        verify(first).onNext(rejection.capture());
+        verify(first).onCompleted();
+        assertEquals(
+                StrategyErrorType.GENERATE_INPUT_REQUIRED.getErrorCode(),
+                rejection.getValue().getCode());
+        assertFalse(rejection.getValue().getSuccess());
+        assertFalse(rejection.getValue().getEnqueuedByMaster());
+        assertFalse(rejection.getValue().hasLifecycle());
+        assertEquals(0, rejection.getValue().getServerStatusCount());
+        verifyNoInteractions(scheduler, grpcForwarder);
 
-        for (ByteString input :
-                List.of(ByteString.EMPTY, ByteString.copyFrom(new byte[] {(byte) 0x80}))) {
-            StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer =
-                    mock(StreamObserver.class);
-            service.schedule(
-                    FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder()
-                            .setRequestIdStr("7")
-                            .setGenerateInput(input)
-                            .build(),
-                    observer);
+        var input =
+                EngineRpcService.GenerateInputPB.newBuilder()
+                        .setRequestId(7L)
+                        .build()
+                        .toByteString();
+        StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> resend =
+                mock(StreamObserver.class);
+        batchService.schedule(request.setGenerateInput(input).build(), resend);
 
-            ArgumentCaptor<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> response =
-                    ArgumentCaptor.forClass(FlexlbScheduleProtocol.FlexlbScheduleResponsePB.class);
-            verify(observer).onNext(response.capture());
-            verify(observer).onCompleted();
-            assertFalse(response.getValue().getSuccess());
-            assertEquals(
-                    StrategyErrorType.INVALID_REQUEST.getErrorCode(),
-                    response.getValue().getCode());
-            assertTrue(response.getValue().getErrorMessage().contains("generate_input"));
-        }
+        var submitted = ArgumentCaptor.forClass(BalanceContext.class);
+        verify(scheduler).submit(submitted.capture());
+        assertEquals("7", submitted.getValue().getRequestId());
+        assertEquals(input, submitted.getValue().getGenerateInputPb());
+        verify(resend)
+                .onNext(
+                        argThat(
+                                response ->
+                                        response.getSuccess() && response.getEnqueuedByMaster()));
+        verify(resend).onCompleted();
+    }
+
+    @Test
+    void batchGenerationRejectsMalformedInputBeforeRouting() {
+        FlexlbConfig config = routingConfig();
+        config.setDispatcher(DispatcherConfig.batch());
+        when(configService.loadBalanceConfig()).thenReturn(config);
+        StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer =
+                mock(StreamObserver.class);
+        service.schedule(
+                FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder()
+                        .setRequestIdStr("7")
+                        .setGenerateInput(ByteString.copyFrom(new byte[] {(byte) 0x80}))
+                        .build(),
+                observer);
+
+        var response =
+                ArgumentCaptor.forClass(FlexlbScheduleProtocol.FlexlbScheduleResponsePB.class);
+        verify(observer).onNext(response.capture());
+        verify(observer).onCompleted();
+        assertFalse(response.getValue().getSuccess());
+        assertEquals(
+                StrategyErrorType.INVALID_REQUEST.getErrorCode(), response.getValue().getCode());
+        assertTrue(response.getValue().getErrorMessage().contains("generate_input"));
         verifyNoInteractions(routeService, grpcForwarder);
     }
 
@@ -156,7 +216,7 @@ class FlexlbServiceImplTest {
     @ValueSource(longs = {7L, 9007199254740993L, Long.MIN_VALUE, Long.MAX_VALUE})
     void batchRoutingKeepsLargeEngineIdsAsExactStrings(long requestId) {
         FlexlbConfig config = routingConfig();
-        config.setDispatcher(new DispatcherConfig());
+        config.setDispatcher(DispatcherConfig.batch());
         when(configService.loadBalanceConfig()).thenReturn(config);
         when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(false);
         when(routeService.route(any()))
@@ -186,7 +246,7 @@ class FlexlbServiceImplTest {
     @Test
     void batchEncoderRoutingDoesNotRequireAnEngineGenerationPayload() {
         FlexlbConfig config = routingConfig();
-        config.setDispatcher(new DispatcherConfig());
+        config.setDispatcher(DispatcherConfig.batch());
         when(configService.loadBalanceConfig()).thenReturn(config);
         when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(false);
         when(routeService.route(any()))
@@ -210,7 +270,7 @@ class FlexlbServiceImplTest {
     }
 
     @Test
-    void scheduleKeepsOriginalNumericIdWhenStringIdDiffers() {
+    void nonBatchScheduleKeepsIdsWithoutRetainingGenerateInput() {
         when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(false);
         when(routeService.route(any()))
                 .thenReturn(
@@ -222,8 +282,7 @@ class FlexlbServiceImplTest {
                 FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder()
                         .setRequestId(123)
                         .setRequestIdStr("007")
-                        .addScheduleRoles(
-                                FlexlbScheduleProtocol.ScheduleRolePB.SCHEDULE_ROLE_ENCODER)
+                        .setGenerateInput(ByteString.copyFromUtf8("ignored in NON_BATCH"))
                         .build(),
                 mock(StreamObserver.class));
 
@@ -231,6 +290,7 @@ class FlexlbServiceImplTest {
         verify(routeService).route(context.capture());
         assertEquals("007", context.getValue().getRequestId());
         assertEquals(123L, context.getValue().getOriginalNumericRequestId());
+        assertNull(context.getValue().getGenerateInputPb());
     }
 
     @ParameterizedTest
@@ -928,7 +988,8 @@ class FlexlbServiceImplTest {
                         ? new Response()
                         : Response.error(
                                 StrategyErrorType.RESOURCE_EXHAUSTED,
-                                AdmissionRejectReason.RESOURCE_EXHAUSTED);
+                                AdmissionRejectReason.RESOURCE_EXHAUSTED)
+                .withExhaustedRole(RoleType.DECODE );
         if (success) {
             response.setSuccess(true);
             response.setCode(200);
@@ -975,7 +1036,9 @@ class FlexlbServiceImplTest {
             verify(observer).onNext(captor.capture());
             assertEquals(8431, captor.getValue().getCode());
             assertEquals(
-                    "admission capacity is temporarily exhausted",
+                    FlexlbScheduleProtocol.ScheduleRolePB.SCHEDULE_ROLE_DECODE,
+                    captor.getValue().getExhaustedRole());
+            assertEquals( "admission capacity is temporarily exhausted",
                     captor.getValue().getErrorMessage());
         }
     }
@@ -1348,6 +1411,11 @@ class FlexlbServiceImplTest {
 
         verify(routeService, never()).route(any());
         verify(grpcForwarder).forwardScheduleToMaster(request);
+        verify(grpcForwarder)
+                .forwardCompensatingCancelToMaster(
+                        argThat(cancel -> cancel.getRequestIdStr().equals("12348")),
+                        eq("10.0.0.2:7001"),
+                        any());
         verifyNoMoreInteractions(grpcForwarder);
         ArgumentCaptor<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> captor =
                 ArgumentCaptor.forClass(FlexlbScheduleProtocol.FlexlbScheduleResponsePB.class);
@@ -1360,6 +1428,41 @@ class FlexlbServiceImplTest {
         assertPvContains("\"scheduleOrigin\":\"FORWARD_FAILED\"");
         assertPvContains("\"requestExpiresAtMs\":");
         assertPvContains("\"realMasterHost\":\"10.0.0.2:7001\"");
+    }
+
+    @Test
+    void transportCancellationBeforeForwardResultCompensatesOnceWithoutAReply() {
+        when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(true);
+        when(lbStatusConsistencyService.isMaster()).thenReturn(false);
+        CompletableFuture<FlexlbGrpcForwarder.MasterForwardResult> pending =
+                new CompletableFuture<>();
+        when(grpcForwarder.forwardScheduleToMaster(any())).thenReturn(pending);
+        when(grpcForwarder.forwardCompensatingCancelToMaster(any(), anyString(), any()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        ServerCallStreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer = mock();
+        var request =
+                FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder()
+                        .setRequestIdStr("forwarded-before-cancel")
+                        .build();
+        service.schedule(request, observer);
+        var handler = ArgumentCaptor.forClass(Runnable.class);
+        verify(observer).setOnCancelHandler(handler.capture());
+        handler.getValue().run();
+        verify(grpcForwarder, never()).forwardCompensatingCancelToMaster(any(), anyString(), any());
+
+        pending.complete(
+                FlexlbGrpcForwarder.MasterForwardResult.failed(
+                        Status.CANCELLED.asRuntimeException(), "original:7001"));
+        handler.getValue().run();
+
+        verify(grpcForwarder)
+                .forwardCompensatingCancelToMaster(
+                        argThat(
+                                cancel ->
+                                        cancel.getRequestIdStr().equals("forwarded-before-cancel")),
+                        eq("original:7001"),
+                        any());
+        verify(routeService, never()).route(any());
     }
 
     @Test
@@ -2009,12 +2112,25 @@ class FlexlbServiceImplTest {
             verify(serverLatencyRecorder, never()).recordCompletion(any(), anyLong());
             verify(engineHealthReporter, never()).reportRequestPayload(any());
 
-            // The interceptor owns the span lifecycle; nothing is exported yet.
-            assertEquals(0, exporter.spans.size());
+            // The interceptor still owns the Schedule server span.
+            assertEquals(
+                    0,
+                    exporter.spans.stream()
+                            .filter(
+                                    data ->
+                                            data.getKind()
+                                                    == io.opentelemetry.api.trace.SpanKind.SERVER)
+                            .count());
             org.flexlb.telemetry.FlexlbTrace.finish(serverSpan, null);
 
-            assertEquals(1, exporter.spans.size());
-            io.opentelemetry.sdk.trace.data.SpanData span = exporter.spans.get(0);
+            io.opentelemetry.sdk.trace.data.SpanData span =
+                    exporter.spans.stream()
+                            .filter(
+                                    candidate ->
+                                            candidate.getKind()
+                                                    == io.opentelemetry.api.trace.SpanKind.SERVER)
+                            .findFirst()
+                            .orElseThrow();
             assertEquals(
                     io.opentelemetry.api.trace.StatusCode.ERROR, span.getStatus().getStatusCode());
             assertEquals(
@@ -2027,7 +2143,15 @@ class FlexlbServiceImplTest {
                             .get(
                                     io.opentelemetry.api.common.AttributeKey.longKey(
                                             "flexlb.schedule.code")));
-            assertTrue(span.getEvents().isEmpty());
+            assertEquals(
+                    List.of("flexlb.request.received", "flexlb.response.ready"),
+                    span.getEvents().stream().map(event -> event.getName()).toList());
+            assertFalse(
+                    exporter.spans.stream()
+                            .anyMatch(
+                                    data ->
+                                            data.getName()
+                                                    .equals("rtp_llm.flexlb.request.received")));
         } finally {
             org.flexlb.telemetry.FlexlbTrace.configure(null, "");
             sdk.close();
@@ -2044,7 +2168,11 @@ class FlexlbServiceImplTest {
                                 io.opentelemetry.sdk.trace.export.SimpleSpanProcessor.create(
                                         exporter))
                         .build()) {
-            var span = provider.get("test").spanBuilder("schedule").startSpan();
+            var span =
+                    provider.get("test")
+                            .spanBuilder("schedule")
+                            .setSpanKind(io.opentelemetry.api.trace.SpanKind.SERVER)
+                            .startSpan();
             when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(true);
             when(lbStatusConsistencyService.isMaster()).thenReturn(false);
             when(grpcForwarder.forwardScheduleToMaster(any()))
@@ -2065,8 +2193,14 @@ class FlexlbServiceImplTest {
                                                     .build(),
                                             mock(StreamObserver.class)));
             org.flexlb.telemetry.FlexlbTrace.finishWithGrpcStatus(span, "OK", 0, true);
-            assertEquals(1, exporter.spans.size());
-            var data = exporter.spans.get(0);
+            var data =
+                    exporter.spans.stream()
+                            .filter(
+                                    candidate ->
+                                            candidate.getKind()
+                                                    == io.opentelemetry.api.trace.SpanKind.SERVER)
+                            .findFirst()
+                            .orElseThrow();
             assertEquals(
                     io.opentelemetry.api.trace.StatusCode.ERROR, data.getStatus().getStatusCode());
             assertEquals(
@@ -2079,8 +2213,53 @@ class FlexlbServiceImplTest {
                             .get(
                                     io.opentelemetry.api.common.AttributeKey.longKey(
                                             "flexlb.schedule.code")));
-            assertTrue(data.getEvents().isEmpty());
+            assertFalse(
+                    data.getEvents().stream()
+                            .anyMatch(event -> event.getName().contains("rejected")));
             verify(routeService, never()).route(any());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void traceRecordsSelectedVitGrpcAddressOnlyForVitOnlySchedule(boolean vitOnly) {
+        ServerStatus vit = new ServerStatus();
+        vit.setRole(RoleType.VIT);
+        vit.setServerIp("10.0.0.30");
+        vit.setHttpPort(8000);
+        vit.setGrpcPort(30461);
+        Response response = new Response();
+        response.setSuccess(true);
+        response.setCode(200);
+        response.setServerStatus(List.of(vit));
+        when(routeService.route(any())).thenReturn(CompletableFuture.completedFuture(response));
+
+        RecordingExporter exporter = new RecordingExporter();
+        try (var provider =
+                io.opentelemetry.sdk.trace.SdkTracerProvider.builder()
+                        .addSpanProcessor(
+                                io.opentelemetry.sdk.trace.export.SimpleSpanProcessor.create(
+                                        exporter))
+                        .build()) {
+            var span = provider.get("test").spanBuilder("Schedule").startSpan();
+            var request =
+                    FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder()
+                            .setRequestId(991L)
+                            .setVitRouteOnly(vitOnly)
+                            .build();
+            Context.current()
+                    .withValue(
+                            org.flexlb.interceptor.GrpcTraceInterceptor.OTEL_CONTEXT_KEY,
+                            io.opentelemetry.context.Context.root().with(span))
+                    .run(() -> service.schedule(request, mock(StreamObserver.class)));
+            span.end();
+
+            assertEquals(
+                    vitOnly ? "10.0.0.30:30461" : null,
+                    exporter.spans
+                            .getFirst()
+                            .getAttributes()
+                            .get(org.flexlb.telemetry.FlexlbTrace.VIT_ADDRESS));
         }
     }
 
@@ -2172,7 +2351,9 @@ class FlexlbServiceImplTest {
         assertEquals(200L, capturedRequest.getBlockCacheKeys().get(1));
         assertEquals(2048L, capturedRequest.getSeqLen());
         assertEquals(Request.DEFAULT_GENERATE_TIMEOUT_MS, capturedRequest.getGenerateTimeout());
-        assertEquals(capturedCtx.getStartTime() + 3_600_000L, capturedCtx.getRequestExpiresAtMs());
+        assertEquals(
+                capturedCtx.getConfig().queueScheduler().resolveExpiresAtMs(capturedCtx.getStartTime()),
+                capturedCtx.getRequestExpiresAtMs());
     }
 
     @Test
@@ -2195,6 +2376,34 @@ class FlexlbServiceImplTest {
         assertEquals(
                 StrategyErrorType.INVALID_REQUEST.getErrorCode(), response.getValue().getCode());
         verify(routeService, never()).route(any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0L, -4L})
+    void kvcmScheduleAllowsOmittedBlockSizeAndRejectsNegativeSize(long size) {
+        var config = routingConfig();
+        config.setCacheMatching(new KvcmCacheMatchingConfig());
+        when(configService.loadBalanceConfig()).thenReturn(config);
+        when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(false);
+        if (size == 0L) {
+            when(routeService.route(any())).thenReturn(CompletableFuture.completedFuture(
+                    Response.buildErrorResponse(StrategyErrorType.RESOURCE_EXHAUSTED, "test")));
+        }
+        var request = FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder()
+                .setRequestIdStr("kvcm-keys").addBlockCacheKeys(101L);
+        if (size != 0L) { request.setCacheKeyBlockSize(size); }
+        StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer = mock(StreamObserver.class);
+        service.schedule(request.build(), observer);
+        if (size == 0L) {
+            ArgumentCaptor<BalanceContext> context = ArgumentCaptor.forClass(BalanceContext.class);
+            verify(routeService).route(context.capture());
+            assertEquals(List.of(101L), context.getValue().getRequest().getBlockCacheKeys());
+        } else {
+            verify(routeService, never()).route(any());
+            var response = ArgumentCaptor.forClass(FlexlbScheduleProtocol.FlexlbScheduleResponsePB.class);
+            verify(observer).onNext(response.capture());
+            assertEquals(StrategyErrorType.INVALID_REQUEST.getErrorCode(), response.getValue().getCode());
+        }
     }
 
     @Test
@@ -2253,6 +2462,58 @@ class FlexlbServiceImplTest {
     }
 
     @Test
+    void queueTimeoutIsTightenedByExpectedMaxTtlAndRequestReadyTime() {
+        FlexlbConfig queueConfig =
+                ConfigService.parse(
+                        """
+                {
+                  "scheduler":{"type":"QUEUE","queueTimeoutMs":60000,
+                    "ordering":{"type":"FIFO"}},
+                  "dispatcher":{"type":"NON_BATCH"},
+                  "requestLifecycle":{"request":{"timeoutMs":3600000},"decision":{"lifetime":2}}
+                }
+                """);
+        when(configService.loadBalanceConfig()).thenReturn(queueConfig);
+        when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(false);
+        ArgumentCaptor<BalanceContext> context = ArgumentCaptor.forClass(BalanceContext.class);
+        Response response = new Response();
+        response.setSuccess(true);
+        response.setCode(200);
+        when(routeService.route(context.capture()))
+                .thenReturn(CompletableFuture.completedFuture(response));
+
+        long readyTimeMs = System.currentTimeMillis() - 1_500L;
+        service.schedule(
+                FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder()
+                        .setRequestIdStr("100003")
+                        .setExpectedMaxTtlMs(10_000L)
+                        .setRequestReadyTimeMs(readyTimeMs)
+                        .build(),
+                mock(StreamObserver.class));
+
+        BalanceContext captured = context.getValue();
+        assertEquals(10_000L, captured.getRequest().getExpectedMaxTtlMs());
+        assertEquals(readyTimeMs, captured.getRequest().getRequestReadyTimeMs());
+        assertEquals(readyTimeMs + 10_000L, captured.getRequestExpiresAtMs());
+
+        // Larger upstream expected TTL is still bounded by FlexLB's configured queueTimeoutMs.
+        ArgumentCaptor<BalanceContext> cappedContext = ArgumentCaptor.forClass(BalanceContext.class);
+        when(routeService.route(cappedContext.capture()))
+                .thenReturn(CompletableFuture.completedFuture(response));
+        long nowMs = System.currentTimeMillis();
+        service.schedule(
+                FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder()
+                        .setRequestIdStr("100004")
+                        .setExpectedMaxTtlMs(120_000L)
+                        .setRequestReadyTimeMs(nowMs - 500L)
+                        .build(),
+                mock(StreamObserver.class));
+
+        BalanceContext capped = cappedContext.getValue();
+        assertEquals(capped.getStartTime() + 60_000L, capped.getRequestExpiresAtMs());
+    }
+
+    @Test
     void directModeHasNoSchedulingTimeout() {
         FlexlbConfig directConfig =
                 ConfigService.parse(
@@ -2277,6 +2538,8 @@ class FlexlbServiceImplTest {
                         .setRequestIdStr("100002")
                         .setGenerateTimeout(1L)
                         .setRequestTimeMs(1L)
+                        .setExpectedMaxTtlMs(5_000L)
+                        .setRequestReadyTimeMs(System.currentTimeMillis())
                         .build(),
                 mock(StreamObserver.class));
 
@@ -2340,7 +2603,7 @@ class FlexlbServiceImplTest {
 
     private static FlexlbConfig routingConfig() {
         FlexlbConfig config = org.flexlb.mock.TestFlexlbConfigs.create();
-        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.setDispatcher(PriorityQueueFixture.smoothCostOrderedNonBatch());
         return config;
     }
 
@@ -2468,8 +2731,14 @@ class FlexlbServiceImplTest {
                                 }
                             })
                     .join();
-            assertEquals(1, exporter.spans.size());
-            var data = exporter.spans.getFirst();
+            var data =
+                    exporter.spans.stream()
+                            .filter(
+                                    candidate ->
+                                            candidate.getKind()
+                                                    == io.opentelemetry.api.trace.SpanKind.SERVER)
+                            .findFirst()
+                            .orElseThrow();
             assertEquals(
                     success
                             ? io.opentelemetry.api.trace.StatusCode.OK

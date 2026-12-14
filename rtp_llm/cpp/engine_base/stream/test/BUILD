@@ -73,6 +73,9 @@ cc_test(
     srcs = [
         "GenerateStreamStateTest.cc",
     ],
+    # -Wl,--wrap only intercepts calls within the same link unit, so
+    # libstream -> libcache calls require static linking here.
+    linkstatic = True,
     data = [],
     copts = test_copts,
     deps = test_deps,

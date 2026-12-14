@@ -77,10 +77,15 @@ def cuda13_suites():
             # mega_moe_se case on this same CP2/DP2 page-RR topology.
             smoke_test(
                 name="smoke_v4_flash_0731_pd_cp2ep2_dp2ep2_dspark_cprr_async_xgrammar_json_sm100",
+                # Golden refreshed for flash-mla==1.0.0+db0745d.cu132 (queries 18-21 JSON weather fields).
                 task_info="data/model/deepseek_v4/q_r_v4_flash_0731_pd_cp2ep2_dp2ep2_dspark_async_xgrammar_json_sm100_arm.json",
                 sleep_time_qr=10,
                 data=["//rtp_llm/flexlb:flexlb_jar", "//rtp_llm/flexlb:smoke_java_runtime"],
-                test_envs={"SMOKE_START_FLEXLB_MASTER": "1"},
+                test_envs={
+                    "SMOKE_START_FLEXLB_MASTER": "1",
+                    "SMOKE_FLEXLB_SCHEDULER_TYPE": "QUEUE",
+                    "SMOKE_FLEXLB_QUEUE_TIMEOUT_MS": "180000",
+                },
                 smoke_args={
                     "frontend": "--role_type FRONTEND --use_local 1 --warm_up 0 --act_type BF16 --max_seq_len 8192 --seq_size_per_block 256 --prefill_cp_size 2 --prefill_cp_kv_cache_sharded 1 --cp_rotate_method PREFILL_CP --think_mode 1",
                     # Leave enough KV space for HCA state and the 8K context after the CRC workspace.
@@ -103,7 +108,6 @@ def cuda13_suites():
                         "ENABLE_LEGACY_MEMORY_CONNECTOR_FALLBACK=0",
                         "CP_FORCE_SINGLE_PREFILL=0",
                         "PREFILL_CP_KV_CACHE_SHARDED=1",
-                        "RTP_LLM_DEVICE_INPUT=1",
                         "DG_JIT_CPP_STANDARD=20",
                         "DG_MEGA_MOE_NVLINK_BARRIER_TIMEOUT_SECS=300",
                         "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,large_segment_size_mb:1024",
@@ -123,8 +127,6 @@ def cuda13_suites():
                         "MODEL_EVAL_VARIANT=fp8_kv_cache",
                         "OMP_NUM_THREADS=8",
                         "RTP_LLM_STREAM_ASYNC=1",
-                        "RTP_LLM_DROP_BROAD_SYNC=1",
-                        "RTP_LLM_DEVICE_INPUT=1",
                         "RTP_LLM_MTP_ASYNC_PREPARE=0",
                         "DG_JIT_CPP_STANDARD=20",
                         "THINK_MODE=1",
@@ -142,6 +144,7 @@ def cuda13_suites():
     native.test_suite(
         name = "smoke_cuda13_x86",
         tests = [
+            "//rtp_llm/test/smoke/kimi_k3:kimi_k31_single",
             # CRC write/read regression with real HOST reuse in two prefix
             # regimes; DEVICE/DISK/remote reuse are disabled so each second
             # query must reload HOST blocks. The fixture carries the
@@ -163,12 +166,8 @@ def cuda13_suites():
                     "decode": "--memory_cache_max_descriptors_per_transfer_batch 32 --max_seq_len 12288 --enable_cuda_graph 1 --act_type BF16 --tp_size 1 --dp_size 2 --ep_size 2 --moe_strategy mega_moe_se --world_size 2 --seq_size_per_block 256 --kernel_seq_size_per_block 128 --role_type DECODE --cache_store_rdma_mode 0 --use_local 1 --reuse_cache 1 --enable_device_cache 0 --enable_memory_cache 0 --enable_disk_cache 0 --enable_remote_cache 0 --use_deepep_moe 1 --use_deepep_low_latency 1 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 49152 --fp8_kv_cache 1 --sp_type dspark --gen_num_per_cycle 3 --sp_model_type deepseek_v4_dspark --sp_checkpoint_path /mnt/nas1/hf/DeepSeek-V4-Flash-DSpark --sp_act_type bf16 --think_mode 0 --enable_fp32_lm_head 0 --cp_rotate_method PREFILL_CP --prefill_cp_kv_cache_sharded 1 --prefill_cp_size 2",
                 },
                 envs = {
-                    "prefill": [
-                        "DSV4_USE_FRAMEWORK_KV=1",
-                        "DG_JIT_CPP_STANDARD=20",
-                        "LOG_LEVEL=DEBUG",
-                    ],
-                    "decode": ["DSV4_USE_FRAMEWORK_KV=1", "DG_JIT_CPP_STANDARD=20", "LOG_LEVEL=DEBUG"],
+                    "prefill": ["DSV4_USE_FRAMEWORK_KV=1", "DG_JIT_CPP_STANDARD=20"],
+                    "decode": ["DSV4_USE_FRAMEWORK_KV=1", "DG_JIT_CPP_STANDARD=20"],
                 },
                 gpu_type = [cuda13_x86_test_gpu()],
                 sleep_time_qr = 10,
@@ -197,4 +196,143 @@ def cuda13_suites():
             ),
         ],
         tags = ["manual"],
+    )
+
+    # Frontend, a real FlexLB master, separate prefill/decode, and two ViT workers.
+    # Five real requests with the same image check that FlexLB keeps sending
+    # image computation to the ViT that already owns the cached embeddings.
+    smoke_test(
+        name = "qwen3_vl_pd_multi_vit_cache_affinity",
+        task_info = "data/model/qwen_vl/q_r_pd_multi_vit_cache_affinity.json",
+        smoke_args = {
+            "frontend": "--act_type BF16 --role_type FRONTEND --max_seq_len 4096 --use_local 1 --warm_up 0",
+            "prefill": "--act_type BF16 --role_type PREFILL --tp_size 1 --world_size 1 --max_seq_len 4096 --kv_cache_mem_mb 1024 --load_cache_timeout_ms 120000 --cache_store_rdma_mode 0 --use_local 1 --warm_up 0 --enable_cuda_graph 0",
+            "decode": "--act_type BF16 --role_type DECODE --tp_size 1 --world_size 1 --max_seq_len 4096 --kv_cache_mem_mb 1024 --load_cache_timeout_ms 120000 --cache_store_rdma_mode 0 --use_local 1 --warm_up 0 --enable_cuda_graph 0",
+            "vit_0": "--act_type BF16 --tp_size 1 --world_size 1 --use_local 1 --use_local_preprocess 1 --warm_up 0",
+            "vit_1": "--act_type BF16 --tp_size 1 --world_size 1 --use_local 1 --use_local_preprocess 1 --warm_up 0",
+        },
+        envs = {
+            "vit_0": ["MM_CACHE_GPU_MAX_BYTES=2147483648", "MM_CACHE_CPU_MAX_BYTES=2147483648"],
+            "vit_1": ["MM_CACHE_GPU_MAX_BYTES=2147483648", "MM_CACHE_CPU_MAX_BYTES=2147483648"],
+        },
+        data = ["//rtp_llm/flexlb:flexlb_jar", "//rtp_llm/flexlb:smoke_java_runtime"],
+        gpu_type = ["SM103_CU13"],
+        sleep_time_qr = 2,
+        test_envs = {
+            "SMOKE_START_FLEXLB_MASTER": "1",
+            "SMOKE_ASSERT_VIT_CACHE_AFFINITY": "1",
+            "SMOKE_AFFINITY_RECHECK_DELAY_SECONDS": "125",
+        },
+    )
+
+    custom_smoke_test(
+        name = "deepseek_v41_flash_ced_dspark_pd_cp2_dp2_sm100_arm",
+        main = "deepseek_v41_full_contract_test.py",
+        smoke_args = "--tp_size 2 --ep_size 2 --dp_size 1 --world_size 4 --act_type BF16 --fp8_kv_cache 1 --seq_size_per_block 256 --kernel_seq_size_per_block 128 --max_seq_len 4096 --max_context_batch_size 1 --concurrency_limit 4 --reuse_cache 1 --load_method fastsafetensors --reserver_runtime_mem_mb 24576 --cache_store_rdma_mode 0 --use_local 1 --load_cache_timeout_ms 120000 --prefill_cp_kv_cache_sharded 1 --prefill_cp_size 2 --sp_type dspark --sp_model_type deepseek_v41_dspark --sp_act_type BF16 --gen_num_per_cycle 3 --resident_weights_mode dev",
+        gpu_type = ["SM100_ARM_CU13"],
+        tags = ["dsv41_cuda13", "model_contract", "pd_contract", "dspark_contract"],
+        # Cold-path budget: the two ~94 GiB engram shards stage under NAS
+        # contention from the concurrent lane tests (the 0731 case loads the
+        # same 476 GB checkpoint in parallel), which stretches the measured
+        # solo cold run (~1777s) past 3600s; same cold-NAS-variance reason
+        # v4_pro carries 3600 over the 1800 default.
+        test_envs = {
+            "RTP_TEST_WATCHDOG_SECONDS": "5400",
+            "SMOKE_ASSERT_FLEXLB_TWO_ROUND_TTL": "1",
+        },
+        data = [
+            "//rtp_llm:sdk",
+            "//rtp_llm/flexlb:flexlb_jar",
+            "//rtp_llm/flexlb:smoke_java_runtime",
+            ":smoke_framework_srcs",
+            "data/model/deepseek_v41/full_feature_cp2_dp2.json",
+            "deepseek_v41_contract_test.py",
+            "deepseek_v41_pd_contract_test.py",
+            "deepseek_v41_dspark_contract_test.py",
+        ],
+        deps = ["//rtp_llm/resident_weights"],
+    )
+
+    custom_smoke_test(
+        name = "deepseek_v41_flash_tp4_ep4_graph_sm100_arm",
+        main = "deepseek_v41_contract_test.py",
+        smoke_args = "--tp_size 4 --ep_size 4 --dp_size 1 --world_size 4 --act_type BF16 --fp8_kv_cache 1 --seq_size_per_block 128 --max_seq_len 4096 --max_context_batch_size 1 --concurrency_limit 4 --enable_cuda_graph 1 --reuse_cache 1 --load_method fastsafetensors --reserver_runtime_mem_mb 32768",
+        gpu_type = ["SM100_ARM_CU13"],
+        tags = ["dsv41_cuda13", "model_contract"],
+        data = ["//rtp_llm:sdk"],
+    )
+
+    custom_smoke_test(
+        name = "deepseek_v41_flash_ced_bounded_pd_cp2_tp2_sm100_arm",
+        main = "deepseek_v41_pd_contract_test.py",
+        smoke_args = "--tp_size 2 --ep_size 2 --dp_size 1 --world_size 4 --act_type BF16 --fp8_kv_cache 1 --seq_size_per_block 256 --kernel_seq_size_per_block 128 --max_seq_len 4096 --max_context_batch_size 1 --concurrency_limit 4 --reuse_cache 1 --load_method fastsafetensors --reserver_runtime_mem_mb 32768 --cache_store_rdma_mode 0 --use_local 1 --load_cache_timeout_ms 120000 --prefill_cp_kv_cache_sharded 1 --prefill_cp_size 2",
+        gpu_type = ["SM100_ARM_CU13"],
+        tags = ["dsv41_cuda13", "model_contract", "pd_contract"],
+        data = ["//rtp_llm:sdk", "deepseek_v41_contract_test.py"],
+    )
+
+    custom_smoke_test(
+        name = "deepseek_v41_flash_dspark_tp4_ep4_graph_sm100_arm",
+        main = "deepseek_v41_dspark_contract_test.py",
+        smoke_args = "--tp_size 4 --ep_size 4 --dp_size 1 --world_size 4 --act_type BF16 --fp8_kv_cache 1 --seq_size_per_block 128 --max_seq_len 4096 --max_context_batch_size 1 --concurrency_limit 4 --enable_cuda_graph 1 --reuse_cache 1 --load_method fastsafetensors --reserver_runtime_mem_mb 32768 --sp_type dspark --sp_model_type deepseek_v41_dspark --sp_act_type BF16 --gen_num_per_cycle 3 --decode_capture_config 1,2,4",
+        gpu_type = ["SM100_ARM_CU13"],
+        tags = ["dsv41_cuda13", "model_contract", "dspark_contract"],
+        data = ["//rtp_llm:sdk", "deepseek_v41_contract_test.py"],
+    )
+
+    custom_smoke_test(
+        name = "glm5_mtp_offload_model_test",
+        main = "glm5_mtp_offload_test.py",
+        args = ["Glm5MtpOffloadTest.test_native_pd"],
+        smoke_args = "--world_size 2",
+        gpu_type = ["SM103_CU13"],
+        tags = ["model_contract", "pd_contract"],
+        data = ["//rtp_llm:sdk"],
+    )
+
+    custom_smoke_test(
+        name = "dsv4_sparse_kv_offload_accuracy_model_test",
+        main = "dsv4_sparse_kv_offload_accuracy_test.py",
+        args = ["Dsv4SparseKVOffloadAccuracyTest.test_full_model_dspark_pd"],
+        smoke_args = "--world_size 4",
+        gpu_type = ["SM103_CU13"],
+        tags = ["model_contract", "pd_contract", "accuracy_contract"],
+        data = ["//rtp_llm:sdk"],
+    )
+
+    custom_smoke_test(
+        name = "sparse_kv_offload_accuracy_model_test",
+        main = "sparse_kv_offload_test.py",
+        args = [
+            "SparseKVOffloadModelTest.test_glm_fp8_accuracy",
+            "SparseKVOffloadModelTest.test_deepseek_v32_accuracy",
+        ],
+        smoke_args = "--world_size 2",
+        gpu_type = ["SM103_CU13"],
+        tags = ["model_contract", "pd_contract", "accuracy_contract"],
+        data = ["//rtp_llm:sdk"],
+    )
+
+    custom_smoke_test(
+        name = "sparse_kv_offload_model_test",
+        main = "sparse_kv_offload_test.py",
+        args = [
+            "SparseKVOffloadModelTest.test_glm_fp8",
+            "SparseKVOffloadModelTest.test_glm_bf16",
+            "SparseKVOffloadModelTest.test_deepseek_v32",
+        ],
+        smoke_args = "--world_size 2",
+        gpu_type = ["SM103_CU13"],
+        tags = ["model_contract", "pd_contract"],
+        data = ["//rtp_llm:sdk"],
+    )
+
+    custom_smoke_test(
+        name = "glm53_sparse_kv_offload_model_test",
+        main = "sparse_kv_offload_test.py",
+        args = ["SparseKVOffloadModelTest.test_glm53"],
+        smoke_args = "--world_size 2",
+        gpu_type = ["SM103_CU13"],
+        tags = ["model_contract", "pd_contract"],
+        data = ["//rtp_llm:sdk"],
     )

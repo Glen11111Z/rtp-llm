@@ -249,7 +249,8 @@ void P2PConnectorResourceStore::markCancelled(const std::string& unique_key, int
 
 void P2PConnectorResourceStore::markTerminal(const std::string& unique_key,
                                              int64_t request_deadline_ms,
-                                             TerminalReason reason) {
+                                             TerminalReason reason,
+                                             const ErrorInfo& publication_error) {
     std::optional<int64_t>                                    request_id;
     std::optional<PrefillResultStore::SideChannelData> retired;
     {
@@ -269,9 +270,15 @@ void P2PConnectorResourceStore::markTerminal(const std::string& unique_key,
             }
         }
         if (!it->second.terminal) {
+            if (publication_error.hasError()) {
+                if (auto entry = it->second.active_read.lock()) {
+                    entry->publication_failure.record(publication_error);
+                }
+            }
             it->second.terminal = true;
             it->second.terminal_expire_at_ms = currentTimeMs() + kTombstoneRetentionMs;
         }
+        it->second.active_read.reset();
         // request_states_ owns the replay fence; retire the payload row now.
         retired             = result_store_.eraseRequest(unique_key);
         request_deadline_ms = it->second.request_deadline_ms;
@@ -333,6 +340,7 @@ std::shared_ptr<P2PConnectorResourceEntry> P2PConnectorResourceStore::waitAndSte
     auto entry = resource_map_.at(unique_key);
     auto& current = request_states_.at(unique_key);
     current.consumed = true;
+    current.active_read = entry;
     entry->deadline_ms = current.deadlineMs();
     resource_map_.erase(unique_key);
     reportMetrics(false, false, entry->add_time_us);
@@ -355,6 +363,7 @@ void P2PConnectorResourceStore::checkTimeout(int64_t now_ms) {
             state.scheduled_deadline_ms = 0;
             if (!state.terminal) {
                 state.terminal = true;
+                state.active_read.reset();
                 state.terminal_expire_at_ms = now_ms + kTombstoneRetentionMs;
                 if (auto data = result_store_.eraseRequest(it->first)) {
                     retired.push_back(std::move(*data));

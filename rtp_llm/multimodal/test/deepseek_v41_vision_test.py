@@ -140,14 +140,14 @@ class DeepSeekV41VisionBackendTest(unittest.TestCase):
 class V41VisionEmbeddingTest(TestCase):
     @classmethod
     def setUpClass(cls):
-        if not torch.cuda.is_available():
-            raise RuntimeError("V4.1 real-weight vision embedding tests require CUDA")
         model = os.environ.get("DSV41_MODEL_PATH")
         if not model:
             raise unittest.SkipTest(
                 "DSV41_MODEL_PATH not set; real-weight vision tests run where "
                 "the V4.1 checkpoint is available (GB200 lanes / local runs)"
             )
+        if not torch.cuda.is_available():
+            raise RuntimeError("V4.1 real-weight vision embedding tests require CUDA")
         model = Path(model)
         source = model / "inference/vision.py"
         if hashlib.sha256(source.read_bytes()).hexdigest() != VISION_SHA256:

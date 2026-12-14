@@ -5,7 +5,11 @@
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <unistd.h>
 
+#include "rtp_llm/cpp/cache/CacheConfigCreator.h"
+#include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/model_rpc/PrefillRpcServer.h"
 #include "rtp_llm/cpp/model_rpc/RemoteRpcServiceImpl.h"
 #include "rtp_llm/cpp/model_rpc/PDRequestUtils.h"
@@ -17,6 +21,36 @@
 
 namespace rtp_llm {
 
+namespace {
+
+class PeerInfoEngine: public EngineBase {
+public:
+    PeerInfoEngine(const CacheConfig& cache_config, const ParallelismConfig& parallelism):
+        EngineBase(EngineInitParams{}) {
+        resource_context_.cache_manager =
+            std::make_shared<KVCacheManager>(cache_config, false, nullptr, KVCacheConfig{}, parallelism);
+    }
+
+    GenerateStreamPtr enqueue(const std::shared_ptr<GenerateInput>&) override {
+        return {};
+    }
+    void         enqueue(GenerateStreamPtr&) override {}
+    absl::Status startLoop() override {
+        return absl::OkStatus();
+    }
+    absl::Status stop() override {
+        return absl::OkStatus();
+    }
+    absl::StatusOr<GenerateStreamPtr> preRun(const std::shared_ptr<GenerateInput>&, preRunMode) override {
+        return absl::UnimplementedError("unused in peer layout test");
+    }
+    KVCacheInfo getCacheStatusInfo(int64_t, bool) override {
+        return {};
+    }
+};
+
+}  // namespace
+
 TEST(PrefillRpcServerTest, NullGenerateRequestReturnsInvalidParamsBeforeEngineAccess) {
     PrefillRpcServer server;
     const auto status = server.GenerateStreamCall(nullptr, nullptr, nullptr);
@@ -24,35 +58,6 @@ TEST(PrefillRpcServerTest, NullGenerateRequestReturnsInvalidParamsBeforeEngineAc
     ErrorDetailsPB details;
     ASSERT_TRUE(details.ParseFromString(status.error_details()));
     EXPECT_EQ(details.error_code(), static_cast<int>(ErrorCode::INVALID_PARAMS));
-}
-
-TEST(PrefillRpcServerTest, GetPeerInfoReturnsOnlySelectedPeerLayoutWithoutWorkerAddresses) {
-    PrefillRpcServer server;
-    auto&            pc = server.maga_init_params_.parallelism_config;
-    pc.tp_size          = 4;
-    pc.dp_size          = 3;
-    pc.dp_rank          = 2;
-    // No worker address list is needed to report the selected endpoint's layout.
-    for (auto method : {CPRotateMethod::DISABLED,
-                        CPRotateMethod::UNKNOWN,
-                        CPRotateMethod::PREFILL_CP,
-                        CPRotateMethod::ALL_GATHER,
-                        CPRotateMethod::ALL_GATHER_WITH_OVERLAP,
-                        CPRotateMethod::ALLTOALL}) {
-        pc.prefill_cp_config.method = method;
-        for (bool sharded : {false, true}) {
-            pc.prefill_cp_config.kv_cache_sharded = sharded;
-            grpc::ServerContext   context;
-            GetPeerInfoRequestPB  request;
-            GetPeerInfoResponsePB response;
-            ASSERT_TRUE(server.GetPeerInfo(&context, &request, &response).ok());
-            EXPECT_EQ(response.tp_size(), 4);
-            const bool physical_cp = method == CPRotateMethod::ALL_GATHER
-                                     || method == CPRotateMethod::ALL_GATHER_WITH_OVERLAP
-                                     || method == CPRotateMethod::ALLTOALL;
-            EXPECT_EQ(response.cp_size(), physical_cp && sharded ? 4 : 1);
-        }
-    }
 }
 
 TEST(PrefillRpcServerTest, GetPeerInfoRejectsInvalidTpSize) {
@@ -64,6 +69,52 @@ TEST(PrefillRpcServerTest, GetPeerInfoRejectsInvalidTpSize) {
     const auto            status = server.GetPeerInfo(&context, &request, &response);
     ASSERT_FALSE(status.ok());
     EXPECT_NE(status.error_message().find("invalid tp_size=0"), std::string::npos);
+}
+
+TEST(PrefillRpcServerTest, GetPeerInfoReportsPhysicalCacheSharding) {
+    struct Case {
+        int            tp_size;
+        CPRotateMethod method;
+        bool           page_rr;
+        int            cp_size;
+    };
+    const Case cases[] = {
+        {4, CPRotateMethod::DISABLED, true, 4},
+        {4, CPRotateMethod::DISABLED, false, 1},
+        {4, CPRotateMethod::ALL_GATHER, false, 4},
+        {1, CPRotateMethod::DISABLED, true, 1},
+    };
+    ModelConfig model;
+    model.num_layers                          = 1;
+    model.data_type                           = DataType::TYPE_BF16;
+    model.attn_config.use_mla                 = true;
+    model.attn_config.kv_lora_rank            = 16;
+    model.attn_config.rope_head_dim           = 8;
+    model.attn_config.tokens_per_block        = 4096;
+    model.attn_config.kernel_tokens_per_block = 128;
+    KVCacheSpecDesc spec;
+    spec.tag                  = "full";
+    spec.cache_type           = KVCacheSpecType::MultiHeadLatentAttention;
+    model.kv_cache_spec_descs = {{spec}};
+
+    for (const auto& c : cases) {
+        PrefillRpcServer server;
+        auto&            pc                   = server.maga_init_params_.parallelism_config;
+        pc.role_type                          = RoleType::PREFILL;
+        pc.tp_size                            = c.tp_size;
+        pc.prefill_cp_config.method           = c.method;
+        pc.prefill_cp_config.kv_cache_sharded = true;
+        model.use_page_rr_kv_cache            = c.page_rr;
+        const auto cache_config               = CacheConfigCreator::createWarmupConfig(model, pc);
+        server.engine_                        = std::make_shared<PeerInfoEngine>(cache_config, pc);
+
+        grpc::ServerContext   context;
+        GetPeerInfoRequestPB  request;
+        GetPeerInfoResponsePB response;
+        ASSERT_TRUE(server.GetPeerInfo(&context, &request, &response).ok());
+        EXPECT_EQ(response.tp_size(), c.tp_size);
+        EXPECT_EQ(response.cp_size(), c.cp_size);
+    }
 }
 
 TEST(PrefillRpcServerTest, OnflightScopeTracksStepAndCleansOnReturn) {
@@ -398,7 +449,7 @@ protected:
         std::vector<std::weak_ptr<GenerateStream>> batch_streams;
     };
 
-    void startEngine(LocalRpcServer& server, RoleType role) {
+    void startEngine(LocalRpcServer& server, RoleType role, MockModel::ForwardHook forward_hook = {}) {
         CustomConfig config;
         config.role_type = role;
         ModelConfig model_config;
@@ -409,7 +460,7 @@ protected:
         auto previous = std::move(NormalExecutor::test_model_factory);
         autil::ScopeGuard restore([&] { NormalExecutor::test_model_factory = std::move(previous); });
         NormalExecutor::test_model_factory = [&](const GptModelInitParams&) {
-            auto model = std::make_unique<OneSlotModel>(model_config.vocab_size);
+            auto model = std::make_unique<OneSlotModel>(model_config.vocab_size, std::move(forward_hook));
             model_ = model.get();
             return model;
         };
@@ -417,6 +468,7 @@ protected:
         ASSERT_NE(model_, nullptr);
         ASSERT_TRUE(engine_->startLoop().ok());
         server.engine_ = engine_;
+        server.maga_init_params_.model_config_ = params.model_config_;
         server.maga_init_params_.pd_sep_config.role_type = role;
         server.meta_ = std::make_shared<RpcServerRuntimeMeta>();
     }
@@ -438,6 +490,89 @@ protected:
     OneSlotModel* model_ = nullptr;
     std::shared_ptr<CountingEngine> engine_;
 };
+
+TEST_F(BatchCaptureTest, StartupWarmupRunsColdPrefillWithoutDecoding) {
+    class WarmupServer: public PrefillRpcServer {
+    public:
+        bool peer_allowed = true;
+
+    protected:
+        bool isConfiguredWorkerPeer(grpc::ServerContext*) const override {
+            return peer_allowed;
+        }
+    };
+    auto server_ptr = std::make_shared<WarmupServer>();
+    auto& server = *server_ptr;
+    constexpr int    prompt = 3;
+    std::atomic<int> prefill_tokens{0};
+    std::atomic<int> other_forwards{0};
+    ASSERT_NO_FATAL_FAILURE(startEngine(server, RoleType::PREFILL, [&](const GptModelInputs& inputs) {
+        if (!inputs.warmup && !inputs.is_fake_stream) {
+            if (inputs.skip_lm_head && inputs.sequence_lengths.numel() == 0) {
+                prefill_tokens.fetch_add(inputs.combo_tokens.numel());
+            } else {
+                other_forwards.fetch_add(1);
+            }
+        }
+    }));
+    server.maga_init_params_.model_config_.model_type  = "glm_5";
+    server.maga_init_params_.runtime_config.warm_up = true;
+    server.maga_init_params_.runtime_config.model_warm_up = true;
+
+    const char* variable = "RTP_LLM_STARTUP_WARMUP_HEALTH_GATE_FILE";
+    const char* previous = std::getenv(variable);
+    std::string saved    = previous ? previous : "";
+    auto path = ::testing::TempDir() + "/prefill-startup-warmup-XXXXXX";
+    int fd = ::mkstemp(path.data());
+    ASSERT_GE(fd, 0);
+    ::close(fd);
+    autil::ScopeGuard restore([&] {
+        ::unlink(path.c_str());
+        if (previous) {
+            ::setenv(variable, saved.c_str(), 1);
+        } else {
+            ::unsetenv(variable);
+        }
+    });
+    ASSERT_EQ(::setenv(variable, path.c_str(), 1), 0);
+    grpc::ServerContext context;
+    StartupPrefillWarmupRequestPB request;
+    request.set_request_id(301);
+    request.set_input_tokens(prompt);
+    EXPECT_EQ(server.runStartupPrefillWarmup(&context, request).error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+    ASSERT_EQ(::unlink(path.c_str()), 0);
+    server.peer_allowed = false;
+    EXPECT_EQ(server.runStartupPrefillWarmup(&context, request).error_code(), grpc::StatusCode::PERMISSION_DENIED);
+    server.peer_allowed = true;
+    request.set_input_tokens(1000);
+    ErrorDetailsPB details;
+    auto failure = server.runStartupPrefillWarmup(&context, request);
+    ASSERT_FALSE(failure.ok());
+    ASSERT_TRUE(details.ParseFromString(failure.error_details()));
+    EXPECT_EQ(details.error_code(), static_cast<int>(ErrorCode::EXCEEDS_KV_CACHE_MAX_LEN));
+    EXPECT_EQ(prefill_tokens.load(), 0);
+
+    RemoteRpcServiceImpl service;
+    service.prefill_server_ = server_ptr;
+    service.local_server_   = server_ptr;
+    grpc::ServerBuilder builder;
+    int                 port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&service);
+    auto rpc_server = builder.BuildAndStart();
+    ASSERT_NE(rpc_server, nullptr);
+    autil::ScopeGuard shutdown([&] { rpc_server->Shutdown(); });
+    auto stub = RpcService::NewStub(grpc::CreateChannel("127.0.0.1:" + std::to_string(port),
+                                                        grpc::InsecureChannelCredentials()));
+    grpc::ClientContext client;
+    client.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(15));
+    EmptyPB response;
+    request.set_input_tokens(prompt);
+    const auto status = stub->RunStartupPrefillWarmup(&client, request, &response);
+    ASSERT_TRUE(status.ok()) << status.error_message();
+    EXPECT_EQ(prefill_tokens.load(), prompt);
+    EXPECT_EQ(other_forwards.load(), 0);
+}
 
 TEST_F(BatchCaptureTest, FusionBatchPreservesBackpressureAndReleasesRejectedStream) {
     LocalRpcServer server;

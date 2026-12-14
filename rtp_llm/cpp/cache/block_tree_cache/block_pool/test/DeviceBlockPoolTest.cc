@@ -1,5 +1,6 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/DeviceBlockPool.h"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <type_traits>
@@ -8,6 +9,11 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+
+
+#if USING_CUDA
+#include <ATen/cuda/CachingHostAllocator.h>
+#endif
 
 // Build the device pool config from the lightweight cache-config test helpers
 // (cache_config_test_utils + DeviceBlockPoolConfigHelper) rather than BlockPoolTestHelper,
@@ -35,7 +41,7 @@ std::shared_ptr<DeviceBlockPoolConfig> makeConfig() {
                                                                                 /*size_per_head=*/64);
     cache_config.finalizeBlockNums(kBlockNum, rtp_llm::RuntimeConfig{});
     auto config = std::make_shared<DeviceBlockPoolConfig>(
-        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.topology().groups().front()));
+        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.groups().front()));
     config->pool_name                 = "device";
     config->use_device_malloc_backing = true;
     return config;
@@ -53,9 +59,9 @@ std::shared_ptr<DeviceBlockPoolConfig> makeMixedScaleConfig() {
     plain_cfg.finalizeBlockNums(kBlockNum, rtp_llm::RuntimeConfig{});
 
     DeviceBlockPoolConfig scaled_pool =
-        DeviceBlockPoolConfigHelper::createConfigForGroup(scaled_cfg, scaled_cfg.topology().groups().front());
+        DeviceBlockPoolConfigHelper::createConfigForGroup(scaled_cfg, scaled_cfg.groups().front());
     DeviceBlockPoolConfig plain_pool =
-        DeviceBlockPoolConfigHelper::createConfigForGroup(plain_cfg, plain_cfg.topology().groups().front());
+        DeviceBlockPoolConfigHelper::createConfigForGroup(plain_cfg, plain_cfg.groups().front());
 
     MemoryLayoutConfig l0    = scaled_pool.memory_layouts[0];
     MemoryLayoutConfig l1    = plain_pool.memory_layouts[0];
@@ -72,13 +78,39 @@ std::shared_ptr<DeviceBlockPoolConfig> makeMixedScaleConfig() {
     return config;
 }
 
+std::shared_ptr<DeviceBlockPoolConfig> makeOffloadConfig(bool padded = false, uint32_t total = 6, uint32_t hbm = 2) {
+    KVCacheSpecPtr spec;
+    if (padded) {
+        KVCacheSpecDesc desc;
+        desc.tag                          = "global_kv_1";
+        desc.cache_type                   = OpaqueKV;
+        desc.entry_elems                  = 288;
+        desc.entry_dtype                  = TYPE_UINT8;
+        desc.entry_count_mode             = OpaqueBlockEntryCountMode::KERNEL_BLOCK_COMPRESSED;
+        desc.compression_ratio            = 8;
+        desc.block_stride_bytes_alignment = 8192;
+        SpecBuildContext ctx;
+        ctx.seq_size_per_block      = 256;
+        ctx.kernel_tokens_per_block = 128;
+        spec                        = SpecBuilder::build(desc, ctx);
+    } else {
+        spec                            = test::makeResolvedMlaSpec(TYPE_BF16, 512, 64, 256, "default");
+        spec->kernel_seq_size_per_block = 128;
+    }
+    auto cache    = test::makeSingleGroupCacheConfig(spec, CacheGroupType::FULL, 2, total);
+    cache.use_mla = true;
+    cache.tiered_cache_configs.emplace(spec->tag, TieredCacheConfig{total, hbm, padded ? 17u : 129u});
+    return std::make_shared<DeviceBlockPoolConfig>(
+        DeviceBlockPoolConfigHelper::createConfigForGroup(cache, cache.group(spec->tag)));
+}
+
 CacheConfig makeMtpCacheConfig() {
     CacheConfig main = rtp_llm::test::makeSimpleMhaCacheConfig(
         /*layer_num=*/2, /*block_num=*/3, /*seq_size_per_block=*/1, TYPE_FP16, /*local_head_num_kv=*/1, 64);
     for (int module = 0; module < 2; ++module) {
-        const auto draft = std::make_shared<CacheConfig>(rtp_llm::test::makeSimpleMhaCacheConfig(
-            /*layer_num=*/1, /*block_num=*/4 + module, /*seq_size_per_block=*/1, TYPE_FP16, 1, 64));
-        main.mtp_sub_configs.push_back(main.mergeMTPModule(*draft, module, main.layer_num));
+        const auto draft = rtp_llm::test::makeSimpleMhaCacheConfig(
+            /*layer_num=*/1, /*block_num=*/4 + module, /*seq_size_per_block=*/1, TYPE_FP16, 1, 64);
+        main.addDraftTopology(draft.moduleTopology(0).groups(), draft.moduleTopology(0).layers());
     }
     main.finalizeBlockNums(/*baseline_block_num=*/3, rtp_llm::RuntimeConfig{});
     return main;
@@ -100,6 +132,231 @@ TEST(DeviceBlockPoolTest, InitKeepsBlockZeroInvalid) {
     auto block = pool.malloc();
     ASSERT_TRUE(block.has_value());
     EXPECT_NE(*block, 0);
+}
+
+TEST(DeviceBlockPoolTest, OffloadReusesFreedHbmBeforeUnallocatedHostBlocks) {
+    DeviceBlockPool pool(makeOffloadConfig(false, 20, 10));
+    ASSERT_TRUE(pool.init());
+    auto hbm = pool.malloc(8);
+    ASSERT_TRUE(hbm.has_value());
+    EXPECT_EQ(*hbm, (BlockIdList{1, 2, 3, 4, 5, 6, 7, 8}));
+    pool.incRef(*hbm);
+    auto spill = pool.malloc(2);
+    ASSERT_TRUE(spill.has_value());
+    EXPECT_EQ(*spill, (BlockIdList{9, 10}));
+    pool.incRef(*spill);
+    pool.decRef(*hbm);
+
+    auto recycled = pool.malloc(4);
+    ASSERT_TRUE(recycled.has_value());
+    EXPECT_EQ(*recycled, (BlockIdList{1, 2, 3, 4}));
+    pool.incRef(*recycled);
+    pool.decRef(*recycled);
+    pool.decRef(*spill);
+    EXPECT_EQ(pool.freeBlocksNum(), 19u);
+}
+
+TEST(DeviceBlockPoolTest, StaticOffloadHotCachePreallocatesBackingForBothAllocators) {
+    for (bool device_malloc : {false, true}) {
+        auto config                        = makeOffloadConfig();
+        config->use_device_malloc_backing  = device_malloc;
+        config->offload->max_selected_rows = 65536;
+        DeviceBlockPool pool(config);
+        ASSERT_TRUE(pool.init());
+        const auto& storages = pool.allLayerOffloadStorage();
+        const auto  bytes    = pool.offloadDeviceSizeBytes();
+        ASSERT_GT(bytes, 0u);
+        for (const auto& storage : storages) {
+            storage->resident_planes[0].fill_(17);
+            EXPECT_TRUE(storage->resident_planes[0].eq(17).all().item<bool>());
+        }
+    }
+}
+
+TEST(DeviceBlockPoolTest, OffloadNativePlanesAndSegmentBoundaries) {
+    for (const bool raw_device : {false, true}) {
+        auto config                       = makeOffloadConfig();
+        config->use_device_malloc_backing = raw_device;
+        DeviceBlockPool pool(config);
+        auto*           allocator = at::getHostAllocator(at::kCUDA);
+        const auto      before    = allocator->get_stats();
+        ASSERT_TRUE(pool.init());
+        const auto after = allocator->get_stats();
+        EXPECT_EQ(after.active_bytes.current, before.active_bytes.current);
+        EXPECT_EQ(pool.offloadHostSizeBytes(), 2u * 4 * 256 * 576 * 2);
+        const auto& storages = pool.allLayerOffloadStorage();
+        ASSERT_EQ(storages.size(), 2u);
+        EXPECT_EQ(storages[0]->generations.data_ptr(), storages[1]->generations.data_ptr());
+        EXPECT_EQ(storages[0]->generations.scalar_type(), torch::kInt64);
+        EXPECT_EQ(storages[0]->generations.numel(), 6);
+        EXPECT_FALSE(pool.validBlock(0));
+        for (int owner = 0; owner < 2; ++owner) {
+            const auto& storage = *storages[owner];
+            EXPECT_EQ(storage.rows_per_block, 256u);
+            EXPECT_EQ(storage.resident_planes[0].size(1), 128);
+            const auto& gpu  = storage.resident_planes[0];
+            const auto& host = storage.host_planes[0];
+            EXPECT_EQ(gpu.sizes().vec(), (std::vector<int64_t>{6, 128, 576}));
+            EXPECT_EQ(host.sizes().vec(), (std::vector<int64_t>{8, 128, 576}));
+            EXPECT_EQ(gpu.scalar_type(), torch::kBFloat16);
+            EXPECT_TRUE(gpu.is_cuda());
+            EXPECT_FALSE(host.is_cuda());
+            EXPECT_TRUE(host.is_pinned());
+            EXPECT_EQ(gpu.narrow(0, 0, 2).count_nonzero().item<int64_t>(), 0);
+            const size_t block_bytes = 256 * 576 * 2;
+            for (int block = 0; block < 6; ++block) {
+                const auto buffers = pool.convertIndexToBuffer(owner, block);
+                ASSERT_EQ(buffers.size(), 1u);
+                const auto& actual = buffers[0];
+                EXPECT_EQ(actual.is_cuda, block < 2);
+                const auto&  base  = block < 2 ? gpu : host;
+                const size_t local = block < 2 ? block : block - 2;
+                EXPECT_EQ(actual.addr, static_cast<char*>(base.data_ptr()) + local * block_bytes);
+                EXPECT_EQ(actual.size_bytes, block_bytes);
+            }
+        }
+        EXPECT_EQ(pool.blockSizeBytes(), 2u * 256 * 576 * 2);
+        EXPECT_GT(pool.getTotalSizeBytes(), config->total_size_bytes);
+        EXPECT_ANY_THROW(pool.allLayerCacheBase());
+    }
+}
+
+TEST(DeviceBlockPoolTest, OffloadPreservesPagePaddingAndHostLocalOffsets) {
+    DeviceBlockPool pool(makeOffloadConfig(true));
+    ASSERT_TRUE(pool.init());
+    const auto& storage = *pool.allLayerOffloadStorage()[0];
+    EXPECT_EQ(storage.rows_per_block, 32u);
+    EXPECT_EQ(storage.resident_planes[0].size(1), 16);
+    const auto& host = storage.host_planes[0];
+    EXPECT_EQ(host.sizes().vec(), (std::vector<int64_t>{8, 16, 288}));
+    EXPECT_EQ(host.strides().vec(), (std::vector<int64_t>{8192, 288, 1}));
+    EXPECT_EQ(host.scalar_type(), torch::kUInt8);
+    EXPECT_EQ(pool.convertIndexToBuffer(0, 2)[0].addr, host.data_ptr());
+    EXPECT_EQ(pool.convertIndexToBuffer(0, 3)[0].addr, static_cast<char*>(host.data_ptr()) + 16384);
+    EXPECT_EQ(pool.convertIndexToBuffer(0, 3)[0].size_bytes, 16384u);
+    EXPECT_EQ(pool.convertIndexToBuffer(0, 0, 4, 2)[0].size_bytes, 16384u);
+}
+
+TEST(DeviceBlockPoolTest, OffloadReallocationChangesGenerationButReferencesDoNot) {
+    DeviceBlockPool pool(makeOffloadConfig());
+    ASSERT_TRUE(pool.init());
+    const auto blocks = pool.malloc(5);
+    ASSERT_TRUE(blocks.has_value());
+    pool.incRef(*blocks);
+    EXPECT_EQ(pool.takeOffloadVersionUpdates().size(), 5u);
+    pool.incRef(2);
+    pool.decRef(2);
+    EXPECT_TRUE(pool.takeOffloadVersionUpdates().empty());
+    pool.decRef(2);
+    const auto reused = pool.malloc();
+    ASSERT_TRUE(reused.has_value());
+    EXPECT_EQ(*reused, 2);
+    pool.incRef(*reused);
+    const auto updates = pool.takeOffloadVersionUpdates();
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].first, 2);
+    EXPECT_EQ(updates[0].second, 2);
+    pool.markOffloadOverwrite({2});
+    pool.markOffloadOverwrite({2});
+    const auto overwritten = pool.takeOffloadVersionUpdates();
+    ASSERT_EQ(overwritten.size(), 1u);
+    EXPECT_EQ(overwritten[0].second, 4);
+    pool.decRef(*blocks);
+}
+
+TEST(DeviceBlockPoolTest, OffloadDonorTransferChangesGeneration) {
+    DeviceBlockPool pool(makeOffloadConfig());
+    ASSERT_TRUE(pool.init());
+    const auto blocks = pool.malloc(5);
+    ASSERT_TRUE(blocks.has_value());
+    pool.incRef(*blocks);
+    (void)pool.takeOffloadVersionUpdates();
+    BlockIndicesType replacements;
+    int              required = -1;
+    ASSERT_TRUE(pool.tryReplaceRequestReferences({{2, 1, 0}}, 1, replacements, required));
+    EXPECT_EQ(required, 0);
+    EXPECT_EQ(replacements, (BlockIndicesType{2}));
+    const auto updates = pool.takeOffloadVersionUpdates();
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].first, 2);
+    EXPECT_EQ(updates[0].second, 2);
+    pool.decRef(*blocks);
+}
+
+TEST(DeviceBlockPoolTest, OffloadViewsRetainBackingAndSupportNoHostBlocks) {
+    OffloadStoragePtr storage;
+    {
+        auto config                       = makeOffloadConfig(false, 2);
+        config->use_device_malloc_backing = true;
+        config->offload_version_owner     = false;
+        DeviceBlockPool pool(config);
+        ASSERT_TRUE(pool.init());
+        storage = pool.allLayerOffloadStorage()[0];
+        EXPECT_EQ(storage->host_planes[0].size(0), 0);
+        EXPECT_TRUE(storage->host_planes[0].is_pinned());
+        EXPECT_TRUE(pool.takeOffloadVersionUpdates().empty());
+    }
+    storage->resident_planes[0].fill_(17);
+    EXPECT_TRUE(storage->resident_planes[0].eq(17).all().item<bool>());
+}
+
+TEST(DeviceBlockPoolTest, OffloadMultiPlaneSupportsZeroHostBlocks) {
+    KVCacheSpecDesc desc;
+    desc.tag              = "csa_kv";
+    desc.cache_type       = OpaqueKV;
+    desc.entry_elems      = 584;
+    desc.entry_dtype      = TYPE_UINT8;
+    desc.entry_count_mode = OpaqueBlockEntryCountMode::KERNEL_BLOCK_COMPRESSED;
+    desc.compression_ratio = 4;
+    SpecBuildContext ctx;
+    ctx.seq_size_per_block      = 256;
+    ctx.kernel_tokens_per_block = 64;
+    const auto spec             = SpecBuilder::build(desc, ctx);
+    ASSERT_EQ(spec->entryLayout().planes.size(), 2u);
+    auto cache = test::makeSingleGroupCacheConfig(spec, CacheGroupType::FULL, 2, 2);
+    cache.use_mla = true;
+    cache.tiered_cache_configs.emplace(spec->tag, TieredCacheConfig{2, 2, 64});
+    auto config = std::make_shared<DeviceBlockPoolConfig>(
+        DeviceBlockPoolConfigHelper::createConfigForGroup(cache, cache.group(spec->tag)));
+    DeviceBlockPool pool(config);
+    ASSERT_TRUE(pool.init());
+    ASSERT_EQ(pool.allLayerOffloadStorage().size(), 2u);
+    for (const auto& storage : pool.allLayerOffloadStorage()) {
+        ASSERT_EQ(storage->host_planes.size(), 2u);
+        ASSERT_EQ(storage->resident_planes.size(), 2u);
+        for (size_t p = 0; p < 2; ++p) {
+            EXPECT_EQ(storage->host_planes[p].size(0), 0);
+            EXPECT_TRUE(storage->host_planes[p].is_pinned());
+            EXPECT_EQ(storage->host_planes[p].strides().vec(), storage->resident_planes[p].strides().vec());
+            EXPECT_EQ(storage->host_planes[p].size(1), storage->resident_planes[p].size(1));
+            EXPECT_EQ(storage->host_planes[p].size(2), storage->resident_planes[p].size(2));
+        }
+    }
+}
+
+TEST(DeviceBlockPoolTest, OffloadWithoutAllocatedStorageInitializesVersionTracking) {
+    auto config                       = makeOffloadConfig(false, 6, 2);
+    config->allocate_storage          = false;
+    config->physical_block_count      = 6;
+    config->offload_version_owner     = true;
+    DeviceBlockPool pool(config);
+    ASSERT_TRUE(pool.init());
+    EXPECT_TRUE(pool.allLayerOffloadStorage().empty());
+    const auto blocks = pool.malloc(2);
+    ASSERT_TRUE(blocks.has_value());
+    pool.incRef(*blocks);
+    const auto updates = pool.takeOffloadVersionUpdates();
+    ASSERT_EQ(updates.size(), 2u);
+    for (const auto& [block_id, version] : updates) {
+        EXPECT_GT(block_id, 0);
+        EXPECT_EQ(version, 1);
+    }
+    pool.markOffloadOverwrite({blocks->front()});
+    const auto overwritten = pool.takeOffloadVersionUpdates();
+    ASSERT_EQ(overwritten.size(), 1u);
+    EXPECT_EQ(overwritten.front().first, blocks->front());
+    EXPECT_EQ(overwritten.front().second, 2);
+    pool.decRef(*blocks);
 }
 
 TEST(DeviceBlockPoolTest, ConstructorRejectsInvalidConfigMatrix) {
@@ -147,43 +404,34 @@ TEST(DeviceBlockPoolTest, ConstructorRejectsInvalidConfigMatrix) {
     }
 }
 
-TEST(DeviceBlockPoolTest, MultiLayoutMtpConfigUsesMainBlockCountAndGlobalLayerMapping) {
-    CacheConfig cache_config = makeMtpCacheConfig();
-    ASSERT_EQ(cache_config.group("default").block_num, 3u);
-    ASSERT_EQ(cache_config.mtp_sub_configs.size(), 2u);
-    ASSERT_EQ(cache_config.mtp_sub_configs[0]->group("default").block_num, 3u);
-    ASSERT_EQ(cache_config.mtp_sub_configs[1]->group("default").block_num, 3u);
+TEST(DeviceBlockPoolTest, MtpModulesHaveIndependentPoolsAndLocalLayers) {
+    const auto config = makeMtpCacheConfig();
+    ASSERT_EQ(config.moduleCount(), 3u);
+    std::vector<std::unique_ptr<DeviceBlockPool>> pools;
+    std::vector<void*>                            addresses;
+    for (size_t model_id = 0; model_id < config.moduleCount(); ++model_id) {
+        auto pool_config = std::make_shared<DeviceBlockPoolConfig>(
+            DeviceBlockPoolConfigHelper::createConfigForGroup(config, config.groups().at(model_id)));
+        pool_config->use_device_malloc_backing = true;
+        ASSERT_EQ(pool_config->physical_block_count, 3u);
+        ASSERT_EQ(pool_config->memory_layouts.size(), 1u);
+        EXPECT_EQ(pool_config->memory_layouts.front().layer_num, model_id == 0 ? 2u : 1u);
 
-    auto config = std::make_shared<DeviceBlockPoolConfig>(
-        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.topology().groups().front()));
-    config->use_device_malloc_backing = true;
-    ASSERT_EQ(config->physical_block_count, 3u);
-    ASSERT_EQ(config->memory_layouts.size(), 3u);
-    EXPECT_EQ(config->memory_layouts[0].layer_num, 2u);
-    EXPECT_EQ(config->memory_layouts[1].layer_num, 1u);
-    EXPECT_EQ(config->memory_layouts[2].layer_num, 1u);
-    for (const auto& layout : config->memory_layouts) {
-        EXPECT_EQ(layout.block_num, 3u);
+        auto pool = std::make_unique<DeviceBlockPool>(pool_config);
+        ASSERT_TRUE(pool->init());
+        EXPECT_TRUE(pool->usesDedicatedDeviceAllocation());
+        EXPECT_GE(pool->getAllocationSizeBytes(), pool->getTotalSizeBytes());
+        const auto block = pool->malloc();
+        ASSERT_TRUE(block.has_value());
+        // DeviceBlockPool sees the pool-local layout; allocator maps module layers.
+        const auto address = pool->convertIndexToAddr(0, *block).kv_addr;
+        ASSERT_NE(address, nullptr);
+        for (const auto earlier : addresses) {
+            EXPECT_NE(address, earlier);
+        }
+        addresses.push_back(address);
+        pools.push_back(std::move(pool));
     }
-
-    DeviceBlockPool pool(config);
-    ASSERT_TRUE(pool.init());
-    EXPECT_TRUE(pool.usesDedicatedDeviceAllocation());
-    EXPECT_GE(pool.getAllocationSizeBytes(), pool.getTotalSizeBytes());
-    const long page_size = sysconf(_SC_PAGESIZE);
-    ASSERT_GT(page_size, 0);
-    EXPECT_EQ(pool.getAllocationSizeBytes() % static_cast<size_t>(page_size), 0u);
-    auto block = pool.malloc();
-    ASSERT_TRUE(block.has_value());
-
-    const auto main_addr = pool.convertIndexToAddr(/*global_layer_id=*/0, *block);
-    const auto mtp1_addr = pool.convertIndexToAddr(/*global_layer_id=*/2, *block);
-    const auto mtp2_addr = pool.convertIndexToAddr(/*global_layer_id=*/3, *block);
-    ASSERT_NE(main_addr.kv_addr, nullptr);
-    ASSERT_NE(mtp1_addr.kv_addr, nullptr);
-    ASSERT_NE(mtp2_addr.kv_addr, nullptr);
-    EXPECT_NE(main_addr.kv_addr, mtp1_addr.kv_addr);
-    EXPECT_NE(mtp1_addr.kv_addr, mtp2_addr.kv_addr);
 }
 
 TEST(DeviceBlockPoolTest, ConvertIndexToBufferReturnsBlockInfo) {
@@ -592,6 +840,64 @@ TEST(DeviceBlockPoolTest, MallocAllocatesLowestBlockFirst) {
     EXPECT_EQ(*b1, 1);
     EXPECT_EQ(*b2, 2);
     EXPECT_EQ(*b3, 3);
+}
+
+TEST(DeviceBlockPoolTest, InitFillBytePrefillsBackingBuffer) {
+    auto config            = makeConfig();
+    config->init_fill_byte = static_cast<uint8_t>(0x38);
+    DeviceBlockPool pool(config);
+    ASSERT_TRUE(pool.init());
+
+    const auto kv_bases = pool.allLayerCacheBase();
+    ASSERT_FALSE(kv_bases.empty());
+    for (const auto& tensor : kv_bases) {
+        ASSERT_TRUE(tensor.defined());
+        auto bytes = tensor.view(torch::kUInt8).to(torch::kCPU);
+        EXPECT_TRUE(torch::all(bytes == 0x38).item<bool>());
+    }
+}
+
+TEST(DeviceBlockPoolTest, MallocForSequenceHonorsHbmShareDenominatorAndTierAffinity) {
+    // HBM blocks: [1..6] (6 free), Host blocks: [7..11] (5 free).
+    DeviceBlockPool pool(makeOffloadConfig(/*padded=*/false, /*total=*/12, /*hbm=*/7));
+    ASSERT_TRUE(pool.init());
+
+    // New short sequence (2 <= 6 / 3): allocates HBM blocks [1, 2]. Free HBM -> 4.
+    const auto short_init = pool.mallocForSequence(2, 2, 0, 3);
+    ASSERT_TRUE(short_init.has_value());
+    EXPECT_EQ(*short_init, (BlockIdList{1, 2}));
+
+    // New long sequence (2 > 4 / 3): allocates Host blocks [7, 8]. Free Host -> 3.
+    const auto long_init = pool.mallocForSequence(2, 2, 0, 3);
+    ASSERT_TRUE(long_init.has_value());
+    EXPECT_EQ(*long_init, (BlockIdList{7, 8}));
+
+    // Extending Host sequence (last_block=8 >= 7) stays on Host [9] despite free HBM.
+    const auto long_ext = pool.mallocForSequence(1, 3, 8, 3);
+    ASSERT_TRUE(long_ext.has_value());
+    EXPECT_EQ(*long_ext, (BlockIdList{9}));
+
+    // Extending HBM sequence (last_block=2 < 7) stays on HBM [3]. Free HBM -> 3.
+    const auto short_ext = pool.mallocForSequence(1, 3, 2, 3);
+    ASSERT_TRUE(short_ext.has_value());
+    EXPECT_EQ(*short_ext, (BlockIdList{3}));
+
+    // Host exhaustion spills cleanly into HBM: take remaining 2 Host [10, 11] + 1 HBM [4].
+    const auto long_spill = pool.mallocForSequence(3, 6, 9, 3);
+    ASSERT_TRUE(long_spill.has_value());
+    EXPECT_EQ(*long_spill, (BlockIdList{10, 11, 4}));
+
+    // Denominator 0 disables share policy and always prefers HBM first.
+    pool.incRef(*short_init);
+    pool.decRef(*short_init);  // releases HBM blocks 1, 2
+    pool.incRef(*long_init);
+    pool.decRef(*long_init);   // releases Host blocks 7, 8
+    const auto prefer_hbm = pool.mallocForSequence(2, 100, 0, 0);
+    ASSERT_TRUE(prefer_hbm.has_value());
+    EXPECT_EQ(*prefer_hbm, (BlockIdList{5, 6}));
+
+    // Denominator 1 is invalid.
+    EXPECT_ANY_THROW(pool.mallocForSequence(1, 1, 0, 1));
 }
 
 }  // namespace rtp_llm

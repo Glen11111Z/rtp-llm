@@ -37,13 +37,25 @@ Local KV cache tiers form a chain. L2 requires L1, and L3 requires L2 and L1.
 | Tier | Location | Switch | Required companion settings |
 |------|----------|--------|-----------------------------|
 | L1 | GPU device memory | `ENABLE_DEVICE_CACHE` (default on) | — |
-| L2 | Pinned host memory | `ENABLE_MEMORY_CACHE` (default off) | `ENABLE_DEVICE_CACHE=1`, positive `MEMORY_CACHE_SIZE_MB` |
-| L3 | Local disk | `ENABLE_DISK_CACHE` (default off) | `ENABLE_DEVICE_CACHE=1`, `ENABLE_MEMORY_CACHE=1`, positive `MEMORY_CACHE_SIZE_MB` and `DISK_CACHE_SIZE_MB`, and `DISK_CACHE_PATHS` |
+| L2 | Pinned host memory | `ENABLE_MEMORY_CACHE` (default off) | L1, positive `MEMORY_CACHE_SIZE_MB` |
+| L3 | Local disk | `ENABLE_DISK_CACHE` (default off) | L2, positive `DISK_CACHE_SIZE_MB`, and `DISK_CACHE_PATHS` |
+
+Pool weights are optional on each tier. By default, DEVICE keeps each model group in its own pool and uses the model’s block sizing rules. HOST and DISK each create one pool per packed record group, with equal usable-block weights.
+
+Each JSON key names one physical pool on that tier. Give a dedicated pool its group's tag and a positive integer weight. For a shared pool, choose a distinct name and list its member tags. The weight determines the pool's share of usable blocks. Each physical pool reserves block zero once. Members draw from the same free list. Multiplying every weight on a tier by the same factor leaves its capacities unchanged. For example, DEVICE weights of 100 and 50 allocate the same usable block counts as 2 and 1. A single pool receives all usable slots. With pipeline parallelism, each stage divides its DEVICE budget among pools with local layers. For each group, the stages that store it then agree on the smallest of their local capacities.
+
+```bash
+export KV_CACHE_POOL_BLOCK_WEIGHTS='{"full":4,"linear":2,"swa":1}'
+export MEMORY_CACHE_POOL_BLOCK_WEIGHTS='{"full_linear_shared":{"group_tags":["full","linear"],"weight":2},"swa":1}'
+export DISK_CACHE_POOL_BLOCK_WEIGHTS='{"full_linear_swa_shared":{"group_tags":["full","linear","swa"],"weight":1}}'
+```
+
+In a DEVICE map containing only integer weights, omitted dynamic groups get dedicated pools with weight 1. A DEVICE map with shared pools, and any explicit HOST or DISK configuration, must cover every participating group on that tier. DEVICE weights apply to GPU groups with dynamically sized pools. Groups with an explicit model block count keep that count. HOST and DISK use the record tags from their layout. The current packed layout uses the model tag for a single-member record and the group type (`full`, `linear`, or `swa`) for a record containing multiple model groups. Pool names are scoped to a tier. On each adjacent pair of enabled tiers (DEVICE to HOST and HOST to DISK), the participating members of an upper-tier pool must stay together in one lower-tier pool. The lower-tier pool may include additional groups.
 
 For host reuse, set `REUSE_CACHE=1`, `ENABLE_DEVICE_CACHE=1`, `ENABLE_MEMORY_CACHE=1`, and
 `MEMORY_CACHE_SIZE_MB`. For local disk reuse, also set `ENABLE_DISK_CACHE=1`,
-`DISK_CACHE_SIZE_MB`, and `DISK_CACHE_PATHS`. Disk caching requires a model without reusable
-LINEAR groups.
+`DISK_CACHE_SIZE_MB`, and `DISK_CACHE_PATHS`. Reusable LINEAR checkpoints can be written to DISK
+and loaded back to DEVICE.
 
 `ENABLE_CRC` defaults to `1` and enables CRC32C for local cache transfers on builds with
 the CUDA13 CRC backend. Builds without that backend log a warning and use plain copies.
@@ -57,12 +69,13 @@ room for the KV cache. An explicit `KV_CACHE_MEM_MB` reserves that KV capacity f
 DEVICE→HOST and HOST→DISK evict in batches when the source reaches its high occupancy watermark,
 and continue toward its low watermark. DEVICE defaults to 0.90 for the high watermark and 0.82 for
 the low watermark. Requests and transfers release their block references before the pool can reuse
-the space. Each source has its own pending-byte budget
-(`DEVICE_CACHE_EVICT_MAX_PENDING_BYTES` and `HOST_CACHE_EVICT_MAX_PENDING_BYTES`, defaulting to 0 and 100 MiB respectively).
-All tiers share `MEMORY_CACHE_MAX_DESCRIPTORS_PER_TRANSFER_BATCH`, which defaults to 32 and must be positive.
+the space. `DEVICE_CACHE_EVICT_MIB_PER_SEC` and `HOST_CACHE_EVICT_MIB_PER_SEC` limit each direction’s watermark writeback admission rate. Both default to 0 (disabled).
+With a limit enabled, small batches can overlap. Once unfinished writes in that direction reach
+100 ms of configured bandwidth, eviction waits for a batch to settle before building another.
+The batch that crosses this threshold is admitted in full.
+All tiers share `MEMORY_CACHE_MAX_DESCRIPTORS_PER_TRANSFER_BATCH`, which defaults to 64 and must be positive.
 Each rank uses its local CRC workspace batch size when available. Rank 0 uses the same effective limit for watermark eviction and local transfers.
-A byte budget of 0 disables the byte limit. Groups share the byte budget for their source tier. Each descriptor is charged one pool stride, averaged over owning stages under PP.
-A block larger than its source budget can transfer alone.
+All groups of a source tier share the rate and the pending-byte watermark. DEVICE→HOST counts the encoded record length, including the CRC footer when enabled. HOST→DISK counts the group's disk I/O length, including alignment padding written to disk. For each group and direction, PP admission uses the largest per-descriptor write among participating stages. Ranks on the same disk share physical bandwidth.
 
 `BLOCK_TREE_LAST_TIER_EVICT_STRATEGY` selects how the last local tier evicts blocks.
 
@@ -184,3 +197,16 @@ MULTI_TASK_PROMPT is served out of L1. When configured, it automatically enables
 and `ENABLE_DEVICE_CACHE`, preserving the existing behavior.
 When a task ID is specified, the system prompt of the task_id is used to concatenate the request, and the longest matching historical request is found in the KV cache to reuse the KV cache.
 When no task ID is specified, the user's prompt is used to find the longest matching historical request in the KV cache to reuse the KV cache.
+
+### Local BTC device transfers on CUDA 13
+
+Select the copy implementation at startup with `BTC_DEVICE_COPY_BACKEND` (CLI `--btc_device_copy_backend`). The default `auto` preserves the branch's existing routing. Explicit backends use the configured transfer workers and CRC workspace slots in both directions.
+
+| BTC_DEVICE_COPY_BACKEND | ENABLE_CRC | Payload transfer | HOST/DISK record |
+|---|---|---|---|
+| `3d` | `1` | Batched 3D DMA | Payload, alignment padding and CRC32C footer |
+| `3d` | `0` | Batched 3D DMA | Payload only |
+| `staged` | `1` | Existing gather/scatter and staging copy | Payload, alignment padding and CRC32C footer |
+| `staged` | `0` | Same staged payload route with checksum disabled | Payload only |
+
+With 3D + CRC the GPU checks the device source on eviction and the device destination on load. A successful completion covers the payload transfer and the checksum. For persistent cache reuse, use the same checksum setting that wrote the records.

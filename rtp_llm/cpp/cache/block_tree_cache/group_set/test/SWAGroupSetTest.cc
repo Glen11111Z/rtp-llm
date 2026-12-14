@@ -28,7 +28,7 @@ protected:
         policy.sliding_window_size = 128;
         auto group                 = makeTestGroupBase(std::move(policy), {0}, 1, 0, 128, 64);
         auto topology              = makeTestTopology({std::move(group)});
-        group_->initialize(0, topology, topology->groupTags(), {}, 0);
+        group_->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, topology->groupTags()), {}, std::nullopt);
     }
 
     void TearDown() override {
@@ -38,8 +38,7 @@ protected:
     }
 
     TreeNode* makeNode(CacheKeyType key, int group_count = 1) {
-        auto* node      = new TreeNode();
-        node->cache_key = key;
+        auto* node = new TreeNode(key, nullptr, 0);
         node->group_set_resources.resize(static_cast<size_t>(group_count));
         return node;
     }

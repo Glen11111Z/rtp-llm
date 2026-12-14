@@ -232,6 +232,7 @@ class AnthropicFrontendAppTest(TestCase):
     ):
         kmonitor.init()
         cfg = PyEnvConfigs()
+        cfg.misc_config.disable_access_log = True
         cfg.server_config.start_port = 0
         cfg.server_config.rank_id = 0
         cfg.server_config.frontend_metrics_enable = frontend_metrics_enable

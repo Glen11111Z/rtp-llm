@@ -3,6 +3,8 @@ package org.flexlb.balance.delivery;
 import org.flexlb.balance.projection.RouteProjection;
 
 import java.util.Objects;
+import org.flexlb.dao.route.RoleType;
+
 
 /**
  * Materialized result of crossing one delivery-admission boundary.
@@ -75,7 +77,9 @@ public record CapacityBoundary(
         void addListener(Runnable listener);
 
         void removeListener(Runnable listener);
-    }
+    
+default RoleType exhaustedRole() { return null; }
+}
 
     /**
      * Either an accepted capability/value or one fully materialized boundary.
@@ -101,4 +105,10 @@ public record CapacityBoundary(
             return value != null;
         }
     }
+
+public static final CapacityBoundary RETRY_PLACEMENT = deliveryUnavailable(new Availability() {
+        @Override public boolean isAvailable() { return true; }
+        @Override public void addListener(Runnable listener) { }
+        @Override public void removeListener(Runnable listener) { }
+    });
 }

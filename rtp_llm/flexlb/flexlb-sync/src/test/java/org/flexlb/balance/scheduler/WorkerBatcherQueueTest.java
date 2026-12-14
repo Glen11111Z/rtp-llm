@@ -29,6 +29,14 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import java.util.concurrent.TimeUnit;
+
+import java.util.concurrent.LinkedBlockingQueue;
+
+import org.flexlb.dao.loadbalance.ServerStatus;
+
+import org.flexlb.dao.loadbalance.DebugInfo;
+
 
 /**
  * Canonical endpoint-queue contract exposed by {@link WorkerBatcher}.
@@ -139,10 +147,21 @@ class WorkerBatcherQueueTest {
         ScheduledRequest canonical = item(21, 50, Long.MAX_VALUE, 1, 128);
         ScheduledRequest lookalike = item(21, 50, Long.MAX_VALUE, 1, 128);
         assertTrue(runtime.offer(canonical));
+        assertFalse(runtime.offer(lookalike));
+        var enqueued = runtime.queueMetricsSnapshot();
+        assertEquals(1, enqueued.waitingRequests());
+        assertEquals(List.of(new PrefillQueueFlow.Entry(PrefillQueueFlow.Event.ENQUEUE, 1, 128)),
+                enqueued.flow().entries());
 
         assertFalse(runtime.removeQueued(lookalike, "stale identity"));
-        assertEquals(List.of(canonical), runtime.captureQueueSnapshot().items());
-        assertTrue(runtime.removeQueued(canonical, "canonical identity"));
+        assertEquals(List.of(canonical),
+                runtime.captureQueueSnapshot().items());
+        assertTrue(runtime.removeQueued(canonical, "cancellation", PrefillQueueFlow.Event.CANCELLED));
+        var cancelled = runtime.queueMetricsSnapshot();
+        assertEquals(0, cancelled.waitingRequests());
+        assertEquals(List.of(new PrefillQueueFlow.Entry(PrefillQueueFlow.Event.CANCELLED, 1, 128)),
+                cancelled.flow().entries());
+        assertTrue(runtime.queueMetricsSnapshot().flow().entries().isEmpty());
     }
 
     @Test
@@ -214,7 +233,7 @@ class WorkerBatcherQueueTest {
      */
     private static final class BlockingDeliveryStrategy implements DeliveryStrategy {
 
-        private final AtomicInteger attempts = new AtomicInteger();
+        private final LinkedBlockingQueue<ScheduledRequest> attempts = new LinkedBlockingQueue<>();
         private final CapacityBoundary.Availability availability =
                 new CapacityBoundary.Availability() {
                     @Override
@@ -234,7 +253,7 @@ class WorkerBatcherQueueTest {
                 List<ScheduledRequest> candidates,
                 PrefillTimePredictor.Evaluator evaluator,
                 OptionalLong plannedPrediction) {
-            attempts.incrementAndGet();
+            attempts.add(candidates.getFirst() );
             return WorkerBatcherTestSupport.boundaryOnly(
                     candidates.getFirst(),
                     CapacityBoundary.unavailable(
@@ -256,5 +275,52 @@ class WorkerBatcherQueueTest {
         public RouteProjection.DeliveryProjection projectionPolicy() {
             return mock(RouteProjection.DeliveryProjection.class);
         }
+    }
+
+private ScheduledRequest item(long requestId, int priority, long expiresAtMs,
+                                  long enqueuedAtMs, long seqLen, long hitCache) {
+        DebugInfo debug = new DebugInfo();
+        debug.setHitCacheLen(hitCache);
+        ServerStatus prefill = new ServerStatus();
+        prefill.setDebugInfo(debug);
+        Request request = new Request();
+        request.setRequestId(String.valueOf(requestId));
+        request.setSeqLen(seqLen);
+        request.setPriority(priority);
+        BalanceContext context = new BalanceContext(config);
+        context.setRequest(request);
+        context.setSchedulingMetadata(
+                SchedulingMetadata.explicit(priority, expiresAtMs));
+        return new ScheduledRequest(
+                context,
+                new CompletableFuture<Response>(),
+                null,
+                prefill,
+                null,
+                prefillEndpoint,
+                null,
+                null,
+                enqueuedAtMs);
+    }
+
+@Test
+    void costOrderRanksLocalRequestsAndRouteProbesByHitFractionWithinPriority() throws InterruptedException {
+        config.getDispatcher().setPrefillCostOrder(true);
+        WorkerBatcher runtime = runningRuntime();
+        // The older request has more cached tokens, but the smaller hit fraction.
+        var older = item(1, 50, Long.MAX_VALUE, 1, 1000, 500);
+        var hot = item(2, 50, Long.MAX_VALUE, 2, 100, 90);
+        var tie = item(3, 50, Long.MAX_VALUE, 3, 100, 90);
+        var urgent = item(4, 80, Long.MAX_VALUE, 4, 100, 0);
+        assertTrue(runtime.offer(older));
+        assertSame(older, deliveryStrategy.attempts.poll(5, TimeUnit.SECONDS));
+        assertTrue(runtime.offer(hot));
+        assertSame(hot, deliveryStrategy.attempts.poll(5, TimeUnit.SECONDS));
+        assertTrue(runtime.offer(tie));
+        assertTrue(runtime.offer(urgent));
+        assertEquals(List.of(urgent, hot, tie, older), runtime.captureQueueSnapshot().items());
+        var projection = runtime.captureRouteProjectionInputs().queue();
+        assertEquals(List.of("4", "2", "3", "1"), projection.activeItems().stream()
+                .sorted(projection.ordering()).map(item -> item.requestId()).toList());
     }
 }

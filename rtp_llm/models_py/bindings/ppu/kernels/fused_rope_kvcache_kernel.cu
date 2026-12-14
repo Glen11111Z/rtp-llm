@@ -1472,6 +1472,7 @@ __global__ void decode_add_fusedQKV_bias_transpose_with_rope_cache_kernel(T* q_b
                                                                           KVBlockArray kv_block_array,
                                                                           T* QKV,
                                                                           const int* position_ids,
+                                                                          const int* sequence_lengths,
                                                                           const T* __restrict qkv_bias,
                                                                           const float* rope_cache,
                                                                           const int batch_size,
@@ -1521,6 +1522,7 @@ __global__ void decode_add_fusedQKV_bias_transpose_with_rope_cache_kernel(T* q_b
     const int kv_n = head_num_kv * size_per_head;  // MQA
 
     int position_id = position_ids[token_idx * rope_config.index_factor];
+    int sequence_length = sequence_lengths[token_idx];
     bool work = false;
     float2 coef;
     if (bidy < head_num + head_num_kv) {
@@ -1581,7 +1583,7 @@ __global__ void decode_add_fusedQKV_bias_transpose_with_rope_cache_kernel(T* q_b
         }
 
         if (store_cache) {
-            const int dst_kv_seq_idx = seq_idx + position_id;
+            const int dst_kv_seq_idx = seq_idx + sequence_length;
             Tcache* k_cache = reinterpret_cast<Tcache*>(kv_block_array.getKBlockPtr(batch_idx, dst_kv_seq_idx));
             const int inBlockIdx =
                 kv_block_array.getKVLocalIdx(dst_kv_seq_idx, head_idx, size_per_head, tidx * vec_size);
@@ -1632,7 +1634,7 @@ __global__ void decode_add_fusedQKV_bias_transpose_with_rope_cache_kernel(T* q_b
         }
 
         if (store_cache) {
-            const int dst_kv_seq_idx = seq_idx + position_id;
+            const int dst_kv_seq_idx = seq_idx + sequence_length;
             Tcache* v_cache = reinterpret_cast<Tcache*>(kv_block_array.getVBlockPtr(batch_idx, dst_kv_seq_idx));
             const int inBlockIdx =
                 kv_block_array.getKVLocalIdx(dst_kv_seq_idx, head_idx, size_per_head, tidx * vec_size);
@@ -1865,6 +1867,7 @@ __global__ void decode_add_fusedQKV_bias_transpose_non_int8_with_rope_cache_kern
                                                                                    KVBlockArray kv_block_array,
                                                                                    T* QKV,
                                                                                    const int* position_ids,
+                                                                                   const int* sequence_lengths,
                                                                                    const T* __restrict qkv_bias,
                                                                                    const float* rope_cache,
                                                                                    const int batch_size,
@@ -1920,6 +1923,7 @@ __global__ void decode_add_fusedQKV_bias_transpose_non_int8_with_rope_cache_kern
     const int kv_n = head_num_kv * size_per_head;  // MQA
 
     int position_id = position_ids[token_idx * rope_config.index_factor];
+    int sequence_length = sequence_lengths[token_idx];
     bool work = false;
     float2 coef;
     if (bidy < max_k_bidy) {
@@ -2009,7 +2013,7 @@ __global__ void decode_add_fusedQKV_bias_transpose_non_int8_with_rope_cache_kern
                              + head_idx * size_per_head * total_seq_len + dst_kv_seq_idx * size_per_head
                              + tidx * vec_size;
 
-        const int dst_kv_pos_idx = seq_idx + position_id;
+        const int dst_kv_pos_idx = seq_idx + sequence_length;
         const float scale = 1.f;
         Tcache* k_cache = nullptr;
         int inBlockIdx = -1;
@@ -2106,7 +2110,7 @@ __global__ void decode_add_fusedQKV_bias_transpose_non_int8_with_rope_cache_kern
                              + head_idx * size_per_head * total_seq_len + dst_kv_seq_idx * size_per_head
                              + tidx * vec_size;
 
-        const int dst_kv_pos_idx = seq_idx + position_id;
+        const int dst_kv_pos_idx = seq_idx + sequence_length;
         const float scale = 1.f;
         Tcache* v_cache = nullptr;
         int inBlockIdx = -1;
@@ -2525,6 +2529,12 @@ void invokeDecodeAddFusedQKVBiasTranspose(T* q_buf,
     const size_t smem_size = rope_config.style == RopeStyle::No ? 0 : 2 * rope_config.dim * sizeof(T);
     dim3 block((size_per_head / Vec_t<T>::size + 31) / 32 * 32);
 
+    RopeConfig effective_rope_config = rope_config;
+    const int* effective_position_ids = position_ids ? position_ids : sequence_lengths;
+    if (effective_position_ids == sequence_lengths) {
+        effective_rope_config.index_factor = 1;
+    }
+
     if (use_rope_cache && rope_cache) {
         constexpr int head_q_block_num = 4;
         constexpr int head_k_block_num = 4;
@@ -2534,13 +2544,14 @@ void invokeDecodeAddFusedQKVBiasTranspose(T* q_buf,
             dim3 grid(batch_size, head_num + head_num_kv * 2);
 
             FT_SWITCH_KV_CACHE_TYPE_CASE(kv_block_array.cache_type, Tcache, [&] {
-                FT_ROPE_WITH_CACHE_SWITCH(rope_config.style, ROPE_STYLE, [&] {
+                FT_ROPE_WITH_CACHE_SWITCH(effective_rope_config.style, ROPE_STYLE, [&] {
                     decode_add_fusedQKV_bias_transpose_with_rope_cache_kernel<T, Tcache, ROPE_STYLE>
                         <<<grid, block, smem_size, stream>>>(q_buf,
                                                              k_buf,
                                                              v_buf,
                                                              kv_block_array,
                                                              QKV,
+                                                             effective_position_ids,
                                                              sequence_lengths,
                                                              qkv_bias,
                                                              rope_cache,
@@ -2548,7 +2559,7 @@ void invokeDecodeAddFusedQKVBiasTranspose(T* q_buf,
                                                              head_num,
                                                              head_num_kv,
                                                              size_per_head,
-                                                             rope_config,
+                                                             effective_rope_config,
                                                              use_logn_attn,
                                                              store_q,
                                                              store_kv,
@@ -2560,7 +2571,7 @@ void invokeDecodeAddFusedQKVBiasTranspose(T* q_buf,
                       head_num / head_q_block_num + head_num_kv / head_k_block_num + head_num_kv / head_v_block_num);
 
             FT_SWITCH_KV_CACHE_TYPE_CASE(kv_block_array.cache_type, Tcache, [&] {
-                FT_ROPE_WITH_CACHE_SWITCH(rope_config.style, ROPE_STYLE, [&] {
+                FT_ROPE_WITH_CACHE_SWITCH(effective_rope_config.style, ROPE_STYLE, [&] {
                     decode_add_fusedQKV_bias_transpose_non_int8_with_rope_cache_kernel<T,
                                                                                        Tcache,
                                                                                        ROPE_STYLE,
@@ -2572,14 +2583,15 @@ void invokeDecodeAddFusedQKVBiasTranspose(T* q_buf,
                                                              v_buf,
                                                              kv_block_array,
                                                              QKV,
-                                                             position_ids,
+                                                             effective_position_ids,
+                                                             sequence_lengths,
                                                              qkv_bias,
                                                              rope_cache,
                                                              batch_size,
                                                              head_num,
                                                              head_num_kv,
                                                              size_per_head,
-                                                             rope_config,
+                                                             effective_rope_config,
                                                              use_logn_attn,
                                                              store_q,
                                                              store_kv,
@@ -2596,21 +2608,21 @@ void invokeDecodeAddFusedQKVBiasTranspose(T* q_buf,
             dim3 grid(batch_size, head_num + head_num_kv * 2);
 
             FT_SWITCH_KV_CACHE_TYPE_CASE(kv_block_array.cache_type, Tcache, [&] {
-                FT_ROPE_SWITCH(rope_config.style, ROPE_STYLE, [&] {
+                FT_ROPE_SWITCH(effective_rope_config.style, ROPE_STYLE, [&] {
                     decode_add_fusedQKV_bias_transpose_kernel<T, Tcache, ROPE_STYLE>
                         <<<grid, block, smem_size, stream>>>(q_buf,
                                                              k_buf,
                                                              v_buf,
                                                              kv_block_array,
                                                              QKV,
-                                                             position_ids,
+                                                             effective_position_ids,
                                                              sequence_lengths,
                                                              qkv_bias,
                                                              batch_size,
                                                              head_num,
                                                              head_num_kv,
                                                              size_per_head,
-                                                             rope_config,
+                                                             effective_rope_config,
                                                              use_logn_attn,
                                                              store_q,
                                                              store_kv,
@@ -2622,7 +2634,7 @@ void invokeDecodeAddFusedQKVBiasTranspose(T* q_buf,
                       head_num / head_q_block_num + head_num_kv / head_k_block_num + head_num_kv / head_v_block_num);
 
             FT_SWITCH_KV_CACHE_TYPE_CASE(kv_block_array.cache_type, Tcache, [&] {
-                FT_ROPE_SWITCH(rope_config.style, ROPE_STYLE, [&] {
+                FT_ROPE_SWITCH(effective_rope_config.style, ROPE_STYLE, [&] {
                     decode_add_fusedQKV_bias_transpose_non_int8_kernel<T,
                                                                        Tcache,
                                                                        ROPE_STYLE,
@@ -2634,14 +2646,14 @@ void invokeDecodeAddFusedQKVBiasTranspose(T* q_buf,
                                                              v_buf,
                                                              kv_block_array,
                                                              QKV,
-                                                             position_ids,
+                                                             effective_position_ids,
                                                              sequence_lengths,
                                                              qkv_bias,
                                                              batch_size,
                                                              head_num,
                                                              head_num_kv,
                                                              size_per_head,
-                                                             rope_config,
+                                                             effective_rope_config,
                                                              use_logn_attn,
                                                              store_q,
                                                              store_kv,

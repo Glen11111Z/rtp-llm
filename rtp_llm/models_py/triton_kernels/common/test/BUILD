@@ -1,4 +1,4 @@
-load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test")
 
 py_test (
     name = "silu_mul_masked_test",
@@ -28,43 +28,33 @@ py_test(
     deps = [
         "//rtp_llm/models_py/standalone:py_standalone_testlib",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
-py_test(
+models_py_merged_test(
+    name = "triton_common_l20_test",
+    srcs = [
+        "test_moe_gating.py",
+        "scatter_qkv_test.py",
+        "vocab_lookup_test.py",
+        "dflash_attention_test.py",
+    ],
+    gpu = "L20_CU13",
+    deps = [
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    ],
+)
+
+test_suite(
     name = "test_moe_gating",
-    srcs = ["test_moe_gating.py"],
-    deps = [
-        "//rtp_llm/models_py/standalone:py_standalone_testlib",
-    ],
-    env = {"GPU_COUNT": "1"},
-    exec_properties = {
-        "gpu": "L20_CU13",
-        "gpu_count": "1",
-    },
-    tags = ["L20_CU13"],
+    tests = [":triton_common_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
-py_test(
+test_suite(
     name = "scatter_qkv_test",
-    srcs = ["scatter_qkv_test.py"],
-    deps = [
-        "//rtp_llm/models_py/standalone:py_standalone_testlib",
-    ],
-    env = {"GPU_COUNT": "1"},
-    exec_properties = {
-        "gpu": "L20_CU13",
-        "gpu_count": "1",
-    },
-    tags = ["L20_CU13"],
-)
-
-py_test(
-    name = "fp8_small_quant_test",
-    srcs = ["fp8_small_quant_test.py"],
-    deps = ["//rtp_llm:testlib"],
-    env = {"GPU_COUNT": "1"},
-    tags = ["RTX_5000_PRO_CU13"],
-    exec_properties = {"gpu": "RTX_5000_PRO_CU13", "gpu_count": "1"},
+    tests = [":triton_common_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
 py_library(
@@ -75,37 +65,33 @@ py_library(
     deps = ["//rtp_llm:testlib"],
 )
 
-models_py_test(
-    name = "silu_fp8_quant_test",
-    src = "silu_fp8_quant_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-)
-
-models_py_test(
-    name = "vocab_byte_gather_test",
-    src = "vocab_byte_gather_test.py",
-    gpu = "RTX_5000_PRO_CU13",
+py_library(
+    name = "triton_common_sm120_test_lib",
+    testonly = True,
+    srcs = [
+        "fp8_small_quant_test.py",
+        "silu_fp8_quant_test.py",
+        "vocab_byte_gather_test.py",
+        "zero_centered_compile_test.py",
+        "grouped_qk_norm_test.py",
+    ],
+    visibility = ["//visibility:public"],
     deps = [
         ":vocab_gather_test_support",
+        "//rtp_llm:testlib",
     ],
 )
 
-models_py_test(
-    name = "zero_centered_compile_test",
-    src = "zero_centered_compile_test.py",
-    gpu = "RTX_5000_PRO_CU13",
+test_suite(
+    name = "triton_common_sm120_test",
+    tests = ["//rtp_llm/models_py/modules/qwen4_exp/test:qwen4_components_sm120_test"],
+    visibility = ["//visibility:public"],
 )
 
-models_py_test(
-    name = "grouped_qk_norm_test",
-    src = "grouped_qk_norm_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-)
-
-models_py_test(
+test_suite(
     name = "vocab_lookup_test",
-    src = "vocab_lookup_test.py",
-    gpu = "RTX_5000_PRO_CU13",
+    tests = [":triton_common_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
 py_test(
@@ -120,17 +106,10 @@ py_test(
     exec_properties = {"gpu": "MI308X-ROCM7", "gpu_count": "1"},
 )
 
-py_test(
+test_suite(
     name = "dflash_attention_cuda_test",
-    srcs = ["dflash_attention_test.py"],
-    main = "dflash_attention_test.py",
-    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
-    env = {"GPU_COUNT": "1"},
-    # Route to the L20_CU13 pool like the sibling CUDA kernel tests in this
-    # package; a bare "H20" tag matches no worker pool, so bazel keeps the
-    # action in [Sched] forever and the ut-sm8x job times out.
-    tags = ["L20_CU13"],
-    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
+    tests = [":triton_common_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
 py_test(
@@ -149,4 +128,5 @@ py_test(
     main = "dflash_attention_test.py",
     args = ["DFlashAttentionContractTest"],
     deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    env = {"GPU_COUNT": "0"},
 )

@@ -24,6 +24,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import java.util.OptionalLong;
+
 
 /**
  * Checks shared Prefill request limits across waiting, prepared and committed work.
@@ -38,14 +40,17 @@ class PrefillRequestCapacityTest {
                     () -> {});
 
     @Test
-    void waitingPreparedAndCommittedRequestsShareOneCount() {
+    void waitingRequestsDoNotConsumePreparedOrCommittedRouteCapacity() {
         ScheduledRequest queued = item(1), immediate = item(2);
         assertTrue(enqueue(queued, 2L));
         var registration = reserve(immediate, 2L).reservation();
         assertNotNull(registration);
         assertEquals(2L, state.observedRequestCount());
         assertFalse(enqueue(item(3), 2L));
-        assertEquals(PrefillState.CapacityStatus.CAPACITY_FULL, reserve(item(3), 2L).status());
+        try (var spare = reserve(item(3), 2L).reservation()) {
+            assertNotNull(spare);
+            assertEquals(PrefillState.CapacityStatus.CAPACITY_FULL, reserve(item(4), 2L).status());
+        }
         try (var handoff = commit(immediate, registration)) {
             assertEquals(2L, state.observedRequestCount());
         }
@@ -60,26 +65,7 @@ class PrefillRequestCapacityTest {
         assertEquals(2L, state.observedRequestCount());
     }
 
-    @Test
-    void workerDetailsDeduplicateLocalRequestsAndForeignRequestIds() {
-        ScheduledRequest local = item(1);
-        var registration = reserve(local, 4L).reservation();
-        var localObservation = observed(1);
-        var foreign = observed(2);
-        heartbeat(Map.of("local", localObservation, "foreign", foreign, "duplicate", foreign), 2L);
-        assertEquals(
-                2L,
-                state.observedRequestCount(),
-                "early Engine observation and prepared local ownership are one request");
-        try (var handoff = commit(local, registration)) {}
-        registration.close();
-        heartbeat(Map.of("local", localObservation, "foreign", foreign), 2L);
-        assertEquals(2L, state.observedRequestCount());
-        assertFalse(state.canAcceptRequest(2L));
-        heartbeat(Map.of("local", localObservation), 1L);
-        assertEquals(1L, state.observedRequestCount());
-        assertTrue(state.canAcceptRequest(2L));
-    }
+    
 
     @Test
     void scalarEngineWorkIsCountedWithoutInventingIdentity() {
@@ -148,9 +134,10 @@ class PrefillRequestCapacityTest {
         assertNotNull(
                 reserve(item(2), 2L).reservation(),
                 "an intervening ownership mutation does not invalidate remaining capacity");
+        assertNotNull(reserve(item(3), 2L).reservation());
         assertEquals(
                 PrefillState.CapacityStatus.CAPACITY_FULL,
-                reserve(item(3), 2L).status(),
+                reserve(item(4), 2L).status(),
                 "the old available snapshot cannot authorize overselling current capacity");
     }
 
@@ -322,5 +309,195 @@ class PrefillRequestCapacityTest {
         ScheduledRequest item = mock(ScheduledRequest.class);
         when(item.requestId()).thenReturn(Long.toString(id));
         return item;
+    }
+
+private static WorkerStatus.TaskObservation waiting(long id, long prefix) {
+        return new WorkerStatus.TaskObservation(String.valueOf(id), prefix, 0L, 100L, 0L, 0L, 0L, 0L, 0L, "", 0L,
+                TaskPhase.RECEIVED, 0L, PriorityPreemptionProgress.NONE, null);
+    }
+
+private static WorkerStatus.TaskObservation observed(long id, TaskPhase phase, PriorityPreemptionProgress progress) {
+        return new WorkerStatus.TaskObservation(String.valueOf(id), 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, "", 0L,
+                phase, 0L, progress, null);
+    }
+
+private static void heartbeat(PrefillState target, Map<String, WorkerStatus.TaskObservation> tasks,
+                                  Map<String, WorkerStatus.TaskObservation> finished,
+                                  long reportedWaiting, long reportedRunning) {
+        var observation = mock(WorkerStatus.StatusObservation.class);
+        var engine = mock(WorkerStatus.EngineObservation.class);
+        when(engine.runningTaskList()).thenReturn(tasks);
+        when(engine.waitingQueryLen()).thenReturn(reportedWaiting);
+        when(engine.runningQueryLen()).thenReturn(reportedRunning);
+        when(observation.engine()).thenReturn(engine);
+
+        when(observation.finishedTasks()).thenReturn(finished);
+        target.reconcileHeartbeat(observation);
+    }
+
+private void heartbeat(Map<String, WorkerStatus.TaskObservation> tasks, long reportedWaiting, long reportedRunning) {
+        heartbeat(state, tasks, Map.of(), reportedWaiting, reportedRunning);
+    }
+
+private void assertQueuedCompute(long queued, long inTransit, long workerWaiting) {
+        assertEquals(new PrefillState.QueuedComputeSnapshot(OptionalLong.of(queued), OptionalLong.of(inTransit),
+                OptionalLong.of(workerWaiting), OptionalLong.of(queued + inTransit + workerWaiting)),
+                state.queuedComputeSnapshot());
+        assertEquals(queued + inTransit + workerWaiting, state.queuedComputeTokens().orElseThrow());
+    }
+
+@Test
+    void queuedComputeSnapshotDoesNotReclassifyAnObservedRequestAsInTransit() {
+        ScheduledRequest dispatched = item(2);
+        when(dispatched.seqLen()).thenReturn(40L);
+        var registration = reserve(dispatched, 0L).reservation();
+        try (var handoff = commit(dispatched, registration)) { }
+        heartbeat(Map.of("local", waiting(2L, 0L)), 1L);
+        assertQueuedCompute(0L, 0L, 40L);
+
+        heartbeat(Map.of(), 0L);
+        assertEquals(new PrefillState.QueuedComputeSnapshot(
+                OptionalLong.of(0L), OptionalLong.of(0L), OptionalLong.empty(),
+                OptionalLong.of(40L)), state.queuedComputeSnapshot());
+    }
+
+@Test
+    void queuedComputeSnapshotUsesExactQueueMembershipForLocalStock() {
+        heartbeat(Map.of("earlier", observed(1)), 0L, 1L);
+        ScheduledRequest queued = item(1);
+        when(queued.seqLen()).thenReturn(100L);
+        assertTrue(enqueue(queued, 0L));
+        ScheduledRequest direct = item(2);
+        when(direct.seqLen()).thenReturn(20L);
+        try (var registration = reserve(direct, 0L).reservation()) {
+            assertEquals(new PrefillState.QueuedComputeSnapshot(
+                    OptionalLong.of(100L), OptionalLong.of(0L), OptionalLong.of(0L),
+                    OptionalLong.of(20L)), state.queuedComputeSnapshot());
+        }
+    }
+
+@Test
+    void queuedComputeSnapshotKeepsLocalQueueWhenWorkerDetailsAreIncomplete() {
+        ScheduledRequest queued = item(1);
+        when(queued.seqLen()).thenReturn(100L);
+        assertTrue(enqueue(queued, 0L));
+        heartbeat(Map.of(), 1L);
+        assertEquals(new PrefillState.QueuedComputeSnapshot(
+                OptionalLong.of(100L), OptionalLong.of(0L), OptionalLong.empty(),
+                OptionalLong.empty()), state.queuedComputeSnapshot());
+
+        ScheduledRequest dispatched = item(2);
+        when(dispatched.seqLen()).thenReturn(40L);
+        var registration = reserve(dispatched, 0L).reservation();
+        try (var handoff = commit(dispatched, registration)) { }
+        heartbeat(Map.of(), 0L, 1L);
+        assertEquals(new PrefillState.QueuedComputeSnapshot(
+                OptionalLong.of(100L), OptionalLong.empty(), OptionalLong.of(0L),
+                OptionalLong.empty()), state.queuedComputeSnapshot());
+        assertTrue(state.queuedComputeTokens().isEmpty());
+    }
+
+@Test
+    void queuedComputeSnapshotMovesWorkAcrossStagesWithoutCountingItTwice() {
+        ScheduledRequest queued = item(1);
+        when(queued.seqLen()).thenReturn(300L);
+        when(queued.hitCache()).thenReturn(200L);
+        assertTrue(enqueue(queued, 0L));
+        assertEquals(new PrefillState.QueuedComputeSnapshot(
+                OptionalLong.of(100L), OptionalLong.empty(), OptionalLong.empty(),
+                OptionalLong.empty()), state.queuedComputeSnapshot());
+
+        ScheduledRequest dispatched = item(2);
+        when(dispatched.seqLen()).thenReturn(100L);
+        when(dispatched.hitCache()).thenReturn(90L);
+        var registration = reserve(dispatched, 0L).reservation();
+        try (var handoff = commit(dispatched, registration)) { }
+        var foreign = waiting(3L, 30L);
+        heartbeat(Map.of("foreign", foreign), 1L);
+        assertQueuedCompute(100L, 10L, 70L);
+
+        heartbeat(Map.of("owned", waiting(2L, 0L), "foreign", foreign), 2L);
+        assertQueuedCompute(100L, 0L, 80L);
+
+        heartbeat(Map.of("owned", observed(2), "foreign", foreign), 1L, 1L);
+        assertQueuedCompute(100L, 0L, 70L);
+    }
+
+@Test
+    void queuedComputeUsesHeartbeatDetailAndRejectsUnmeasuredWaiting() {
+        var waiting = new WorkerStatus.TaskObservation("7", 30L, 0L, 100L, 0L, 0L, 0L, 0L, 0L, "", 0L,
+                TaskPhase.RECEIVED, 0L, PriorityPreemptionProgress.NONE, null);
+        var overlay = new WorkerStatus.TaskObservation("8", 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, "", 0L,
+                TaskPhase.PENDING, 0L, PriorityPreemptionProgress.CANCELING, null);
+        heartbeat(Map.of("waiting", waiting, "same request", waiting, "overlay", overlay), 0L);
+        assertEquals(70L, state.queuedComputeTokens().orElseThrow(), "detail-only worker and control overlay");
+        heartbeat(Map.of("waiting", waiting), 2L);
+        assertTrue(state.queuedComputeTokens().isEmpty(), "one waiting request has no detail");
+        var noLength = new WorkerStatus.TaskObservation("9", 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, "", 0L,
+                TaskPhase.RECEIVED, 0L, PriorityPreemptionProgress.NONE, null);
+        heartbeat(Map.of("missing input", noLength), 1L);
+        assertTrue(state.queuedComputeTokens().isEmpty());
+        heartbeat(Map.of(), 0L, 2L);
+        assertEquals(0L, state.queuedComputeTokens().orElseThrow(), "pure running needs no token estimate");
+
+        ScheduledRequest local = item(1);
+        when(local.seqLen()).thenReturn(100L);
+        when(local.hitCache()).thenReturn(90L);
+        var registration = reserve(local, 4L).reservation();
+        try (var handoff = commit(local, registration)) { }
+        assertTrue(state.queuedComputeTokens().isEmpty(), "unidentified running may include the committed handoff");
+        heartbeat(Map.of(), 0L);
+        assertEquals(10L, state.queuedComputeTokens().orElseThrow());
+        heartbeat(Map.of("local", observed(1)), 0L, 1L);
+        assertEquals(0L, state.queuedComputeTokens().orElseThrow());
+    }
+
+@Test
+    void detailOnlyWorkerStatusAccountsForWaitingAndRunningWithoutTerminalOrOverlayEntries() {
+        var inferred = new PrefillState(lock,
+                PrefillActiveIndex.ordered(16, Comparator.comparing(ScheduledRequest::requestId)),
+                System::currentTimeMillis, () -> { }, 3, true);
+        var pending = observed(1, TaskPhase.PENDING, PriorityPreemptionProgress.NONE);
+        var received = waiting(2L, 0L);
+        var allocated = observed(3, TaskPhase.KV_ALLOCATED, PriorityPreemptionProgress.NONE);
+        var running = observed(4);
+        var overlay = observed(5, TaskPhase.PENDING, PriorityPreemptionProgress.CANCELING);
+        var finished = waiting(6L, 0L);
+        heartbeat(inferred, Map.of("pending", pending, "received", received, "allocated", allocated,
+                "running", running, "running duplicate", running, "overlay", overlay, "finished", finished),
+                Map.of("finished attempt", finished), 0L, 0L);
+
+        assertEquals(4L, inferred.observedRequestCount());
+        assertFalse(inferred.routeAvailability(8L, () -> true).isAvailable());
+        lock.lock();
+        try {
+            assertEquals(0L, inferred.availableRouteSlotsUnderLock(8L));
+        } finally {
+            lock.unlock();
+        }
+
+        heartbeat(inferred, Map.of("received", received, "running", running), Map.of(), 2L, 3L);
+        assertEquals(5L, inferred.observedRequestCount(), "aggregate counts retain unidentified worker work");
+        assertFalse(inferred.routeAvailability(5L, () -> true).isAvailable());
+        assertTrue(inferred.routeAvailability(6L, () -> true).isAvailable());
+    }
+
+@Test
+    void countUnionsUnsentInflightAndEngineRequestsAcrossHandoff() {
+        assertTrue(enqueue(item(3), 0L));
+        ScheduledRequest local = item(1);
+        var registration = reserve(local, 4L).reservation();
+        var localObservation = observed(1);
+        var foreign = observed(2);
+        heartbeat(Map.of("local", localObservation, "foreign", foreign, "duplicate", foreign), 2L);
+        assertEquals(3L, state.observedRequestCount(), "unsent, locally prepared, and foreign Engine work");
+        try (var handoff = commit(local, registration)) { }
+        registration.close();
+        heartbeat(Map.of("local", localObservation, "foreign", foreign), 2L);
+        assertEquals(3L, state.observedRequestCount(), "handoff and matching Engine observation retain one identity");
+        assertFalse(state.canAcceptRequest(3L));
+        heartbeat(Map.of("local", localObservation), 1L);
+        assertEquals(2L, state.observedRequestCount());
+        assertTrue(state.canAcceptRequest(3L));
     }
 }

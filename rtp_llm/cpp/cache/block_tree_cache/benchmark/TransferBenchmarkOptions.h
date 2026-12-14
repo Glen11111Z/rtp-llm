@@ -46,12 +46,6 @@ struct TransferOptions {
     // page cache; workers rotate blocks round-robin over the pool.
     size_t working_set_blocks{0};
 
-    // Device<->Disk staging buffer count. The benchmark passes this value
-    // through unchanged so staging capacity can be measured independently
-    // from transfer concurrency.
-    // Default 128 matches the production BlockTreeCacheConfig default.
-    size_t device_disk_staging_block_count{128};
-
     static TransferOptions parse(int& argc, char**& argv);
     static void            printHelp();
 };

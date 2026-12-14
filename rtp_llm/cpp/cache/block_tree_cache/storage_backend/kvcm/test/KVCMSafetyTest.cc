@@ -41,7 +41,7 @@ TEST(KVCMSafetyTest, LocalSdkResultPermanentlyProtectsUnknownCompletion) {
         wrapper->load_status = code;
         EXPECT_CALL(*wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
         EXPECT_CALL(*wrapper, shutdown()).Times(1);
-        auto backend = makeBackend(environment, singleRankConfig(), wrapper);
+        auto backend = makeBackend(singleRankConfig(), wrapper);
         ASSERT_TRUE(initSingleRank(*backend.backend, environment));
         EXPECT_CALL(*wrapper, match(_, _, _, _, _, _)).WillOnce(Return(std::make_pair(true, singleLocation())));
         auto matched = match(*backend.backend, makeStorageRequest(environment));
@@ -91,7 +91,7 @@ TEST(KVCMSafetyTest, WorkerPublishesSdkStatusAndRejectsInvalidRequestBeforeIo) {
     auto wrapper     = std::make_shared<MockClientWrapper>();
     EXPECT_CALL(*wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), wrapper);
+    auto backend = makeBackend(singleRankConfig(), wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
     for (const auto operation : {REMOTE_OPERATION_READ, REMOTE_OPERATION_WRITE}) {
         for (const auto status :
@@ -169,7 +169,7 @@ TEST(KVCMSafetyTest, TpApplicationTimeoutWinsOverFailedForEitherRankOrder) {
         auto wrapper                                    = std::make_shared<MockClientWrapper>();
         EXPECT_CALL(*wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
         EXPECT_CALL(*wrapper, shutdown()).Times(1);
-        auto backend = makeBackend(environment, safetyTp2(), wrapper, group.manager);
+        auto backend = makeBackend(safetyTp2(), wrapper, group.manager);
         ASSERT_TRUE(initSingleRank(*backend.backend, environment));
         EXPECT_CALL(*wrapper, match(_, _, _, _, _, _)).WillOnce(Return(std::make_pair(true, tp2Locations())));
         auto matched = match(*backend.backend, makeStorageRequest(environment));
@@ -181,26 +181,24 @@ TEST(KVCMSafetyTest, TpApplicationTimeoutWinsOverFailedForEitherRankOrder) {
     }
 }
 
-TEST(KVCMSafetyTest, TpFailedAndLegacyResponsesRequireExplicitCompletionProof) {
-    for (const auto status :
-         {REMOTE_TRANSFER_STATUS_FAILED, REMOTE_TRANSFER_STATUS_UNSPECIFIED, REMOTE_TRANSFER_STATUS_SUCCESS}) {
+TEST(KVCMSafetyTest, TpCompletedReadsReleaseDestinationsOnSuccessAndFailure) {
+    for (const auto status : {REMOTE_TRANSFER_STATUS_FAILED, REMOTE_TRANSFER_STATUS_SUCCESS}) {
         SafetyBroadcastGroup group;
         ASSERT_TRUE(group.start());
         group.states[0]->transfer_status = status;
-        auto environment                 = makeBackendEnvironment("kvcm_safety_tp_failed_legacy");
+        auto environment                 = makeBackendEnvironment("kvcm_safety_tp_completed");
         auto wrapper                     = std::make_shared<MockClientWrapper>();
         EXPECT_CALL(*wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
         EXPECT_CALL(*wrapper, shutdown()).Times(1);
-        auto backend = makeBackend(environment, safetyTp2(), wrapper, group.manager);
+        auto backend = makeBackend(safetyTp2(), wrapper, group.manager);
         ASSERT_TRUE(initSingleRank(*backend.backend, environment));
         EXPECT_CALL(*wrapper, match(_, _, _, _, _, _)).WillOnce(Return(std::make_pair(true, tp2Locations())));
         auto matched = match(*backend.backend, makeStorageRequest(environment));
         ASSERT_TRUE(matched.success);
         const auto error = readStatus(*backend.backend, makeStorageRequest(environment), matched.match_meta);
         EXPECT_EQ(error.ok(), status == REMOTE_TRANSFER_STATUS_SUCCESS);
-        const bool unknown = status == REMOTE_TRANSFER_STATUS_UNSPECIFIED;
-        EXPECT_EQ(environment.device_pool->isFrozen(environment.block_id), unknown);
-        EXPECT_EQ(environment.device_pool->refCount(environment.block_id), unknown ? 2u : 1u);
+        EXPECT_FALSE(environment.device_pool->isFrozen(environment.block_id));
+        EXPECT_EQ(environment.device_pool->refCount(environment.block_id), 1u);
     }
 }
 
@@ -219,7 +217,7 @@ TEST(KVCMSafetyTest, TpMissingInvalidAndRpcErrorResponsesFreezeBlocks) {
         auto wrapper     = std::make_shared<MockClientWrapper>();
         EXPECT_CALL(*wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
         EXPECT_CALL(*wrapper, shutdown()).Times(1);
-        auto backend = makeBackend(environment, safetyTp2(), wrapper, group.manager);
+        auto backend = makeBackend(safetyTp2(), wrapper, group.manager);
         ASSERT_TRUE(initSingleRank(*backend.backend, environment));
         EXPECT_CALL(*wrapper, match(_, _, _, _, _, _)).WillOnce(Return(std::make_pair(true, tp2Locations())));
         auto matched = match(*backend.backend, makeStorageRequest(environment));
@@ -242,7 +240,7 @@ TEST(KVCMSafetyTest, BroadcastWaitClassifiesDeadlineAndRpcFailureBeforeFreezing)
         auto wrapper               = std::make_shared<MockClientWrapper>();
         EXPECT_CALL(*wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
         EXPECT_CALL(*wrapper, shutdown()).Times(1);
-        auto backend = makeBackend(environment, safetyTp2(), wrapper, group.manager);
+        auto backend = makeBackend(safetyTp2(), wrapper, group.manager);
         ASSERT_TRUE(initSingleRank(*backend.backend, environment));
         EXPECT_CALL(*wrapper, match(_, _, _, _, _, _)).WillOnce(Return(std::make_pair(true, tp2Locations())));
         auto matched = match(*backend.backend, makeStorageRequest(environment));
@@ -280,7 +278,7 @@ TEST(KVCMSafetyTest, RejectedBroadcastHasNoSubmittedWorkersAndDoesNotFreeze) {
     EXPECT_CALL(*wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*wrapper, shutdown()).Times(1);
     auto manager = std::make_shared<BroadcastManager>(std::vector<std::string>{"unused", "unused"});
-    auto backend = makeBackend(environment, safetyTp2(), wrapper, manager);
+    auto backend = makeBackend(safetyTp2(), wrapper, manager);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
     EXPECT_CALL(*wrapper, match(_, _, _, _, _, _)).WillOnce(Return(std::make_pair(true, tp2Locations())));
     auto matched = match(*backend.backend, makeStorageRequest(environment));
@@ -323,7 +321,7 @@ TEST(KVCMSafetyTest, RpcTimeoutKeepsReadDestinationFrozenAndLeavesWriteSessionOp
         auto wrapper = std::make_shared<MockClientWrapper>();
         EXPECT_CALL(*wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
         EXPECT_CALL(*wrapper, shutdown()).Times(1);
-        auto backend = makeBackend(environment, safetyTp2(), wrapper, group.manager, 100);
+        auto backend = makeBackend(safetyTp2(), wrapper, group.manager, 100);
         ASSERT_TRUE(initSingleRank(*backend.backend, environment));
         std::future<ErrorInfo> read_future;
         if (is_write) {
@@ -391,7 +389,7 @@ TEST(KVCMSafetyTest, SdkTimeoutWithUnknownCompletionLeavesWriteSessionOpen) {
     wrapper->save_status = kv_cache_manager::ER_SDK_TIMEOUT;
     EXPECT_CALL(*wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), wrapper);
+    auto backend = makeBackend(singleRankConfig(), wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
     EXPECT_CALL(*wrapper, getWriteLocation(_, _, _, _, _, _, 0))
         .WillOnce(Return(std::make_pair(true, singleWriteLocation())));
@@ -413,7 +411,7 @@ TEST(KVCMSafetyTest, LocalSdkExceptionPermanentlyProtectsDestination) {
     auto wrapper     = std::make_shared<MockClientWrapper>();
     EXPECT_CALL(*wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), wrapper);
+    auto backend = makeBackend(singleRankConfig(), wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
     EXPECT_CALL(*wrapper, match(_, _, _, _, _, _)).WillOnce(Return(std::make_pair(true, singleLocation())));
     auto matched = match(*backend.backend, makeStorageRequest(environment));
@@ -436,7 +434,7 @@ TEST(KVCMSafetyTest, AttemptedNormalFinishWriteIsNeverCompensatedAfterThrow) {
     auto wrapper     = std::make_shared<MockClientWrapper>();
     EXPECT_CALL(*wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*wrapper, shutdown()).Times(1);
-    auto backend = makeBackend(environment, singleRankConfig(), wrapper);
+    auto backend = makeBackend(singleRankConfig(), wrapper);
     ASSERT_TRUE(initSingleRank(*backend.backend, environment));
     EXPECT_CALL(*wrapper, getWriteLocation(_, _, _, _, _, _, 0))
         .WillOnce(Return(std::make_pair(true, singleWriteLocation())));

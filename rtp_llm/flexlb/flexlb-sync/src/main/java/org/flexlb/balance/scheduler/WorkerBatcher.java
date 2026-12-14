@@ -14,20 +14,18 @@ import org.flexlb.balance.projection.QueueSnapshot.AdmissionBlock;
 import org.flexlb.balance.projection.RouteProjection;
 import org.flexlb.balance.projection.WorkSnapshot;
 import org.flexlb.config.DecisionPolicyConfig;
-import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
-import org.flexlb.config.VictimStage;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.util.Logger;
 import org.flexlb.util.PriorityNormalizer;
 import org.flexlb.util.PriorityOrdering;
 
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalLong;
@@ -37,6 +35,14 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
+import org.flexlb.dao.route.RoleType;
+
+import org.flexlb.balance.prediction.PrefillBatchFeatures;
+
+import org.flexlb.balance.delivery.RouteDispatchTiming.Stage;
+
+import org.flexlb.balance.delivery.RouteDispatchTiming;
+
 
 /**
  * Owns one Prefill worker's request queue, grouping, capacity admission and delivery handoff. The
@@ -105,12 +111,11 @@ public final class WorkerBatcher {
     private final Supplier<FlexlbConfig> configSupplier;
 
     /** Zero disables request counting for BATCH; fixed for this endpoint generation. */
-    private final long maxOutstandingRequests;
-
     private final DecisionPolicyConfig fixedWindowDecision;
 
     private final boolean singleDecision;
     private final boolean queueScheduling;
+    private final boolean priorityOrdering;
 
     private final DeliveryStrategy deliveryStrategy;
     private final PrefillActiveIndex activeIndex;
@@ -177,7 +182,7 @@ public final class WorkerBatcher {
     private final Runnable capacityAvailableSignal = this::signalCapacityAvailable;
 
     /** Exact active head for which this worker is waiting on a capacity event. */
-    private BatcherCycleResult capacityBlockedHead;
+    private volatile BatcherCycleResult capacityBlockedHead;
 
     /** Last waiting decision; timeout readers never acquire queueLock. */
     private volatile QueueWaitSnapshot waitSnapshot;
@@ -202,12 +207,15 @@ public final class WorkerBatcher {
         this.key = key;
         this.prefillEndpoint = prefillEp;
         this.config = config;
-        this.maxOutstandingRequests =
-                config.getDispatcher().getType() == DispatcherConfig.Type.BATCH
-                        ? 0L
-                        : config.getDispatcher().getMaxInflightPerPrefillWorker();
         this.queueScheduling = config.isQueue();
         this.singleDecision = config.isSingleDecision();
+
+        var dispatcher = config.getDispatcher();
+        boolean directPrefill = !dispatcher.requiresGenerateInput() && prefillEp.getStatus().getRole() == RoleType.PREFILL;
+        this.smoothPrefillDispatch = directPrefill && dispatcher.isSmoothPrefillDispatch();
+        this.smoothPollIntervalMs = Math.max(1L, config.getWorkerRegistry().getHealth().getStatusPollIntervalMs());
+        this.smoothMaxWaitingCap = dispatcher.getMaxWaitingSizePrefillWorker();
+
         DecisionPolicyConfig resolvedDecision = queueScheduling ? config.decisionPolicy() : null;
         this.fixedWindowDecision =
                 resolvedDecision != null
@@ -215,17 +223,24 @@ public final class WorkerBatcher {
                                         == DecisionPolicyConfig.Type.FIXED_WINDOW
                         ? resolvedDecision
                         : null;
-        boolean priorityOrdering = config.isPriorityOrdering();
+        this.priorityOrdering = config.isPriorityOrdering();
         this.endpointEvents = Objects.requireNonNull(endpointEvents, "endpointEvents");
         this.deliveryStrategy = Objects.requireNonNull(deliveryStrategy, "deliveryStrategy");
-        Comparator<ScheduledRequest> queueOrder =
-                priorityOrdering ? PRIORITY_QUEUE_ORDER : FIFO_QUEUE_ORDER;
-        this.projectionOrder = priorityOrdering ? PRIORITY_PROJECTION_ORDER : FIFO_PROJECTION_ORDER;
+        Comparator<ScheduledRequest> queueOrder;
+        if (config.isPrefillCostOrder()) {
+            queueOrder = PrefillCostOrder.workerOrder(priorityOrdering ? ScheduledRequest::priority : item -> 0,
+                    ScheduledRequest::seqLen, ScheduledRequest::hitCache, FIFO_QUEUE_ORDER);
+            this.projectionOrder = PrefillCostOrder.workerOrder(priorityOrdering ? GroupPlanner.Item::priority : item -> 0,
+                    GroupPlanner.Item::seqLen, GroupPlanner.Item::hitCache, FIFO_PROJECTION_ORDER);
+        } else {
+            queueOrder = priorityOrdering ? PRIORITY_QUEUE_ORDER : FIFO_QUEUE_ORDER;
+            this.projectionOrder = priorityOrdering ? PRIORITY_PROJECTION_ORDER : FIFO_PROJECTION_ORDER;
+        }
         this.activeIndex =
                 queueScheduling
-                        ? PrefillActiveIndex.ordered(INITIAL_QUEUE_ALLOCATION, queueOrder)
+                        ? PrefillActiveIndex.ordered(INITIAL_QUEUE_ALLOCATION, queueOrder, this::signalQueuedDecodeCapacityAvailable)
                         : PrefillActiveIndex.disabled();
-        this.prefillState = new PrefillState(queueLock, activeIndex, capacityAvailableSignal);
+        this.prefillState = new PrefillState(queueLock, activeIndex, System::currentTimeMillis, capacityAvailableSignal, dispatcher.getMaxWaitingSizePrefillWorker(), directPrefill);
         this.normalStopFailure =
                 new CancellationException("FlexLB worker scheduling queue stopped: " + key);
         this.stopAcknowledgementFailure =
@@ -272,15 +287,7 @@ public final class WorkerBatcher {
     }
 
     public boolean offer(ScheduledRequest exactItem) {
-        if (!queueScheduling) {
-            throw new IllegalStateException("DIRECT Prefill generation cannot accept queued work");
-        }
-        ScheduledRequest item = exactItem;
-        requireExactEndpoint(item, "incoming item");
-        if (runtimeState != RuntimeState.RUNNING || stopped) {
-            return false;
-        }
-        return enqueue(item);
+        return offer(exactItem, PrefillQueueFlow.Event.ENQUEUE);
     }
 
     public int queueSize() {
@@ -351,32 +358,10 @@ public final class WorkerBatcher {
 
     // ==================== endpoint queue operations ====================
 
-    public boolean removeQueued(ScheduledRequest exactItem, String reason) {
-        ScheduledRequest item = exactItem;
-        requireExactEndpoint(item, "queued item");
-        boolean removed;
-        queueLock.lock();
-        try {
-            removed = runtimeState == RuntimeState.RUNNING && !stopped && removeUnderLock(item);
-            if (removed) {
-                stateChanged.signal();
-            }
-        } finally {
-            queueLock.unlock();
-        }
-        if (removed) {
-            signalCapacityAvailable();
-            try {
-                Logger.debug(
-                        "[request-scheduler] exact queue remove: worker={} reason={} request_id={}",
-                        key,
-                        reason,
-                        item.requestId());
-            } catch (Throwable ignoredLoggingFailure) {
-                // Diagnostics cannot turn a committed exact removal into failure.
-            }
-        }
-        return removed;
+    public boolean removeQueued(
+            ScheduledRequest exactItem,
+            String reason) {
+        return removeQueued(exactItem, reason, PrefillQueueFlow.Event.REMOVED);
     }
 
     public Map<String, Object> waitDiagnostics() {
@@ -416,10 +401,35 @@ public final class WorkerBatcher {
     public void signalDeliveryCapacityAvailable() {
         queueLock.lock();
         try {
-            if (capacityBlockedHead != null) {
+            if (capacityBlockedHead != null && capacityBlockedHead.capacityBlocked()) {
+                RouteDispatchTiming timing = capacityBlockedHead.request().dispatchTiming();
+                if (timing != null && capacityBlockedHead.unavailable().availability().isAvailable()) {
+                    timing.enter(Stage.REOPEN_TO_RESUME, System.nanoTime());
+                }
+            }
+            if ((capacityBlockedHead != null && capacityBlockedHead.capacityBlocked()) || smoothDispatchWaiting) {
                 schedulingInputsChangedUnderLock();
                 stateChanged.signal();
             }
+        } finally {
+            queueLock.unlock();
+        }
+    }
+
+    /** Decode readiness can change a strategy wait or an independent Decode-capacity wait. */
+    private static boolean decodeCanChangeWait(BatcherCycleResult waiting) {
+        if (waiting == null) { return false; }
+        if (!waiting.capacityBlocked()) { return true; }
+        var semantics = waiting.unavailable().projectionSemantics();
+        return semantics != null
+                && semantics.afterProbe() == RouteProjection.AfterProbeAdmission.INDEPENDENT;
+    }
+
+    private void signalQueuedDecodeCapacityAvailable() {
+        if (!decodeCanChangeWait(capacityBlockedHead)) { return; }
+        queueLock.lock();
+        try {
+            if (decodeCanChangeWait(capacityBlockedHead)) { stateChanged.signal(); }
         } finally {
             queueLock.unlock();
         }
@@ -437,172 +447,17 @@ public final class WorkerBatcher {
     }
 
     private boolean enqueue(ScheduledRequest item) {
-        EnqueueAttempt attempt;
-        List<ScheduledRequest> victims = List.of();
         queueLock.lock();
         try {
-            attempt = enqueueUnderLock(item);
-            if (!attempt.accepted()
-                    && attempt.failure() == null
-                    && !stopped
-                    && config.allowsPreemption(VictimStage.PREFILL_QUEUED)) {
-                victims =
-                        prefillState.queuedPreemptionVictimsUnderLock(
-                                item.priority(), maxOutstandingRequests);
-                if (!victims.isEmpty()) {
-                    attempt = replaceQueuedRequestsUnderLock(item, victims);
-                }
+            if (stopped || !prefillState.enqueueActiveUnderLock(item, 0L)) {
+                return false;
             }
+            queueVersion.incrementAndGet();
+            stateChanged.signal();
+            return true;
         } finally {
             queueLock.unlock();
         }
-        Throwable failure = attempt.failure();
-        if (attempt.rollback() != null) {
-            try {
-                attempt.rollback().close();
-            } catch (Throwable rollbackFailure) {
-                failure = appendFailure(failure, rollbackFailure);
-            }
-        }
-        if (failure != null) {
-            throw propagateCommitFailure(failure);
-        }
-        if (attempt.accepted()) {
-            for (ScheduledRequest victim : victims) {
-                endpointEvents.onQueuedItemPreempted(victim, item);
-            }
-        }
-        return attempt.accepted();
-    }
-
-    /** Caller holds {@link #queueLock}. */
-    private EnqueueAttempt enqueueUnderLock(ScheduledRequest item) {
-        if (stopped) {
-            return new EnqueueAttempt(false, null, null);
-        }
-        if (!publishActiveIndexUnderLock(item)) {
-            return new EnqueueAttempt(false, null, null);
-        }
-        if (!item.requiresRouteReservation()) {
-            stateChanged.signal();
-            return new EnqueueAttempt(true, null, null);
-        }
-
-        PrefillState.ReservationResult<PrefillState.RouteReservation> result;
-        try {
-            // queueLock is reentrant and is also PrefillState's ownership lock,
-            // so ACTIVE publication and exact route-ownership acquisition are
-            // one endpoint-local transaction.
-            result = prefillEndpoint.reserveRouteOwnership(item, 0L);
-        } catch (Throwable failure) {
-            rollbackFreshActiveUnderLock(item, null);
-            return new EnqueueAttempt(false, null, failure);
-        }
-        if (result.status() != PrefillState.CapacityStatus.ACQUIRED) {
-            rollbackFreshActiveUnderLock(item, null);
-            return new EnqueueAttempt(false, null, null);
-        }
-
-        PrefillState.RouteReservation reservation = result.reservation();
-        if (!item.bindPublishedRouteReservation(reservation)) {
-            rollbackFreshActiveUnderLock(item, reservation);
-            return new EnqueueAttempt(
-                    false,
-                    null,
-                    new IllegalStateException(
-                            "ACTIVE request already owns a route reservation: request_id="
-                                    + item.requestId()));
-        }
-        stateChanged.signal();
-        return new EnqueueAttempt(true, null, null);
-    }
-
-    /** Caller holds {@link #queueLock}. */
-    private boolean publishActiveIndexUnderLock(ScheduledRequest item) {
-        boolean published = prefillState.enqueueActiveUnderLock(item, maxOutstandingRequests);
-        if (published) {
-            queueVersion.incrementAndGet();
-        }
-        return published;
-    }
-
-    /** Undo an ACTIVE publication which never escaped queueLock. */
-    private void rollbackFreshActiveUnderLock(
-            ScheduledRequest item, PrefillState.RouteReservation reservation) {
-        boolean removed =
-                reservation == null
-                        ? prefillState.terminalizeActiveUnderLock(item)
-                        : prefillState.terminalizeActiveRouteUnderLock(item, reservation);
-        if (!removed) {
-            throw new IllegalStateException(
-                    "fresh ACTIVE publication could not roll back: request_id=" + item.requestId());
-        }
-        queueVersion.incrementAndGet();
-    }
-
-    private EnqueueAttempt replaceQueuedRequestsUnderLock(
-            ScheduledRequest incoming, List<ScheduledRequest> victims) {
-        List<PrefillState.RouteReservation> reservations = new ArrayList<>(victims.size());
-        PrefillState.RouteReservation replacement = null;
-        try {
-            for (ScheduledRequest victim : victims) {
-                PrefillState.RouteReservation reservation = victim.takePublishedRouteReservation();
-                if (reservation == null) {
-                    return new EnqueueAttempt(false, null, null);
-                }
-                reservations.add(reservation);
-            }
-            replacement =
-                    prefillState.replaceQueuedRoutesUnderLock(
-                            victims, reservations, incoming, maxOutstandingRequests);
-            if (replacement == null) {
-                return new EnqueueAttempt(false, null, null);
-            }
-            if (!incoming.bindPublishedRouteReservation(replacement)) {
-                throw new IllegalStateException(
-                        "replacement request already owns a Prefill reservation: "
-                                + incoming.requestId());
-            }
-            queueVersion.incrementAndGet();
-            stateChanged.signal();
-            return new EnqueueAttempt(true, null, null);
-        } finally {
-            if (replacement == null) {
-                for (int index = 0; index < reservations.size(); index++) {
-                    restoreRouteReservation(victims.get(index), reservations.get(index));
-                }
-            }
-        }
-    }
-
-    private static void restoreRouteReservation(
-            ScheduledRequest item, PrefillState.RouteReservation reservation) {
-        if (!item.restorePublishedRouteReservation(reservation)) {
-            throw new IllegalStateException(
-                    "ACTIVE route reservation could not be restored request_id="
-                            + item.requestId());
-        }
-    }
-
-    private static Throwable appendFailure(Throwable first, Throwable next) {
-        if (first == null) {
-            return next;
-        }
-        if (first != next) {
-            first.addSuppressed(next);
-        }
-        return first;
-    }
-
-    private static RuntimeException propagateCommitFailure(Throwable failure) {
-        if (failure instanceof RuntimeException runtimeFailure) {
-            return runtimeFailure;
-        }
-        if (failure instanceof Error error) {
-            throw error;
-        }
-        return new IllegalStateException(
-                "delivery selection failed after ownership commit", failure);
     }
 
     private static void addSuppressedNoFail(Throwable primary, Throwable leaf) {
@@ -658,7 +513,7 @@ public final class WorkerBatcher {
                         capacity.batchKvCapacity(),
                         predictedExecutionBudgetMs(),
                         fixedWaitMs),
-                ownership.activeItems().isEmpty() ? null : admissionBlockUnderLock());
+                ownership.active().isEmpty() ? null : admissionBlockUnderLock());
     }
 
     private BatchCapacitySnapshot batchCapacitySnapshot() {
@@ -713,16 +568,18 @@ public final class WorkerBatcher {
             throw new IllegalStateException("capacity block snapshot requires queueLock");
         }
         BatcherCycleResult blocked = capacityBlockedHead;
-        if (blocked == null
-                || activeIndex.peek() != blocked.request()
+        if (blocked == null || !blocked.capacityBlocked()
+                || dispatchHeadUnderLock() != blocked.request()
                 || blocked.request().requestExpired(now())
                 || blocked.unavailable().availability().isAvailable()) {
             return null;
         }
         return new AdmissionBlock(
-                blocked.request().requestId(),
-                blocked.request().enqueueSeq(),
-                blocked.unavailable().projectionSemantics());
+                activeIndex.peek().requestId(),
+                activeIndex.peek().enqueueSeq(),
+                blocked.unavailable().projectionSemantics(),
+                blocked.capacityWaitRole(),
+                priorityOrdering);
     }
 
     private static long now() {
@@ -756,7 +613,7 @@ public final class WorkerBatcher {
     }
 
     private void runOneCycle() throws InterruptedException {
-        waitForNonEmpty();
+        awaitWork();
         if (stopped) {
             return;
         }
@@ -773,6 +630,11 @@ public final class WorkerBatcher {
         }
         if (result.capacityBlocked()) {
             awaitBlockedHeadCapacity(result);
+            var blocked = result.unavailable();
+            if (!stopped && blocked.projectionSemantics() == PrefillAdmissionResources.DECODE_BLOCK
+                    && result.request().decodeBinding().isDeferred() && blocked.availability().isAvailable()) {
+                endpointEvents.replanIfCacheImproved(result.request());
+            }
         } else if (result.awaitingSchedulingChange()) {
             awaitSchedulingChange(result);
         }
@@ -782,7 +644,7 @@ public final class WorkerBatcher {
         queueLock.lockInterruptibly();
         try {
             while (!stopped && activeIndex.isEmpty()) {
-                setCapacityBlockedHeadUnderLock(null);
+                setWaitingDecisionUnderLock(null);
                 awaitStateChange();
             }
         } finally {
@@ -791,30 +653,30 @@ public final class WorkerBatcher {
     }
 
     /** Own the blocked head, its listener and projection invalidation under queueLock. */
-    private void setCapacityBlockedHeadUnderLock(BatcherCycleResult blocked) {
+    private void setWaitingDecisionUnderLock(BatcherCycleResult next) {
         if (!queueLock.isHeldByCurrentThread()) {
-            throw new IllegalStateException("capacity block update requires queueLock");
+            throw new IllegalStateException("wait update requires queueLock");
         }
-        if (capacityBlockedHead == blocked) {
-            return;
+        BatcherCycleResult previous = capacityBlockedHead;
+        if (previous == next) { return; }
+        boolean previousCapacity = previous != null && previous.capacityBlocked();
+        boolean nextCapacity = next != null && next.capacityBlocked();
+        CapacityBoundary.Availability previousSource = previousCapacity
+                ? previous.unavailable().availability() : null;
+        CapacityBoundary.Availability nextSource = nextCapacity
+                ? next.unavailable().availability() : null;
+        // An expired request must retain the capacity it was waiting on when its deadline fired.
+        if (previous != null && previous.capacityWaitRole() != null && !previous.request().requestExpired(now())) {
+            previous.request().recordCapacityWait(null);
         }
-        CapacityBoundary.Availability previousSource =
-                capacityBlockedHead == null
-                        ? null
-                        : capacityBlockedHead.unavailable().availability();
-        CapacityBoundary.Availability nextSource =
-                blocked == null ? null : blocked.unavailable().availability();
-        capacityBlockedHead = blocked;
-        schedulingInputsChangedUnderLock();
+        if (next != null) { next.request().recordCapacityWait(next.capacityWaitRole()); }
+        capacityBlockedHead = next;
+        if (previousCapacity || nextCapacity) { schedulingInputsChangedUnderLock(); }
         if (previousSource != nextSource) {
             try {
-                if (previousSource != null) {
-                    previousSource.removeListener(capacityAvailableSignal);
-                }
+                if (previousSource != null) { previousSource.removeListener(capacityAvailableSignal); }
             } finally {
-                if (nextSource != null) {
-                    nextSource.addListener(capacityAvailableSignal);
-                }
+                if (nextSource != null) { nextSource.addListener(capacityAvailableSignal); }
             }
         }
     }
@@ -837,7 +699,9 @@ public final class WorkerBatcher {
     // ==================== Group decisions ====================
 
     private BatcherCycleResult processQueue() {
-        return singleDecision ? processSingleRequest() : processFixedWindow();
+        return singleDecision
+                ? processSingleRequest()
+                : processFixedWindow(smoothPrefillDispatch ? 1 : maxDecisionRequests());
     }
 
     private BatcherCycleResult processSingleRequest() {
@@ -847,50 +711,22 @@ public final class WorkerBatcher {
             return BatcherCycleResult.NO_ACTION;
         }
 
-        long nowMs = now();
-        if (head.requestExpired(nowMs)) {
-            Logger.debug(
-                    "flexlb_single_drop request_id={} "
-                            + "reason=request_expired expires_at_ms={} now_ms={}",
-                    head.requestId(),
-                    head.expiresAtMs(),
-                    nowMs);
-            dropHead(head);
-            return BatcherCycleResult.CAPACITY_CHANGED;
+        RouteDispatchTiming timing = head.dispatchTiming();
+        if (timing == null) { return processSingleHead(snapshot, head); }
+        timing.enter(Stage.DISPATCH_ATTEMPT, System.nanoTime());
+        try {
+            return processSingleHead(snapshot, head);
+        } finally {
+            timing.enter(Stage.QUEUE_OR_RESELECTION, System.nanoTime());
         }
-
-        GroupPlanner.Shape shape = GroupPlanner.Shape.empty().add(head.seqLen());
-        BatchCapacitySnapshot capacity = batchCapacitySnapshot();
-        if (!shape.fitsKv(capacity.batchKvCapacity())) {
-            return awaitPrefillKvCapacity(
-                    head, snapshot.queueVersion(), snapshot.schedulingInputVersion());
-        }
-
-        // Worker status and delivery ledgers advance independently. Re-read
-        // the advisory gate immediately before hard-capacity admission.
-        capacity = batchCapacitySnapshot();
-        if (!shape.fitsKv(capacity.batchKvCapacity())) {
-            return awaitPrefillKvCapacity(
-                    head, snapshot.queueVersion(), snapshot.schedulingInputVersion());
-        }
-
-        return runPredictionBound(
-                head,
-                () -> {
-                    PrefillTimePredictor predictor = prefillEndpoint.getPredictor();
-                    PrefillTimePredictor.Evaluator evaluator = predictor.evaluator();
-                    return admitAndDeliverCapacityFeasiblePrefix(
-                            List.of(head), SINGLE_DECISION_REASON, evaluator, OptionalLong.empty());
-                });
     }
 
     private ActiveQueueSnapshot snapshotActiveQueueHead() {
         queueLock.lock();
         try {
-            ScheduledRequest head = activeIndex.peek();
+            ScheduledRequest head = dispatchHeadUnderLock();
             return new ActiveQueueSnapshot(
-                    queueVersion.get(),
-                    schedulingInputVersion,
+                    queueVersion.get(), schedulingInputVersion,
                     head == null ? List.of() : List.of(head));
         } finally {
             queueLock.unlock();
@@ -901,7 +737,7 @@ public final class WorkerBatcher {
         boolean removed;
         queueLock.lock();
         try {
-            removed = removeUnderLock(head);
+            removed = removeUnderLock(head, PrefillQueueFlow.Event.EXPIRED);
         } finally {
             queueLock.unlock();
         }
@@ -912,46 +748,15 @@ public final class WorkerBatcher {
         try {
             endpointEvents.onQueuedItemExpired(head);
         } catch (Throwable callbackFailure) {
-            Logger.error(
-                    "WorkerBatcher[{}] ACTIVE terminal callback failed "
+            Logger.error("WorkerBatcher[{}] ACTIVE terminal callback failed "
                             + "request_id={} reason={}",
-                    key,
-                    head.requestId(),
-                    "request_expired",
+                    key, head.requestId(), "request_expired",
                     callbackFailure);
         }
     }
 
     /** Caller holds {@link #queueLock}. */
-    private boolean removeUnderLock(ScheduledRequest item) {
-        boolean removed = removeTerminalActiveUnderLock(item);
-        if (removed) {
-            queueVersion.incrementAndGet();
-        }
-        return removed;
-    }
 
-    /** Caller holds {@link #queueLock}. */
-    private boolean removeTerminalActiveUnderLock(ScheduledRequest item) {
-        if (!item.requiresRouteReservation()) {
-            return prefillState.terminalizeActiveUnderLock(item);
-        }
-        PrefillState.RouteReservation reservation = item.takePublishedRouteReservation();
-        if (reservation == null) {
-            return false;
-        }
-        boolean removed;
-        try {
-            removed = prefillState.terminalizeActiveRouteUnderLock(item, reservation);
-        } catch (Throwable failure) {
-            restoreRouteReservation(item, reservation);
-            throw failure;
-        }
-        if (!removed) {
-            restoreRouteReservation(item, reservation);
-        }
-        return removed;
-    }
 
     /** Publish a real Prefill ownership or batch capacity change to local and global waiters. */
     private void signalCapacityAvailable() {
@@ -960,13 +765,13 @@ public final class WorkerBatcher {
     }
 
     private static BatcherCycleResult awaitPrefillKvCapacity(
-            ScheduledRequest head, long queueVersion, long schedulingInputVersion) {
+            ScheduledRequest head,
+            long queueVersion,
+            long schedulingInputVersion) {
         return BatcherCycleResult.awaitingSchedulingChange(
-                head,
-                queueVersion,
-                schedulingInputVersion,
-                head.expiresAtMs(),
-                "Prefill KV capacity exhausted");
+                head, queueVersion, schedulingInputVersion,
+                head.expiresAtMs(), 0, "Prefill KV capacity exhausted",
+                head.prefill() == null ? null : head.prefill().getRole());
     }
 
     private BatcherCycleResult runPredictionBound(
@@ -1011,24 +816,21 @@ public final class WorkerBatcher {
     /** Caller holds {@link #queueLock}. */
     private BatcherCycleResult resolveEmptyCapacityUnderLock(
             ScheduledRequest item, CapacityBoundary unavailable, long nowMs) {
-        if (activeIndex.peek() != item || item.requestExpired(nowMs) || !containsIdentity(item)) {
+        if (dispatchHeadUnderLock() != item || item.requestExpired(nowMs) || !containsIdentity(item)) {
             return BatcherCycleResult.NO_ACTION;
         }
         return BatcherCycleResult.capacityBlocked(item, unavailable);
     }
 
     private boolean containsIdentity(ScheduledRequest expected) {
-        for (ScheduledRequest item : activeIndex) {
-            if (item == expected) {
-                return true;
-            }
-        }
-        return false;
+        return activeIndex.contains(expected);
     }
 
     /** Caller holds {@link #queueLock}. */
     private boolean removeSelectionBoundaryUnderLock(
-            ScheduledRequest blockedItem, CapacityBoundary blockedResult, long nowMs) {
+            ScheduledRequest blockedItem,
+            CapacityBoundary blockedResult,
+            long nowMs) {
         if (blockedItem == null
                 || blockedResult.unavailable()
                 || blockedResult == CapacityBoundary.OWNERSHIP_LOST) {
@@ -1036,9 +838,10 @@ public final class WorkerBatcher {
         }
         if (!containsIdentity(blockedItem)
                 || blockedItem.requestExpired(nowMs)
-                || !removeTerminalActiveUnderLock(blockedItem)) {
+                || !prefillState.terminalizeActiveUnderLock(blockedItem)) {
             return false;
         }
+        queueFlow.record(PrefillQueueFlow.Event.FAILED, blockedItem);
         return true;
     }
 
@@ -1068,36 +871,26 @@ public final class WorkerBatcher {
             String decisionReason,
             PrefillTimePredictor.Evaluator evaluator,
             OptionalLong plannedCommittedPredictionMs) {
-        if (candidates.isEmpty() || !selectionStillOwned(candidates)) {
+        if (!allActiveAndUnexpired(candidates)) {
             return BatcherCycleResult.NO_ACTION;
         }
         try (DeliveryStrategy.Transaction transaction =
-                deliveryStrategy.prepare(candidates, evaluator, plannedCommittedPredictionMs)) {
+                deliveryStrategy.prepare(
+                        candidates, evaluator,
+                        plannedCommittedPredictionMs)) {
             if (transaction.items().isEmpty()) {
-                return commitBoundary(transaction.blockedItem(), transaction.blockedResult());
+                return commitBoundary(
+                        transaction.blockedItem(),
+                        transaction.blockedResult());
             }
-            BatcherCycleResult admitted = commitPreparedSelection(transaction, decisionReason);
-            return admitted == null ? BatcherCycleResult.NO_ACTION : admitted;
+            BatcherCycleResult admitted = commitPreparedSelection(
+                    transaction, decisionReason);
+            return admitted == null
+                    ? BatcherCycleResult.NO_ACTION : admitted;
         }
     }
 
-    private boolean selectionStillOwned(List<ScheduledRequest> candidates) {
-        queueLock.lock();
-        try {
-            if (stopped) {
-                return false;
-            }
-            long nowMs = now();
-            for (ScheduledRequest item : candidates) {
-                if (!containsIdentity(item) || item.requestExpired(nowMs)) {
-                    return false;
-                }
-            }
-            return true;
-        } finally {
-            queueLock.unlock();
-        }
-    }
+
 
     private BatcherCycleResult commitPreparedSelection(
             DeliveryStrategy.Transaction transaction, String decisionReason) {
@@ -1113,16 +906,17 @@ public final class WorkerBatcher {
         WorkSnapshot precedingWork;
         queueLock.lock();
         try {
-            if (stopped) {
+            if (stopped || !isDispatchPrefixUnderLock(items)) {
                 return null;
             }
             long nowMs = now();
-            for (ScheduledRequest item : items) {
+            long dispatchedComputeTokens = 0L; for (ScheduledRequest item : items) {
                 if (!containsIdentity(item) || item.requestExpired(nowMs)) {
                     return null;
                 }
-            }
+            dispatchedComputeTokens = PrefillQueueFlow.addComputeTokens(dispatchedComputeTokens, item); }
             precedingWork = transaction.commitUnderLock();
+            queueFlow.record(PrefillQueueFlow.Event.DISPATCH_COMMITTED, items.size(), dispatchedComputeTokens );
             try {
                 removedTerminalBoundary =
                         removeSelectionBoundaryUnderLock(
@@ -1174,6 +968,27 @@ public final class WorkerBatcher {
         return BatcherCycleResult.CAPACITY_CHANGED;
     }
 
+    private static Throwable appendFailure(Throwable first, Throwable next) {
+        if (first == null) {
+            return next;
+        }
+        if (first != next) {
+            first.addSuppressed(next);
+        }
+        return first;
+    }
+
+    private static RuntimeException propagateCommitFailure(Throwable failure) {
+        if (failure instanceof RuntimeException runtimeFailure) {
+            return runtimeFailure;
+        }
+        if (failure instanceof Error error) {
+            throw error;
+        }
+        return new IllegalStateException(
+                "delivery selection failed after ownership commit", failure);
+    }
+
     private void handoff(
             DeliveryStrategy.Transaction transaction,
             String decisionReason,
@@ -1218,173 +1033,21 @@ public final class WorkerBatcher {
         }
     }
 
-    private BatcherCycleResult processFixedWindow() {
-        if (activeIndex.isEmpty()) {
-            return BatcherCycleResult.NO_ACTION;
-        }
 
-        // Cheap advisory gates avoid sorting while the worker cannot dispatch.
-        ScheduledRequest observedHead;
-        int observedSize;
-        long observedOldestEnqueuedAtMs = Long.MAX_VALUE;
-        long observedQueueVersion;
-        long observedSchedulingInputVersion;
-        queueLock.lock();
-        try {
-            observedHead = activeIndex.peek();
-            observedSize = activeIndex.size();
-            observedQueueVersion = queueVersion.get();
-            observedSchedulingInputVersion = schedulingInputVersion;
-            for (ScheduledRequest item : activeIndex) {
-                observedOldestEnqueuedAtMs =
-                        Math.min(observedOldestEnqueuedAtMs, item.enqueuedAtMs());
-            }
-        } finally {
-            queueLock.unlock();
-        }
-        if (observedHead == null) {
-            return BatcherCycleResult.NO_ACTION;
-        }
-
-        long nowMs = now();
-        long fixedWaitMs = collectionWindowMs();
-        BatchCapacitySnapshot capacity = batchCapacitySnapshot();
-        int batchMaxCount = maxDecisionRequests();
-        long predictThresholdMs = predictedExecutionBudgetMs();
-        long batchMaxTokens = capacity.batchTokenCapacity();
-
-        if (observedHead.requestExpired(nowMs)) {
-            Logger.debug(
-                    "flexlb_batch_drop request_id={} "
-                            + "reason=request_expired expires_at_ms={} now_ms={}",
-                    observedHead.requestId(),
-                    observedHead.expiresAtMs(),
-                    nowMs);
-            dropHead(observedHead);
-            return BatcherCycleResult.CAPACITY_CHANGED;
-        }
-
-        boolean fullCandidate = observedSize >= batchMaxCount;
-        if (predictThresholdMs <= 0
-                && !fullCandidate
-                && !GroupPlanner.windowElapsed(observedOldestEnqueuedAtMs, nowMs, fixedWaitMs)) {
-            return awaitCollectionWindow(
-                    observedHead,
-                    observedQueueVersion,
-                    observedSchedulingInputVersion,
-                    observedOldestEnqueuedAtMs,
-                    fixedWaitMs);
-        }
-
-        long batchKvTokens = capacity.batchKvCapacity();
-        if (!GroupPlanner.Shape.empty().add(observedHead.seqLen()).fitsKv(batchKvTokens)) {
-            return awaitPrefillKvCapacity(
-                    observedHead, observedQueueVersion, observedSchedulingInputVersion);
-        }
-
-        // The ordered snapshot is the selection linearization point;
-        // prediction intentionally runs after releasing queueLock.
-        ActiveQueueSnapshot snapshot = snapshotActiveQueue();
-        ScheduledRequest head = snapshot.head();
-        if (head == null) {
-            return BatcherCycleResult.NO_ACTION;
-        }
-
-        nowMs = now();
-        capacity = batchCapacitySnapshot();
-        batchMaxCount = maxDecisionRequests();
-        predictThresholdMs = predictedExecutionBudgetMs();
-        batchMaxTokens = capacity.batchTokenCapacity();
-        if (head.requestExpired(nowMs)) {
-            Logger.debug(
-                    "flexlb_batch_drop request_id={} "
-                            + "reason=request_expired expires_at_ms={} now_ms={}",
-                    head.requestId(),
-                    head.expiresAtMs(),
-                    nowMs);
-            dropHead(head);
-            return BatcherCycleResult.CAPACITY_CHANGED;
-        }
-        ScheduledRequest expiredMember = firstExpiredMember(snapshot.items(), batchMaxCount, nowMs);
-        if (expiredMember != null) {
-            Logger.debug(
-                    "flexlb_batch_drop request_id={} "
-                            + "reason=request_expired expires_at_ms={} now_ms={}",
-                    expiredMember.requestId(),
-                    expiredMember.expiresAtMs(),
-                    nowMs);
-            dropHead(expiredMember);
-            return BatcherCycleResult.CAPACITY_CHANGED;
-        }
-        GroupPlanner.Shape headShape = GroupPlanner.Shape.empty().add(head.seqLen());
-        batchKvTokens = capacity.batchKvCapacity();
-        if (!headShape.fitsKv(batchKvTokens)) {
-            return awaitPrefillKvCapacity(
-                    head, snapshot.queueVersion(), snapshot.schedulingInputVersion());
-        }
-
-        long exactBatchMaxTokens = batchMaxTokens;
-        long exactBatchKvTokens = batchKvTokens;
-        int exactBatchMaxCount = batchMaxCount;
-        long exactPredictThresholdMs = predictThresholdMs;
-        long exactFixedWaitMs = fixedWaitMs;
-        return runPredictionBound(
-                head,
-                () -> {
-                    PrefillTimePredictor predictor = prefillEndpoint.getPredictor();
-                    PrefillTimePredictor.Evaluator evaluator =
-                            predictor == null ? null : predictor.evaluator();
-                    PrefillTimePredictor.Evaluator planningEvaluator =
-                            exactPredictThresholdMs > 0 ? evaluator : null;
-                    GroupPlanner.Constraints plannerConstraints =
-                            new GroupPlanner.Constraints(
-                                    exactBatchMaxCount,
-                                    exactBatchMaxTokens,
-                                    exactBatchKvTokens,
-                                    exactPredictThresholdMs,
-                                    exactFixedWaitMs);
-                    GroupPlanner.Selection<ScheduledRequest> selection =
-                            GroupPlanner.selectWithPrediction(
-                                    snapshot.items(),
-                                    PLANNER_ITEM_ACCESS,
-                                    plannerConstraints,
-                                    planningEvaluator == null
-                                            ? null
-                                            : deliveryStrategy.newGroupPredictor(
-                                                    planningEvaluator));
-                    GroupPlanner.Plan<ScheduledRequest> plan =
-                            GroupPlanner.evaluateReadiness(selection, plannerConstraints, now());
-                    if (plan.ready()) {
-                        return admitDecisionGroup(
-                                plan.items(),
-                                plan.shape(),
-                                plan.reason(),
-                                evaluator,
-                                committedPrediction(plan));
-                    }
-                    return awaitCollectionWindow(
-                            head,
-                            snapshot.queueVersion(),
-                            snapshot.schedulingInputVersion(),
-                            plan.windowOpenedAtMs(),
-                            exactFixedWaitMs);
-                });
-    }
 
     private static BatcherCycleResult awaitCollectionWindow(
             ScheduledRequest head,
             long queueVersion,
             long schedulingInputVersion,
             long windowOpenedAtMs,
-            long collectionWindowMs) {
-        long collectionDeadline =
-                GroupPlanner.collectionDeadlineMs(windowOpenedAtMs, collectionWindowMs);
+            long collectionWindowMs,
+            int windowCandidateCount) {
+        long collectionDeadline = GroupPlanner.collectionDeadlineMs(
+                windowOpenedAtMs, collectionWindowMs);
         return BatcherCycleResult.awaitingSchedulingChange(
-                head,
-                queueVersion,
-                schedulingInputVersion,
-                Math.min(collectionDeadline, head.expiresAtMs()),
-                "Prefill collection window");
+                head, queueVersion, schedulingInputVersion,
+                Math.min(collectionDeadline, head.expiresAtMs()), windowCandidateCount,
+                "Prefill collection window", null);
     }
 
     private ActiveQueueSnapshot snapshotActiveQueue() {
@@ -1398,7 +1061,7 @@ public final class WorkerBatcher {
             if (activeIndex.isEmpty()) {
                 return new ActiveQueueSnapshot(version, inputVersion, List.of());
             }
-            items = activeIndex.capture().items();
+            items = dispatchItemsUnderLock();
         } finally {
             queueLock.unlock();
         }
@@ -1479,20 +1142,37 @@ public final class WorkerBatcher {
      * the release-before-await race without polling.
      */
     private void awaitBlockedHeadCapacity(BatcherCycleResult blocked) throws InterruptedException {
+        ScheduledRequest item = blocked.request();
+        if (blocked.unavailable().projectionSemantics() == PrefillAdmissionResources.DECODE_BLOCK
+                && item.decodeBinding().isDeferred()
+                && item.allowsDecodeEnginePreemption()
+                && item.pendingDecodePreemption() == null
+                && !blocked.unavailable().availability().isAvailable()) {
+            // Cross-endpoint victim control runs only after the failed transaction
+            // surrendered every Prefill lease and outside the endpoint queue lock.
+            endpointEvents.tryPreemptForDispatch(item);
+        }
         queueLock.lockInterruptibly();
         try {
             if (stopped) {
                 return;
             }
-            setCapacityBlockedHeadUnderLock(blocked);
+            setWaitingDecisionUnderLock(blocked);
             while (!stopped
-                    && activeIndex.peek() == blocked.request()
+                    && dispatchHeadUnderLock() == blocked.request()
                     && !blocked.request().requestExpired(System.currentTimeMillis())
                     && !blocked.unavailable().availability().isAvailable()) {
                 long expiresAtMs = blocked.request().expiresAtMs();
                 long nowMs = System.currentTimeMillis();
                 if (expiresAtMs <= nowMs) {
                     return;
+                }
+                RouteDispatchTiming timing = item.dispatchTiming();
+                if (timing != null) {
+                    Stage stage = blocked.unavailable().projectionSemantics() == PrefillAdmissionResources.DECODE_BLOCK
+                            ? Stage.DECODE_CAPACITY
+                            : prefillState.routeCapacityBlockUnderLock(config.getDispatcher().getMaxInflightPerPrefillWorker());
+                    timing.enter(stage == null ? Stage.PREFILL_OTHER : stage, System.nanoTime());
                 }
                 if (expiresAtMs == Long.MAX_VALUE) {
                     awaitStateChange();
@@ -1502,7 +1182,10 @@ public final class WorkerBatcher {
             }
         } finally {
             try {
-                setCapacityBlockedHeadUnderLock(null);
+                if (item.dispatchTiming() != null) {
+                    item.dispatchTiming().enter(Stage.QUEUE_OR_RESELECTION, System.nanoTime());
+                }
+                setWaitingDecisionUnderLock(null);
             } finally {
                 queueLock.unlock();
             }
@@ -1517,16 +1200,25 @@ public final class WorkerBatcher {
      * Wait for the exact queue/input generation captured by the policy or
      * for its deadline. Every predicate and signal is serialized by queueLock.
      */
-    private void awaitSchedulingChange(BatcherCycleResult waiting) throws InterruptedException {
+    private void awaitSchedulingChange(
+            BatcherCycleResult waiting)
+            throws InterruptedException {
         queueLock.lockInterruptibly();
         try {
+            if (stopped) { return; }
+            setWaitingDecisionUnderLock(waiting);
             while (!stopped
-                    && activeIndex.peek() == waiting.request()
                     && queueVersion.get() == waiting.queueVersion()
-                    && schedulingInputVersion == waiting.schedulingInputVersion()) {
+                    && schedulingInputVersion == waiting.schedulingInputVersion()
+                    && waitingSelectionUnchangedUnderLock(waiting)) {
                 long nowMs = System.currentTimeMillis();
                 if (waiting.wakeAtMs() <= nowMs) {
                     return;
+                }
+                RouteDispatchTiming timing = waiting.request().dispatchTiming();
+                if (timing != null) {
+                    // Timing is enabled only for SINGLE NON_BATCH. Its strategy wait is for Prefill KV.
+                    timing.enter(Stage.PREFILL_KV, System.nanoTime());
                 }
                 if (waiting.wakeAtMs() == Long.MAX_VALUE) {
                     awaitStateChange();
@@ -1535,7 +1227,14 @@ public final class WorkerBatcher {
                 }
             }
         } finally {
-            queueLock.unlock();
+            try {
+                if (waiting.request().dispatchTiming() != null) {
+                    waiting.request().dispatchTiming().enter(Stage.QUEUE_OR_RESELECTION, System.nanoTime());
+                }
+                if (capacityBlockedHead == waiting) { setWaitingDecisionUnderLock(null); }
+            } finally {
+                queueLock.unlock();
+            }
         }
     }
 
@@ -1595,7 +1294,7 @@ public final class WorkerBatcher {
                 queueLocked = true;
                 stopAcceptingUnderLock();
                 try {
-                    setCapacityBlockedHeadUnderLock(null);
+                    setWaitingDecisionUnderLock(null);
                 } catch (Throwable subscriptionFailure) {
                     cleanupFailure = appendCleanupFailure(cleanupFailure, subscriptionFailure);
                 }
@@ -1630,11 +1329,6 @@ public final class WorkerBatcher {
                 }
                 if (item == null) {
                     break;
-                }
-                try {
-                    releaseUnconsumedRouteReservation(item);
-                } catch (Throwable reservationFailure) {
-                    cleanupFailure = appendCleanupFailure(cleanupFailure, reservationFailure);
                 }
                 try {
                     endpointEvents.onQueueOfferFailure(item, terminalFailure);
@@ -1714,22 +1408,13 @@ public final class WorkerBatcher {
 
     /** Caller holds {@link #queueLock}. */
     private ScheduledRequest detachNextStopTerminalUnderLock() {
-        ScheduledRequest item = prefillState.detachNextActiveForStopUnderLock();
+        ScheduledRequest item =
+                prefillState.detachNextActiveForStopUnderLock();
         if (item != null) {
+            queueFlow.record(PrefillQueueFlow.Event.STOPPED, item);
             queueVersion.incrementAndGet();
         }
         return item;
-    }
-
-    /** Release the publish-time reservation only while it is still item-owned. */
-    private static void releaseUnconsumedRouteReservation(ScheduledRequest item) {
-        if (item == null) {
-            return;
-        }
-        PrefillState.RouteReservation reservation = item.takePublishedRouteReservation();
-        if (reservation != null) {
-            reservation.close();
-        }
     }
 
     /** Acknowledge only the retained owner whose terminal callback returned. */
@@ -1827,10 +1512,10 @@ public final class WorkerBatcher {
                                 decode.engineLoad(),
                                 "totalLoad",
                                 decode.totalLoad(),
-                                "kvTotal",
+                                "runningStreams", decode.dispatchUsage().runningStreams(), "kvTotal",
                                 decode.totalKv(),
                                 "kvAvailable",
-                                decode.placementUsage().availableKvAfterReservations()));
+                                decode.dispatchUsage().availableKvAfterReservations()));
             }
             cached = Collections.unmodifiableMap(details);
             diagnostics = cached;
@@ -1847,12 +1532,6 @@ public final class WorkerBatcher {
     }
 
     /**
-     * Result of one queue-lock-scoped ACTIVE publication transaction.
-     */
-    private record EnqueueAttempt(
-            boolean accepted, PrefillState.RouteReservation rollback, Throwable failure) {}
-
-    /**
      * Exact predicate captured by one scheduling cycle.
      */
     private record BatcherCycleResult(
@@ -1862,7 +1541,9 @@ public final class WorkerBatcher {
             long queueVersion,
             long schedulingInputVersion,
             long wakeAtMs,
-            String waitReason) {
+            int windowCandidateCount,
+            String waitReason,
+            RoleType capacityWaitRole ) {
 
         private static final BatcherCycleResult NO_ACTION = simple(false);
         private static final BatcherCycleResult CAPACITY_CHANGED = simple(true);
@@ -1876,17 +1557,14 @@ public final class WorkerBatcher {
         }
 
         private static BatcherCycleResult capacityBlocked(
-                ScheduledRequest item, CapacityBoundary unavailable) {
-            return new BatcherCycleResult(
-                    false,
+                ScheduledRequest item,
+                CapacityBoundary unavailable) {
+            return new BatcherCycleResult(false,
                     Objects.requireNonNull(item, "item"),
                     Objects.requireNonNull(unavailable, "unavailable"),
-                    0L,
-                    0L,
-                    0L,
-                    unavailable.projectionSemantics() == null
-                            ? "Prefill batch capacity exhausted"
-                            : unavailable.projectionSemantics().blockedDetail());
+                    0L, 0L, 0L, 0, unavailable.projectionSemantics() == null
+                            ? "Prefill batch capacity exhausted" : unavailable.projectionSemantics().blockedDetail(),
+                    unavailable.availability().exhaustedRole());
         }
 
         private static BatcherCycleResult awaitingSchedulingChange(
@@ -1902,11 +1580,12 @@ public final class WorkerBatcher {
                     queueVersion,
                     schedulingInputVersion,
                     wakeAtMs,
-                    waitReason);
+                    0, waitReason, null);
         }
 
         private static BatcherCycleResult simple(boolean capacityChanged) {
-            return new BatcherCycleResult(capacityChanged, null, null, 0L, 0L, 0L, null);
+            return new BatcherCycleResult(
+                    capacityChanged, null, null, 0L, 0L, 0L, 0, null, null);
         }
 
         private boolean capacityBlocked() {
@@ -1916,7 +1595,19 @@ public final class WorkerBatcher {
         private boolean awaitingSchedulingChange() {
             return request != null && unavailable == null;
         }
-    }
+
+private static BatcherCycleResult awaitingSchedulingChange(
+                ScheduledRequest head,
+                long queueVersion,
+                long schedulingInputVersion,
+                long wakeAtMs,
+                int windowCandidateCount,
+                String waitReason, RoleType capacityWaitRole) {
+            return new BatcherCycleResult(false,
+                    Objects.requireNonNull(head, "head"), null,
+                    queueVersion, schedulingInputVersion, wakeAtMs, windowCandidateCount, waitReason, capacityWaitRole);
+        }
+}
 
     /**
      * Captures ordered active members and exposes their exact head without reading the live queue
@@ -1982,4 +1673,582 @@ public final class WorkerBatcher {
     }
 
     private record BatchCapacitySnapshot(long batchTokenCapacity, long batchKvCapacity) {}
+
+private long predictRunningBatchMs(PrefillBatchFeatures features) {
+        try {
+            PrefillTimePredictor predictor = prefillEndpoint.getPredictor();
+            if (predictor == null) {
+                return 0L;
+            }
+            return PrefillPredictionBoundary.predictCommittedBatchMs(predictor.evaluator(), features);
+        } catch (RuntimeException failure) {
+            return 0L;
+        }
+    }
+
+private void observeCompletedRunningBatch(PrefillState.DirectPrefillDispatchSnapshot snapshot) {
+        long completedStartMs = snapshot.lastCompletedRunningBatchStartMs();
+        if (completedStartMs <= 0L || completedStartMs == lastCalibratedBatchStartMs) {
+            return;
+        }
+        long actualMs = snapshot.lastCompletedRunningBatchDurationMs();
+        if (completedStartMs == trackedRunningBatchStartMs) {
+            runningDurationCalibrationRatio = PrefillSmoothDispatchPacer.updateDurationCalibration(
+                    runningDurationCalibrationRatio, trackedRunningRawPredictionMs, actualMs);
+        }
+        long completedComputeTokens = snapshot.lastCompletedRunningBatchComputeTokens();
+        if (completedComputeTokens > 0L) {
+            ewmaObservedRunningComputeTokens = ewmaObservedRunningComputeTokens <= 0L
+                    ? completedComputeTokens
+                    : Math.round(ewmaObservedRunningComputeTokens
+                            + PrefillSmoothDispatchPacer.CALIBRATION_EWMA_ALPHA
+                                    * (completedComputeTokens - ewmaObservedRunningComputeTokens));
+        }
+        if (actualMs >= PrefillSmoothDispatchPacer.MIN_CALIBRATION_SAMPLE_MS) {
+            ewmaObservedRunningMs = ewmaObservedRunningMs <= 0L
+                    ? actualMs
+                    : Math.round(ewmaObservedRunningMs
+                            + PrefillSmoothDispatchPacer.CALIBRATION_EWMA_ALPHA
+                                    * (actualMs - ewmaObservedRunningMs));
+            ewmaMsPerComputeToken = PrefillSmoothDispatchPacer.updateMsPerComputeToken(
+                    ewmaMsPerComputeToken, completedComputeTokens, actualMs);
+        }
+        lastCalibratedBatchStartMs = completedStartMs;
+    }
+
+private void awaitWork() throws InterruptedException {
+        while (!stopped) {
+            PrefillBatchFeatures featuresToPredict = null;
+            long featuresBatchStartMs = 0L;
+            queueLock.lockInterruptibly();
+            try {
+                while (!stopped && activeIndex.isEmpty()) {
+                    setWaitingDecisionUnderLock(null);
+                    awaitStateChange();
+                }
+                if (stopped || !smoothPrefillDispatch) {
+                    return;
+                }
+                ScheduledRequest head = dispatchHeadUnderLock();
+                if (head == null) {
+                    continue;
+                }
+                long nowMs = now();
+                long expiresAtMs = head.expiresAtMs();
+                if (expiresAtMs <= nowMs) {
+                    return;
+                }
+                PrefillState.DirectPrefillDispatchSnapshot snapshot =
+                        prefillState.directPrefillDispatchSnapshotUnderLock();
+                observeCompletedRunningBatch(snapshot);
+                PrefillBatchFeatures runningFeatures = snapshot.runningFeatures();
+                if (runningFeatures == null) {
+                    cachedRunningFeatures = null;
+                    cachedRunningPredictionMs = 0L;
+                    cachedRunningComputeTokens = 0L;
+                } else if (runningFeatures != cachedRunningFeatures) {
+                    featuresToPredict = runningFeatures;
+                    featuresBatchStartMs = snapshot.runningBatchFirstSeenMs();
+                }
+                if (featuresToPredict == null) {
+                    long maxBatchTokens = prefillEndpoint.getStatus()
+                            .committedEngineObservation().maxBatchTokensSize();
+                    long effectiveTokenBudget = maxBatchTokens > 0L
+                            ? Math.max(maxBatchTokens, ewmaObservedRunningComputeTokens)
+                            : 0L;
+                    long calibratedRunningMs = PrefillSmoothDispatchPacer.calibrateDurationMs(
+                            cachedRunningPredictionMs,
+                            cachedRunningComputeTokens,
+                            runningDurationCalibrationRatio,
+                            ewmaObservedRunningMs,
+                            ewmaMsPerComputeToken);
+                    PrefillSmoothDispatchPacer.Decision decision = PrefillSmoothDispatchPacer.evaluate(
+                            snapshot,
+                            effectiveTokenBudget,
+                            smoothMaxWaitingCap,
+                            calibratedRunningMs,
+                            smoothPollIntervalMs,
+                            nowMs);
+                    if (decision.ready()) {
+                        return;
+                    }
+                    smoothDispatchWaiting = true;
+                    try {
+                        if (decision.waitForStateChange()) {
+                            if (expiresAtMs == Long.MAX_VALUE) {
+                                awaitStateChange();
+                            } else {
+                                awaitStateChangeUntil(expiresAtMs - nowMs);
+                            }
+                        } else {
+                            long waitMs = expiresAtMs == Long.MAX_VALUE
+                                    ? decision.waitMs()
+                                    : Math.min(decision.waitMs(), expiresAtMs - nowMs);
+                            awaitStateChangeUntil(waitMs);
+                        }
+                    } finally {
+                        smoothDispatchWaiting = false;
+                    }
+                }
+            } finally {
+                queueLock.unlock();
+            }
+            if (featuresToPredict != null) {
+                long rawPredictedMs = predictRunningBatchMs(featuresToPredict);
+                cachedRunningPredictionMs = rawPredictedMs;
+                cachedRunningComputeTokens = PrefillSmoothDispatchPacer.computeTokensOf(featuresToPredict);
+                cachedRunningFeatures = featuresToPredict;
+                if (featuresBatchStartMs > 0L) {
+                    trackedRunningBatchStartMs = featuresBatchStartMs;
+                    trackedRunningRawPredictionMs = rawPredictedMs;
+                }
+            }
+        }
+    }
+
+private BatcherCycleResult processFixedWindow(int batchMaxCount) {
+        if (activeIndex.isEmpty()) {
+            return BatcherCycleResult.NO_ACTION;
+        }
+
+        // Cheap advisory gates avoid sorting while the worker cannot dispatch.
+        ScheduledRequest observedHead;
+        int observedSize;
+        long observedOldestEnqueuedAtMs = Long.MAX_VALUE;
+        long observedQueueVersion;
+        long observedSchedulingInputVersion;
+        queueLock.lock();
+        try {
+            observedHead = activeIndex.peek();
+            List<ScheduledRequest> eligible = observedHead != null
+                    && !observedHead.requestExpired(now()) && !observedHead.decodeReadyForDispatch()
+                    ? dispatchItemsUnderLock() : null;
+            if (eligible != null) { observedHead = eligible.getFirst(); }
+            observedSize = eligible == null ? activeIndex.size() : eligible.size();
+            observedQueueVersion = queueVersion.get();
+            observedSchedulingInputVersion = schedulingInputVersion;
+            if (observedSize < batchMaxCount) {
+                for (ScheduledRequest item : eligible == null ? activeIndex : eligible) {
+                    observedOldestEnqueuedAtMs = Math.min(
+                            observedOldestEnqueuedAtMs, item.enqueuedAtMs());
+                }
+            }
+        } finally {
+            queueLock.unlock();
+        }
+        if (observedHead == null) {
+            return BatcherCycleResult.NO_ACTION;
+        }
+
+        long nowMs = now();
+        long fixedWaitMs = collectionWindowMs();
+        BatchCapacitySnapshot capacity = batchCapacitySnapshot();
+        long predictThresholdMs = predictedExecutionBudgetMs();
+        long batchMaxTokens = capacity.batchTokenCapacity();
+
+        if (observedHead.requestExpired(nowMs)) {
+            Logger.debug("flexlb_batch_drop request_id={} "
+                            + "reason=request_expired expires_at_ms={} now_ms={}",
+                    observedHead.requestId(),
+                    observedHead.expiresAtMs(), nowMs);
+            dropHead(observedHead);
+            return BatcherCycleResult.CAPACITY_CHANGED;
+        }
+
+        boolean fullCandidate = observedSize >= batchMaxCount;
+        if (predictThresholdMs <= 0 && !fullCandidate
+                && !GroupPlanner.windowElapsed(
+                observedOldestEnqueuedAtMs, nowMs, fixedWaitMs)) {
+            return awaitCollectionWindow(
+                    observedHead,
+                    observedQueueVersion,
+                    observedSchedulingInputVersion,
+                    observedOldestEnqueuedAtMs, fixedWaitMs,
+                    Math.min(observedSize, batchMaxCount));
+        }
+
+        long batchKvTokens = capacity.batchKvCapacity();
+        if (!GroupPlanner.Shape.empty().add(observedHead.seqLen())
+                .fitsKv(batchKvTokens)) {
+            return awaitPrefillKvCapacity(
+                    observedHead,
+                    observedQueueVersion,
+                    observedSchedulingInputVersion);
+        }
+
+        // The ordered snapshot is the selection linearization point;
+        // prediction intentionally runs after releasing queueLock.
+        ActiveQueueSnapshot snapshot = snapshotActiveQueue();
+        ScheduledRequest head = snapshot.head();
+        if (head == null) {
+            return BatcherCycleResult.NO_ACTION;
+        }
+
+        nowMs = now();
+        fixedWaitMs = collectionWindowMs();
+        capacity = batchCapacitySnapshot();
+        predictThresholdMs = predictedExecutionBudgetMs();
+        batchMaxTokens = capacity.batchTokenCapacity();
+        if (head.requestExpired(nowMs)) {
+            Logger.debug("flexlb_batch_drop request_id={} "
+                            + "reason=request_expired expires_at_ms={} now_ms={}",
+                    head.requestId(), head.expiresAtMs(), nowMs);
+            dropHead(head);
+            return BatcherCycleResult.CAPACITY_CHANGED;
+        }
+        ScheduledRequest expiredMember = firstExpiredMember(
+                snapshot.items(), batchMaxCount, nowMs);
+        if (expiredMember != null) {
+            Logger.debug("flexlb_batch_drop request_id={} "
+                            + "reason=request_expired expires_at_ms={} now_ms={}",
+                    expiredMember.requestId(),
+                    expiredMember.expiresAtMs(), nowMs);
+            dropHead(expiredMember);
+            return BatcherCycleResult.CAPACITY_CHANGED;
+        }
+        GroupPlanner.Shape headShape =
+                GroupPlanner.Shape.empty().add(head.seqLen());
+        batchKvTokens = capacity.batchKvCapacity();
+        if (!headShape.fitsKv(batchKvTokens)) {
+            return awaitPrefillKvCapacity(
+                    head, snapshot.queueVersion(),
+                    snapshot.schedulingInputVersion());
+        }
+
+        long exactBatchMaxTokens = batchMaxTokens;
+        long exactBatchKvTokens = batchKvTokens;
+        int exactBatchMaxCount = batchMaxCount;
+        long exactPredictThresholdMs = predictThresholdMs;
+        long exactFixedWaitMs = fixedWaitMs;
+        return runPredictionBound(head, () -> {
+            PrefillTimePredictor predictor =
+                    prefillEndpoint.getPredictor();
+            PrefillTimePredictor.Evaluator evaluator = predictor == null
+                    ? null : predictor.evaluator();
+            PrefillTimePredictor.Evaluator planningEvaluator =
+                    exactPredictThresholdMs > 0 ? evaluator : null;
+            GroupPlanner.Constraints plannerConstraints =
+                    new GroupPlanner.Constraints(
+                            exactBatchMaxCount, exactBatchMaxTokens,
+                            exactBatchKvTokens, exactPredictThresholdMs,
+                            exactFixedWaitMs);
+            GroupPlanner.Selection<ScheduledRequest> selection =
+                    GroupPlanner.selectWithPrediction(
+                            snapshot.items(), PLANNER_ITEM_ACCESS,
+                            plannerConstraints,
+                            planningEvaluator == null ? null :
+                                    deliveryStrategy.newGroupPredictor(planningEvaluator));
+            GroupPlanner.Plan<ScheduledRequest> plan =
+                    GroupPlanner.evaluateReadiness(
+                            selection, plannerConstraints, now());
+            if (plan.ready()) {
+                return admitDecisionGroup(
+                        plan.items(), plan.shape(), plan.reason(),
+                        evaluator, committedPrediction(plan));
+            }
+            return awaitCollectionWindow(
+                    head, snapshot.queueVersion(),
+                    snapshot.schedulingInputVersion(),
+                    plan.windowOpenedAtMs(), exactFixedWaitMs,
+                    Math.min(snapshot.items().size(), exactBatchMaxCount));
+        });
+    }
+
+private BatcherCycleResult processSingleHead(ActiveQueueSnapshot snapshot, ScheduledRequest head) {
+        long nowMs = now();
+        if (head.requestExpired(nowMs)) {
+            Logger.debug("flexlb_single_drop request_id={} "
+                            + "reason=request_expired expires_at_ms={} now_ms={}",
+                    head.requestId(), head.expiresAtMs(), nowMs);
+            dropHead(head);
+            return BatcherCycleResult.CAPACITY_CHANGED;
+        }
+
+        GroupPlanner.Shape shape =
+                GroupPlanner.Shape.empty().add(head.seqLen());
+        BatchCapacitySnapshot capacity = batchCapacitySnapshot();
+        if (!shape.fitsKv(capacity.batchKvCapacity())) {
+            return awaitPrefillKvCapacity(
+                    head, snapshot.queueVersion(),
+                    snapshot.schedulingInputVersion());
+        }
+
+        // Worker status and delivery ledgers advance independently. Re-read
+        // the advisory gate immediately before hard-capacity admission.
+        capacity = batchCapacitySnapshot();
+        if (!shape.fitsKv(capacity.batchKvCapacity())) {
+            return awaitPrefillKvCapacity(
+                    head, snapshot.queueVersion(),
+                    snapshot.schedulingInputVersion());
+        }
+
+        return runPredictionBound(head, () -> {
+            PrefillTimePredictor predictor =
+                    prefillEndpoint.getPredictor();
+            PrefillTimePredictor.Evaluator evaluator =
+                    predictor.evaluator();
+            return admitAndDeliverCapacityFeasiblePrefix(
+                    List.of(head), SINGLE_DECISION_REASON,
+                    evaluator, OptionalLong.empty());
+        });
+    }
+
+private boolean allActiveAndUnexpired(List<ScheduledRequest> candidates) {
+        queueLock.lock();
+        try {
+            if (stopped) {
+                return false;
+            }
+            long nowMs = now();
+            for (ScheduledRequest item : candidates) {
+                if (!containsIdentity(item) || item.requestExpired(nowMs)) {
+                    return false;
+                }
+            }
+            return true;
+        } finally {
+            queueLock.unlock();
+        }
+    }
+
+private boolean removeUnderLock(ScheduledRequest item, PrefillQueueFlow.Event event) {
+        int waitingBefore = activeIndex.size();
+        boolean removed = prefillState.terminalizeActiveUnderLock(item);
+        if (removed) {
+            if (activeIndex.size() < waitingBefore) { queueFlow.record(event, item); }
+            queueVersion.incrementAndGet();
+        }
+        return removed;
+    }
+
+public boolean removeQueued(ScheduledRequest exactItem, String reason, PrefillQueueFlow.Event event) {
+        Objects.requireNonNull(event, "queue flow event");
+        ScheduledRequest item = exactItem;
+        requireExactEndpoint(item, "queued item");
+        boolean removed;
+        queueLock.lock();
+        try {
+            removed = runtimeState == RuntimeState.RUNNING
+                    && !stopped
+                    && removeUnderLock(item, event);
+            if (removed) {
+                stateChanged.signal();
+            }
+        } finally {
+            queueLock.unlock();
+        }
+        if (removed) {
+            signalCapacityAvailable();
+            try {
+                Logger.debug(
+                        "[request-scheduler] exact queue remove: worker={} reason={} request_id={}",
+                        key, reason, item.requestId());
+            } catch (Throwable ignoredLoggingFailure) {
+                // Diagnostics cannot turn a committed exact removal into failure.
+            }
+        }
+        return removed;
+    }
+
+public boolean takeWaitingForMigration(ScheduledRequest item) {
+        requireExactEndpoint(item, "migration source");
+        queueLock.lock();
+        try {
+            if (stopped || runtimeState != RuntimeState.RUNNING || !prefillState.removeWaitingForMigrationUnderLock(item)) {
+                return false;
+            }
+            queueFlow.record(PrefillQueueFlow.Event.MIGRATION_OUT, item);
+            queueVersion.incrementAndGet();
+            stateChanged.signal();
+            return true;
+        } finally {
+            queueLock.unlock();
+        }
+    }
+
+public PrefillQueueFlow.Snapshot drainRetiredQueueFlow(int retiredWaitingRequests, long retiredWaitingComputeTokens) {
+        queueLock.lock();
+        try {
+            queueFlow.record(PrefillQueueFlow.Event.STOPPED, retiredWaitingRequests, retiredWaitingComputeTokens);
+            return queueFlow.drain();
+        } finally {
+            queueLock.unlock();
+        }
+    }
+
+public QueueMetrics queueMetricsSnapshot() {
+        queueLock.lock();
+        try {
+            return new QueueMetrics(prefillState.queuedComputeSnapshot(), activeIndex.size(), queueFlow.drain());
+        } finally {
+            queueLock.unlock();
+        }
+    }
+
+private boolean enqueue(ScheduledRequest item, PrefillQueueFlow.Event event) {
+        queueLock.lock();
+        try {
+            if (stopped || !publishActiveIndexUnderLock(item)) {
+                return false;
+            }
+            queueFlow.record(event, item);
+            stateChanged.signal();
+            return true;
+        } finally {
+            queueLock.unlock();
+        }
+    }
+
+public boolean offer(ScheduledRequest exactItem, PrefillQueueFlow.Event event) {
+        Objects.requireNonNull(event, "queue flow event");
+        if (!queueScheduling) {
+            throw new IllegalStateException(
+                    "DIRECT Prefill generation cannot accept queued work");
+        }
+        ScheduledRequest item = exactItem;
+        requireExactEndpoint(item, "incoming item");
+        if (runtimeState != RuntimeState.RUNNING || stopped) {
+            return false;
+        }
+        return enqueue(item, event);
+    }
+
+private long ewmaObservedRunningComputeTokens;
+
+private double ewmaMsPerComputeToken;
+
+private long ewmaObservedRunningMs;
+
+private double runningDurationCalibrationRatio = 1.0;
+
+private long lastCalibratedBatchStartMs;
+
+private long trackedRunningRawPredictionMs;
+
+private long trackedRunningBatchStartMs;
+
+private long cachedRunningComputeTokens;
+
+private long cachedRunningPredictionMs;
+
+private PrefillBatchFeatures cachedRunningFeatures;
+
+private volatile boolean smoothDispatchWaiting;
+
+private final int smoothMaxWaitingCap;
+
+private final long smoothPollIntervalMs;
+
+private final boolean smoothPrefillDispatch;
+
+private final PrefillQueueFlow queueFlow = new PrefillQueueFlow();
+
+public record QueueMetrics(PrefillState.QueuedComputeSnapshot compute,
+            int waitingRequests, PrefillQueueFlow.Snapshot flow) { }
+
+    private boolean isDispatchPrefixUnderLock(List<ScheduledRequest> selected) {
+        ScheduledRequest first = selected.getFirst();
+        if (activeIndex.peek() != first && dispatchHeadUnderLock() != first) {
+            return false;
+        }
+        if (selected.size() == 1) {
+            return true;
+        }
+
+        // Prepare may accept fewer items than the planner proposed. Compare only
+        // those exact identities, in their current order, before transferring ownership.
+        Iterator<ScheduledRequest> queued = activeIndex.iterator();
+        while (queued.hasNext() && queued.next() != first) {
+            // An independently blocked predecessor may precede the eligible prefix.
+        }
+        for (int i = 1; i < selected.size(); i++) {
+            if (!queued.hasNext() || queued.next() != selected.get(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+private List<ScheduledRequest> dispatchItemsUnderLock() {
+        List<ScheduledRequest> items = activeIndex.capture().items();
+        int priorityBarrier = -1;
+        long nowMs = now();
+        for (int start = 0; start < items.size(); start++) {
+            ScheduledRequest item = items.get(start);
+            if (item.priority() >= priorityBarrier
+                    && (item.requestExpired(nowMs) || item.decodeReadyForDispatch())) {
+                if (start == 0) { return items; }
+                int end = start + 1;
+                int limit = start + Math.min(maxDecisionRequests(), items.size() - start);
+                while (end < limit && items.get(end).priority() >= priorityBarrier
+                        && items.get(end).decodeReadyForDispatch()) {
+                    end++;
+                }
+                return items.subList(start, end);
+            }
+            priorityBarrier = Math.max(priorityBarrier, item.priority());
+        }
+        // No eligible successor: attempt the original head to obtain its
+        // exact capacity wait predicate (or terminal ownership failure).
+        return items;
+    }
+
+private ScheduledRequest dispatchHeadUnderLock() {
+        ScheduledRequest head = activeIndex.peek();
+        if (head == null || head.requestExpired(now()) || head.decodeReadyForDispatch()) { return head; }
+        // SINGLE and wait predicates need only one identity, not a full snapshot.
+        int priorityBarrier = head.priority();
+        long nowMs = now();
+        for (ScheduledRequest item : activeIndex) {
+            if (item == head) { continue; }
+            if (item.priority() >= priorityBarrier
+                    && (item.requestExpired(nowMs) || item.decodeReadyForDispatch())) {
+                return item;
+            }
+            priorityBarrier = Math.max(priorityBarrier, item.priority());
+        }
+        return head;
+    }
+
+private boolean publishActiveIndexUnderLock(ScheduledRequest item) {
+        boolean published = prefillState.enqueueActiveUnderLock(item, 0L);
+        if (published) {
+            queueVersion.incrementAndGet();
+        }
+        return published;
+    }
+
+private boolean waitingSelectionUnchangedUnderLock(BatcherCycleResult waiting) {
+        ScheduledRequest head = activeIndex.peek();
+        if (head == null) { return false; }
+        int expectedCount = waiting.windowCandidateCount();
+        int limit = maxDecisionRequests();
+        long nowMs = now();
+        if (head.requestExpired(nowMs) || head.decodeReadyForDispatch()) {
+            return head == waiting.request()
+                    && (expectedCount == 0 || Math.min(activeIndex.size(), limit) == expectedCount);
+        }
+        int priorityBarrier = head.priority();
+        Iterator<ScheduledRequest> ordered = activeIndex.iterator();
+        ordered.next();
+        while (ordered.hasNext()) {
+            ScheduledRequest item = ordered.next();
+            if (item.priority() >= priorityBarrier
+                    && (item.requestExpired(nowMs) || item.decodeReadyForDispatch())) {
+                if (item != waiting.request()) { return false; }
+                if (expectedCount == 0) { return true; }
+                int count = 1;
+                while (count < limit && ordered.hasNext()) {
+                    ScheduledRequest next = ordered.next();
+                    if (next.priority() < priorityBarrier || !next.decodeReadyForDispatch()) { break; }
+                    count++;
+                }
+                return count == expectedCount;
+            }
+            priorityBarrier = Math.max(priorityBarrier, item.priority());
+        }
+        // As in dispatchItemsUnderLock, an unready queue falls back to its raw head.
+        return head == waiting.request()
+                && (expectedCount == 0 || Math.min(activeIndex.size(), limit) == expectedCount);
+    }
 }

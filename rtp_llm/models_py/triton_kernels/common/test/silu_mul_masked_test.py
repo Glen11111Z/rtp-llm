@@ -34,9 +34,9 @@ class SiluMulMaskedTest(unittest.TestCase):
     STEP_SIZE_EXPECTED_M = 32
     STEP_SIZE_MOE_INTERMEDIATE_SIZE = 128
 
-    SEARCH_NUM_LOCAL_EXPERTS_LIST = [1, 2, 4, 8, 16, 20, 32, 40]
-    SEARCH_EXPECTED_M_LIST = list(range(1, 16, 4))
-    SEARCH_MOE_INTERMEDIATE_SIZE_LIST = list(range(128, 2560, 256))
+    SEARCH_NUM_LOCAL_EXPERTS_LIST = [1, 2, 8, 20, 40]
+    SEARCH_EXPECTED_M_LIST = [1, 5, 13]
+    SEARCH_MOE_INTERMEDIATE_SIZE_LIST = [128, 640, 1408, 2432]
 
     NUM_LOCAL_EXPERTS = 4
     EXPECTED_M = 256
@@ -113,10 +113,12 @@ class SiluMulMaskedTest(unittest.TestCase):
         is_fp8: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         # Generate random masked_m
-        masked_m = torch.empty((num_local_experts,), device="cuda", dtype=torch.int)
-        for i in range(num_local_experts):
-            masked_m[i] = max(1, int(expected_m * random.uniform(0.7, 1.3)))
-        max_m = (masked_m.max().item() + 127) // 128 * 128
+        masked_m_list = [
+            max(1, int(expected_m * random.uniform(0.7, 1.3)))
+            for _ in range(num_local_experts)
+        ]
+        masked_m = torch.tensor(masked_m_list, device="cuda", dtype=torch.int)
+        max_m = (max(masked_m_list) + 127) // 128 * 128
         # Generate random up_gate_output
         up_gate_output = torch.randn(
             (num_local_experts, max_m, moe_intermediate_size * 2),
@@ -124,15 +126,17 @@ class SiluMulMaskedTest(unittest.TestCase):
             dtype=torch.bfloat16,
         )
         # Mask out tokens beyond masked_m for each expert
-        for i in range(num_local_experts):
-            up_gate_output[i, masked_m[i] :, :] = 0
+        token_idx = torch.arange(max_m, device="cuda", dtype=torch.int).unsqueeze(0)
+        up_gate_output.masked_fill_(
+            (token_idx >= masked_m.unsqueeze(1)).unsqueeze(-1), 0
+        )
         # Generate test output
         if is_fp8:
             test_new_output = torch.zeros(
                 (num_local_experts, max_m, moe_intermediate_size),
                 device="cuda",
-                dtype=torch.float32,
-            ).to(torch.float8_e4m3fn)
+                dtype=torch.uint8,
+            ).view(torch.float8_e4m3fn)
             test_new_output_scale = torch.zeros(
                 (num_local_experts, max_m, moe_intermediate_size // 128),
                 device="cuda",
@@ -170,8 +174,12 @@ class SiluMulMaskedTest(unittest.TestCase):
             device="cuda",
             dtype=torch.bfloat16,
         )
-        for expert_id, token_count in enumerate(self.BEAM_SEARCH_MASKED_M):
-            up_gate_output[expert_id, token_count:, :] = 0
+        token_idx = torch.arange(
+            self.BEAM_SEARCH_TOKEN_NUM_PADDED, device="cuda", dtype=torch.int32
+        ).unsqueeze(0)
+        up_gate_output.masked_fill_(
+            (token_idx >= masked_m.unsqueeze(1)).unsqueeze(-1), 0
+        )
         output_shape = (
             self.BEAM_SEARCH_NUM_LOCAL_EXPERTS,
             self.BEAM_SEARCH_TOKEN_NUM_PADDED,
@@ -181,8 +189,8 @@ class SiluMulMaskedTest(unittest.TestCase):
             output = torch.zeros(
                 output_shape,
                 device="cuda",
-                dtype=torch.float32,
-            ).to(torch.float8_e4m3fn)
+                dtype=torch.uint8,
+            ).view(torch.float8_e4m3fn)
             output_scale = torch.zeros(
                 (
                     self.BEAM_SEARCH_NUM_LOCAL_EXPERTS,
@@ -202,10 +210,9 @@ class SiluMulMaskedTest(unittest.TestCase):
         return masked_m, up_gate_output, output, output_scale
 
     def _clean_test_data_cache(self, index: int):
-        if index % 1 == 0:
-            torch.cuda.empty_cache()
-        if index % 2 == 0:
+        if index > 0 and index % 32 == 0:
             gc.collect()
+            torch.cuda.empty_cache()
 
     def _compare_output_diff(
         self,

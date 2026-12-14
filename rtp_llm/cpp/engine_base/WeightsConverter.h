@@ -26,7 +26,8 @@ public:
     // this is used for python lib.
     // 2nd. interface is to convert torch::Tensor to rtp_llm::weights,
     // this is used for cpp unittest.
-    std::unique_ptr<rtp_llm::Weights> createGptWeights(py::object layer_weights, py::object global_weight);
+    __attribute__((visibility("default"))) std::unique_ptr<rtp_llm::Weights>
+    createGptWeights(py::object layer_weights, py::object global_weight);
 
     std::unique_ptr<rtp_llm::Weights> createGptWeights(std::unique_ptr<TensorMaps> layer_weights,
                                                        std::unique_ptr<TensorMap>  global_weight);

@@ -3,9 +3,12 @@
 The graph here captures map_ids; model/kernel tests cover the MoE computation.
 """
 
+import gc
 import logging
 import os
+import queue
 import tempfile
+import traceback
 import unittest
 from datetime import timedelta
 from unittest.mock import patch
@@ -407,6 +410,18 @@ def _mixed_prompt_scenario(rank, world_size, after_prefill):
         assert _identities(layers) == saved_identity
 
 
+def _execute_scenario(rank, world_size, scenario):
+    if scenario in ("shuffle_p2p", "shuffle_symm"):
+        _shuffle_scenario(rank, world_size, scenario == "shuffle_symm")
+    elif scenario in ("mixed_prompt_skip", "mixed_prompt_defer"):
+        _mixed_prompt_scenario(rank, world_size, scenario == "mixed_prompt_defer")
+    elif scenario == "startup":
+        _startup_scenario(rank, world_size)
+    else:
+        _runtime_scenario(rank, world_size, scenario == "runtime_p2p")
+    dist.barrier()
+
+
 def _run_distributed(rank, path, scenario, world_size):
     torch.cuda.set_device(rank)
     torch.set_num_threads(1)
@@ -420,15 +435,7 @@ def _run_distributed(rank, path, scenario, world_size):
     try:
         # Initialize WORLD before P2P, symmetric-memory, or DeepEP topology query.
         dist.all_reduce(torch.zeros(1, device="cuda"))
-        if scenario in ("shuffle_p2p", "shuffle_symm"):
-            _shuffle_scenario(rank, world_size, scenario == "shuffle_symm")
-        elif scenario in ("mixed_prompt_skip", "mixed_prompt_defer"):
-            _mixed_prompt_scenario(rank, world_size, scenario == "mixed_prompt_defer")
-        elif scenario == "startup":
-            _startup_scenario(rank, world_size)
-        else:
-            _runtime_scenario(rank, world_size, scenario == "runtime_p2p")
-        dist.barrier()
+        _execute_scenario(rank, world_size, scenario)
     except Exception:
         # Teardown can wait for a peer collective and hide the first failure.
         logging.exception("EPLB scenario=%s rank=%s failed", scenario, rank)
@@ -437,7 +444,48 @@ def _run_distributed(rank, path, scenario, world_size):
         dist.destroy_process_group()
 
 
+def _persistent_distributed_worker(rank, path, world_size, task_queue, result_queue):
+    torch.cuda.set_device(rank)
+    torch.set_num_threads(1)
+    initialized = False
+    try:
+        dist.init_process_group(
+            "nccl",
+            init_method=f"file://{path}",
+            world_size=world_size,
+            rank=rank,
+            timeout=timedelta(seconds=120),
+        )
+        initialized = True
+        # Initialize WORLD before P2P, symmetric-memory, or DeepEP topology query.
+        dist.all_reduce(torch.zeros(1, device="cuda"))
+        result_queue.put(("ready", rank, None))
+        while True:
+            scenario = task_queue.get()
+            if scenario is None:
+                break
+            try:
+                _execute_scenario(rank, world_size, scenario)
+            except Exception:
+                logging.exception("EPLB scenario=%s rank=%s failed", scenario, rank)
+                raise
+            gc.collect()
+            torch.cuda.empty_cache()
+            result_queue.put(("ok", rank, None))
+    except BaseException:
+        result_queue.put(("err", rank, traceback.format_exc()))
+    finally:
+        if initialized and dist.is_initialized():
+            dist.destroy_process_group()
+
+
 class RuntimeDistributedTest(unittest.TestCase):
+    _pool_ctx = None
+    _pool_tmpdir = None
+    _pool_procs = None
+    _pool_task_queues = None
+    _pool_result_queue = None
+
     @classmethod
     def setUpClass(cls):
         cls.world_size = int(os.environ.get("EPLB_TEST_WORLD_SIZE", "2"))
@@ -447,15 +495,86 @@ class RuntimeDistributedTest(unittest.TestCase):
             raise RuntimeError(
                 f"runtime_distributed_test requires {cls.world_size} visible CUDA GPUs"
             )
+        cls._start_pool()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._stop_pool()
+
+    @classmethod
+    def _start_pool(cls):
+        cls._pool_ctx = mp.get_context("spawn")
+        cls._pool_tmpdir = tempfile.TemporaryDirectory(prefix="eplb-runtime-")
+        rendezvous = os.path.join(cls._pool_tmpdir.name, "rendezvous")
+        cls._pool_task_queues = [cls._pool_ctx.Queue() for _ in range(cls.world_size)]
+        cls._pool_result_queue = cls._pool_ctx.Queue()
+        cls._pool_procs = [
+            cls._pool_ctx.Process(
+                target=_persistent_distributed_worker,
+                args=(
+                    rank,
+                    rendezvous,
+                    cls.world_size,
+                    cls._pool_task_queues[rank],
+                    cls._pool_result_queue,
+                ),
+            )
+            for rank in range(cls.world_size)
+        ]
+        for proc in cls._pool_procs:
+            proc.start()
+        cls._collect_results("ready", timeout=300)
+
+    @classmethod
+    def _stop_pool(cls, force=False):
+        procs = cls._pool_procs or []
+        task_queues = cls._pool_task_queues or []
+        if not force:
+            for q in task_queues:
+                try:
+                    q.put(None)
+                except OSError:
+                    pass
+        for proc in procs:
+            if not force:
+                proc.join(timeout=30)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=10)
+        if cls._pool_tmpdir is not None:
+            cls._pool_tmpdir.cleanup()
+        cls._pool_procs = None
+        cls._pool_task_queues = None
+        cls._pool_result_queue = None
+        cls._pool_tmpdir = None
+
+    @classmethod
+    def _collect_results(cls, expected_tag, timeout=300):
+        done = 0
+        while done < cls.world_size:
+            try:
+                tag, rank, payload = cls._pool_result_queue.get(timeout=timeout)
+            except queue.Empty:
+                cls._stop_pool(force=True)
+                raise AssertionError(
+                    f"EPLB worker pool timed out waiting for {expected_tag}"
+                )
+            if tag == "err":
+                cls._stop_pool(force=True)
+                raise AssertionError(f"rank={rank}:\n{payload}")
+            if tag != expected_tag:
+                cls._stop_pool(force=True)
+                raise AssertionError(
+                    f"Unexpected worker tag {tag!r} (expected {expected_tag!r})"
+                )
+            done += 1
 
     def run_scenario(self, scenario):
-        with tempfile.TemporaryDirectory(prefix="eplb-runtime-") as directory:
-            mp.spawn(
-                _run_distributed,
-                args=(os.path.join(directory, "rendezvous"), scenario, self.world_size),
-                nprocs=self.world_size,
-                join=True,
-            )
+        if self._pool_procs is None:
+            self._start_pool()
+        for q in self._pool_task_queues:
+            q.put(scenario)
+        self._collect_results("ok", timeout=300)
 
     def test_p2p_cycles_replicas_fp8_and_noncontiguous_scales(self):
         self.run_scenario("shuffle_p2p")

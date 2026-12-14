@@ -23,8 +23,15 @@ import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.ToLongFunction;
+import org.flexlb.dao.route.RoleType;
+
+import org.flexlb.balance.strategy.PrefillTokenWorkload;
+
+import org.flexlb.balance.delivery.RouteDispatchTiming.Stage;
+
 
 /**
  * Canonical Prefill request ownership for one worker generation.
@@ -63,21 +70,16 @@ public final class PrefillState {
 
     private long unknownEngineRequestCount;
     private int batchLeasesInUse;
+    private long routeLeasesInUse;
 
     public PrefillState(
             ReentrantLock lock, PrefillActiveIndex activeIndex, Runnable capacityAvailable) {
         this(lock, activeIndex, System::currentTimeMillis, capacityAvailable);
     }
 
-    public PrefillState(
-            ReentrantLock lock,
-            PrefillActiveIndex activeIndex,
-            LongSupplier clock,
-            Runnable capacityAvailable) {
-        this.lock = Objects.requireNonNull(lock, "lock");
-        this.activeIndex = Objects.requireNonNull(activeIndex, "activeIndex");
-        this.clock = Objects.requireNonNull(clock, "clock");
-        this.capacityAvailable = Objects.requireNonNull(capacityAvailable, "capacityAvailable");
+    public PrefillState(ReentrantLock lock, PrefillActiveIndex activeIndex,
+                        LongSupplier clock, Runnable capacityAvailable) {
+        this(lock, activeIndex, clock, capacityAvailable, -1);
     }
 
     /** Caller must hold the ownership lock. */
@@ -94,20 +96,25 @@ public final class PrefillState {
     public boolean enqueueActiveUnderLock(ScheduledRequest item, long maxOutstandingRequests) {
         requireLock();
         if (requests.containsKey(item.requestId())
-                || (maxOutstandingRequests > 0L
-                        && !canAcceptRequestUnderLock(maxOutstandingRequests))) {
+                || (maxOutstandingRequests > 0L && !canAcceptRequest(maxOutstandingRequests))) {
             return false;
         }
         RequestEntry entry = new RequestEntry(item);
         putRequestUnderLock(item.requestId(), entry);
         try {
-            activeIndex.add(item);
+            acceptTokenWorkUnderLock(entry, item); activeIndex.add(item);
+            addActiveQueuedComputeTokensUnderLock(entry );
         } catch (RuntimeException | Error failure) {
             removeRequestUnderLock(item.requestId(), entry);
             throw failure;
         }
         recordMutationUnderLock();
         return true;
+    }
+
+    /** Advisory selection check; a positive result does not reserve capacity. */
+    public boolean canAcceptRequest(long requestLimit) {
+        return outstandingRequestCount < requestLimit;
     }
 
     public boolean terminalizeActiveUnderLock(ScheduledRequest item) {
@@ -121,9 +128,7 @@ public final class PrefillState {
                 lease == null || lease.state == LeaseState.OPEN,
                 "ACTIVE request owns a non-OPEN Prefill lease request_id=" + item.requestId());
         detachAdmissionIndexUnderLock(entry, item);
-        // BATCH preparation owns any OPEN batch lease together with a
-        // generation handoff. NON_BATCH item-owned route reservations use the
-        // atomic counterpart below so retirement can never observe an orphan.
+        // Delivery preparation releases its exact OPEN lease after queue removal.
         removeRequestUnderLock(item.requestId(), entry);
         recordMutationUnderLock();
         return true;
@@ -178,135 +183,6 @@ public final class PrefillState {
         return AdmissionRejectReason.RESOURCE_EXHAUSTED;
     }
 
-    public boolean canPreemptQueuedRequest(int priority, long requestLimit) {
-        lock.lock();
-        try {
-            long required = requestSlotsToReleaseUnderLock(requestLimit);
-            if (!PriorityNormalizer.hasPriority(priority)
-                    || required == 0L
-                    || required > activeIndex.size()) {
-                return false;
-            }
-            for (ScheduledRequest item : activeIndex) {
-                if (isQueuedPreemptionCandidate(item, priority) && --required == 0L) {
-                    return true;
-                }
-            }
-            return false;
-        } finally {
-            lock.unlock();
-        }
-    }
-
-    /** Select only uncommitted requests; Engine work cannot release a local queue seat. */
-    public List<ScheduledRequest> queuedPreemptionVictimsUnderLock(
-            int priority, long requestLimit) {
-        requireLock();
-        long required = requestSlotsToReleaseUnderLock(requestLimit);
-        if (!PriorityNormalizer.hasPriority(priority)
-                || required == 0L
-                || required > activeIndex.size()) {
-            return List.of();
-        }
-        List<ScheduledRequest> candidates = new ArrayList<>();
-        for (ScheduledRequest item : activeIndex) {
-            if (isQueuedPreemptionCandidate(item, priority)) {
-                candidates.add(item);
-            }
-        }
-        if (candidates.size() < required) {
-            return List.of();
-        }
-        candidates.sort(
-                Comparator.comparingInt(ScheduledRequest::priority)
-                        .thenComparing(
-                                Comparator.comparingLong(ScheduledRequest::enqueueSeq).reversed()));
-        return candidates.subList(0, (int) required);
-    }
-
-    /** Transfer exact queued request seats and OPEN route reservations in one ownership transaction. */
-    public RouteReservation replaceQueuedRoutesUnderLock(
-            List<ScheduledRequest> victims,
-            List<RouteReservation> reservations,
-            ScheduledRequest incoming,
-            long requestLimit) {
-        requireLock();
-        if (victims.isEmpty()
-                || victims.size() != reservations.size()
-                || victims.size() != requestSlotsToReleaseUnderLock(requestLimit)
-                || requests.containsKey(incoming.requestId())) {
-            return null;
-        }
-        Set<String> ids = new HashSet<>();
-        for (int index = 0; index < victims.size(); index++) {
-            ScheduledRequest victim = victims.get(index);
-            RequestEntry entry = requests.get(victim.requestId());
-            RouteReservation reservation = reservations.get(index);
-            if (!ids.add(victim.requestId())
-                    || entry == null
-                    || !entry.activeIdentity(victim)
-                    || !activeIndex.contains(victim)
-                    || reservation == null
-                    || reservation.owner != this
-                    || entry.reservation != reservation
-                    || reservation.state != LeaseState.OPEN
-                    || !PriorityNormalizer.hasPriority(victim.priority())
-                    || victim.priority() >= incoming.priority()) {
-                return null;
-            }
-        }
-        RequestEntry incomingEntry = new RequestEntry(incoming);
-        RouteReservation incomingReservation =
-                new RouteReservation(incomingEntry, incoming.requestId(), 0L);
-        incomingEntry.reservation = incomingReservation;
-        activeIndex.add(incoming);
-        try {
-            putRequestUnderLock(incoming.requestId(), incomingEntry);
-        } catch (RuntimeException | Error failure) {
-            activeIndex.remove(incoming);
-            throw failure;
-        }
-        for (int index = 0; index < victims.size(); index++) {
-            ScheduledRequest victim = victims.get(index);
-            RequestEntry entry = requests.get(victim.requestId());
-            closeOpenLeaseUnderLock(reservations.get(index));
-            activeIndex.remove(victim);
-            removeRequestUnderLock(victim.requestId(), entry);
-        }
-        recordMutationUnderLock();
-        return incomingReservation;
-    }
-
-    /**
-     * Remove one NON_BATCH ACTIVE owner and its item-owned OPEN route reservation
-     * in the same ownership transaction.
-     */
-    public boolean terminalizeActiveRouteUnderLock(
-            ScheduledRequest item, RouteReservation exactReservation) {
-        requireLock();
-        RequestEntry entry = requests.get(item.requestId());
-        if (entry == null || !entry.activeIdentity(item)) {
-            return false;
-        }
-        if (exactReservation == null
-                || exactReservation.owner != this
-                || entry.reservation != exactReservation
-                || exactReservation.state != LeaseState.OPEN) {
-            throw new IllegalStateException(
-                    "ACTIVE route request lost its exact Prefill reservation request_id="
-                            + item.requestId());
-        }
-        validateAdmissionIndexUnderLock(entry, item);
-
-        // Every operation below is allocation-free and runs under the same
-        // lock used by generation retirement.
-        detachAdmissionIndexUnderLock(entry, item);
-        closeOpenLeaseUnderLock(exactReservation);
-        removeRequestUnderLock(item.requestId(), entry);
-        recordMutationUnderLock();
-        return true;
-    }
-
     /**
      * Detach one exact queue head for the stop callback without discarding its
      * canonical request owner. A failed callback therefore remains visible to
@@ -320,19 +196,18 @@ public final class PrefillState {
             return null;
         }
         RequestEntry entry = requests.get(item.requestId());
-        requireState(
-                entry != null && entry.activeIdentity(item),
-                "stopped queue head has no canonical ACTIVE owner request_id=" + item.requestId());
+        requireState(entry != null && entry.activeIdentity(item),
+                "stopped queue head has no canonical ACTIVE owner request_id="
+                        + item.requestId());
         Reservation lease = entry.reservation;
-        requireState(
-                lease == null || lease.state == LeaseState.OPEN,
+        requireState(lease == null || lease.state == LeaseState.OPEN,
                 "stopped ACTIVE request owns a non-OPEN Prefill lease request_id="
                         + item.requestId());
         boolean removed = activeIndex.remove(item);
-        requireState(
-                removed,
+        requireState(removed,
                 "stopped canonical ACTIVE request has no queue index request_id="
                         + item.requestId());
+        removeActiveQueuedComputeTokensUnderLock(entry);
         // The queue-index removal is the PNR. Every fallible validation is
         // complete; the sole remaining commit is this private field store.
         entry.queueMembership = QueueMembership.STOP_DETACHED;
@@ -362,9 +237,27 @@ public final class PrefillState {
         return batchLeasesInUse;
     }
 
+    public CapacityBoundary.Availability routeAvailability(
+            long maximum, BooleanSupplier statusFresh) {
+        return new CapacityAvailability(
+                () -> statusFresh.getAsBoolean() && canDispatchRoute(maximum));
+    }
+
+    public boolean canDispatchRoute(long maximum) {
+        if (maximum == 0L) {
+            return true;
+        }
+        lock.lock();
+        try {
+            return routeCapacityAvailableUnderLock(maximum);
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public CapacityBoundary.Availability batchAvailability(int maximum) {
         requirePositiveBatchLimit(maximum);
-        return new CapacityAvailability(maximum);
+        return new CapacityAvailability(() -> batchCapacityAvailable(maximum));
     }
 
     /**
@@ -383,7 +276,7 @@ public final class PrefillState {
             if (requests.containsKey(item.requestId())) {
                 return new ReservationResult<>(CapacityStatus.REQUEST_ALREADY_RESERVED, null);
             }
-            if (maxOutstandingRequests > 0L && !canAcceptRequestUnderLock(maxOutstandingRequests)) {
+            if ( !routeCapacityAvailableUnderLock(maxOutstandingRequests)) {
                 return new ReservationResult<>(CapacityStatus.CAPACITY_FULL, null);
             }
             RequestEntry entry = new RequestEntry(item, QueueMembership.UNINDEXED);
@@ -392,8 +285,9 @@ public final class PrefillState {
             ReservationResult<RouteReservation> result =
                     new ReservationResult<>(CapacityStatus.ACQUIRED, reservation);
             entry.reservation = reservation;
-            putRequestUnderLock(item.requestId(), entry);
-            committedWorkCapture = null;
+            acceptTokenWorkUnderLock(entry, item); putRequestUnderLock(item.requestId(), entry);
+            routeLeasesInUse++;
+            if (maxWaitingSizePrefillWorker > 0) { unobservedDispatches++; } committedWorkCapture = null;
             recordMutationUnderLock();
             return result;
         } finally {
@@ -438,6 +332,7 @@ public final class PrefillState {
             Runnable failedReduction) {
         return reconcileEngineStatus(
                 observation.engine(),
+                observation.statusVersion(),
                 observation.finishedTasks(),
                 repredictor,
                 committedPublication,
@@ -454,20 +349,20 @@ public final class PrefillState {
             WorkerStatus.EngineObservation engine = observation.engine();
             IdentityHashMap<RequestEntry, Phase> individualPhases = new IdentityHashMap<>();
             IdentityHashMap<BatchWork, Phase> batchPhases = new IdentityHashMap<>();
-            long nextUnknown =
+            ActiveObservations activity =
                     prepareActiveObservationsUnderLock(
-                            engine.runningTaskList(),
+                            engine,
                             Map.of(),
-                            saturatedAdd(
-                                    Math.max(0L, engine.waitingQueryLen()),
-                                    Math.max(0L, engine.runningQueryLen())),
+                            observation.finishedTasks(
+                                    ),
                             individualPhases,
                             batchPhases,
                             facts);
+            long nextUnknown = activity.unknownCount ;
             schedulingInputsChanged = nextUnknown != unknownEngineRequestCount;
             for (var observed : individualPhases.entrySet()) {
                 schedulingInputsChanged |= observed.getKey().individualPhase != observed.getValue();
-                observed.getKey().observeIndividualPhase(observed.getValue(), nowMs);
+                observeRoutePhaseUnderLock( observed.getKey(),observed.getValue(), nowMs);
             }
             for (var observed : batchPhases.entrySet()) {
                 schedulingInputsChanged |= observed.getKey().servicePhase != observed.getValue();
@@ -475,7 +370,11 @@ public final class PrefillState {
             }
             capacityReleased = nextUnknown < unknownEngineRequestCount;
             unknownEngineRequestCount = nextUnknown;
-            if (schedulingInputsChanged) {
+            ActivityPublication publication = publishActivityUnderLock(activity, nowMs);
+            capacityReleased |= publication.waitingReopened();
+            schedulingInputsChanged |= publication.dispatchInputsChanged();
+            capacityReleased |= observeEngineQueueReleaseUnderLock(
+                    activity.reportedWaiting, observation.statusVersion(), nowMs); if (schedulingInputsChanged) {
                 committedWorkCapture = null;
                 recordMutationUnderLock();
             }
@@ -552,8 +451,9 @@ public final class PrefillState {
                                 invariantFailure,
                                 "ACTIVE index size does not match canonical ACTIVE owners");
             }
-            for (ScheduledRequest indexed : activeIndex) {
-                if (!canonicalActive.contains(indexed)) {
+            long retiredWaitingComputeTokens = 0L; for (ScheduledRequest indexed : activeIndex) {
+                retiredWaitingComputeTokens = saturatedAdd(retiredWaitingComputeTokens,
+                        Math.max(0L, indexed.seqLen() - indexed.hitCache())); if (!canonicalActive.contains(indexed)) {
                     invariantFailure =
                             appendRetirementInvariant(
                                     invariantFailure,
@@ -563,8 +463,10 @@ public final class PrefillState {
             }
 
             int observedBatchLeases = 0;
+            long observedRouteLeases = 0;
             for (Reservation lease : leases) {
                 if (lease instanceof RouteReservation) {
+                    observedRouteLeases++;
                     if (lease.state != LeaseState.OPEN && lease.state != LeaseState.OWNED) {
                         invariantFailure =
                                 appendRetirementInvariant(
@@ -600,6 +502,12 @@ public final class PrefillState {
                                     "retirement found an unknown Prefill lease type");
                 }
             }
+            if (routeLeasesInUse != observedRouteLeases) {
+                invariantFailure =
+                        appendRetirementInvariant(
+                                invariantFailure,
+                                "route capacity does not match canonical retirement leases");
+            }
             if (batchLeasesInUse != observedBatchLeases) {
                 invariantFailure =
                         appendRetirementInvariant(
@@ -614,12 +522,14 @@ public final class PrefillState {
                     Comparator.comparingLong(ScheduledRequest::enqueueSeq)
                             .thenComparing(ScheduledRequest::requestId));
             completions.sort(Comparator.comparingLong(BatchCompletion::batchId));
-            plannedRetirement = new Retirement(ownedItems, completions, invariantFailure);
+            plannedRetirement = new Retirement(ownedItems, completions, invariantFailure,
+                    activeIndex.size(),
+                    retiredWaitingComputeTokens );
 
             // Canonical retirement commit. Everything which may allocate or
             // validate has completed above this line.
             for (RequestEntry entry : requests.values()) {
-                entry.activeItem = null;
+                releaseTokenWorkUnderLock(entry); entry.activeItem = null;
                 entry.committedItem = null;
                 entry.reservation = null;
                 entry.batchWork = null;
@@ -635,7 +545,22 @@ public final class PrefillState {
             requests.clear();
             activeIndex.clear();
             batchLeasesInUse = 0;
-            unknownEngineRequestCount = 0L;
+            routeLeasesInUse = 0L;
+            localPendingRouteComputeTokens = 0L;
+            localPendingRouteCount = 0L;
+            activeQueuedComputeTokens = 0L;
+            currentRunningIds = Set.of();
+            runningBatchFirstSeenMs = 0L;
+            currentRunningFeatures = null;
+            runningBatchStartPendingComputeTokens = 0L;
+            runningBatchStartPendingCount = 0L;
+            runningBatchOverlapped = false;
+            lastCompletedRunningBatchStartMs = 0L;
+            lastCompletedRunningBatchDurationMs = 0L;
+            lastCompletedRunningBatchComputeTokens = 0L;
+            unobservedDispatches = 0L; unknownEngineRequestCount = 0L;
+            latestActivity = null ;
+            foreignRunningSinceMs.clear();
             committedWorkCapture = null;
             recordMutationUnderLock();
         } finally {
@@ -759,15 +684,10 @@ public final class PrefillState {
         }
     }
 
-    /** Advisory selection check; a positive result does not reserve capacity. */
-    public boolean canAcceptRequest(long requestLimit) {
-        return outstandingRequestCount < requestLimit;
-    }
-
     public long observedRequestCount() {
         lock.lock();
         try {
-            return saturatedAdd(requests.size(), unknownEngineRequestCount);
+            return outstandingRequestCount;
         } finally {
             lock.unlock();
         }
@@ -790,7 +710,8 @@ public final class PrefillState {
         return capture.materialize();
     }
 
-    ReservationResult<RouteReservation> reserveRoute(ScheduledRequest exactItem, long predictedMs) {
+    ReservationResult<RouteReservation> reserveRoute(
+            ScheduledRequest exactItem, long predictedMs, long maximum) {
         ScheduledRequest item = exactItem;
         lock.lock();
         try {
@@ -801,9 +722,13 @@ public final class PrefillState {
             if (entry.reservation != null) {
                 return new ReservationResult<>(CapacityStatus.REQUEST_ALREADY_RESERVED, null);
             }
+            if (!routeCapacityAvailableUnderLock(maximum)) {
+                return new ReservationResult<>(CapacityStatus.CAPACITY_FULL, null);
+            }
             RouteReservation lease = new RouteReservation(entry, item.requestId(), predictedMs);
+            routeLeasesInUse++;
             entry.reservation = lease;
-            recordMutationUnderLock();
+            if (maxWaitingSizePrefillWorker > 0) { unobservedDispatches++; } recordMutationUnderLock();
             return new ReservationResult<>(CapacityStatus.ACQUIRED, lease);
         } finally {
             lock.unlock();
@@ -821,21 +746,26 @@ public final class PrefillState {
         try {
             RequestEntry entry = requests.get(head.requestId());
             if (entry == null || !entry.activeIdentity(head)) {
-                return new ReservationResult<>(CapacityStatus.REQUEST_NOT_ACTIVE, null);
+                return new ReservationResult<>(
+                        CapacityStatus.REQUEST_NOT_ACTIVE, null);
             }
             if (entry.reservation != null) {
-                return new ReservationResult<>(CapacityStatus.REQUEST_ALREADY_RESERVED, null);
+                return new ReservationResult<>(
+                        CapacityStatus.REQUEST_ALREADY_RESERVED, null);
             }
             if (findBatchReservationUnderLock(batchId) != null) {
-                return new ReservationResult<>(CapacityStatus.BATCH_ID_ALREADY_RESERVED, null);
+                return new ReservationResult<>(
+                        CapacityStatus.BATCH_ID_ALREADY_RESERVED, null);
             }
-            if (batchLeasesInUse >= maximum) {
-                return new ReservationResult<>(CapacityStatus.CAPACITY_FULL, null);
+            if (batchLeasesInUse >= maximum || !waitingCapacityAvailable) {
+                return new ReservationResult<>(
+                        CapacityStatus.CAPACITY_FULL, null);
             }
-            BatchReservation lease =
-                    new BatchReservation(entry, head.requestId(), batchId, generationHandoff);
+            BatchReservation lease = new BatchReservation(
+                    entry, head.requestId(), batchId, generationHandoff);
             entry.reservation = lease;
             batchLeasesInUse++;
+            if (maxWaitingSizePrefillWorker > 0) { unobservedDispatches++; }
             recordMutationUnderLock();
             return new ReservationResult<>(CapacityStatus.ACQUIRED, lease);
         } finally {
@@ -882,37 +812,16 @@ public final class PrefillState {
         }
     }
 
-    private boolean isQueuedPreemptionCandidate(ScheduledRequest item, int priority) {
+    private boolean routeCapacityAvailableUnderLock(long maximum) {
         requireLock();
-        RequestEntry entry = requests.get(item.requestId());
-        return PriorityNormalizer.hasPriority(item.priority())
-                && item.priority() < priority
-                && !item.future().isDone()
-                && entry != null
-                && entry.activeIdentity(item)
-                && entry.reservation instanceof RouteReservation
-                && entry.reservation.state == LeaseState.OPEN;
-    }
-
-    private long requestSlotsToReleaseUnderLock(long requestLimit) {
-        requireLock();
-        return requestLimit <= 0L
-                ? 0L
-                : Math.max(
-                        0L,
-                        saturatedAdd(requests.size(), unknownEngineRequestCount)
-                                - requestLimit
-                                + 1L);
-    }
-
-    private static long saturatedAdd(long left, long right) {
-        return left > Long.MAX_VALUE - right ? Long.MAX_VALUE : left + right;
+        return routeCapacityBlockUnderLock(maximum) == null;
     }
 
     private boolean batchCapacityAvailable(int maximum) {
         lock.lock();
         try {
-            return batchLeasesInUse < maximum;
+            return batchLeasesInUse < maximum && waitingCapacityAvailable
+                    && engineQueueAdmissionAvailableUnderLock();
         } finally {
             lock.unlock();
         }
@@ -959,7 +868,8 @@ public final class PrefillState {
             lease.state = LeaseState.OWNED;
             RequestEntry entry = requests.get(members.get(index).requestId());
             entry.commitIndividual(lease, nowMs);
-        }
+        addPendingRouteUnderLock(entry);
+            entry.awaitingEngineObservation = maxWaitingSizePrefillWorker > 0; }
         committedWorkCapture = null;
         recordMutationUnderLock();
         return committedHandoff;
@@ -1040,7 +950,27 @@ public final class PrefillState {
                             batch.servicePhase,
                             OptionalLong.of(batch.remainingAt(nowMs))));
         }
-        return new WorkCapture(nowMs, individual, batches, unknownEngineRequestCount);
+        List<WorkSnapshot.ForeignWork> foreignRequests;
+        if (latestActivity == null || latestActivity.foreignWorkSpecs.isEmpty()) {
+            foreignRequests = List.of();
+        } else {
+            foreignRequests = new ArrayList<>(latestActivity.foreignWorkSpecs.size());
+            for (ForeignWorkSpec spec : latestActivity.foreignWorkSpecs) {
+                long elapsedMs = 0L;
+                if (spec.phase() == Phase.ENGINE_RUNNING) {
+                    long startedAtMs = foreignRunningSinceMs.getOrDefault(spec.requestId(), nowMs);
+                    elapsedMs = Math.max(0L, nowMs - startedAtMs);
+                }
+                foreignRequests.add(
+                        new WorkSnapshot.ForeignWork(
+                                spec.requestId(),
+                                spec.phase(),
+                                spec.seqLen(),
+                                spec.hitCache(),
+                                elapsedMs));
+            }
+        }
+        return new WorkCapture(nowMs, individual, batches, unknownEngineRequestCount, foreignRequests);
     }
 
     private static long individualRemaining(RequestEntry entry, long nowMs) {
@@ -1054,6 +984,7 @@ public final class PrefillState {
         validateAdmissionIndexUnderLock(entry, item);
         if (entry.queueMembership == QueueMembership.WAITING) {
             removeValidatedActiveIndex(item);
+            removeActiveQueuedComputeTokensUnderLock(entry);
         }
         // The caller removes this entry or commits it before releasing the lock.
         // Keep its admission origin until then: removing queued-only work must
@@ -1074,28 +1005,36 @@ public final class PrefillState {
 
     private void publishRequestCountUnderLock() {
         requireLock();
+        publishWaitingCapacityUnderLock ();
         long count = saturatedAdd(requests.size(), unknownEngineRequestCount);
         if (outstandingRequestCount != count) {
             outstandingRequestCount = count;
-        }
+        tokenWorkload.updateObservedRequests(count); }
+    }
+
+    private static long saturatedAdd(long left, long right) {
+        return left > Long.MAX_VALUE - right ? Long.MAX_VALUE : left + right;
     }
 
     private CommittedHandoff commitBatchUnderLock(
-            BatchReservation lease, List<ScheduledRequest> items, long predictedMs) {
+            BatchReservation lease,
+            List<ScheduledRequest> items,
+            long predictedMs) {
         requireLock();
         List<ScheduledRequest> members = validateActiveGroup(items);
         RequestEntry head = requests.get(lease.headRequestId);
         ScheduledRequest headItem = head == null ? null : head.activeItem;
-        if (lease.state != LeaseState.OPEN
-                || head == null
+        if (lease.state != LeaseState.OPEN || head == null
                 || head.reservation != lease
                 || !members.contains(headItem)
                 || openGenerationHandoff(lease) == null) {
             throw new IllegalStateException(
-                    "batch commit does not own exact OPEN lease batch_id=" + lease.batchId);
+                    "batch commit does not own exact OPEN lease batch_id="
+                            + lease.batchId);
         }
         if (findBatchWorkUnderLock(lease.batchId) != null) {
-            throw new IllegalStateException("batch id already committed batch_id=" + lease.batchId);
+            throw new IllegalStateException(
+                    "batch id already committed batch_id=" + lease.batchId);
         }
         for (ScheduledRequest item : members) {
             RequestEntry member = requests.get(item.requestId());
@@ -1107,23 +1046,28 @@ public final class PrefillState {
             }
         }
         long nowMs = clock.getAsLong();
-        BatchWork work =
-                new BatchWork(
-                        lease,
-                        predictedMs,
-                        PrefillBatchFeatures.from(
-                                members, ScheduledRequest::seqLen, ScheduledRequest::hitCache),
-                        nowMs);
-        CommittedHandoff committedHandoff =
-                new CommittedHandoff(
-                        openGenerationHandoff(lease),
-                        capturePrecedingWorkUnderLock(members, nowMs));
+        requireState(maxWaitingSizePrefillWorker == -1 || members.size() == lease.reservedRequests,
+                "batch commit requires one waiting slot per request");
+        BatchWork work = new BatchWork(
+                lease,
+                predictedMs,
+                PrefillBatchFeatures.from(
+                        members,
+                        ScheduledRequest::seqLen,
+                        ScheduledRequest::hitCache),
+                nowMs);
+        CommittedHandoff committedHandoff = new CommittedHandoff(openGenerationHandoff(lease),
+                capturePrecedingWorkUnderLock(members, nowMs));
         for (ScheduledRequest item : members) {
+            RequestEntry member = requests.get(item.requestId());
             removeValidatedActiveIndex(item);
+            removeActiveQueuedComputeTokensUnderLock(member);
         }
         moveGenerationHandoffToOwnedUnderLock(lease, committedHandoff);
         for (ScheduledRequest item : members) {
-            requests.get(item.requestId()).commitBatch(work);
+            RequestEntry entry = requests.get(item.requestId());
+            entry.commitBatch(work);
+            entry.awaitingEngineObservation = maxWaitingSizePrefillWorker > 0;
         }
         committedWorkCapture = null;
         recordMutationUnderLock();
@@ -1173,118 +1117,7 @@ public final class PrefillState {
         lease.state = LeaseState.OWNED;
     }
 
-    private StatusReconciliation reconcileEngineStatus(
-            WorkerStatus.EngineObservation engine,
-            Map<String, WorkerStatus.TaskObservation> finishedTasks,
-            ToLongFunction<List<ScheduledRequest>> repredictor,
-            Runnable committedPublication,
-            Runnable failedReduction) {
-        boolean capacityReleased = false;
-        boolean canonicalMutationStarted = false;
-        StatusReconciliation outcome = null;
-        lock.lock();
-        try {
-            long nowMs = clock.getAsLong();
-            IdentityHashMap<BatchWork, BatchReduction> reductions = batchReductionsUnderLock();
-            Map<String, TerminalObservation> terminals =
-                    terminalObservationsUnderLock(finishedTasks);
-            Map<String, WorkerStatus.TaskObservation> activeTasks = engine.runningTaskList();
-            IdentityHashMap<RequestEntry, TerminalObservation> settlements =
-                    new IdentityHashMap<>(terminals.size());
-            Set<BatchReduction> changedBatches =
-                    java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-            IdentityHashMap<BatchWork, Phase> batchPhases = new IdentityHashMap<>();
-            for (TerminalObservation terminal : terminals.values()) {
-                RequestEntry entry = requests.get(terminal.requestId);
-                if (entry == null || settlements.put(entry, terminal) != null) {
-                    throw new IllegalStateException(
-                            "status terminal lost its exact owner request_id="
-                                    + terminal.requestId);
-                }
-                BatchReduction reduction =
-                        entry.batchWork == null ? null : reductions.get(entry.batchWork);
-                if (reduction != null) {
-                    changedBatches.add(reduction);
-                }
-            }
-            long reportedActive =
-                    saturatedAdd(
-                            Math.max(0L, engine.waitingQueryLen()),
-                            Math.max(0L, engine.runningQueryLen()));
-            IdentityHashMap<RequestEntry, Phase> individualPhases = new IdentityHashMap<>();
-            long nextUnknown =
-                    prepareActiveObservationsUnderLock(
-                            activeTasks,
-                            terminals,
-                            reportedActive,
-                            individualPhases,
-                            batchPhases,
-                            null);
-            IdentityHashMap<BatchWork, Long> predictions = new IdentityHashMap<>();
-            prepareBatchPredictionsUnderLock(
-                    changedBatches, terminals, batchPhases, repredictor, predictions);
-            outcome = prepareStatusReconciliationUnderLock(terminals, activeTasks, reductions);
-
-            // Everything below this boundary is assignment/removal against
-            // exact prevalidated identities. Any invariant failure is captured
-            // into the already materialized outcome and forces retirement.
-            canonicalMutationStarted = true;
-            committedWorkCapture = null;
-            recordMutationUnderLock();
-            for (Map.Entry<RequestEntry, TerminalObservation> settlement : settlements.entrySet()) {
-                RequestEntry entry = settlement.getKey();
-                capacityReleased |=
-                        settleUnderLock(
-                                entry,
-                                settlement.getValue(),
-                                entry.batchWork == null ? null : reductions.get(entry.batchWork),
-                                null,
-                                nowMs);
-            }
-            individualPhases.forEach((entry, phase) -> entry.observeIndividualPhase(phase, nowMs));
-            batchPhases.forEach((batch, phase) -> batch.observePhase(phase, nowMs));
-            predictions.forEach(
-                    (batch, prediction) -> {
-                        batch.remainingWorkMs = prediction;
-                        batch.phaseBaseMs = nowMs;
-                        batch.touch(nowMs);
-                    });
-            capacityReleased |= nextUnknown < unknownEngineRequestCount;
-            unknownEngineRequestCount = nextUnknown;
-            // Status reduction changes counts after invalidating the old work revision.
-            publishRequestCountUnderLock();
-            try {
-                committedPublication.run();
-            } catch (Throwable failure) {
-                outcome = withPublicationFailure(outcome, failure);
-                try {
-                    failedReduction.run();
-                } catch (Throwable failClosedFailure) {
-                    // The first publication failure is the canonical outcome.
-                }
-            }
-        } catch (RuntimeException | Error failure) {
-            if (canonicalMutationStarted && outcome != null) {
-                outcome = withPublicationFailure(outcome, failure);
-                try {
-                    failedReduction.run();
-                } catch (Throwable failClosedFailure) {
-                    // The first reduction failure is the canonical outcome.
-                }
-            } else {
-                try {
-                    failedReduction.run();
-                } catch (Throwable failClosedFailure) {
-                    failure.addSuppressed(failClosedFailure);
-                }
-                throw failure;
-            }
-        } finally {
-            lock.unlock();
-            notifyCapacityAvailable(capacityReleased);
-        }
-        return outcome;
-    }
+    
 
     private IdentityHashMap<BatchWork, BatchReduction> batchReductionsUnderLock() {
         requireLock();
@@ -1319,47 +1152,7 @@ public final class PrefillState {
         return observedBatchId > 0L && entry.batchWork.lease.batchId == observedBatchId;
     }
 
-    private long prepareActiveObservationsUnderLock(
-            Map<String, WorkerStatus.TaskObservation> activeTasks,
-            Map<String, TerminalObservation> terminals,
-            long reportedActive,
-            IdentityHashMap<RequestEntry, Phase> individualPhases,
-            IdentityHashMap<BatchWork, Phase> batchPhases,
-            List<WorkerStatusFact> activeFacts) {
-        requireLock();
-        Set<String> unknownDetailed = new HashSet<>();
-        Set<String> knownObserved = new HashSet<>();
-        for (WorkerStatus.TaskObservation task : activeTasks.values()) {
-            if (terminals.containsKey(task.requestId())) {
-                continue;
-            }
-            RequestEntry entry = requests.get(task.requestId());
-            if (entry == null || !matchesObservedBatch(entry, task.batchId())) {
-                if (!task.isPriorityCancelOverlayOnly()) {
-                    unknownDetailed.add(task.requestId());
-                }
-                continue;
-            }
-            if (!task.isPriorityCancelOverlayOnly()) {
-                knownObserved.add(task.requestId());
-                if (activeFacts != null && !entry.isActive()) {
-                    activeFacts.add(WorkerStatusFact.active(entry.committedItem));
-                }
-            }
-            if (entry.isActive()) {
-                continue;
-            }
-            Phase observed =
-                    task.phase() == TaskPhase.RUNNING ? Phase.ENGINE_RUNNING : Phase.ENGINE_QUEUED;
-            if (entry.batchWork == null) {
-                individualPhases.put(entry, observed);
-            } else {
-                batchPhases.merge(entry.batchWork, observed, PrefillState::strongerEnginePhase);
-            }
-        }
-        long scalarUnknown = Math.max(0L, reportedActive - knownObserved.size());
-        return Math.max(unknownDetailed.size(), scalarUnknown);
-    }
+    
 
     private void prepareBatchPredictionsUnderLock(
             Set<BatchReduction> changedBatches,
@@ -1524,6 +1317,8 @@ public final class PrefillState {
         if (!requests.remove(requestId, entry)) {
             return false;
         }
+        acknowledgeDispatchUnderLock(entry);
+        releaseTokenWorkUnderLock(entry);
         if (entry.queueMembership == QueueMembership.UNINDEXED) {
             committedWorkCapture = null;
         }
@@ -1539,17 +1334,20 @@ public final class PrefillState {
                     "Prefill OWNED terminal still owns an admission handoff");
         }
         lease.state = LeaseState.CLOSED;
-        releaseBatchSlotUnderLock(lease);
+        releaseDeliverySlotUnderLock(lease);
     }
 
-    private void releaseBatchSlotUnderLock(Reservation lease) {
+    private void releaseDeliverySlotUnderLock(Reservation lease) {
         requireLock();
         if (lease instanceof BatchReservation) {
             if (batchLeasesInUse <= 0) {
                 throw new IllegalStateException("Prefill batch capacity accounting underflow");
             }
             batchLeasesInUse--;
-        } else if (!(lease instanceof RouteReservation)) {
+        } else if (lease instanceof RouteReservation) {
+            requireState(routeLeasesInUse > 0L, "Prefill route capacity accounting underflow");
+            routeLeasesInUse--;
+        } else {
             throw new IllegalStateException("unknown Prefill reservation type");
         }
     }
@@ -1586,12 +1384,6 @@ public final class PrefillState {
         }
         first.addSuppressed(next);
         return first;
-    }
-
-    private boolean canAcceptRequestUnderLock(long maxOutstandingRequests) {
-        requireLock();
-        return requests.size() < maxOutstandingRequests
-                && unknownEngineRequestCount < maxOutstandingRequests - requests.size();
     }
 
     private WorkCapture captureWorkUnderLock(long nowMs) {
@@ -1669,16 +1461,19 @@ public final class PrefillState {
     }
 
     /** OPEN rollback closes quota and any batch-owned generation handoff. */
-    private EndpointGenerationLifecycle.HandoffPermit closeOpenLeaseUnderLock(Reservation lease) {
+    private EndpointGenerationLifecycle.HandoffPermit
+            closeOpenLeaseUnderLock(Reservation lease) {
         requireLock();
         if (lease.state != LeaseState.OPEN) {
-            throw new IllegalStateException("Prefill OPEN rollback lost its exact lease");
+            throw new IllegalStateException(
+                    "Prefill OPEN rollback lost its exact lease");
         }
         RequestEntry owner = openLeaseOwnerUnderLock(lease);
         if (owner != null
                 && !owner.isActive()
                 && owner.queueMembership != QueueMembership.STOP_DETACHED) {
-            throw new IllegalStateException("OPEN Prefill lease has a non-ACTIVE canonical owner");
+            throw new IllegalStateException(
+                    "OPEN Prefill lease has a non-ACTIVE canonical owner");
         }
         EndpointGenerationLifecycle.HandoffPermit generationHandoff = null;
         if (lease instanceof BatchReservation batch) {
@@ -1689,8 +1484,11 @@ public final class PrefillState {
             }
             batch.generationHandoff = null;
         }
+        if (maxWaitingSizePrefillWorker > 0) {
+            unobservedDispatches -= lease instanceof BatchReservation batch ? batch.reservedRequests : 1;
+        }
         lease.state = LeaseState.CLOSED;
-        releaseBatchSlotUnderLock(lease);
+        releaseDeliverySlotUnderLock(lease);
         if (owner != null) {
             owner.reservation = null;
             if (owner.queueMembership == QueueMembership.UNINDEXED) {
@@ -1743,6 +1541,7 @@ public final class PrefillState {
     public enum CapacityStatus {
         ACQUIRED,
         CAPACITY_FULL,
+        STATUS_STALE,
         REQUEST_NOT_ACTIVE,
         REQUEST_ALREADY_RESERVED,
         BATCH_ID_ALREADY_RESERVED,
@@ -1828,7 +1627,9 @@ public final class PrefillState {
     public record Retirement(
             List<ScheduledRequest> ownedItems,
             List<BatchCompletion> batchCompletions,
-            Throwable invariantFailure) {
+            Throwable invariantFailure,
+            int retiredWaitingRequests,
+            long retiredWaitingComputeTokens ) {
         public Retirement {
             ownedItems = List.copyOf(ownedItems);
             batchCompletions = List.copyOf(batchCompletions);
@@ -1915,36 +1716,13 @@ public final class PrefillState {
     public final class RouteReservation extends Reservation {
         private final PrefillState owner = PrefillState.this;
         private final String requestId;
-        /* guarded by PrefillState.lock until the reservation commits */
-        private long predictedWorkMs;
+        private final long predictedWorkMs;
 
         private RouteReservation(
                 RequestEntry originalOwner, String requestId, long predictedWorkMs) {
             super(originalOwner);
             this.requestId = requestId;
             this.predictedWorkMs = boundedPrediction(predictedWorkMs);
-        }
-
-        /** Bind the fresh delivery prediction to this exact OPEN reservation. */
-        public void updatePrediction(ScheduledRequest exactItem, long predictedMs) {
-            lock.lock();
-            try {
-                RequestEntry entry = requests.get(requestId);
-                if (state != LeaseState.OPEN
-                        || entry == null
-                        || !entry.activeIdentity(exactItem)
-                        || entry.reservation != this) {
-                    throw new IllegalStateException(
-                            "route prediction no longer owns ACTIVE request_id=" + requestId);
-                }
-                predictedWorkMs = boundedPrediction(predictedMs);
-                if (entry.queueMembership == QueueMembership.UNINDEXED) {
-                    committedWorkCapture = null;
-                }
-                recordMutationUnderLock();
-            } finally {
-                lock.unlock();
-            }
         }
     }
 
@@ -1983,7 +1761,23 @@ public final class PrefillState {
                 lock.unlock();
             }
         }
-    }
+    
+public boolean tryReserveAdditionalWaitingSlot() {
+            if (maxWaitingSizePrefillWorker == -1) { return true; }
+            lock.lock();
+            try {
+                if (state != LeaseState.OPEN || !waitingCapacityAvailable) { return false; }
+                reservedRequests++;
+                unobservedDispatches++;
+                publishWaitingCapacityUnderLock();
+                return true;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+private int reservedRequests = 1;
+}
 
     /**
      * Shared execution estimate referenced by every live member of one batch.
@@ -2222,7 +2016,21 @@ public final class PrefillState {
             lastObservedAtMs = Math.max(lastObservedAtMs, nowMs);
             individualPhase = next;
         }
-    }
+    
+private WorkerStatus.TaskObservation lastObservedTask;
+
+private boolean awaitingEngineObservation;
+
+private boolean countedInPendingRoute;
+
+private boolean countedInActiveComputeTokens;
+
+private long inputTokens;
+
+private long computeTokens;
+
+private long tokenWork;
+}
 
     /**
      * Queue and committed work captured at one ownership linearization point.
@@ -2245,6 +2053,7 @@ public final class PrefillState {
         private final long capturedAtMs;
         private final List<WorkSnapshot.RequestWork> requests;
         private final List<WorkSnapshot.BatchWork> batches;
+        private final List<WorkSnapshot.ForeignWork> foreignRequests;
         private final long unknownRequestCount;
         private volatile WorkSnapshot materialized;
 
@@ -2252,11 +2061,13 @@ public final class PrefillState {
                 long capturedAtMs,
                 List<WorkSnapshot.RequestWork> requests,
                 List<WorkSnapshot.BatchWork> batches,
-                long unknownRequestCount) {
+                long unknownRequestCount,
+                List<WorkSnapshot.ForeignWork> foreignRequests) {
             this.capturedAtMs = capturedAtMs;
             this.requests = List.copyOf(requests);
             this.batches = List.copyOf(batches);
             this.unknownRequestCount = unknownRequestCount;
+            this.foreignRequests = List.copyOf(foreignRequests);
         }
 
         /** Shared lazy projection; callers never hold the endpoint ownership lock. */
@@ -2293,7 +2104,8 @@ public final class PrefillState {
                                     capturedAtMs,
                                     orderedRequests,
                                     orderedBatches,
-                                    unknownRequestCount);
+                                    unknownRequestCount,
+                                    foreignRequests);
                 }
                 return materialized;
             }
@@ -2348,16 +2160,16 @@ public final class PrefillState {
      * Exact wake capability permanently paired with this worker runtime.
      */
     private final class CapacityAvailability implements CapacityBoundary.Availability {
-        private final int maximum;
+        private final BooleanSupplier available;
         private Runnable subscribed;
 
-        private CapacityAvailability(int maximum) {
-            this.maximum = maximum;
+        private CapacityAvailability(BooleanSupplier available) {
+            this.available = available;
         }
 
         @Override
         public boolean isAvailable() {
-            return batchCapacityAvailable(maximum);
+            return available.getAsBoolean();
         }
 
         @Override
@@ -2378,7 +2190,10 @@ public final class PrefillState {
                 subscribed = null;
             }
         }
-    }
+    
+@Override
+        public RoleType exhaustedRole() { return RoleType.PREFILL; }
+}
 
     /**
      * Returns state changes caused by heartbeat evidence without inventing completed tasks.
@@ -2388,5 +2203,765 @@ public final class PrefillState {
         public HeartbeatReconciliation {
             schedulerFacts = List.copyOf(schedulerFacts);
         }
+    }
+
+private StatusReconciliation reconcileEngineStatus(
+            WorkerStatus.EngineObservation engine,
+            Long statusVersion,
+            Map<String, WorkerStatus.TaskObservation> finishedTasks,
+            ToLongFunction<List<ScheduledRequest>> repredictor,
+            Runnable committedPublication,
+            Runnable failedReduction) {
+        boolean capacityReleased = false;
+        boolean canonicalMutationStarted = false;
+        StatusReconciliation outcome = null;
+        lock.lock();
+        try {
+            long nowMs = clock.getAsLong();
+            IdentityHashMap<BatchWork, BatchReduction> reductions =
+                    batchReductionsUnderLock();
+            Map<String, TerminalObservation> terminals = terminalObservationsUnderLock(
+                    finishedTasks);
+            Map<String, WorkerStatus.TaskObservation> activeTasks =
+                    engine.runningTaskList();
+            IdentityHashMap<RequestEntry, TerminalObservation> settlements =
+                    new IdentityHashMap<>(terminals.size());
+            Set<BatchReduction> changedBatches = java.util.Collections.newSetFromMap(
+                    new IdentityHashMap<>());
+            IdentityHashMap<BatchWork, Phase> batchPhases = new IdentityHashMap<>();
+            for (TerminalObservation terminal : terminals.values()) {
+                RequestEntry entry = requests.get(terminal.requestId);
+                if (entry == null
+                        || settlements.put(entry, terminal) != null) {
+                    throw new IllegalStateException(
+                            "status terminal lost its exact owner request_id="
+                                    + terminal.requestId);
+                }
+                BatchReduction reduction = entry.batchWork == null
+                        ? null : reductions.get(entry.batchWork);
+                if (reduction != null) {
+                    changedBatches.add(reduction);
+                }
+            }
+            IdentityHashMap<RequestEntry, Phase> individualPhases =
+                    new IdentityHashMap<>();
+            ActiveObservations activity = prepareActiveObservationsUnderLock(
+                    engine, terminals, finishedTasks, individualPhases, batchPhases, null);
+            long nextUnknown = activity.unknownCount;
+            IdentityHashMap<BatchWork, Long> predictions = new IdentityHashMap<>();
+            prepareBatchPredictionsUnderLock(
+                    changedBatches, terminals, batchPhases, repredictor, predictions);
+            outcome = prepareStatusReconciliationUnderLock(
+                    terminals, activeTasks, reductions);
+
+            // Everything below this boundary is assignment/removal against
+            // exact prevalidated identities. Any invariant failure is captured
+            // into the already materialized outcome and forces retirement.
+            canonicalMutationStarted = true;
+            committedWorkCapture = null;
+            recordMutationUnderLock();
+            for (Map.Entry<RequestEntry, TerminalObservation> settlement
+                    : settlements.entrySet()) {
+                RequestEntry entry = settlement.getKey();
+                capacityReleased |= settleUnderLock(
+                        entry,
+                        settlement.getValue(),
+                        entry.batchWork == null
+                                ? null : reductions.get(entry.batchWork),
+                        null,
+                        nowMs);
+            }
+            individualPhases.forEach(
+                    (entry, phase) -> observeRoutePhaseUnderLock(entry, phase, nowMs));
+            batchPhases.forEach(
+                    (batch, phase) -> batch.observePhase(phase, nowMs));
+            predictions.forEach((batch, prediction) -> {
+                batch.remainingWorkMs = prediction;
+                batch.phaseBaseMs = nowMs;
+                batch.touch(nowMs);
+            });
+            capacityReleased |= nextUnknown < unknownEngineRequestCount;
+            unknownEngineRequestCount = nextUnknown;
+            capacityReleased |= publishActivityUnderLock(activity, nowMs).waitingReopened();
+            capacityReleased |= observeEngineQueueReleaseUnderLock(
+                    activity.reportedWaiting, statusVersion, nowMs);
+            // Status reduction changes counts after invalidating the old work revision.
+            publishRequestCountUnderLock();
+            try {
+                committedPublication.run();
+            } catch (Throwable failure) {
+                outcome = withPublicationFailure(outcome, failure);
+                try {
+                    failedReduction.run();
+                } catch (Throwable failClosedFailure) {
+                    // The first publication failure is the canonical outcome.
+                }
+            }
+        } catch (RuntimeException | Error failure) {
+            if (canonicalMutationStarted && outcome != null) {
+                outcome = withPublicationFailure(outcome, failure);
+                try {
+                    failedReduction.run();
+                } catch (Throwable failClosedFailure) {
+                    // The first reduction failure is the canonical outcome.
+                }
+            } else {
+                try {
+                    failedReduction.run();
+                } catch (Throwable failClosedFailure) {
+                    failure.addSuppressed(failClosedFailure);
+                }
+                throw failure;
+            }
+        } finally {
+            lock.unlock();
+            notifyCapacityAvailable(capacityReleased);
+        }
+        return outcome;
+    }
+
+private ActiveObservations prepareActiveObservationsUnderLock(
+            WorkerStatus.EngineObservation engine,
+            Map<String, TerminalObservation> terminals,
+            Map<String, WorkerStatus.TaskObservation> finishedTasks,
+            IdentityHashMap<RequestEntry, Phase> individualPhases,
+            IdentityHashMap<BatchWork, Phase> batchPhases,
+            List<WorkerStatusFact> activeFacts) {
+        requireLock();
+        Map<String, WorkerStatus.TaskObservation> unknownDetailed = new HashMap<>();
+        Map<String, WorkerStatus.TaskObservation> knownObserved = new HashMap<>();
+        Map<String, Long> finishedBatches = Map.of();
+        if (inferWorkerActivityFromTasks && !finishedTasks.isEmpty()) {
+            finishedBatches = new HashMap<>();
+            for (var finished : finishedTasks.values()) {
+                finishedBatches.put(finished.requestId(), finished.batchId());
+            }
+        }
+        for (WorkerStatus.TaskObservation task : engine.runningTaskList().values()) {
+            boolean finishedInSnapshot = inferWorkerActivityFromTasks
+                    && Objects.equals(finishedBatches.get(task.requestId()), task.batchId());
+            if (terminals.containsKey(task.requestId()) || finishedInSnapshot
+                    || inferWorkerActivityFromTasks && task.isPriorityCancelOverlayOnly()) {
+                continue;
+            }
+            RequestEntry entry = requests.get(task.requestId());
+            if (entry == null || !matchesObservedBatch(entry, task.batchId())) {
+                if (!task.isPriorityCancelOverlayOnly()) {
+                    unknownDetailed.put(task.requestId(), task);
+                }
+                continue;
+            }
+            if (!task.isPriorityCancelOverlayOnly()) {
+                knownObserved.put(entry.requestId, task);
+                if (activeFacts != null && !entry.isActive()) {
+                    activeFacts.add(WorkerStatusFact.active(entry.committedItem));
+                }
+            }
+            if (entry.isActive()) {
+                continue;
+            }
+            Phase observed = task.phase() == TaskPhase.RUNNING
+                    ? Phase.ENGINE_RUNNING : Phase.ENGINE_QUEUED;
+            if (entry.batchWork == null) {
+                individualPhases.put(entry, observed);
+            } else {
+                batchPhases.merge(
+                        entry.batchWork,
+                        observed,
+                        PrefillState::strongerEnginePhase);
+            }
+        }
+        long waiting = engine.waitingQueryLen();
+        long running = engine.runningQueryLen();
+        if (inferWorkerActivityFromTasks) {
+            long detailedRunning = knownObserved.values().stream().filter(task -> task.phase() == TaskPhase.RUNNING).count()
+                    + unknownDetailed.values().stream().filter(task -> task.phase() == TaskPhase.RUNNING).count();
+            long detailedWaiting = (long) knownObserved.size() + unknownDetailed.size() - detailedRunning;
+            waiting = Math.max(waiting, detailedWaiting);
+            running = Math.max(running, detailedRunning);
+        }
+        long reportedActive = saturatedAdd(Math.max(0L, waiting), Math.max(0L, running));
+        long unknownCount = Math.max(unknownDetailed.size(), reportedActive - knownObserved.size());
+        // A finished delta can overlap the same poll's active list. Ignore that exact attempt
+        // for queue estimates, including when another Master admitted it.
+        if (!unknownDetailed.isEmpty()) {
+            for (var finished : finishedTasks.values()) {
+                var active = unknownDetailed.get(finished.requestId());
+                if (active != null && active.batchId() == finished.batchId()) {
+                    unknownDetailed.remove(finished.requestId());
+                }
+            }
+        }
+        long foreignWaitingComputeTokens = 0L;
+        long foreignWaitingCount = 0L;
+        long detailedWaitingCount = 0L;
+        Set<String> runningIds = new java.util.HashSet<>();
+        List<PrefillBatchFeatures.Item> runningItems = new ArrayList<>();
+        for (var ownedEntry : knownObserved.entrySet()) {
+            WorkerStatus.TaskObservation task = ownedEntry.getValue();
+            if (task.phase() == TaskPhase.RUNNING) {
+                runningIds.add(ownedEntry.getKey());
+                RequestEntry local = requests.get(ownedEntry.getKey());
+                long seqLen = task.inputLength() > 0L ? task.inputLength()
+                        : local != null ? local.inputTokens : 0L;
+                long hit = task.prefixLength() > 0L ? task.prefixLength()
+                        : local != null && local.committedItem != null ? local.committedItem.hitCache() : 0L;
+                hit = Math.max(0L, Math.min(hit, seqLen));
+                if (seqLen > 0L) {
+                    runningItems.add(new PrefillBatchFeatures.Item(seqLen, hit));
+                }
+            } else {
+                detailedWaitingCount++;
+            }
+        }
+        List<ForeignWorkSpec> foreignWorkSpecs =
+                unknownDetailed.isEmpty() ? List.of() : new ArrayList<>(unknownDetailed.size());
+        for (var foreignEntry : unknownDetailed.entrySet()) {
+            WorkerStatus.TaskObservation task = foreignEntry.getValue();
+            long seqLen = task.inputLength();
+            long hit = seqLen > 0L ? Math.max(0L, Math.min(task.prefixLength(), seqLen)) : 0L;
+            Phase foreignPhase =
+                    task.phase() == TaskPhase.RUNNING ? Phase.ENGINE_RUNNING : Phase.ENGINE_QUEUED;
+            if (seqLen > 0L) {
+                foreignWorkSpecs.add(
+                        new ForeignWorkSpec(foreignEntry.getKey(), foreignPhase, seqLen, hit));
+            }
+            if (task.phase() == TaskPhase.RUNNING) {
+                runningIds.add(foreignEntry.getKey());
+                if (seqLen > 0L) {
+                    runningItems.add(new PrefillBatchFeatures.Item(seqLen, hit));
+                }
+            } else {
+                detailedWaitingCount++;
+                foreignWaitingCount++;
+                if (seqLen > 0L) {
+                    long foreignCompute = Math.max(0L, seqLen - hit);
+                    foreignWaitingComputeTokens = saturatedAdd(foreignWaitingComputeTokens, foreignCompute);
+                }
+            }
+        }
+        if (foreignWorkSpecs.size() > 1) {
+            foreignWorkSpecs.sort(Comparator.comparing(ForeignWorkSpec::requestId));
+        }
+        long unreportedWaitingCount = Math.max(0L, waiting - detailedWaitingCount);
+        Set<String> immutableRunningIds = runningIds.isEmpty() ? Set.of() : Set.copyOf(runningIds);
+        PrefillBatchFeatures runningFeatures = runningItems.isEmpty() ? null : new PrefillBatchFeatures(runningItems);
+        return new ActiveObservations(unknownCount, waiting, running, knownObserved, unknownDetailed,
+                foreignWaitingComputeTokens, foreignWaitingCount, unreportedWaitingCount,
+                immutableRunningIds, runningFeatures, List.copyOf(foreignWorkSpecs));
+    }
+
+private void recordCompletedRunningBatchUnderLock(long nowMs) {
+        if (runningBatchFirstSeenMs <= 0L || runningBatchOverlapped) {
+            return;
+        }
+        lastCompletedRunningBatchStartMs = runningBatchFirstSeenMs;
+        lastCompletedRunningBatchDurationMs = Math.max(0L, nowMs - runningBatchFirstSeenMs);
+        long computeTokens = 0L;
+        if (currentRunningFeatures != null) {
+            for (PrefillBatchFeatures.Item item : currentRunningFeatures.items()) {
+                computeTokens = saturatedAdd(computeTokens, Math.max(0L, item.seqLen() - item.hitCache()));
+            }
+        }
+        lastCompletedRunningBatchComputeTokens = computeTokens;
+    }
+
+    private ActivityPublication publishActivityUnderLock(ActiveObservations activity, long nowMs) {
+        requireLock();
+        boolean wasAvailable = waitingCapacityAvailable;
+        ActiveObservations previous = latestActivity;
+        boolean foreignWorkChanged = previous == null
+                || !previous.foreignWorkSpecs.equals(activity.foreignWorkSpecs);
+        boolean dispatchChanged = previous == null
+                || previous.foreignWaitingComputeTokens != activity.foreignWaitingComputeTokens
+                || previous.foreignWaitingCount != activity.foreignWaitingCount
+                || previous.unreportedWaitingCount != activity.unreportedWaitingCount
+                || !currentRunningIds.equals(activity.runningIds)
+                || foreignWorkChanged;
+
+        if (foreignWorkChanged) {
+            if (activity.foreignWorkSpecs.isEmpty()) {
+                foreignRunningSinceMs.clear();
+            } else {
+                Set<String> runningForeignIds = new HashSet<>();
+                for (ForeignWorkSpec spec : activity.foreignWorkSpecs) {
+                    if (spec.phase() == Phase.ENGINE_RUNNING) {
+                        runningForeignIds.add(spec.requestId());
+                        foreignRunningSinceMs.putIfAbsent(spec.requestId(), nowMs);
+                    }
+                }
+                foreignRunningSinceMs.keySet().retainAll(runningForeignIds);
+            }
+        }
+
+        activity.owned.forEach((id, task) -> {
+            RequestEntry entry = requests.get(id);
+            entry.lastObservedTask = task;
+            acknowledgeDispatchUnderLock(entry);
+        });
+        latestActivity = activity;
+
+        long totalPendingTokens = saturatedAdd(localPendingRouteComputeTokens, activity.foreignWaitingComputeTokens);
+        long totalPendingCount = saturatedAdd(localPendingRouteCount,
+                saturatedAdd(activity.foreignWaitingCount, activity.unreportedWaitingCount));
+        if (activity.runningIds.isEmpty()) {
+            recordCompletedRunningBatchUnderLock(nowMs);
+            currentRunningIds = Set.of();
+            runningBatchFirstSeenMs = 0L;
+            currentRunningFeatures = null;
+            runningBatchStartPendingComputeTokens = 0L;
+            runningBatchStartPendingCount = 0L;
+            runningBatchOverlapped = false;
+        } else {
+            boolean newBatch = currentRunningIds.isEmpty()
+                    || java.util.Collections.disjoint(currentRunningIds, activity.runningIds);
+            if (newBatch) {
+                recordCompletedRunningBatchUnderLock(nowMs);
+                runningBatchFirstSeenMs = nowMs;
+                runningBatchStartPendingComputeTokens = totalPendingTokens;
+                runningBatchStartPendingCount = totalPendingCount;
+                runningBatchOverlapped = false;
+            } else {
+                runningBatchStartPendingComputeTokens =
+                        Math.min(runningBatchStartPendingComputeTokens, totalPendingTokens);
+                runningBatchStartPendingCount =
+                        Math.min(runningBatchStartPendingCount, totalPendingCount);
+                if (!currentRunningIds.equals(activity.runningIds)) {
+                    runningBatchOverlapped = true;
+                }
+            }
+            if (!currentRunningIds.equals(activity.runningIds) || currentRunningFeatures == null) {
+                currentRunningIds = activity.runningIds;
+                currentRunningFeatures = activity.runningFeatures;
+            }
+        }
+
+        publishWaitingCapacityUnderLock();
+        return new ActivityPublication(!wasAvailable && waitingCapacityAvailable, dispatchChanged);
+    }
+
+private record ActivityPublication(boolean waitingReopened, boolean dispatchInputsChanged) {
+    }
+
+    private record ForeignWorkSpec(String requestId, Phase phase, long seqLen, long hitCache) {
+    }
+
+    private record ActiveObservations(
+            long unknownCount,
+            long reportedWaiting,
+            long reportedRunning,
+            Map<String, WorkerStatus.TaskObservation> owned,
+            Map<String, WorkerStatus.TaskObservation> foreign,
+            long foreignWaitingComputeTokens,
+            long foreignWaitingCount,
+            long unreportedWaitingCount,
+            Set<String> runningIds,
+            PrefillBatchFeatures runningFeatures,
+            List<ForeignWorkSpec> foreignWorkSpecs) {
+    }
+
+private boolean observeEngineQueueReleaseUnderLock(
+            long waitingCount,
+            Long statusVersion,
+            long nowMs) {
+        requireLock();
+        EngineQueueAdmission admission = engineQueueAdmission;
+        if (admission == null) {
+            return false;
+        }
+        boolean blockedBefore = engineQueueAdmissionBlockedUnderLock();
+        long waiting = statusVersion == null || statusVersion < 0L
+                ? -1L : Math.max(0L, waitingCount);
+        admission.observe(waiting, nowMs);
+        return blockedBefore && !engineQueueAdmissionBlockedUnderLock();
+    }
+
+private boolean engineQueueAdmissionBlockedUnderLock() {
+        requireLock();
+        EngineQueueAdmission admission = engineQueueAdmission;
+        return admission != null
+                && admission.state() != EngineQueueAdmission.State.UNKNOWN
+                && (admission.state() == EngineQueueAdmission.State.CONGESTED
+                        || admission.dispatchBlocked(unknownEngineRequestCount));
+    }
+
+private boolean engineQueueAdmissionAvailableUnderLock() {
+        requireLock();
+        return !engineQueueAdmissionBlockedUnderLock();
+    }
+
+private void acknowledgeDispatchUnderLock(RequestEntry entry) {
+        if (entry.awaitingEngineObservation) {
+            entry.awaitingEngineObservation = false;
+            unobservedDispatches--;
+        }
+    }
+
+private void publishWaitingCapacityUnderLock() {
+        ActiveObservations activity = latestActivity;
+        waitingCapacityAvailable = maxWaitingSizePrefillWorker == -1 || activity != null
+                && activity.reportedWaiting >= 0L
+                && activity.reportedWaiting < maxWaitingSizePrefillWorker - unobservedDispatches;
+    }
+
+private boolean routeInflightAvailableUnderLock(long maximum) {
+        return routeLeasesInUse < maximum && unknownEngineRequestCount < maximum - routeLeasesInUse;
+    }
+
+public long availableRouteSlotsUnderLock(long maximum) {
+        requireLock();
+        long inflight = Math.max(0L, maximum - routeLeasesInUse - Math.min(maximum, unknownEngineRequestCount));
+        if (maxWaitingSizePrefillWorker < 0) { return inflight; }
+        if (latestActivity == null || latestActivity.reportedWaiting < 0) { return 0L; }
+        return Math.min(inflight, Math.max(0L, maxWaitingSizePrefillWorker - unobservedDispatches
+                - Math.min(maxWaitingSizePrefillWorker, latestActivity.reportedWaiting)));
+    }
+
+public Stage routeCapacityBlockUnderLock(long maximum) {
+        requireLock();
+        if (!waitingCapacityAvailable) { return Stage.PREFILL_WAITING_AND_IN_TRANSIT; }
+        if (maximum == 0L) { return null; }
+        if (!routeInflightAvailableUnderLock(maximum)) {
+            return Stage.PREFILL_INFLIGHT;
+        }
+        return engineQueueAdmissionAvailableUnderLock() ? null : Stage.PREFILL_ENGINE_WAITING;
+    }
+
+public boolean removeWaitingForMigrationUnderLock(ScheduledRequest item) {
+        requireLock();
+        RequestEntry entry = requests.get(item.requestId());
+        return entry != null && entry.activeIdentity(item) && entry.reservation == null
+                && entry.queueMembership == QueueMembership.WAITING && terminalizeActiveUnderLock(item);
+    }
+
+public PrefillState(ReentrantLock lock, PrefillActiveIndex activeIndex, LongSupplier clock,
+                        Runnable capacityAvailable, int maxWaitingSizePrefillWorker, boolean inferWorkerActivityFromTasks) {
+        this.maxWaitingSizePrefillWorker = maxWaitingSizePrefillWorker;
+        this.inferWorkerActivityFromTasks = inferWorkerActivityFromTasks;
+        this.waitingCapacityAvailable = maxWaitingSizePrefillWorker == -1;
+        this.lock = Objects.requireNonNull(lock, "lock");
+        this.activeIndex = Objects.requireNonNull(activeIndex, "activeIndex");
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.capacityAvailable = Objects.requireNonNull(
+                capacityAvailable, "capacityAvailable");
+    }
+
+public PrefillState(ReentrantLock lock, PrefillActiveIndex activeIndex,
+                        LongSupplier clock, Runnable capacityAvailable, int maxWaitingSizePrefillWorker) {
+        this(lock, activeIndex, clock, capacityAvailable, maxWaitingSizePrefillWorker, false);
+    }
+
+private void releaseTokenWorkUnderLock(RequestEntry entry) {
+        requireLock();
+        removeActiveQueuedComputeTokensUnderLock(entry);
+        removePendingRouteUnderLock(entry);
+        if (entry.tokenWork > 0) {
+            tokenWorkload.release(entry.tokenWork);
+            entry.tokenWork = 0L;
+        }
+    }
+
+private void acceptTokenWorkUnderLock(RequestEntry entry, ScheduledRequest item) {
+        requireLock();
+        long tokens = Math.max(0L, item.seqLen() - item.hitCache());
+        tokenWorkload.accept(tokens, item.prefillTokenReservation());
+        entry.tokenWork = tokens;
+        entry.computeTokens = tokens;
+        entry.inputTokens = Math.max(0L, item.seqLen());
+    }
+
+void configureEngineQueueAdmission(EngineQueueAdmission admission) {
+        requireState(engineQueueAdmission == null,
+                "Engine queue admission is already configured");
+        engineQueueAdmission = Objects.requireNonNull(admission, "admission");
+    }
+
+private static boolean hasUsableTokenLengths(WorkerStatus.TaskObservation task) {
+        return task.inputLength() > 0L && task.prefixLength() >= 0L && task.prefixLength() <= task.inputLength();
+    }
+
+private OptionalLong sampleQueuedCompute(QueuedComputeStages stages) {
+        lock.lock();
+        try {
+            ActiveObservations activity = latestActivity;
+            if (activity == null) {
+                if (stages != null) {
+                    for (RequestEntry entry : requests.values()) {
+                        if (entry.queueMembership == QueueMembership.WAITING) {
+                            stages.masterQueued = saturatedAdd(stages.masterQueued, entry.tokenWork);
+                        }
+                    }
+                    stages.inTransitKnown = false;
+                    stages.workerWaitingKnown = false;
+                }
+                return OptionalLong.empty();
+            }
+            long legacyTotal = 0L;
+            long detailedWaiting = 0L;
+            long detailedRunning = 0L;
+            boolean detailsKnown = true;
+            boolean unidentifiedLegacyHandoff = false;
+            for (var detail : activity.owned.entrySet()) {
+                var task = detail.getValue();
+                if (task.phase() == null) {
+                    if (stages == null) { return OptionalLong.empty(); }
+                    detailsKnown = false;
+                } else if (task.phase() == TaskPhase.RUNNING) {
+                    detailedRunning++;
+                } else {
+                    detailedWaiting++;
+                    if (stages != null) {
+                        // A local terminal can remove the owner before the next Worker poll.
+                        RequestEntry local = requests.get(detail.getKey());
+                        if (local == null && hasUsableTokenLengths(task)) {
+                            stages.workerWaiting = saturatedAdd(stages.workerWaiting, task.inputLength() - task.prefixLength());
+                        } else if (local == null || local.lastObservedTask != task || local.isActive()) {
+                            stages.workerWaitingKnown = false;
+                        }
+                    }
+                }
+            }
+            for (var detail : activity.foreign.entrySet()) {
+                var task = detail.getValue();
+                RequestEntry local = requests.get(detail.getKey());
+                if (task.phase() == null || local != null && !matchesObservedBatch(local, task.batchId())) {
+                    if (stages == null) { return OptionalLong.empty(); }
+                    detailsKnown = false;
+                    continue;
+                }
+                if (task.phase() == TaskPhase.RUNNING) {
+                    detailedRunning++;
+                    continue;
+                }
+                detailedWaiting++;
+                if (local != null) {
+                    if (stages != null && local.isActive()) {
+                        stages.workerWaitingKnown = false;
+                    }
+                    continue;
+                }
+                if (!hasUsableTokenLengths(task)) {
+                    if (stages == null) { return OptionalLong.empty(); }
+                    detailsKnown = false;
+                    continue;
+                }
+                long tokens = task.inputLength() - task.prefixLength();
+                legacyTotal = saturatedAdd(legacyTotal, tokens);
+                if (stages != null) {
+                    stages.workerWaiting = saturatedAdd(stages.workerWaiting, tokens);
+                }
+            }
+            boolean missingWaiting = activity.reportedWaiting > detailedWaiting;
+            if (missingWaiting && stages == null) { return OptionalLong.empty(); }
+            for (var ownership : requests.entrySet()) {
+                RequestEntry entry = ownership.getValue();
+                if (stages != null && entry.queueMembership == QueueMembership.WAITING) {
+                    stages.masterQueued = saturatedAdd(stages.masterQueued, entry.tokenWork);
+                }
+                // Keep the historical total's treatment of the last known phase.
+                var previouslyForeign = activity.foreign.get(ownership.getKey());
+                var lastTask = previouslyForeign == null ? entry.lastObservedTask : previouslyForeign;
+                boolean running = lastTask != null && lastTask.phase() == TaskPhase.RUNNING;
+                boolean needsLocalObservation = !running && !entry.isActive() && previouslyForeign == null;
+                boolean missingLocalObservation = needsLocalObservation
+                        && (lastTask == null || lastTask != activity.owned.get(ownership.getKey()));
+                if (!running) {
+                    legacyTotal = saturatedAdd(legacyTotal, entry.tokenWork);
+                    unidentifiedLegacyHandoff |= missingLocalObservation;
+                }
+                if (stages == null || entry.isActive()) {
+                    continue;
+                }
+                if (previouslyForeign != null && !matchesObservedBatch(entry, previouslyForeign.batchId())) {
+                    stages.inTransitKnown = false;
+                } else if (lastTask == null) {
+                    stages.inTransit = saturatedAdd(stages.inTransit, entry.tokenWork);
+                } else if (missingLocalObservation) {
+                    // An earlier observation confirms receipt, but cannot prove current waiting.
+                    stages.workerWaitingKnown = false;
+                } else if (!running) {
+                    stages.workerWaiting = saturatedAdd(stages.workerWaiting, entry.tokenWork);
+                }
+            }
+            boolean missingRunning = activity.reportedRunning > detailedRunning;
+            if (stages != null) {
+                // Scalar-only tasks can hide requests attributed to the delivery stage.
+                stages.inTransitKnown &= stages.inTransit == 0L || (!missingWaiting && !missingRunning);
+                stages.workerWaitingKnown &= detailsKnown && !missingWaiting;
+            }
+            boolean legacyKnown = detailsKnown && !missingWaiting && !(unidentifiedLegacyHandoff && missingRunning);
+            return legacyKnown ? OptionalLong.of(legacyTotal) : OptionalLong.empty();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+private static final class QueuedComputeStages {
+        private long masterQueued;
+        private long inTransit;
+        private long workerWaiting;
+        private boolean inTransitKnown = true;
+        private boolean workerWaitingKnown = true;
+    }
+
+public QueuedComputeSnapshot queuedComputeSnapshot() {
+        QueuedComputeStages stages = new QueuedComputeStages();
+        OptionalLong total = sampleQueuedCompute(stages);
+        return new QueuedComputeSnapshot(OptionalLong.of(stages.masterQueued),
+                stages.inTransitKnown ? OptionalLong.of(stages.inTransit) : OptionalLong.empty(),
+                stages.workerWaitingKnown ? OptionalLong.of(stages.workerWaiting) : OptionalLong.empty(),
+                total);
+    }
+
+public OptionalLong queuedComputeTokens() {
+        return sampleQueuedCompute(null);
+    }
+
+public record QueuedComputeSnapshot(
+            OptionalLong masterQueuedTokens,
+            OptionalLong inTransitTokens,
+            OptionalLong workerWaitingTokens,
+            OptionalLong totalTokens) { }
+
+public long pendingTokenWork() {
+        return tokenWorkload.pendingTokens();
+    }
+
+public PrefillTokenWorkload.Reservation tryPlanTokenWork(
+            long expectedVersion, long tokens, long durationMs) {
+        if (tokens < 0 || durationMs < 0) {
+            throw new IllegalArgumentException("negative planned work");
+        }
+        if (!tokenWorkload.acceptsVersion(expectedVersion)) {
+            return null;
+        }
+        lock.lock();
+        try {
+            return tokenWorkload.tryPlan(expectedVersion, tokens, durationMs);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+public PrefillTokenWorkload.Snapshot tokenWorkloadSnapshot() {
+        return tokenWorkload.snapshot();
+    }
+
+private void observeRoutePhaseUnderLock(RequestEntry entry, Phase phase, long nowMs) {
+        if (phase == Phase.ENGINE_RUNNING) {
+            removePendingRouteUnderLock(entry);
+        } else if (entry.individualPhase == Phase.ENGINE_RUNNING) {
+            addPendingRouteUnderLock(entry);
+        }
+        entry.observeIndividualPhase(phase, nowMs);
+    }
+
+private void removePendingRouteUnderLock(RequestEntry entry) {
+        if (entry.countedInPendingRoute) {
+            entry.countedInPendingRoute = false;
+            localPendingRouteComputeTokens = Math.max(0L, localPendingRouteComputeTokens - entry.computeTokens);
+            localPendingRouteCount = Math.max(0L, localPendingRouteCount - 1L);
+        }
+    }
+
+private void addPendingRouteUnderLock(RequestEntry entry) {
+        if (!entry.countedInPendingRoute) {
+            entry.countedInPendingRoute = true;
+            localPendingRouteComputeTokens = saturatedAdd(localPendingRouteComputeTokens, entry.computeTokens);
+            localPendingRouteCount++;
+        }
+    }
+
+private void removeActiveQueuedComputeTokensUnderLock(RequestEntry entry) {
+        if (entry.countedInActiveComputeTokens) {
+            entry.countedInActiveComputeTokens = false;
+            activeQueuedComputeTokens = Math.max(0L, activeQueuedComputeTokens - entry.computeTokens);
+        }
+    }
+
+private void addActiveQueuedComputeTokensUnderLock(RequestEntry entry) {
+        if (!entry.countedInActiveComputeTokens) {
+            entry.countedInActiveComputeTokens = true;
+            activeQueuedComputeTokens = saturatedAdd(activeQueuedComputeTokens, entry.computeTokens);
+        }
+    }
+
+public DirectPrefillDispatchSnapshot directPrefillDispatchSnapshotUnderLock() {
+        requireLock();
+        ActiveObservations activity = latestActivity;
+        long foreignWaitingTokens = activity == null ? 0L : activity.foreignWaitingComputeTokens;
+        long foreignWaitingCount = activity == null ? 0L : activity.foreignWaitingCount;
+        long unreportedWaitingCount = activity == null ? 0L : activity.unreportedWaitingCount;
+        long totalPendingTokens = saturatedAdd(localPendingRouteComputeTokens, foreignWaitingTokens);
+        long totalPendingCount = saturatedAdd(localPendingRouteCount,
+                saturatedAdd(foreignWaitingCount, unreportedWaitingCount));
+        return new DirectPrefillDispatchSnapshot(
+                totalPendingTokens,
+                totalPendingCount,
+                activeQueuedComputeTokens,
+                activeIndex.size(),
+                runningBatchFirstSeenMs,
+                currentRunningIds.size(),
+                currentRunningFeatures,
+                runningBatchStartPendingComputeTokens,
+                runningBatchStartPendingCount,
+                lastCompletedRunningBatchStartMs,
+                lastCompletedRunningBatchDurationMs,
+                lastCompletedRunningBatchComputeTokens);
+    }
+
+private volatile EngineQueueAdmission engineQueueAdmission;
+
+private final PrefillTokenWorkload tokenWorkload = new PrefillTokenWorkload();
+
+private long lastCompletedRunningBatchComputeTokens;
+
+private long lastCompletedRunningBatchDurationMs;
+
+private long lastCompletedRunningBatchStartMs;
+
+private boolean runningBatchOverlapped;
+
+private long runningBatchStartPendingCount;
+
+private long runningBatchStartPendingComputeTokens;
+
+private PrefillBatchFeatures currentRunningFeatures;
+
+private long runningBatchFirstSeenMs;
+
+private Set<String> currentRunningIds = Set.of();
+
+private long activeQueuedComputeTokens;
+
+private long localPendingRouteCount;
+
+private long localPendingRouteComputeTokens;
+
+private ActiveObservations latestActivity;
+
+private final Map<String, Long> foreignRunningSinceMs = new HashMap<>();
+
+private volatile boolean waitingCapacityAvailable;
+
+private long unobservedDispatches;
+
+private final boolean inferWorkerActivityFromTasks;
+
+private final int maxWaitingSizePrefillWorker;
+
+public record DirectPrefillDispatchSnapshot(
+            long pendingComputeTokens,
+            long pendingRequestCount,
+            long masterQueuedComputeTokens,
+            long masterQueuedRequestCount,
+            long runningBatchFirstSeenMs,
+            int runningRequestCount,
+            PrefillBatchFeatures runningFeatures,
+            long runningBatchStartPendingComputeTokens,
+            long runningBatchStartPendingCount,
+            long lastCompletedRunningBatchStartMs,
+            long lastCompletedRunningBatchDurationMs,
+            long lastCompletedRunningBatchComputeTokens) {
     }
 }

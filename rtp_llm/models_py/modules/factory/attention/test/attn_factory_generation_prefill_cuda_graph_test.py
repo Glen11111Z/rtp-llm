@@ -5,7 +5,14 @@ from unittest.mock import Mock, patch
 import torch
 
 from rtp_llm.models_py.modules.factory.attention import attn_factory
-from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import FMHAImplBase
+from rtp_llm.models_py.modules.factory.attention.accuracy.recording_wrapper import (
+    RecordingWrapper,
+)
+from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import (
+    FMHAImplBase,
+    MlaImplBase,
+    get_mtp_attention_capabilities,
+)
 
 
 class _StubAttentionImpl:
@@ -69,6 +76,12 @@ class _NoPrefillCpAttentionImpl(_SafeAttentionImpl):
 
     def __init__(self, _configs, _inputs, parallelism_config):
         self.parallelism_config = parallelism_config
+
+
+class _SparseGraphAttentionImpl(_SafeAttentionImpl):
+    @classmethod
+    def is_sparse(cls):
+        return True
 
 
 class AttentionFactoryGenerationPrefillCudaGraphTest(unittest.TestCase):
@@ -242,6 +255,72 @@ class AttentionFactoryGenerationPrefillMlaCudaGraphTest(
                 self.assertIsInstance(selected, expected)
                 self.assertEqual(lengths.max.call_count, 0 if cp else 1)
 
+    def test_mtp_draft_prefill_cuda_graph_skips_dense_fast_path_for_sparse_mla(self):
+        class _FailIfMaxCalled:
+            def max(self):
+                raise AssertionError(
+                    "must not sync cu_kv_seqlens_device when is_cuda_graph=True"
+                )
+
+        self.attn_configs.is_sparse = True
+        self.attn_configs.indexer_topk = 128
+        self.attn_inputs.cu_kv_seqlens_device = _FailIfMaxCalled()
+        selected = self._select(
+            [_NoCudaGraphAttentionImpl, _SparseGraphAttentionImpl],
+            mode=None,
+            is_cuda_graph=True,
+        )
+        self.assertIsInstance(selected, _SparseGraphAttentionImpl)
+
+
+class SparseMlaPromptPrefillRoutingTest(unittest.TestCase):
+    def test_prompt_seeding_keeps_cp_prefill_backend(self):
+        self._check_route(cp_enabled=True, verify=False, extend=False)
+
+    def test_decode_verify_and_extend_keep_decode_backend(self):
+        for verify, extend in ((True, False), (False, True)):
+            with self.subTest(verify=verify, extend=extend):
+                self._check_route(cp_enabled=False, verify=verify, extend=extend)
+
+    def _check_route(self, cp_enabled, verify, extend):
+        class CpSparseImpl(_StubAttentionImpl):
+            @classmethod
+            def is_sparse(cls):
+                return True
+
+            @classmethod
+            def support_parallelism_config(cls, parallelism):
+                return parallelism.prefill_cp_config.is_enabled()
+
+        class DecodeSparseImpl(CpSparseImpl):
+            @classmethod
+            def support_parallelism_config(cls, parallelism):
+                return not parallelism.prefill_cp_config.is_enabled()
+
+        inputs = types.SimpleNamespace(
+            is_prefill=True,
+            is_target_verify=verify,
+            is_draft_extend=extend,
+            sequence_lengths=torch.empty(0, dtype=torch.int32),
+            cu_kv_seqlens_device=torch.tensor([0, 1024]),
+        )
+        configs = types.SimpleNamespace(is_sparse=True, indexer_topk=8)
+        parallelism = types.SimpleNamespace(
+            prefill_cp_config=types.SimpleNamespace(is_enabled=lambda: cp_enabled)
+        )
+        weight = types.SimpleNamespace(
+            weights={}, get_global_weight_or_none=lambda _name: None
+        )
+        with patch.object(
+            attn_factory, "PREFILL_MLA_IMPS", [CpSparseImpl]
+        ), patch.object(attn_factory, "DECODE_MLA_IMPS", [DecodeSparseImpl]):
+            impl = attn_factory.get_mla_impl(
+                configs, weight, inputs, parallelism_config=parallelism
+            )
+        self.assertIs(
+            type(impl), DecodeSparseImpl if verify or extend else CpSparseImpl
+        )
+
 
 class AttnFactoryRegistryDispatchTest(unittest.TestCase):
     """Every registry entry must accept the dispatcher's positional call.
@@ -268,6 +347,53 @@ class AttnFactoryRegistryDispatchTest(unittest.TestCase):
             factory.FMHA_IMPL_REGISTRY.pop("sparse_gqa", None)
             with self.assertRaisesRegex(ValueError, "Unsupported attention type"):
                 factory.get_fmha_impl_method("sparse_gqa")
+
+    def test_target_verify_capture_reads_selected_backend_contract(self):
+        factory = attn_factory.AttnImplFactory
+        positions = torch.tensor([0, 7])
+        inner = MlaImplBase.__new__(MlaImplBase)
+        inner.mtp_positions = positions
+        inner.requires_uniform_verify_lengths = True
+        wrapper = RecordingWrapper(inner, None, None)
+        self.assertIs(get_mtp_attention_capabilities(wrapper).mtp_positions, positions)
+        model = Mock()
+        model.getAttentionConfigs.return_value = types.SimpleNamespace(
+            use_mla=False, is_sparse=False
+        )
+        with patch.dict(
+            factory.FMHA_IMPL_REGISTRY, {"mha": Mock(return_value=wrapper)}
+        ):
+            for capture, target in ((True, True), (False, True), (True, False)):
+                with self.subTest(capture=capture, target=target):
+                    inputs = types.SimpleNamespace(
+                        is_target_verify=target, requires_uniform_verify_lengths=False
+                    )
+                    actual = factory.get_fmha_impl(
+                        model, Mock(), None, inputs, is_cuda_graph=capture
+                    )
+                    self.assertIs(actual, wrapper)
+                    self.assertEqual(
+                        inputs.requires_uniform_verify_lengths, capture and target
+                    )
+
+    def test_opaque_backend_preserves_target_verify_constraint(self):
+        factory = attn_factory.AttnImplFactory
+        model = Mock()
+        model.getAttentionConfigs.return_value = types.SimpleNamespace(
+            use_mla=False, is_sparse=False
+        )
+        inputs = types.SimpleNamespace(
+            is_target_verify=True, requires_uniform_verify_lengths=True
+        )
+        for backend in (object(), RecordingWrapper(object(), None, None)):
+            with patch.dict(
+                factory.FMHA_IMPL_REGISTRY, {"mha": Mock(return_value=backend)}
+            ):
+                actual = factory.get_fmha_impl(
+                    model, Mock(), None, inputs, is_cuda_graph=True
+                )
+                self.assertIs(actual, backend)
+                self.assertTrue(inputs.requires_uniform_verify_lengths)
 
     def test_registry_functions_accept_the_dispatcher_call(self):
         import inspect

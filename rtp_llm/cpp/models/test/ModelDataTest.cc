@@ -1,5 +1,6 @@
 
 #include "gtest/gtest.h"
+#include <pybind11/embed.h>
 
 #include "rtp_llm/cpp/testing/TestBase.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
@@ -8,6 +9,9 @@
 #include "rtp_llm/cpp/models/PyWrappedModel.h"
 #include "rtp_llm/cpp/models/Sampler.h"
 #include "rtp_llm/cpp/distribute/CpuTpBroadcaster.h"
+#include "rtp_llm/cpp/cache/KVCacheManager.h"
+#include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
+#include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 
 #include <functional>
 #include <algorithm>
@@ -23,6 +27,8 @@ extern char** environ;
 using namespace std;
 
 namespace rtp_llm {
+
+void registerExecCtxOps(pybind11::module& m);
 
 class SamplerDataBuilder {
 public:
@@ -62,6 +68,28 @@ public:
         sampler_inputs.sequence_lengths = torch::tensor(sequence_lengths, torch::kInt32);
     };
 };
+
+TEST(PrefillProgressInputTest, RequiresAnActualPdContextRequest) {
+    GptModelInputs inputs;
+    EXPECT_FALSE(hasRealPdPrefillRequest(inputs));
+    inputs.input_lengths    = torch::empty({2}, torch::kInt32);
+    inputs.sequence_lengths = torch::empty({1}, torch::kInt32);
+    EXPECT_FALSE(hasRealPdPrefillRequest(inputs));
+    inputs.request_pd_separation = torch::zeros({1}, torch::kInt32);
+    EXPECT_FALSE(hasRealPdPrefillRequest(inputs));
+    inputs.request_pd_separation = torch::zeros({1}, torch::kBool);
+    EXPECT_FALSE(hasRealPdPrefillRequest(inputs));
+    inputs.request_pd_separation.fill_(true);
+    EXPECT_TRUE(hasRealPdPrefillRequest(inputs));
+    inputs.is_fake_stream = true;
+    EXPECT_FALSE(hasRealPdPrefillRequest(inputs));
+    inputs.is_fake_stream = false;
+    inputs.warmup         = true;
+    EXPECT_FALSE(hasRealPdPrefillRequest(inputs));
+    inputs.warmup           = false;
+    inputs.sequence_lengths = torch::empty({2}, torch::kInt32);
+    EXPECT_FALSE(hasRealPdPrefillRequest(inputs));
+}
 
 class ModelDataTest: public DeviceTestBase {};
 
@@ -232,6 +260,22 @@ TEST_F(ModelDataTest, testTpSyncBlockTableShapesPreserve2DAnd3D) {
               (std::vector<int64_t>{4, 2, 7}));
 }
 
+TEST_F(ModelDataTest, testOffloadAndShutdownControlFlagsAreIndependent) {
+    for (int enabled = 0; enabled < 3; ++enabled) {
+        GptModelInputs inputs;
+        inputs.shutdown        = enabled == 0;
+        inputs.is_draft_extend = enabled == 1;
+        if (enabled == 2) {
+            inputs.kv_cache_generation_updates = torch::zeros({1, 2}, torch::kInt64);
+        }
+        const auto hints = getModelInputShapeHints(inputs);
+        const auto flags = static_cast<uint32_t>(hints[GptModelInputIndex::modelControlFlags]);
+        EXPECT_EQ((flags & GptModelInputControlFlag::kControlShutdown) != 0, enabled == 0);
+        EXPECT_EQ((flags & GptModelInputControlFlag::kControlDraftExtend) != 0, enabled == 1);
+        EXPECT_EQ((flags & GptModelInputControlFlag::kControlHasKvGenerations) != 0, enabled == 2);
+    }
+}
+
 TEST_F(ModelDataTest, testShapeHintsCarryTpControlPlaneAndCacheGeometry) {
     GptModelInputs inputs;
     inputs.need_all_logits           = true;
@@ -291,12 +335,22 @@ TEST_F(ModelDataTest, testDraftExtendAndMiddleChunkFlagsAreIndependent) {
     }
 }
 
+TEST_F(ModelDataTest, CudaDeadlineDoesNotMarkHostCacheGenerationsAsCuda) {
+    GptModelInputs inputs;
+    inputs.request_deadline_ms = torch::tensor({int64_t{123456}}, torch::TensorOptions().dtype(torch::kInt64).device(torch::kCUDA));
+    inputs.kv_cache_generation_updates = torch::zeros({1, 3}, torch::TensorOptions().dtype(torch::kInt64).pinned_memory(true));
+
+    const auto devices = getModelInputShapeHints(inputs)[GptModelInputIndex::tensorDeviceMap];
+    EXPECT_NE(devices & kDeviceBitRequestDeadlineMs, 0);
+    EXPECT_EQ(devices & kDeviceBitCacheGenerations, 0);
+}
+
 namespace {
 
 void expectIntTensor(const torch::Tensor& actual, const torch::Tensor& expected) {
     ASSERT_TRUE(actual.defined());
     EXPECT_EQ(actual.device(), expected.device());
-    EXPECT_TRUE(torch::equal(actual, expected));
+    EXPECT_TRUE(torch::equal(actual, expected)) << "actual=" << actual << ", expected=" << expected;
 }
 
 void checkGroupedTpRound(GptModelInputs&                 inputs,
@@ -314,6 +368,8 @@ void checkGroupedTpRound(GptModelInputs&                 inputs,
         torch::arange(group_count * 2 * physical_slots, torch::kInt32).reshape({group_count, 2, physical_slots});
     auto kernel = torch::arange(group_count * 2 * kernel_slots, torch::kInt32).reshape({group_count, 2, kernel_slots});
     auto types  = torch::arange(group_count, torch::kInt32);
+    const auto replay_read  = torch::arange(group_count * 2, torch::kInt32).reshape({group_count, 2}) + 10;
+    const auto replay_write = replay_read + 20;
     auto copies =
         empty_tables ?
             torch::empty({0, 3}, torch::kInt32) :
@@ -321,6 +377,15 @@ void checkGroupedTpRound(GptModelInputs&                 inputs,
                 {static_cast<int>(group_count - 1), 11, 21, 0, 12, 22, static_cast<int>(group_count - 1), 13, 23},
                 torch::kInt32)
                 .reshape({3, 3});
+    auto versions =
+        torch::empty({std::max<int64_t>(group_count, 1), 3}, torch::TensorOptions(torch::kInt64).pinned_memory(true))
+            .narrow(0, 0, empty_tables ? 0 : group_count);
+    for (int64_t row = 0; row < versions.size(0); ++row) {
+        auto* values = versions.data_ptr<int64_t>() + row * 3;
+        values[0]    = row;
+        values[1]    = row + 1;
+        values[2]    = (int64_t{1} << 40) + row;
+    }
 
     if (rank == 0) {
         inputs = GptModelInputs{};
@@ -336,15 +401,23 @@ void checkGroupedTpRound(GptModelInputs&                 inputs,
         inputs.kv_cache_update_mapping     = copies.clone();
         inputs.kv_cache_copy_token_lengths = empty_tables ? torch::Tensor() : torch::tensor({3, 0, 7}, torch::kInt32);
         inputs.cache_store_publish_start_tokens = torch::tensor({0, 8}, torch::kInt32);
+        inputs.kv_cache_generation_updates      = versions;
         // Exercise both setting and clearing the flag on the reused non-root inputs.
         inputs.is_middle_chunk_only              = !empty_tables;
         inputs.p2p_final_prefill = torch::tensor({false, true}, torch::kBool);
         inputs.request_deadline_ms = torch::tensor({123456, 123457}, torch::kInt64);
+        if (!empty_tables) {
+            inputs.linear_replay            = LinearReplayInputs::allocateInactive(2, group_count);
+            inputs.linear_replay->pool_tags = root_tags;
+            inputs.linear_replay->state_read_block_ids.copy_(replay_read);
+            inputs.linear_replay->active_block_ids.copy_(replay_write);
+        }
     }
     const auto        original_physical = inputs.kv_cache_block_id;
     const auto        original_kernel   = inputs.kv_cache_kernel_block_id;
     const auto        original_types    = inputs.kv_cache_group_types;
     const auto        original_copies   = inputs.kv_cache_update_mapping;
+    const auto        original_versions = inputs.kv_cache_generation_updates;
     ParallelismConfig config;
     config.tp_size = 2;
     config.tp_rank = rank;
@@ -362,6 +435,12 @@ void checkGroupedTpRound(GptModelInputs&                 inputs,
     } else {
         expectIntTensor(inputs.kv_cache_block_id, physical.index_select(0, order));
         expectIntTensor(inputs.kv_cache_kernel_block_id, kernel.index_select(0, order));
+    }
+    if (!empty_tables) {
+        ASSERT_TRUE(inputs.linear_replay);
+        EXPECT_EQ(inputs.linear_replay->pool_tags, local_tags);
+        expectIntTensor(inputs.linear_replay->state_read_block_ids.cpu(), replay_read.index_select(0, order));
+        expectIntTensor(inputs.linear_replay->active_block_ids.cpu(), replay_write.index_select(0, order));
     }
     expectIntTensor(inputs.kv_cache_group_types, types.index_select(0, order));
     auto expected_copies = copies.clone();
@@ -381,6 +460,41 @@ void checkGroupedTpRound(GptModelInputs&                 inputs,
     }
     expectIntTensor(inputs.combo_tokens, torch::tensor({7, 8}, torch::kInt32));
     expectIntTensor(inputs.cache_store_publish_start_tokens, torch::tensor({0, 8}, torch::kInt32));
+    auto expected_versions = versions.clone();
+    for (int64_t row = 0; row < expected_versions.size(0); ++row) {
+        auto& tag_row = expected_versions.data_ptr<int64_t>()[row * 3];
+        tag_row       = std::find(local_tags.begin(), local_tags.end(), root_tags[tag_row]) - local_tags.begin();
+    }
+    expectIntTensor(inputs.kv_cache_generation_updates, expected_versions);
+    EXPECT_TRUE(inputs.kv_cache_generation_updates.is_pinned());
+
+    auto narrow_updates = rank == 0 ? versions : torch::Tensor();
+    const auto synced_tokens = inputs.combo_tokens;
+    const auto synced_blocks = inputs.kv_cache_block_id;
+    tpSyncKvCacheGenerationUpdates(narrow_updates, inputs.kv_cache_group_tags, config);
+    if (empty_tables) {
+        EXPECT_FALSE(narrow_updates.defined());
+    } else {
+        expectIntTensor(narrow_updates, expected_versions);
+        EXPECT_TRUE(narrow_updates.is_pinned());
+    }
+    EXPECT_TRUE(inputs.combo_tokens.is_same(synced_tokens));
+    EXPECT_TRUE(inputs.kv_cache_block_id.is_same(synced_blocks));
+
+    KVCacheManager manager(test::makeSparseOffloadTestConfig(local_tags), false, nullptr, {}, config);
+    ASSERT_TRUE(manager.init());
+    manager.publishOffloadVersions(narrow_updates, inputs.kv_cache_group_tags);
+    for (size_t local_row = 0; local_row < local_tags.size(); ++local_row) {
+        auto       expected   = torch::zeros({10}, torch::kInt64);
+        const auto source_row = local_to_root[local_row];
+        if (!empty_tables) {
+            expected[source_row + 1] = (int64_t{1} << 40) + source_row;
+        }
+        const auto pool_id = manager.cacheConfig().requestRow(local_tags[local_row]);
+        for (const auto& storage : manager.coordinator_manager_->groupBlockPools()[pool_id]->allLayerOffloadStorage()) {
+            expectIntTensor(storage->generations.cpu(), expected);
+        }
+    }
     EXPECT_EQ(inputs.is_middle_chunk_only, !empty_tables);
     ASSERT_TRUE(inputs.p2p_final_prefill.defined());
     EXPECT_TRUE(torch::equal(inputs.p2p_final_prefill, torch::tensor({false, true}, torch::kBool)));
@@ -393,6 +507,7 @@ void checkGroupedTpRound(GptModelInputs&                 inputs,
         EXPECT_TRUE(inputs.kv_cache_kernel_block_id.is_same(original_kernel));
         EXPECT_TRUE(inputs.kv_cache_group_types.is_same(original_types));
         EXPECT_TRUE(inputs.kv_cache_update_mapping.is_same(original_copies));
+        EXPECT_TRUE(inputs.kv_cache_generation_updates.is_same(original_versions));
     }
 }
 
@@ -415,6 +530,7 @@ void checkLegacyUntaggedTpRound(GptModelInputs& inputs, int rank) {
     expectIntTensor(inputs.kv_cache_block_id, physical);
     expectIntTensor(inputs.kv_cache_kernel_block_id, kernel);
     EXPECT_FALSE(inputs.kv_cache_update_mapping.defined());
+    EXPECT_FALSE(inputs.kv_cache_generation_updates.defined());
 }
 
 }  // namespace
@@ -426,9 +542,42 @@ TEST(ModelInputTpSyncChild, DISABLED_RunRank) {
     ASSERT_NE(rank_env, nullptr);
     ASSERT_NE(base_env, nullptr);
     ::alarm(90);
+    rtp_llm::initRuntime(0);
     const int rank        = std::atoi(rank_env);
     auto&     broadcaster = CpuTpBroadcaster::instance();
     broadcaster.initialize(rank, 2, base_env);
+    pybind11::scoped_interpreter interpreter;
+    // Load Python's OpenSSL modules before Torch, with their own SSL symbols.
+    pybind11::exec(R"(
+import os
+import sys
+flags = sys.getdlopenflags()
+try:
+    sys.setdlopenflags(flags | os.RTLD_DEEPBIND)
+    import hashlib
+    import ssl
+finally:
+    sys.setdlopenflags(flags)
+)");
+    pybind11::module_::import("torch");
+    auto ops = pybind11::module_::import("types").attr("ModuleType")("model_data_tp_test").cast<pybind11::module_>();
+    registerExecCtxOps(ops);
+    const auto unused = pybind11::cpp_function([](pybind11::args) { ADD_FAILURE() << "unexpected collective"; });
+    // Both child ranks share one test GPU. Carry the packed CUDA buffers over the existing UDS transport.
+    ops.attr("register_comm_ops")(
+        pybind11::cpp_function([&broadcaster](const std::vector<torch::Tensor>& tensors, int64_t root, int mode) {
+            EXPECT_EQ(root, 0);
+            EXPECT_EQ(mode, static_cast<int>(ParallelMode::TP));
+            for (const auto& tensor : tensors) {
+                auto host = tensor.cpu();
+                broadcaster.broadcast(host.data_ptr(), host.nbytes(), root);
+                tensor.copy_(host);
+            }
+        }),
+        unused,
+        unused,
+        unused,
+        unused);
     GptModelInputs inputs;
     checkGroupedTpRound(inputs, rank, {"z_group", "a_group", std::string("\x80") + "_group"}, false);
     checkGroupedTpRound(inputs, rank, {"single_group"}, false);
@@ -442,6 +591,7 @@ TEST(ModelInputTpSyncChild, DISABLED_RunRank) {
         inputs.kv_cache_kernel_block_id = torch::ones({1, 2, 3}, torch::kInt32);
         inputs.kv_cache_group_types     = torch::ones({1}, torch::kInt32);
         inputs.kv_cache_update_mapping  = torch::zeros({1, 3}, torch::kInt32);
+        inputs.kv_cache_generation_updates = torch::ones({1, 3}, torch::kInt64);
     }
     inputs.kv_cache_group_tags = {"stale_group"};
     ParallelismConfig config;
@@ -453,6 +603,7 @@ TEST(ModelInputTpSyncChild, DISABLED_RunRank) {
     EXPECT_TRUE(!inputs.kv_cache_kernel_block_id.defined() || inputs.kv_cache_kernel_block_id.numel() == 0);
     EXPECT_TRUE(!inputs.kv_cache_group_types.defined() || inputs.kv_cache_group_types.numel() == 0);
     EXPECT_TRUE(!inputs.kv_cache_update_mapping.defined() || inputs.kv_cache_update_mapping.numel() == 0);
+    EXPECT_FALSE(inputs.kv_cache_generation_updates.defined());
 
     /** Shutdown must reach TP peers before the empty-batch return, including clearing a previous terminal flag. */
     for (bool shutdown : {false, true, false}) {
@@ -480,6 +631,7 @@ TEST(ModelInputTpSyncChild, DISABLED_RunRank) {
     invalid.kv_cache_block_id       = torch::zeros({2, 1, 1}, torch::kInt32);
     invalid.kv_cache_update_mapping = torch::tensor({2, 1, 2}, torch::kInt32).reshape({1, 3});
     EXPECT_THROW(tpSyncModelInputs(invalid, config), RTPException);
+    ops.attr("clear_comm_ops")();
     broadcaster.reset();
     ::alarm(0);
 }

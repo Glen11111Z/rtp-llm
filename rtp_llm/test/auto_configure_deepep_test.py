@@ -8,7 +8,13 @@ from rtp_llm.config.server_config_setup import (
     auto_configure_deepep,
     finalize_rank_local_deepep_internode,
 )
-from rtp_llm.ops import CPRotateMethod, MoeConfig, ParallelismConfig, RoleType
+from rtp_llm.ops import (
+    CPRotateMethod,
+    MoeConfig,
+    ParallelismConfig,
+    RoleType,
+    RuntimeConfig,
+)
 
 
 class AutoConfigureDeepepTest(TestCase):
@@ -810,6 +816,27 @@ class AutoConfigureDeepepTest(TestCase):
         self.assertTrue(self.moe_config.use_all_gather)
         self._assert_deepep_config(moe=False, low_latency=False, internode=False)
 
+    def test_explicit_no_quant_pure_cp_preserves_allgather(self):
+        """--moe_strategy=no_quant_pure_cp on CP+EP topology keeps use_all_gather."""
+        self._setup_parallel_info(
+            world_size=2, tp_size=2, ep_size=2, local_world_size=8
+        )
+        self.parallel_config.dp_size = 1
+        self.parallel_config.prefill_cp_config.method = CPRotateMethod.ALL_GATHER
+        self.moe_config.use_all_gather = True
+        self.moe_config.moe_strategy = "no_quant_pure_cp"
+        role_type = RoleType.PDFUSION
+
+        auto_configure_deepep(
+            moe_config=self.moe_config,
+            deep_ep_config=self.deep_ep_config,
+            parallelism_config=self.parallel_config,
+            role_type=role_type,
+        )
+
+        self.assertTrue(self.moe_config.use_all_gather)
+        self._assert_deepep_config(moe=False, low_latency=False, internode=False)
+
     def test_explicit_pure_dp_wrong_topology_falls_back(self):
         """--moe_strategy=fp8_per_block_pure_dp on mixed tp+dp must NOT preserve use_all_gather."""
         # tp>1 fails explicit_pure_dp (requires tp==1); dp>1 fails is_pure_tp (requires dp==1).
@@ -966,6 +993,7 @@ class AutoConfigurePPDeepepTest(TestCase):
 
     def test_local_rank_reconfigures_deepep_after_world_rank_is_set(self):
         configs = SimpleNamespace(
+            runtime_config=RuntimeConfig(),
             parallelism_config=SimpleNamespace(pp_size=4, world_rank=0),
             prefill_cp_config=None,
             moe_config=SimpleNamespace(ll_num_max_token=321),

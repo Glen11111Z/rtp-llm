@@ -22,6 +22,14 @@ import org.springframework.stereotype.Component;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Comparator;
+
+import java.util.Arrays;
+
+import org.flexlb.balance.delivery.CapacityBoundary;
+
+import org.flexlb.balance.AdmissionVersion;
+
 
 /**
  * Ranks current Decode generations by admission feasibility and configured cost. Selection returns
@@ -91,7 +99,7 @@ public class DecodeSelector {
                             request.costFormula()
                                     .evaluate(
                                             view.totalLoad(),
-                                            request.capacity().maxEngineRequests(),
+                                            request.capacity().costMaxRunningSize(),
                                             view.realKvUsed(),
                                             view.totalKv());
                     costByWorker[index] = cost;
@@ -221,11 +229,11 @@ public class DecodeSelector {
                                     snapshot.routing().engineLoad(),
                                     "totalLoad",
                                     snapshot.routing().totalLoad(),
-                                    "kvTotal",
+                                    "runningStreams", snapshot.routing().dispatchUsage().runningStreams(), "kvTotal",
                                     snapshot.routing().totalKv(),
                                     "kvAvailable",
                                     snapshot.routing()
-                                            .placementUsage()
+                                            .dispatchUsage()
                                             .availableKvAfterReservations()));
                     workerFailure = classifyCapacityFailure(request, snapshot);
                 }
@@ -265,14 +273,10 @@ public class DecodeSelector {
                         > request.capacity().kvBudget(view.totalKv())) {
             return Availability.IMPOSSIBLE;
         }
-        var usage =
-                switch (request.mode()) {
-                    case IMMEDIATE -> view.dispatchUsage();
-                    case WAIT_AT_PLACEMENT, PREEMPT_AT_PLACEMENT -> view.placementUsage();
-                };
+        
         return request.capacity()
                         .evaluate(
-                                usage, request.inputKvTokens(), request.inputAndMaxOutputKvTokens())
+                                view.dispatchUsage(), request.inputKvTokens(), request.inputAndMaxOutputKvTokens())
                         .fits()
                 ? Availability.READY
                 : Availability.BUSY;
@@ -280,12 +284,13 @@ public class DecodeSelector {
 
     private static Response oversizedRequestFailure(long required, long maximum) {
         return Response.error(
-                StrategyErrorType.RESOURCE_EXHAUSTED,
-                AdmissionRejectReason.RESOURCE_EXHAUSTED,
-                "Decode prompt plus output demand="
-                        + required
-                        + " exceeds every worker KV admission budget; maximum="
-                        + maximum);
+                        StrategyErrorType.RESOURCE_EXHAUSTED,
+                        AdmissionRejectReason.RESOURCE_EXHAUSTED,
+                        "Decode prompt plus output demand="
+                                + required
+                                + " exceeds every worker KV admission budget; maximum="
+                                + maximum)
+                .withExhaustedRole(RoleType.DECODE);
     }
 
     private SelectedRole buildSelectedRole(
@@ -326,5 +331,126 @@ public class DecodeSelector {
         READY,
         BUSY,
         IMPOSSIBLE
+    }
+
+private static ServerStatus serverStatus(DecodeRoutingView selected, String requestId) {
+        WorkerStatus.TopologySnapshot topology = selected.topology();
+        WorkerStatus.EngineObservation status =
+                selected.workerStatus().fields();
+        ServerStatus result = new ServerStatus();
+        result.setSuccess(true);
+        result.setRole(RoleType.DECODE);
+        result.setServerIp(topology.ip());
+        result.setHttpPort(topology.port());
+        if (topology.multiEngineNum() > 1) {
+            result.setEngineIndex(topology.engineIndex());
+        }
+        result.setGrpcPort(CommonUtils.toGrpcPort(topology.port()));
+        result.setDpRank(status.dpRank());
+        result.setGroup(topology.group());
+        result.setRequestId(requestId);
+        return result;
+    }
+
+private static double dispatchCost(DecodeBinding request, DecodeRoutingView worker) {
+        return request.costFormula().evaluate(worker.engineCapacityUsed(),
+                request.capacity().costMaxRunningSize(), worker.engineFacingKvUsed(), worker.totalKv());
+    }
+
+public List<DecodeEndpoint> preemptionCandidates(DecodeBinding request, String group) {
+        var busy = workerDirectory.decodeRoutingSnapshot(group).stream()
+                .filter(worker -> availability(request, worker) == Availability.BUSY)
+                .sorted(Comparator.comparingDouble((DecodeRoutingView worker) -> dispatchCost(request, worker))
+                        .thenComparing(DecodeRoutingView::address))
+                .toList();
+        List<DecodeEndpoint> candidates = new ArrayList<>(busy.size());
+        for (var worker : busy) {
+            try (var pin = workerDirectory.captureDecodeGeneration(worker)) {
+                if (pin != null) { candidates.add((DecodeEndpoint) pin.endpoint()); }
+            }
+        }
+        return candidates;
+    }
+
+public boolean hasDispatchCapacity(DecodeBinding request, String group) {
+        return workerDirectory.decodeRoutingSnapshot(group).stream()
+                .anyMatch(worker -> availability(request, worker) == Availability.READY);
+    }
+
+private CapacityBoundary.Attempt<Dispatch> tryDispatchOnce(
+            DecodeBinding request, String group, boolean allowsEnginePreemption) {
+        // Capture before the snapshot. Capacity may return between the failed attempt and listener installation.
+        int preemptionPriority = allowsEnginePreemption ? request.priority() : PriorityNormalizer.NO_PRIORITY;
+        var changes = workerDirectory.observeDecodeCapacity(group, preemptionPriority);
+        List<DecodeRoutingView> workers = workerDirectory.decodeRoutingSnapshot(group);
+        Response incompatible = validateDemand(request, workers);
+        if (incompatible != null) {
+            return CapacityBoundary.Attempt.rejected(CapacityBoundary.failed(
+                    new IllegalStateException(incompatible.getErrorMessage())));
+        }
+        double[] costs = new double[workers.size()];
+        Arrays.fill(costs, Double.POSITIVE_INFINITY);
+        boolean hasReady = false;
+        for (int i = 0; i < workers.size(); i++) {
+            DecodeRoutingView worker = workers.get(i);
+            if (availability(request, worker) == Availability.READY) {
+                hasReady = true;
+                double cost = dispatchCost(request, worker);
+                if (Double.isFinite(cost)) { costs[i] = cost; }
+            }
+        }
+        double minimum = Arrays.stream(costs).min().orElse(Double.POSITIVE_INFINITY);
+        if (hasReady && !Double.isFinite(minimum)) {
+            throw new IllegalStateException("Decode cost formula produced no finite score: "
+                    + request.costFormula().expression());
+        }
+        while (Double.isFinite(minimum)) {
+            double candidateCost = minimum;
+            int index = rotation.next(RoleType.DECODE, group, workers.size(), i -> costs[i] == candidateCost,
+                    i -> workers.get(i).address());
+            DecodeRoutingView selected = workers.get(index);
+            try (var pin = workerDirectory.captureDecodeGeneration(selected)) {
+                if (pin != null) {
+                    DecodeEndpoint endpoint = (DecodeEndpoint) pin.endpoint();
+                    ServerStatus status = serverStatus(selected, request.requestId());
+                    var permit = endpoint.reserveForDispatch(pin, request.requestId(), request.inputKvTokens(),
+                            request.inputAndMaxOutputKvTokens(), request.priority(), request.capacity(), selected.admissionVersion());
+                    if (permit != null) {
+                        return CapacityBoundary.Attempt.accepted(new Dispatch(status, endpoint, permit.reservation(), permit));
+                    }
+                    if (endpoint.placementVersion() != selected.admissionVersion()) {
+                        return CapacityBoundary.Attempt.rejected(CapacityBoundary.RETRY_PLACEMENT);
+                    }
+                }
+            }
+            costs[index] = Double.POSITIVE_INFINITY;
+            minimum = Arrays.stream(costs).min().orElse(Double.POSITIVE_INFINITY);
+        }
+        return CapacityBoundary.Attempt.rejected(CapacityBoundary.deliveryUnavailable(changes));
+    }
+
+public CapacityBoundary.Attempt<Dispatch> tryDispatch(DecodeBinding request, String group, boolean allowsEnginePreemption) {
+        return AdmissionVersion.retryConflicts(
+                64,
+                () -> tryDispatchOnce(request, group, allowsEnginePreemption),
+                attempt -> attempt.boundary() == CapacityBoundary.RETRY_PLACEMENT);
+    }
+
+public record Dispatch(ServerStatus status, DecodeEndpoint endpoint,
+                           DecodeEndpoint.ReservationHandle reservation, DecodeEndpoint.EngineDispatchPermit permit) { }
+
+private static Response validateDemand(DecodeBinding request, List<DecodeRoutingView> workers) {
+        long largestBudget = 0L;
+        for (DecodeRoutingView worker : workers) {
+            if (worker.totalKv() <= 0L) { return null; }
+            long budget = request.capacity().kvBudget(worker.totalKv());
+            if (request.inputAndMaxOutputKvTokens() <= budget) { return null; }
+            largestBudget = Math.max(largestBudget, budget);
+        }
+        return workers.isEmpty() ? null : oversizedRequestFailure(request.inputAndMaxOutputKvTokens(), largestBudget);
+    }
+
+public Response validateDemand(DecodeBinding request, String group) {
+        return validateDemand(request, workerDirectory.decodeRoutingSnapshot(group));
     }
 }

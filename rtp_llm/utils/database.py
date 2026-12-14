@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, Union
@@ -11,6 +12,7 @@ import torch
 from rtp_llm.lora.lora_file import LoraCkpt
 from rtp_llm.utils import ckpt_file_info
 from rtp_llm.utils.ckpt_file_info import CkptFileInfo, CkptMetaCache, FinetuneType
+from rtp_llm.utils.module_util import has_module
 from tqdm.auto import tqdm
 
 _LAYER_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks|layer)\.(\d+)\.")
@@ -60,6 +62,17 @@ class BaseDatabase:
     def get_max_file_size(self) -> int:
         raise NotImplementedError
 
+    def get_tensor_shape(self, name: str) -> torch.Size:
+        raise NotImplementedError
+
+    def load_tensor_slice(
+        self,
+        name: str,
+        tensor_slice: Tuple[Union[int, slice], ...],
+        data_type: torch.dtype,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
     @property
     def is_safetensor(self) -> bool:
         return False
@@ -71,6 +84,9 @@ class BaseDatabase:
     @property
     def ft_weight_params(self) -> Optional[Dict[str, Any]]:
         return None
+
+    def close(self) -> None:
+        pass
 
 
 class CkptDatabase(BaseDatabase):
@@ -86,8 +102,19 @@ class CkptDatabase(BaseDatabase):
         path: Optional[str],
         ptuning_path: Optional[str] = None,
         recycle_handles: bool = False,
+        ckpt_cache_config: Optional[Any] = None,
+        shard_reader: Optional[Any] = None,
     ) -> None:
+        from rtp_llm.resident_weights.ckpt_reader import create_shard_reader
+
         self.path: Optional[str] = path
+        self._owns_shard_reader = shard_reader is None
+        self._shard_reader = (
+            shard_reader
+            if not self._owns_shard_reader
+            else create_shard_reader(ckpt_cache_config)
+        )
+        self._all_pretrain_file_list: List[CkptFileInfo] = []
 
         if path is None:
             return
@@ -105,6 +132,7 @@ class CkptDatabase(BaseDatabase):
             raise Exception(f"CkptDatabase needs directory contains checkpoint files")
 
         hf_index = self.load_hf_meta(path)
+        self._all_pretrain_file_list = list(self.pretrain_file_list)
         self._recycle_handles = self._recycle_handles and self.is_safetensor
 
         self.load_ptuning_meta(ptuning_path)
@@ -228,6 +256,8 @@ class CkptDatabase(BaseDatabase):
             )
             return
 
+        if not self._all_pretrain_file_list:
+            self._all_pretrain_file_list = list(self.pretrain_file_list)
         self.pretrain_file_list = filtered_file_list
         # Keep _tensor_index complete. pretrain_file_list limits the shards fed
         # to the bulk AutoLoader, while late-bound/misc weights may still use
@@ -248,6 +278,7 @@ class CkptDatabase(BaseDatabase):
                 ckpt = CkptFileInfo(
                     file_name=os.path.join(path, shard_name),
                     tensor_names=tensor_names,
+                    shard_reader=self._shard_reader,
                 )
                 self.pretrain_file_list.append(ckpt)
             return hf_index
@@ -266,7 +297,9 @@ class CkptDatabase(BaseDatabase):
                 )
                 for f in value:
                     if not exclude_pattern.match(f.name):
-                        ckpt = CkptFileInfo(file_name=str(f))
+                        ckpt = CkptFileInfo(
+                            file_name=str(f), shard_reader=self._shard_reader
+                        )
                         self.pretrain_file_list.append(ckpt)
                 break
         return None
@@ -277,7 +310,9 @@ class CkptDatabase(BaseDatabase):
         for f in Path(ptuning_path).glob("pytorch_model.bin"):
             if not self._contains(f):
                 ckpt = CkptFileInfo(
-                    file_name=str(f), finetune_type=FinetuneType.ptuning
+                    file_name=str(f),
+                    finetune_type=FinetuneType.ptuning,
+                    shard_reader=self._shard_reader,
                 )
                 self.finetune_file_list.append(ckpt)
 
@@ -286,6 +321,22 @@ class CkptDatabase(BaseDatabase):
             if Path(info.file_name).resolve() == path.resolve():
                 return True
         return False
+
+    def add_pretrain_file(self, ckpt_file: CkptFileInfo) -> None:
+        """Register an extra pretrain safetensors shard across single- and multi-rank indexes."""
+        if self._contains(Path(ckpt_file.file_name)):
+            return
+        self.pretrain_file_list.append(ckpt_file)
+        if self._all_pretrain_file_list is not None:
+            self._all_pretrain_file_list.append(ckpt_file)
+        max_layer = -1
+        for tname in ckpt_file.get_tensor_names():
+            self._tensor_index[tname] = ckpt_file
+            match = _LAYER_RE.search(tname)
+            if match:
+                max_layer = max(max_layer, int(match.group(1)))
+        if max_layer >= 0:
+            self._file_max_layer[ckpt_file.file_name] = max_layer
 
     def get_pretrain_tensor_names(self) -> List[str]:
         tensor_names = []
@@ -388,7 +439,7 @@ class CkptDatabase(BaseDatabase):
                 pg = SingleGroup()
 
             hf_weights_files = sorted(
-                [file.file_name for file in self.pretrain_file_list]
+                [file.file_name for file in self._fastsafetensors_pretrain_files(pg)]
             )
             if device == "cuda":
                 device = f"cuda:{pg.rank()}"
@@ -439,13 +490,22 @@ class CkptDatabase(BaseDatabase):
 
         return iterator(device, use_tqdm_on_load)
 
+    def _fastsafetensors_pretrain_files(self, pg) -> List[CkptFileInfo]:
+        if (
+            self._all_pretrain_file_list
+            and torch.distributed.is_initialized()
+            and pg.size() > 1
+        ):
+            return self._all_pretrain_file_list
+        return self.pretrain_file_list
+
     def _fastsafetensors_read_filter(self, local_filter, stacked_key_config, pg):
         if local_filter is None:
             return None
         names = sorted(
             {
                 name
-                for shard in self.pretrain_file_list
+                for shard in self._fastsafetensors_pretrain_files(pg)
                 for name in shard.get_tensor_names()
             }
         )
@@ -470,6 +530,10 @@ class CkptDatabase(BaseDatabase):
         shared_names = {name for name, keep in zip(names, needed) if keep}
         return shared_names.__contains__
 
+    def close(self) -> None:
+        if self._owns_shard_reader:
+            self._shard_reader.close_all()
+
     def fastsafetensors_weights_iterator(
         self,
         device: str,
@@ -477,6 +541,97 @@ class CkptDatabase(BaseDatabase):
         stacked_key_config: Optional[Dict[str, str]] = None,
         local_copyout_filter: Optional[Callable[[str], bool]] = None,
     ):
+        if self._shard_reader.is_cache_backed():
+            from rtp_llm.resident_weights.ckpt_store import stat_file_identity
+
+            candidate_files = self.pretrain_file_list
+            if local_copyout_filter is not None and len(candidate_files) > 1:
+                stacked_keys = stacked_key_config or {}
+                filtered_files = [
+                    f
+                    for f in candidate_files
+                    if not f.get_tensor_names()
+                    or any(
+                        (t in stacked_keys) or local_copyout_filter(t)
+                        for t in f.get_tensor_names()
+                    )
+                ]
+                if filtered_files:
+                    candidate_files = filtered_files
+            files = sorted(f.file_name for f in candidate_files)
+            all_files = sorted(f.file_name for f in self.pretrain_file_list)
+            if (
+                files
+                and all_files
+                and all(f.endswith(".safetensors") for f in all_files)
+            ):
+                idents = [stat_file_identity(p) for p in all_files]
+                local_ok = all(ident is not None for ident in idents)
+                rank, world_size, pg = 0, 1, None
+                if torch.distributed.is_initialized():
+                    world_size = torch.distributed.get_world_size()
+                    pg = torch.distributed.group.WORLD
+                    rank = torch.distributed.get_rank()
+                bypass = False
+                model_total_bytes = 0
+                if local_ok:
+                    model_total_bytes = sum(ident[2] for ident in idents)
+                    self._shard_reader.set_model_total_bytes(model_total_bytes)
+                    if world_size > 1:
+                        # Oversized cold models are delegated to fastsafetensors;
+                        # without that wheel (PPU/ROCm) the cache iterator itself
+                        # handles them hot-only.
+                        try:
+                            can_delegate = has_module("fastsafetensors")
+                        except ValueError:
+                            can_delegate = sys.modules.get("fastsafetensors") is not None
+                        if can_delegate:
+                            bypass = bool(
+                                self._shard_reader.should_bypass_oversized_cold(
+                                    all_files, model_total_bytes
+                                )
+                            )
+                if world_size > 1 and pg is not None:
+                    ar_dev = (
+                        torch.device("cuda", torch.cuda.current_device())
+                        if torch.distributed.get_backend(pg) == "nccl"
+                        and torch.cuda.is_available()
+                        else torch.device("cpu")
+                    )
+                    flag = torch.tensor(
+                        [1 if (not local_ok or bypass) else 0],
+                        dtype=torch.uint8,
+                        device=ar_dev,
+                    )
+                    torch.distributed.all_reduce(
+                        flag, op=torch.distributed.ReduceOp.MAX, group=pg
+                    )
+                    bypass = bool(flag.item())
+                if local_ok and not bypass:
+                    if world_size > 1 and len(files) > 1:
+                        start = (rank * len(files)) // world_size
+                        files = files[start:] + files[:start]
+                    logging.info(
+                        "ckpt_cache fastsafetensors plan: files=%d/%d rank=%d/%d start_shard=%s",
+                        len(files),
+                        len(self.pretrain_file_list),
+                        rank,
+                        world_size,
+                        os.path.basename(files[0]),
+                    )
+                    dev = device
+                    if device == "cuda":
+                        dev = f"cuda:{torch.cuda.current_device() if torch.cuda.is_available() else 0}"
+                    return self._shard_reader.iter_safetensors(
+                        files, dev, local_copyout_filter, stacked_key_config
+                    )
+                if local_ok and bypass:
+                    logging.info(
+                        "ckpt_cache bypass oversized cold model (%.2fGiB, world_size=%d); delegating to fastsafetensors",
+                        model_total_bytes / (1 << 30),
+                        world_size,
+                    )
+
         if os.environ.get("FASTSAFETENSORS_NOGDS", "0") == "1":
             return self._legacy_fastsafetensors_weights_iterator(
                 device, use_tqdm_on_load, stacked_key_config
@@ -499,8 +654,22 @@ class CkptDatabase(BaseDatabase):
             else:
                 pg = SingleGroup()
 
+            pretrain_files = self._fastsafetensors_pretrain_files(pg)
+            tensor_filter = self._fastsafetensors_read_filter(
+                local_copyout_filter, stacked_key_config, pg
+            )
+            if tensor_filter is not None:
+                filtered_files = [
+                    file.file_name
+                    for file in pretrain_files
+                    if any(tensor_filter(name) for name in file.get_tensor_names())
+                ]
+            else:
+                filtered_files = []
             hf_weights_files = sorted(
-                [file.file_name for file in self.pretrain_file_list]
+                filtered_files
+                if filtered_files
+                else [file.file_name for file in pretrain_files]
             )
             if device == "cuda":
                 device = f"cuda:{pg.rank()}"
@@ -517,9 +686,7 @@ class CkptDatabase(BaseDatabase):
                 pg,
                 hf_weights_files,
                 device=device,
-                tensor_filter=self._fastsafetensors_read_filter(
-                    local_copyout_filter, stacked_key_config, pg
-                ),
+                tensor_filter=tensor_filter,
                 local_copyout_filter=local_copyout_filter,
                 stacked_moe_tensors=stacked_key_config,
             )

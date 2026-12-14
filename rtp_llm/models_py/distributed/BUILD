@@ -14,6 +14,7 @@ py_library(
         "pynccl_cp.py",
         "flashinfer_all_reduce.py",
         "flashinfer_ipc_all_reduce.py",
+        "nvlink_comm.py",
         "all_reduce.py",
         "rocm_rccl.py",
         "symm_mem.py",
@@ -22,7 +23,22 @@ py_library(
         ":rank_layout",
         "//rtp_llm:torch",
         "//rtp_llm:collective_config",
+        "//rtp_llm:cuda_graph_config",
+        "//rtp_llm/models_py/triton_kernels:fast_launch",
         "//rtp_llm/models_py/triton_kernels:peer_all_reduce",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "custom_tp_collectives",
+    srcs = ["custom_tp_collectives.py"],
+    deps = [
+        ":collective_torch",
+        "//rtp_llm:ops",
+        "//rtp_llm:torch",
+        "//rtp_llm/models_py:utils",
+        "//rtp_llm/models_py/triton_kernels:mla",
     ],
     visibility = ["//visibility:public"],
 )

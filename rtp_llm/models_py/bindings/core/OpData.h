@@ -82,9 +82,13 @@ struct GptModelInputs {
     torch::Tensor kv_cache_block_id;
     torch::Tensor kv_cache_kernel_block_id;  // [group, batch, kernel_blocks], int32
 
-    std::vector<std::string> kv_cache_group_tags;      // Local payload row -> group identity; not transmitted by TP.
+    // Payload rows follow strictly increasing tag order, independent of local
+    // cache group IDs. Producers and MTP snapshots share this order; TP sends
+    // the numeric payload directly without transmitting tags or reordering rows.
+    std::vector<std::string> kv_cache_group_tags;
     torch::Tensor            kv_cache_group_types;     // [group_num], int32, Convention: 0 -> LINEAR, 1 -> FULL.
     torch::Tensor            kv_cache_update_mapping;  // [block_copy_num, 3]: payload row, src/dst physical block IDs
+    torch::Tensor            kv_cache_generation_updates;  // pinned int64 [M,3]: tag row, block ID, generation
     torch::Tensor            kv_cache_copy_token_lengths;  // CPU int32 [copy count]; zero means full copy.
 
     std::optional<std::vector<torch::Tensor>> multimodal_features;  // all features in gathered stream stored here
@@ -134,6 +138,7 @@ struct GptModelInputs {
     // V4.1 bounded verification uses packed query rows with ragged request
     // lengths. Independent of is_target_verify, which also classifies proposal.
     bool is_packed_target_verify = false;
+    bool uniform_verify_lengths = false;
 
     /** Upstream stage activations; excluded from TP input synchronization. */
     std::map<std::string, torch::Tensor> pp_intermediates;

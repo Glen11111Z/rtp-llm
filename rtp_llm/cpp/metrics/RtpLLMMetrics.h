@@ -77,6 +77,8 @@ public:
     int64_t prepare_generate_context_rt_us = 0;
     int64_t allocate_resource_rt_us        = 0;
     int64_t load_cache_from_prefill_rt_us  = 0;
+    std::optional<int64_t> prefill_first_token_to_decode_enqueue_us;
+    std::optional<int64_t> decode_kv_complete_to_second_token_commit_us;
     int64_t local_generate_rt_us           = 0;
 
     // pd-sep prefill metrics(decode entrance)
@@ -122,6 +124,8 @@ public:
 
     kmonitor::MutableMetric* prepare_generate_context_rt_us_metric = nullptr;
     kmonitor::MutableMetric* allocate_resource_rt_us_metric        = nullptr;
+    kmonitor::MutableMetric* prefill_first_token_to_decode_enqueue_us_metric     = nullptr;
+    kmonitor::MutableMetric* decode_kv_complete_to_second_token_commit_us_metric = nullptr;
     kmonitor::MutableMetric* load_cache_from_prefill_rt_us_metric  = nullptr;
     kmonitor::MutableMetric* local_generate_rt_us_metric           = nullptr;
 
@@ -1571,7 +1575,7 @@ public:
     int64_t main_thread_wait_bookkeeping_us = -1;
     int64_t main_thread_wait_spec_verify_us = -1;
     // Current decode decision; zero is a valid anchor-only verification budget.
-    int64_t verify_budget              = -1;
+    double  verify_budget              = -1;
     int64_t decided_draft_token_num    = -1;
     int64_t acceptance_metrics_dropped = 0;
     // Completed verification budget, aligned with accepted tokens and stream

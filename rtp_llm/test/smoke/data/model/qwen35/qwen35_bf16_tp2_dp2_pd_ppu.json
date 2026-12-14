@@ -1,0 +1,106 @@
+{
+    "model_type": "qwen35_moe",
+    "model_path": "/mnt/nas1/hf/Qwen3.5-35B-A3B",
+    "query_result": [
+        {
+            "endpoint": "/v1/chat/completions",
+            "query": {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "你是谁"
+                    }
+                ],
+                "max_tokens": 100,
+                "temperature": 0.0,
+                "top_p": 0,
+                "top_k": 1
+            },
+            "result": {
+                "id": "chat-",
+                "object": "chat.completion",
+                "created": 1796754635,
+                "model": "",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "嗯，用户问“你是谁”，这是一个非常基础的问题。我需要先确认自己的身份。我是 Qwen3.5，是阿里巴巴最新推出的通义千问大语言模型。我应该简洁明了地介绍自己，同时突出关键能力，但避免过于冗长。\n\n用户可能刚接触这个模型，需要快速了解我的基本功能。我应该提到我的主要特点，比如支持多语言、长上下文、代码能力等，但不要罗列太多技术细节。同时，要友好，邀请",
+                            "name": null,
+                            "reasoning_content": null,
+                            "function_call": null,
+                            "tool_calls": null,
+                            "partial": false,
+                            "tool_call_id": null
+                        },
+                        "finish_reason": "length",
+                        "logprobs": null
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 11,
+                    "total_tokens": 111,
+                    "completion_tokens": 100,
+                    "completion_tokens_details": null,
+                    "prompt_tokens_details": null
+                },
+                "debug_info": null,
+                "aux_info": {
+                    "cost_time": 34757.347,
+                    "iter_count": 100,
+                    "prefix_len": 0,
+                    "input_len": 11,
+                    "output_len": 100,
+                    "step_output_len": 100,
+                    "first_token_cost_time": 18832.514,
+                    "wait_time": 18832.638,
+                    "pd_sep": true,
+                    "xgrammar_update_timeout": false,
+                    "cum_log_probs": [],
+                    "beam_responses": [],
+                    "softmax_probs": [],
+                    "reuse_len": 0,
+                    "actual_reuse_len": 0,
+                    "writeback_first_use_len": 0,
+                    "local_reuse_len": 0,
+                    "remote_reuse_len": 0,
+                    "memory_reuse_len": 0,
+                    "disk_reuse_len": 0,
+                    "prefill_total_reuse_len": 0,
+                    "prefill_local_reuse_len": 0,
+                    "prefill_remote_reuse_len": 0,
+                    "prefill_memory_reuse_len": 0,
+                    "prefill_disk_reuse_len": 0,
+                    "decode_total_reuse_len": 0,
+                    "decode_local_reuse_len": 0,
+                    "decode_remote_reuse_len": 0,
+                    "decode_memory_reuse_len": 0,
+                    "decode_disk_reuse_len": 0,
+                    "multimodal_lengths": {},
+                    "speculative_draft_rounds": 0,
+                    "speculative_verified_draft_tokens": 0,
+                    "speculative_accepted_tokens_per_pos": [],
+                    "generation_prefill_cuda_graph_status": "not_requested",
+                    "role_addrs": [
+                        {
+                            "role": "DECODE",
+                            "ip": "127.0.0.1",
+                            "http_port": 19637,
+                            "grpc_port": 19638
+                        },
+                        {
+                            "role": "PREFILL",
+                            "ip": "127.0.0.1",
+                            "http_port": 13471,
+                            "grpc_port": 13472
+                        }
+                    ],
+                    "aux_string": ""
+                },
+                "extra_outputs": null,
+                "prompt_logprobs": null
+            }
+        }
+    ]
+}

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/CacheTier.h"
 
 namespace rtp_llm {
@@ -24,7 +25,7 @@ struct TierWatermark {
 };
 
 struct EvictionBatchLimits {
-    size_t max_pending_bytes;
+    size_t write_mib_per_sec;
     size_t max_descriptors_per_batch;
 };
 
@@ -35,6 +36,8 @@ struct BlockTreeCacheConfig {
     bool enable_host_cache{false};
     bool enable_disk_cache{false};
     bool enable_remote_cache{false};
+
+    CacheConfig::TierPools tier_pools;
 
     // ---- Per-tier watermark ----
     TierWatermark device_watermark;
@@ -59,11 +62,10 @@ struct BlockTreeCacheConfig {
     int disk_to_device_timeout_ms{3000};
     int host_to_disk_timeout_ms{3000};
 
-    // Default blocks per active cache group type on this rank, divided among load workers.
-    size_t               device_disk_staging_block_count{128};
-    size_t               max_descriptors_per_transfer_batch{32};
-    size_t               device_evict_max_pending_bytes{0};
-    size_t               host_evict_max_pending_bytes{0};
+    // Each load worker reserves two batches of staging per participating physical disk pool.
+    size_t               max_descriptors_per_transfer_batch{64};
+    size_t               device_evict_mib_per_sec{0};
+    size_t               host_evict_mib_per_sec{0};
     LastTierEvictionMode last_tier_evict_mode{LastTierEvictionMode::ON_DEMAND};
 
     // ---- FULL prefix invariant scanner (diagnostic only) ----

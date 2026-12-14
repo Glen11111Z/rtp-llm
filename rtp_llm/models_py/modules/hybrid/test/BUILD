@@ -1,4 +1,4 @@
-load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test")
 load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
 load("@arch_config//:arch_select.bzl", "requirement")
 
@@ -10,30 +10,40 @@ cuda13_sm100_py_test(
     name = "stable_topk_test",
     srcs = ["stable_topk_test.py"],
     deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    only_x86 = True,
 )
 
-py_test(
+models_py_merged_test(
+    name = "hybrid_l20_test",
+    srcs = [
+        "dense_mlp_parallelism_test.py",
+        "decode_metadata_contract_test.py",
+        "indexer_paged_contract_test.py",
+        "residual_inject_projection_test.py",
+    ],
+    gpu = "L20_CU13",
+    deps = [
+        ":residual_fixtures",
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    ],
+)
+
+test_suite(
     name = "dense_mlp_parallelism_test",
-    tags = ["L20_CU13"],
-    exec_properties = {"gpu": "L20_CU13"},
-    srcs = ["dense_mlp_parallelism_test.py"],
-    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    tests = [":hybrid_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
-py_test(
+test_suite(
     name = "decode_metadata_contract_test",
-    srcs = ["decode_metadata_contract_test.py"],
-    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
-    tags = ["L20_CU13"],
-    exec_properties = {"gpu": "L20_CU13"},
+    tests = [":hybrid_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
-py_test(
+test_suite(
     name = "indexer_paged_contract_test",
-    srcs = ["indexer_paged_contract_test.py"],
-    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
-    tags = ["L20_CU13"],
-    exec_properties = {"gpu": "L20_CU13"},
+    tests = [":hybrid_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
 flashinfer_test_envs = {
@@ -139,129 +149,104 @@ py_test (
     exec_properties = {"gpu": "H20_CU13"},
 )
 
-py_test (
-   name = "mlp_test",
+py_library(
+    name = "dense_mlp_ref_lib",
+    testonly = True,
+    srcs = ["dense_mlp_ref.py"],
+    deps = [
+        "//rtp_llm:config",
+        "//rtp_llm:testlib",
+        "//rtp_llm:utils",
+        "//rtp_llm/models_py:models",
+    ],
+)
+
+models_py_merged_test(
+    name = "hybrid_h20_test",
     srcs = [
-        "dense_mlp_ref.py",
         "mlp_test.py",
+        "flashinfer_jit_test.py",
     ],
+    gpu = "H20_CU13",
+    env = flashinfer_test_envs,
+    # Both tests stay on H20:
+    # - mlp_test: (num_tokens=83, hidden_size=8192, bfloat16) fails allclose on sm86
+    #   due to bf16 accumulation order but passes on H20.
+    # - flashinfer_jit_test: flashinfer_mla.py skips fa3 warmup when is_sm90a_supported()
+    #   is false, which would silently drop 2 of 4 warmed modules off H20.
+    tags = ["open_skip"],
     deps = [
+        ":dense_mlp_ref_lib",
         "//rtp_llm:config",
-        "//rtp_llm:testlib",
         "//rtp_llm:utils",
         "//rtp_llm/models_py:models",
         "//rtp_llm/test/model_test/test_util",
     ],
-   env = test_envs,
-    tags = [
-        "H20_CU13",
-        "open_skip",
-    ],
-   # Back on H20 after measuring on sm86: 1 of 40 subTest combinations fails --
-   # (num_tokens=83, hidden_size=8192, bfloat16) on allclose(atol=1e-2,
-   # rtol=1e-2). Deterministic under manual_seed(0) and identical across two
-   # sm86 runs, and it passes on H20, so this is fused-vs-reference bf16
-   # accumulation order at that one shape, not flakiness. Staying on H20 by
-   # decision rather than widening the tolerance to relocate it.
-    exec_properties = {"gpu": "H20_CU13"},
 )
 
-py_test (
-   name = "flashinfer_jit_test",
-   srcs = ["flashinfer_jit_test.py"],
-    deps = [
-        "//rtp_llm:config",
-        "//rtp_llm:testlib",
-        "//rtp_llm:utils",
-        "//rtp_llm/models_py:models",
-        "//rtp_llm/test/model_test/test_util",
-    ],
-   env = flashinfer_test_envs,
-   # Must stay on H20: an sm86 probe showed warmup still succeeds, but
-   # flashinfer_mla.py:37,56 `continue` past the fa3 backend when
-   # is_sm90a_supported() is false, so 2 of the 4 warmed modules silently vanish
-   # with no skip marker -- a green run with deleted coverage.
-    tags = [
-        "H20_CU13",
-        "open_skip",
-    ],
-    exec_properties = {"gpu": "H20_CU13"},
+test_suite(
+    name = "mlp_test",
+    tests = [":hybrid_h20_test"],
+    visibility = ["//visibility:public"],
 )
 
-py_test (
-   name = "indexer_test",
+test_suite(
+    name = "flashinfer_jit_test",
+    tests = [":hybrid_h20_test"],
+    visibility = ["//visibility:public"],
+)
+
+# Zero-CUDA mock contract test (CUDA_VERSION_OK = False); keeps H20 host image
+# solely for librtp_compute_ops import while reserving zero GPUs.
+py_test(
+    name = "indexer_test",
     srcs = [
         "indexer_ref.py",
         "indexer_test.py",
     ],
-   deps = py_test_deps + [
+    deps = py_test_deps + [
         "//rtp_llm:testlib",
-   ],
-   env = test_envs,
+    ],
+    env = {"GPU_COUNT": "0"},
     tags = [
         "H20_CU13",
         "open_skip",
     ],
-    exec_properties = {"gpu": "H20_CU13"},
+    exec_properties = {
+        "gpu": "H20_CU13",
+        "gpu_count": "0",
+    },
 )
 
-py_test(
-    name = "gated_residual_test",
-    srcs = ["gated_residual_test.py"],
-    deps = ["//rtp_llm:testlib", ":residual_fixtures"],
-    tags = ["RTX_5000_PRO_CU13"],
-    exec_properties = {"gpu": "RTX_5000_PRO_CU13"},
+py_library(
+    name = "hybrid_residual_sm120_test_lib",
+    testonly = True,
+    srcs = [
+        "gated_residual_test.py",
+        "residual_pending_test.py",
+        "residual_up_mix_test.py",
+        "residual_norm_fp8_test.py",
+        "residual_prefill_up_mix_test.py",
+        "residual_prefill_inject_norm_test.py",
+        "residual_splitk_inject_test.py",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":residual_fixtures",
+        "//rtp_llm:testlib",
+    ],
 )
 
-py_test(
-    name = "residual_pending_test",
-    srcs = ["residual_pending_test.py"],
-    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py/modules/hybrid/test:residual_fixtures"],
-    env = {"GPU_COUNT": "1"},
-    tags = ["RTX_5000_PRO_CU13"],
-    exec_properties = {"gpu": "RTX_5000_PRO_CU13", "gpu_count": "1"},
+test_suite(
+    name = "hybrid_residual_sm120_test",
+    tests = ["//rtp_llm/models_py/modules/qwen4_exp/test:qwen4_components_sm120_test"],
+    visibility = ["//visibility:public"],
 )
 
-models_py_test(
-    name = "residual_up_mix_test",
-    src = "residual_up_mix_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = [":residual_fixtures"],
-)
-
-models_py_test(
-    name = "residual_norm_fp8_test",
-    src = "residual_norm_fp8_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = [":residual_fixtures"],
-)
-
-models_py_test(
-    name = "residual_prefill_up_mix_test",
-    src = "residual_prefill_up_mix_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = [":residual_fixtures"],
-)
-
-models_py_test(
-    name = "residual_prefill_inject_norm_test",
-    src = "residual_prefill_inject_norm_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = [":residual_fixtures"],
-)
-
-models_py_test(
+test_suite(
     name = "residual_inject_projection_test",
-    src = "residual_inject_projection_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = [":residual_fixtures"],
-)
-
-models_py_test(
-    name = "residual_splitk_inject_test",
-    src = "residual_splitk_inject_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = [":residual_fixtures"],
+    tests = [":hybrid_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
 py_library(

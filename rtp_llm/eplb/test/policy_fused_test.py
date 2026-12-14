@@ -260,14 +260,81 @@ class PolicyFusedGpuTest(PolicyParityAssertions, unittest.TestCase):
         )
 
     def run_cases(self, cases, count):
+        case_list = list(cases)
+        # Batch identical-(steps, experts, physical, local) groups along dim=1
+        # (layers) for the reference oracle only: every layer in
+        # policy_reference.rebalance_experts_global is mathematically
+        # independent across dim=1, while production policy still runs
+        # individually on every single case with its original shape.
+        groups = []
+        max_batch_layers = 420
+        for name, arguments, physical, local in case_list:
+            kind, steps, layers, experts, seed = arguments
+            key = (steps, experts, physical, local)
+            if (
+                groups
+                and groups[-1][0] == key
+                and groups[-1][1] + layers <= max_batch_layers
+            ):
+                groups[-1][1] += layers
+                groups[-1][2].append((name, arguments, physical, local))
+            else:
+                groups.append([key, layers, [(name, arguments, physical, local)]])
+
         with self.observed_fused() as fused:
             completed = 0
-            for name, arguments, physical, local in cases:
-                with self.subTest(case=name):
-                    self.assert_parity(
-                        history(*arguments, device="cuda"), physical, local
+            for (steps, experts, physical, local), _, group in groups:
+                sources = [
+                    history(*arguments, device="cuda") for _, arguments, _, _ in group
+                ]
+                originals = [src.clone() for src in sources]
+                batched_src = (
+                    sources[0] if len(sources) == 1 else torch.cat(sources, dim=1)
+                )
+                batched_orig = (
+                    originals[0] if len(sources) == 1 else batched_src.clone()
+                )
+                ref_phys, ref_inv, ref_cnt = policy_reference.rebalance_experts_global(
+                    batched_src, physical, local
+                )
+                self.assertTrue(
+                    torch.equal(batched_src, batched_orig),
+                    "reference mutated history",
+                )
+                offset = 0
+                for (name, arguments, _, _), source, original in zip(
+                    group, sources, originals
+                ):
+                    layers = arguments[2]
+                    expected = (
+                        ref_phys[offset : offset + layers],
+                        ref_inv[offset : offset + layers],
+                        ref_cnt[offset : offset + layers],
                     )
-                    completed += 1
+                    offset += layers
+                    with self.subTest(case=name):
+                        metadata = (
+                            source.stride(),
+                            source.data_ptr(),
+                            source.storage_offset(),
+                        )
+                        actual = policy.rebalance_experts_global(
+                            source, physical, local
+                        )
+                        self.assert_outputs(actual, expected, source, physical)
+                        self.assertTrue(
+                            torch.equal(source, original),
+                            "production mutated history",
+                        )
+                        self.assertEqual(
+                            metadata,
+                            (
+                                source.stride(),
+                                source.data_ptr(),
+                                source.storage_offset(),
+                            ),
+                        )
+                        completed += 1
             self.assertEqual(completed, count)
             self.assertEqual(
                 fused.call_count, count, "eligible inputs bypassed fused dispatch"
@@ -400,19 +467,30 @@ class PolicyFusedGpuTest(PolicyParityAssertions, unittest.TestCase):
 
     def test_two_fresh_processes_are_deterministic(self):
         expected = canonical_hashes()
-        for run in range(2):
-            with self.subTest(process=run):
-                result = subprocess.run(
-                    [sys.executable, __file__, "--determinism-worker"],
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                    env=child_environment(),
-                )
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(
-                    json.loads(result.stdout.strip().splitlines()[-1]), expected
-                )
+        env = child_environment()
+        procs = [
+            subprocess.Popen(
+                [sys.executable, __file__, "--determinism-worker"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            for _ in range(2)
+        ]
+        try:
+            for run, proc in enumerate(procs):
+                stdout, stderr = proc.communicate(timeout=300)
+                with self.subTest(process=run):
+                    self.assertEqual(proc.returncode, 0, stdout + stderr)
+                    self.assertEqual(
+                        json.loads(stdout.strip().splitlines()[-1]), expected
+                    )
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
 
 
 def canonical_hashes():

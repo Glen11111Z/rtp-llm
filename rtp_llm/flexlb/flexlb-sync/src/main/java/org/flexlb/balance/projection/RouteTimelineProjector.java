@@ -63,7 +63,8 @@ final class RouteTimelineProjector {
             WorkSnapshot committed,
             PrefillTimePredictor.Evaluator evaluator,
             RouteProjection.DeliveryProjection deliveryProjection,
-            long planningAtMs) {
+            long planningAtMs,
+            QueuePrefixCache prefixCache) {
         long projectionAtMs = Math.max(queue.capturedAtMs(), planningAtMs);
         if (evaluator == null) {
             return unavailable("PREDICTOR_MISSING");
@@ -75,7 +76,7 @@ final class RouteTimelineProjector {
         predictions.reset(evaluator);
         try {
             return projectWithPredictions(
-                    queue, committed, deliveryProjection, projectionAtMs, predictions);
+                    queue, committed, deliveryProjection, projectionAtMs, predictions, prefixCache);
         } catch (PredictionFailure predictionFailure) {
             return unavailable(predictionFailure.detail("PREDICTION_FAILED"));
         } finally {
@@ -88,7 +89,8 @@ final class RouteTimelineProjector {
             WorkSnapshot committed,
             RouteProjection.DeliveryProjection deliveryProjection,
             long projectionAtMs,
-            PredictionBoundary predictions) {
+            PredictionBoundary predictions,
+            QueuePrefixCache prefixCache) {
         if (containsCommittedRequest(committed, requestId)) {
             return unavailable("INCOMING_ALREADY_COMMITTED");
         }
@@ -100,7 +102,7 @@ final class RouteTimelineProjector {
             return unavailable(predictionFailure.detail("SINGLE_PREDICTION_FAILED"));
         }
 
-        if (committed.hasUnknownWork()) {
+        if (committed.hasUnmodeledBatchWork()) {
             if (containsActiveRequest(queue, requestId)) {
                 return unavailable("INCOMING_ALREADY_ACTIVE");
             }
@@ -115,7 +117,7 @@ final class RouteTimelineProjector {
             return unmodeledEngineWork(incomingPrefillMs);
         }
 
-        long committedMs = knownRemainingWorkMsAt(committed, projectionAtMs);
+        long committedMs = committedRemainingWorkMsAt(committed, projectionAtMs, predictions);
 
         /*
          * With no active endpoint queue, known committed work only advances
@@ -159,8 +161,10 @@ final class RouteTimelineProjector {
                 initialActiveHead == null
                         ? RouteProjection.Candidate.InitialHeadDisposition.NONE
                         : null;
+        long untilMs = Long.MAX_VALUE;
         List<GroupPlanner.Item> eligibleActive = new ArrayList<>(queue.activeItems().size());
         for (GroupPlanner.Item item : queue.activeItems()) {
+            untilMs = Math.min(untilMs, item.expiresAtMs());
             // Expired work is a terminal queue mutation, not work ahead of a
             // new request in this snapshot projection.
             if (expiredAt(item, projectionAtMs)) {
@@ -183,6 +187,15 @@ final class RouteTimelineProjector {
         }
         long cursorMs = committedMs;
         long decisionNowMs = projectionAtMs;
+        Object model = predictions.evaluator.snapshotIdentity();
+        // Expiration pruning changes membership without a queue-version change.
+        boolean cacheable = eligibleActive.size() == queue.activeItems().size();
+        QueuePrefixCache.Entry cached =
+                cacheable && prefixCache != null
+                        ? prefixCache.read(model, deliveryProjection, projectionAtMs)
+                        : null;
+        List<QueuePrefixCache.Group> stableGroups = new ArrayList<>();
+        int groupIndex = 0;
 
         while (!ordered.isEmpty()) {
             ExpirationPrune expiration = ordered.pruneExpired(decisionNowMs);
@@ -198,11 +211,24 @@ final class RouteTimelineProjector {
             }
 
             GroupPlanner.Item head = ordered.head();
+            int probePosition = ordered.probePosition();
+            if (cached != null && groupIndex < cached.groups().size()) {
+                QueuePrefixCache.Group group = cached.groups().get(groupIndex);
+                // Include one lookahead member: the first rejected request can
+                // determine a batch boundary even though it is not selected.
+                if (cacheable && decisionNowMs == projectionAtMs && group.size() < probePosition) {
+                    cursorMs = saturatedAdd(cursorMs, group.durationMs());
+                    ordered.removePlannedPrefix(group.size());
+                    stableGroups.add(group);
+                    groupIndex++;
+                    continue;
+                }
+                cached = null;
+            }
             if (head.seqLen() > queue.constraints().batchKvCapacity()) {
                 return blocked(incomingPrefillMs, initialHeadDisposition, "PREFILL_KV_CAPACITY");
             }
 
-            int probePosition = ordered.probePosition();
             final GroupPlanner.Plan<GroupPlanner.Item> plan;
             final RouteProjection.GroupPlanning planning;
             try {
@@ -231,6 +257,7 @@ final class RouteTimelineProjector {
             }
 
             if (!plan.ready()) {
+                cacheable = false;
                 // The production worker wakes for the collection deadline or
                 // the current head's absolute expiry, then validates every
                 // candidate again. Advancing this explicit scheduling clock
@@ -247,6 +274,10 @@ final class RouteTimelineProjector {
                 RouteProjection.GroupService service =
                         deliveryProjection.service(plan, predictions, planning);
                 if (probePosition < plan.items().size()) {
+                    if (prefixCache != null && !stableGroups.isEmpty()) {
+                        prefixCache.publish(
+                                model, deliveryProjection, projectionAtMs, untilMs, stableGroups);
+                    }
                     return candidate(
                             RouteProjection.Candidate.State.MODELED,
                             saturatedAdd(startMs, service.completionOffsetMs(probePosition)),
@@ -254,7 +285,16 @@ final class RouteTimelineProjector {
                             initialHeadDisposition,
                             "SERIAL_FROZEN_QUEUE");
                 }
-                cursorMs = saturatedAdd(startMs, service.totalDurationMs());
+                long durationMs = service.totalDurationMs();
+                cursorMs = saturatedAdd(startMs, durationMs);
+                if (cacheable
+                        && decisionNowMs == projectionAtMs
+                        && plan.items().size() < probePosition) {
+                    stableGroups.add(new QueuePrefixCache.Group(plan.items().size(), durationMs));
+                    groupIndex++;
+                } else {
+                    cacheable = false;
+                }
             } catch (PredictionFailure predictionFailure) {
                 return unavailable(predictionFailure.detail("SERVICE_PREDICTION_FAILED"));
             }
@@ -324,9 +364,17 @@ final class RouteTimelineProjector {
                 "ENGINE_WORK_UNOBSERVABLE");
     }
 
-    /** Remaining committed work normalized to the projection's common clock. */
-    private static long knownRemainingWorkMsAt(WorkSnapshot committed, long projectionAtMs) {
-        return committed.knownRemainingWorkMsAt(projectionAtMs);
+    /** Remaining committed and detailed foreign engine work normalized to the projection's common clock. */
+    private static long committedRemainingWorkMsAt(
+            WorkSnapshot committed, long projectionAtMs, PredictionBoundary predictions) {
+        long total = committed.knownRemainingWorkMsAt(projectionAtMs);
+        if (committed.foreignRequests().isEmpty()) {
+            return total;
+        }
+        long foreignMs =
+                committed.foreignRemainingWorkMsAt(
+                        projectionAtMs, predictions.evaluator.snapshotIdentity(), predictions);
+        return saturatedAdd(total, foreignMs);
     }
 
     private RouteProjection.CandidateView projectIdleSingleton(
@@ -627,7 +675,8 @@ final class RouteTimelineProjector {
      * Predictor failures remain distinguishable from invalid returned values,
      * while every numeric output is validated before it reaches scheduling.
      */
-    private static final class PredictionBoundary implements RouteProjection.Predictions {
+    private static final class PredictionBoundary
+            implements RouteProjection.Predictions, WorkSnapshot.ForeignDurationPricer {
         private PrefillTimePredictor.Evaluator evaluator;
         private Object cachedSingleSnapshot;
 
@@ -699,6 +748,11 @@ final class RouteTimelineProjector {
             return committedGroupDurationMs(singletonBatchPlanningDurationMs(seqLen, hitCache));
         }
 
+        @Override
+        public long estimateMs(long seqLen, long hitCache) {
+            return singleMsUncached(seqLen, hitCache);
+        }
+
         private void reset(PrefillTimePredictor.Evaluator evaluator) {
             this.evaluator = evaluator;
             // Prediction caches are keyed by immutable model snapshot and
@@ -713,15 +767,18 @@ final class RouteTimelineProjector {
                     && cachedHitCache == hitCache) {
                 return cachedSingleMs;
             }
+            long predicted = singleMsUncached(seqLen, hitCache);
+            cachedSingleSnapshot = snapshot;
+            cachedSeqLen = seqLen;
+            cachedHitCache = hitCache;
+            cachedSingleMs = predicted;
+            return predicted;
+        }
+
+        private long singleMsUncached(long seqLen, long hitCache) {
             try {
-                long predicted =
-                        PrefillPredictionBoundary.predictSingleRequestMs(
-                                evaluator, seqLen, hitCache);
-                cachedSingleSnapshot = snapshot;
-                cachedSeqLen = seqLen;
-                cachedHitCache = hitCache;
-                cachedSingleMs = predicted;
-                return predicted;
+                return PrefillPredictionBoundary.predictSingleRequestMs(
+                        evaluator, seqLen, hitCache);
             } catch (InvalidPrefillPredictionException invalidPrediction) {
                 throw PredictionFailure.invalid(invalidPrediction);
             } catch (RuntimeException predictionFailure) {

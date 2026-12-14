@@ -120,6 +120,7 @@ cc_test(
     deps = test_deps + [
         "//rtp_llm/cpp/cache:cache_async_context",
         "//rtp_llm/cpp/cache/block_tree_cache/test:block_tree_cache_test_utils",
+        "//rtp_llm/cpp/cache/block_tree_cache/test:completion_rpc_test_server",
         "//rtp_llm/cpp/cache/block_tree_cache/test:bounded_thread_test_utils",
         "//rtp_llm/cpp/model_rpc:model_rpc_pool",
     ],
@@ -168,12 +169,12 @@ cc_test(
     name = "per_rank_transfer_engine_crc_test",
     exec_properties = select({
         "//:using_cuda13_arm": {"gpu": "SM100_ARM_CU13"},
-        "//conditions:default": {"gpu": "H20_CU13"},
+        "//conditions:default": {"gpu": "L20_CU13"},
     }),
     testonly = True,
     srcs = ["PerRankBlockTransferEngineCrcTest.cc"],
     copts = test_copts,
-    tags = ["exclusive-if-local"],
+    tags = ["exclusive-if-local", "L20_CU13"],
     deps = test_deps + [":block_transfer_engine_test_utils"],
 )
 
@@ -200,9 +201,9 @@ cc_test(
     ],
     exec_properties = select({
         "//:using_cuda13_arm": {"gpu": "SM100_ARM_CU13"},
-        "//conditions:default": {"gpu": "H20_CU13"},
+        "//conditions:default": {"gpu": "L20_CU13"},
     }),
-    tags = ["exclusive-if-local"],
+    tags = ["exclusive-if-local", "L20_CU13"],
 )
 
 cc_test(

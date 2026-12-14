@@ -1,6 +1,9 @@
+import functools
 import logging
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any, Optional
+from weakref import WeakSet
 
 import torch
 from torch import nn
@@ -17,6 +20,12 @@ from rtp_llm.models_py.model_desc.hidden_state_capture import (
     CanonicalHiddenHook,
     CaptureContext,
 )
+from rtp_llm.models_py.model_desc.post_layers import (
+    PostLayerOutputs,
+    execute_post_layers,
+    finalize_logits,
+    project_lm_head,
+)
 from rtp_llm.models_py.modules import AttnImplFactory
 from rtp_llm.models_py.modules.factory.attention.attn_factory import AttentionImpl
 from rtp_llm.ops.compute_ops import (
@@ -27,8 +36,46 @@ from rtp_llm.ops.compute_ops import (
 )
 from rtp_llm.utils.model_weight import W
 
+_OFFLOAD_WRAPPED_FORWARDS: WeakSet[Any] = WeakSet()
+
 
 class GptModelBase(nn.Module):
+    offload_plans: Mapping[tuple[int, str], Any] = MappingProxyType({})
+    _offload_signature: Any = None
+    _in_offload_forward: bool = False
+    custom_output_handler: Any = None
+    _custom_output_dtype: Optional[torch.dtype] = None
+    _is_speculative: bool = False
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if "forward" not in cls.__dict__:
+            return
+        orig_forward = cls.__dict__["forward"]
+        if orig_forward in _OFFLOAD_WRAPPED_FORWARDS:
+            return
+
+        @functools.wraps(orig_forward)
+        def _wrapped_forward(self, *args: Any, **kwargs: Any):
+            if not self.offload_plans or self._in_offload_forward:
+                return orig_forward(self, *args, **kwargs)
+            inputs = (
+                args[0] if args else (kwargs["inputs"] if "inputs" in kwargs else None)
+            )
+            if inputs is not None:
+                self.validate_sparse_kv_offload_inputs(inputs.attention_inputs)
+            self._in_offload_forward = True
+            try:
+                return orig_forward(self, *args, **kwargs)
+            except BaseException:
+                self.cleanup_sparse_kv_offload_after_forward_error()
+                raise
+            finally:
+                self._in_offload_forward = False
+
+        _OFFLOAD_WRAPPED_FORWARDS.add(_wrapped_forward)
+        cls.forward = _wrapped_forward  # type: ignore[assignment]
+
     def __init__(
         self,
         config: ModelConfig,
@@ -52,8 +99,11 @@ class GptModelBase(nn.Module):
         )
         self.layer_num: int = config.num_layers
         self.vocab_size: int = config.vocab_size
+        self.max_generate_batch_size = max_generate_batch_size
 
         self.kv_cache: Optional[KVCache] = None
+        self.offload_plans: dict[tuple[int, str], Any] = {}
+        self._offload_signature: Any = None
         self.device_type: DeviceType = get_device_type()
         self._mtp_aux_capture_layer_ids = tuple(
             config.capture_aux_hidden_layer_ids or ()
@@ -71,6 +121,13 @@ class GptModelBase(nn.Module):
         self._decode_gate = None
         self._dynamic_decode_enabled = False
         self.decode_backend_plan = {}
+        self._lm_head_kernel: Optional[torch.Tensor] = None
+        self._lm_head_scales: Optional[torch.Tensor] = None
+        self._lm_head_resolved: bool = False
+        try:
+            self._custom_output_dtype = config.compute_dtype
+        except (AttributeError, ValueError, TypeError):
+            self._custom_output_dtype = None
 
     def set_decode_backend_gate(self, names) -> None:
         from rtp_llm.models_py.modules.factory.attention.attn_factory import (
@@ -147,6 +204,14 @@ class GptModelBase(nn.Module):
         raise NotImplementedError(f"{type(self).__name__} does not support EPLB")
 
     def initialize(self, init_resource: PyModelInitResources) -> bool:
+        try:
+            self._is_speculative = bool(init_resource.is_speculative)
+        except AttributeError:
+            self._is_speculative = False
+        self._cache_lm_head_from_weight()
+        if init_resource.kv_cache is None:
+            self.release_kv_cache()
+            return True
         self.kv_cache = init_resource.kv_cache
         if self.kv_cache is not None:
             num_layers = self.kv_cache.layer_count
@@ -166,6 +231,134 @@ class GptModelBase(nn.Module):
             )
         return True
 
+    def offload_max_write_rows(
+        self,
+        max_batch_size: Optional[int] = None,
+        gen_num_per_cycle: Optional[int] = None,
+    ) -> int:
+        batch = (
+            self.max_generate_batch_size
+            if max_batch_size is None
+            else int(max_batch_size)
+        )
+        gen = (
+            int(self.config.gen_num_per_cycle)
+            if gen_num_per_cycle is None
+            else int(gen_num_per_cycle)
+        )
+        return batch * max(1, gen + 1)
+
+    def release_model_kv_cache_resources(self) -> None:
+        """Release model-specific references to the cache being detached."""
+
+    def release_model_offload_resources(self) -> None:
+        """Release attention adapters and staging separately from other state."""
+
+    def _has_enabled_sparse_offload(self) -> bool:
+        descs = self.config.kv_cache_spec_descs
+        return bool(descs) and any(
+            desc.offload is not None and desc.offload.enabled
+            for layer in descs
+            for desc in layer
+        )
+
+    def release_sparse_kv_offload(self) -> None:
+        """Release only buffers separately budgeted by offload capacity sizing."""
+        runtimes = {plan.runtime for plan in self.offload_plans.values()}
+        for runtime in runtimes:
+            runtime.drain()
+            runtime.transfer_stream.synchronize()
+        # Writes and writer staging run on the compute stream. Joining only
+        # the fetch stream is insufficient before freeing/replacing them.
+        for device in {runtime.device for runtime in runtimes}:
+            torch.cuda.current_stream(device).synchronize()
+        self.release_model_offload_resources()
+        self.offload_plans = {}
+        self._offload_signature = None
+
+    def release_kv_cache(self) -> None:
+        """Detach temporary warmup storage before production capacity is sized."""
+        self.release_sparse_kv_offload()
+        self.release_model_kv_cache_resources()
+        self.kv_cache = None
+
+    def reset_sparse_kv_offload(self) -> None:
+        runtimes = {plan.runtime for plan in self.offload_plans.values()}
+        for runtime in runtimes:
+            runtime.drain()
+            runtime.reset()
+
+    def cleanup_sparse_kv_offload_after_forward_error(self) -> None:
+        if not self.offload_plans or not torch.cuda.is_initialized():
+            return
+        try:
+            if torch.cuda.is_current_stream_capturing():
+                return
+            # The failed forward may have enqueued fetches without recording
+            # their ready events. reset() joins the whole transfer stream.
+            self.reset_sparse_kv_offload()
+            torch.cuda.current_stream().synchronize()
+        except Exception:
+            logging.exception("Failed to drain sparse KV offload after forward error")
+
+    def validate_sparse_kv_offload_inputs(self, attention_inputs: Any) -> None:
+        if not self.offload_plans or attention_inputs is None:
+            return
+        try:
+            groups = attention_inputs.values()
+        except AttributeError:
+            groups = (attention_inputs,)
+        for attn in groups:
+            if (
+                bool(attn.is_prefill)
+                and not bool(attn.is_target_verify)
+                and not bool(attn.is_draft_extend)
+            ):
+                raise ValueError(
+                    "sparse KV offload does not support ordinary context prefill; "
+                    "only decode, target verify and draft extend are supported"
+                )
+
+    def sparse_kv_offload_error_tensor(self) -> Optional[torch.Tensor]:
+        """Return the shared scalar error tensor when all runtimes share one."""
+        runtimes = {plan.runtime for plan in self.offload_plans.values()}
+        if not runtimes:
+            return None
+        unique_errors: dict[int, torch.Tensor] = {}
+        for runtime in runtimes:
+            err = runtime.shared_error_tensor()
+            if err is None:
+                return None
+            unique_errors[err.data_ptr()] = err
+        if len(unique_errors) == 1:
+            return next(iter(unique_errors.values()))
+        return None
+
+    def check_sparse_kv_offload_errors(self) -> None:
+        """Check device guards after eager execution AND CUDA graph replay.
+
+        Keep this on the GPU: a healthy step must not acquire an extra CPU/GPU
+        barrier. This production assertion is independent of TRITON_DEBUG;
+        an internal cache invariant violation fails at the next CUDA boundary.
+        """
+        runtimes = {plan.runtime for plan in self.offload_plans.values()}
+        if not runtimes:
+            return
+        for runtime in runtimes:
+            runtime.drain()
+        unique_errors: dict[int, torch.Tensor] = {}
+        for runtime in runtimes:
+            err = runtime.error
+            unique_errors[err.data_ptr()] = err.reshape(())
+        errors = list(unique_errors.values())
+        condition = (
+            errors[0].eq(0) if len(errors) == 1 else torch.stack(errors).eq(0).all()
+        )
+        torch._assert_async(
+            condition,
+            "sparse KV offload: invalid row/request identity or insufficient hot-cache capacity/quota",
+        )
+
     def prepare_fmha_impl(
         self,
         inputs: PyModelInputs,
@@ -173,6 +366,7 @@ class GptModelBase(nn.Module):
         cuda_graph_selection_mode: Optional[str] = None,
     ) -> AttentionImpl | dict[str, AttentionImpl]:
         attention_inputs = get_attention_inputs_value(inputs)
+        self.validate_sparse_kv_offload_inputs(attention_inputs)
         if getattr(self, "_dynamic_decode_enabled", False) and is_cuda_graph:
             from rtp_llm.config.cuda_graph import CudaGraphSelectionMode
             from rtp_llm.models_py.modules.factory.attention.dispatch.backend_selector import (
@@ -376,6 +570,122 @@ class GptModelBase(nn.Module):
                 f"{hidden.shape[0]} captured rows"
             )
         return hidden[:num_tokens]
+
+    def _cache_lm_head_from_weight(self) -> None:
+        try:
+            weight = self.weight
+        except AttributeError:
+            weight = None
+        if weight is None:
+            return
+        self._lm_head_kernel = None
+        self._lm_head_scales = None
+        self._lm_head_resolved = False
+        try:
+            get_optional = weight.get_global_weight_or_none
+        except AttributeError:
+            get_optional = None
+        if not callable(get_optional):
+            return
+        kernel = get_optional(W.lm_head)
+        if kernel is None:
+            return
+        scales = get_optional(W.lm_head_s)
+        self._lm_head_kernel = kernel
+        self._lm_head_scales = scales
+        self._lm_head_resolved = True
+
+    def _resolve_lm_head(self) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        if not self._lm_head_resolved:
+            try:
+                weight = self.weight
+            except AttributeError:
+                weight = None
+            if weight is None:
+                raise RuntimeError(
+                    f"{type(self).__name__} cannot resolve {W.lm_head}: "
+                    "self.weight was released before LM head was cached"
+                )
+            kernel = weight.get_global_weight(W.lm_head)
+            scales = weight.get_global_weight_or_none(W.lm_head_s)
+            self._lm_head_kernel = kernel
+            self._lm_head_scales = scales
+            self._lm_head_resolved = True
+        assert self._lm_head_kernel is not None
+        return self._lm_head_kernel, self._lm_head_scales
+
+    def _tp_size(self) -> int:
+        if self.parallelism_config is None:
+            return 1
+        return max(int(self.parallelism_config.tp_size or 1), 1)
+
+    def _output_vocab_layout(self) -> tuple[int, int]:
+        output_vocab_ids = self.config.output_vocab_ids or ()
+        output_vocab_size = len(output_vocab_ids)
+        output_vocab_padded_size = (
+            int(self.config.output_vocab_padded_size or 0)
+            if output_vocab_size > 0
+            else 0
+        )
+        return output_vocab_size, output_vocab_padded_size
+
+    def _project_lm_head(
+        self, last_hidden: torch.Tensor, output: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        kernel, scales = self._resolve_lm_head()
+        output_vocab_size, output_vocab_padded_size = self._output_vocab_layout()
+        return project_lm_head(
+            last_hidden,
+            kernel,
+            scales,
+            tp_size=self._tp_size(),
+            output_vocab_size=output_vocab_size,
+            output_vocab_padded_size=output_vocab_padded_size,
+            output=output,
+        )
+
+    def _post_process_local_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        """Hook for subclasses to transform rank-local FP32 logits before TP gather."""
+        return logits
+
+    def _finalize_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        output_vocab_size, output_vocab_padded_size = self._output_vocab_layout()
+        return finalize_logits(
+            logits,
+            tp_size=self._tp_size(),
+            output_vocab_size=output_vocab_size,
+            output_vocab_padded_size=output_vocab_padded_size,
+        )
+
+    def forward_post_layers(
+        self, last_hidden: torch.Tensor, output: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """Compute LM-head logits, apply model postprocess, gather TP shards, and trim vocab."""
+        logits = self._project_lm_head(last_hidden, output=output)
+        logits = self._post_process_local_logits(logits)
+        return self._finalize_logits(logits)
+
+    def run_post_layers(
+        self,
+        hidden: torch.Tensor,
+        lm_output_indexes: Optional[torch.Tensor] = None,
+        need_all_logits: bool = False,
+        custom_output_indexes: Optional[torch.Tensor] = None,
+        check_nan: bool = False,
+        proposal_output: Optional[torch.Tensor] = None,
+    ) -> PostLayerOutputs:
+        """Run full post-layer selection, LM head, optional custom output, and NaN check."""
+        return execute_post_layers(
+            hidden,
+            self.forward_post_layers,
+            lm_output_indexes=lm_output_indexes,
+            need_all_logits=need_all_logits,
+            custom_output_handler=self.custom_output_handler,
+            custom_output_indexes=custom_output_indexes,
+            custom_output_dtype=self._custom_output_dtype,
+            check_nan=check_nan,
+            proposal_output=proposal_output,
+        )
 
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
         raise NotImplementedError("forward method must be implemented in subclass")

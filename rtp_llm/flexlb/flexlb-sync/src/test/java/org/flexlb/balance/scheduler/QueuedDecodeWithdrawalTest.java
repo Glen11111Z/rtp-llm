@@ -42,6 +42,12 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.eq;
+
+import static org.mockito.Mockito.anyString;
+
+import static org.mockito.Mockito.any;
+
 
 /**
  * Checks queued Decode withdrawal and replacement without losing the original request or releasing
@@ -197,22 +203,15 @@ class QueuedDecodeWithdrawalTest {
     }
 
     @ParameterizedTest
-    @EnumSource(
-            value = CancelReason.class,
-            names = {"CLIENT_CANCELLED", "DEADLINE_EXCEEDED"})
-    void cancellationDuringWithdrawalSettlesOriginalFutureWithoutRequeue(CancelReason reason)
-            throws Exception {
+    @EnumSource(value = CancelReason.class, names = {"CLIENT_CANCELLED", "DEADLINE_EXCEEDED"})
+    void cancellationDuringWithdrawalSettlesOriginalFutureWithoutRequeue(CancelReason reason) throws Exception {
         var item = queued(4);
-        doAnswer(
-                        call -> {
-                            assertFalse(
-                                    RequestLifecycleTestSupport.prepareMember(registry, item),
-                                    "withdrawal must fence batch preparation before releasing the old route");
-                            registry.cancelRequest("4", 0, reason);
-                            return true;
-                        })
-                .when(item.prefillEp())
-                .removeQueued(eq(item), anyString());
+        doAnswer(call -> {
+            assertFalse(RequestLifecycleTestSupport.prepareMember(registry, item),
+                    "withdrawal must fence batch preparation before releasing the old route");
+            registry.cancelRequest("4", 0, reason);
+            return true;
+        }).when(item.prefillEp()).removeQueued(eq(item), anyString(), eq(PrefillQueueFlow.Event.WITHDRAWN));
         assertTrue(replace(item));
         assertFalse(item.future().get(2, TimeUnit.SECONDS).isSuccess());
         assertNull(decode.reservationHandle("4"));
@@ -233,7 +232,7 @@ class QueuedDecodeWithdrawalTest {
                         decode, List.of(stale), "100", 16, 16, 80, capacity));
         assertSame(item, registry.requestSlot("5").activeItem());
         assertTrue(RequestLifecycleTestSupport.prepareMember(registry, item));
-        verify(item.prefillEp(), never()).removeQueued(any(), anyString());
+        verify(item.prefillEp(), never()).removeQueued(any(), anyString(), any() );
     }
 
     @Test
@@ -285,23 +284,18 @@ class QueuedDecodeWithdrawalTest {
         var item = queued(9);
         var removing = new CountDownLatch(1);
         var resume = new CountDownLatch(1);
-        doAnswer(
-                        call -> {
-                            removing.countDown();
-                            assertTrue(resume.await(5, TimeUnit.SECONDS));
-                            return true;
-                        })
-                .when(item.prefillEp())
-                .removeQueued(eq(item), anyString());
+        doAnswer(call -> {
+            removing.countDown();
+            assertTrue(resume.await(5, TimeUnit.SECONDS));
+            return true;
+        }).when(item.prefillEp()).removeQueued(eq(item), anyString(), eq(PrefillQueueFlow.Event.WITHDRAWN));
         try (var executor = Executors.newSingleThreadExecutor()) {
             var replacement = executor.submit(() -> replace(item));
             try {
                 assertTrue(removing.await(5, TimeUnit.SECONDS));
                 assertFalse(RequestLifecycleTestSupport.prepareMember(registry, item));
                 registry.cancelRequest("9", 0, CancelReason.CLIENT_CANCELLED);
-                assertFalse(
-                        item.future().isDone(),
-                        "cancellation waits for withdrawal ownership to close");
+                assertFalse(item.future().isDone(), "cancellation waits for withdrawal ownership to close");
             } finally {
                 resume.countDown();
             }
@@ -325,7 +319,7 @@ class QueuedDecodeWithdrawalTest {
         }
         assertNotNull(reservation);
         var prefill = mock(PrefillEndpoint.class);
-        when(prefill.removeQueued(any(), anyString())).thenReturn(true);
+        when(prefill.removeQueued(any(), anyString(), eq(PrefillQueueFlow.Event.WITHDRAWN) )).thenReturn(true);
         var item =
                 new ScheduledRequest(
                         context,

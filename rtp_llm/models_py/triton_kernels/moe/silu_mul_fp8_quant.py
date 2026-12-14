@@ -434,7 +434,9 @@ def _silu_mul_fp8_quant_packed_g32_kernel(
         raw = tl.maximum(amax / 448.0, 1.0e-10)
         scale = tl.exp2(tl.ceil(tl.log2(raw)))
         scaled = y / scale[:, None]
-        biased = tl.log2(scale).to(tl.int32) + 127
+        # Extract the IEEE-754 exponent directly: exact for finite power-of-2
+        # scales and well-defined 0xFF (255) for +inf without fptosi UB.
+        biased = (scale.to(tl.int32, bitcast=True) >> 23) & 0xFF
     else:
         # CUDA13 native v2 uses FTZ and fast_log2_ceil/fast_pow2.
         raw = _mul_ftz(amax, 1.0 / 448.0)

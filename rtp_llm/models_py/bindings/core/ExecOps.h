@@ -147,6 +147,7 @@ void execBroadcast(const BroadcastParams& params);
 // All ranks must call with identical tensor counts and byte sizes.
 void            execBroadcastCpu(const BroadcastParams& params);
 bool            isCpuTpBroadcasterInitialized();
+bool            isCommOpsRegistered();
 AllReduceOutput execAllReduce(const AllReduceParams& params);
 void            execAllGather(const AllGatherParams& params);
 void            execSyncCommunication(bool timeout = true);
@@ -202,11 +203,12 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
                             const torch_ext::LayerKVCache&       layer_kv,
                             const CacheConfig&                   cache_config,
                             std::shared_ptr<CacheStore>          cache_store,
-                            size_t                               cache_model_id,
+                            size_t                               model_id,
                             int                                  cp_rank,
                             int                                  cp_size,
                             std::shared_ptr<torch::Event>        pre_created_event,
-                            CacheStoreCompletionRegistrar        register_store_completion = nullptr);
+                            CacheStoreCompletionRegistrar        register_store_completion = nullptr,
+                            uint32_t                             layer_offset              = 0);
 
 // ===================================================================
 // Static ops (weight preprocessing)

@@ -10,6 +10,7 @@ cc_test(
         "@com_google_googletest//:gtest_main",
         "@io_opentelemetry_cpp//exporters/memory:in_memory_span_exporter",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 # Real in-process gRPC transport roundtrip for traceparent metadata;
@@ -25,6 +26,7 @@ cc_test(
         "@com_google_googletest//:gtest_main",
         "@io_opentelemetry_cpp//exporters/memory:in_memory_span_exporter",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 # Post-hoc phase child span synthesis: verifies
@@ -39,4 +41,5 @@ cc_test(
         "@com_google_googletest//:gtest_main",
         "@io_opentelemetry_cpp//exporters/memory:in_memory_span_exporter",
     ],
+    env = {"GPU_COUNT": "0"},
 )

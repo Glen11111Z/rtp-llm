@@ -22,7 +22,7 @@ protected:
         group_        = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool_}, host_pool_, nullptr);
         auto group    = makeTestGroupBase(defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, 1);
         auto topology = makeTestTopology({std::move(group)});
-        group_->initialize(0, topology, topology->groupTags(), {}, 0);
+        group_->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, topology->groupTags()), {}, std::nullopt);
         tree_ = std::make_unique<BlockTree>(std::vector<GroupSetPtr>{group_});
     }
 
@@ -36,8 +36,7 @@ protected:
     }
 
     TreeNode* makeNode(CacheKeyType key, int group_count = 1) {
-        auto* node      = new TreeNode();
-        node->cache_key = key;
+        auto* node = new TreeNode(key, nullptr, 0);
         node->group_set_resources.resize(static_cast<size_t>(group_count));
         return node;
     }
@@ -257,7 +256,7 @@ TEST_F(FullGroupSetTest, CompleteDeviceValueRequiresDeviceTierAndNoNullBlocks) {
     auto first    = makeTestGroupBase(defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, 1);
     auto second   = first;
     auto topology = makeTestTopology({std::move(first), std::move(second)});
-    two_pool_group->initialize(0, topology, topology->groupTags(), {}, 0);
+    two_pool_group->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, topology->groupTags()), {}, std::nullopt);
 
     GroupSetResource resource;
     EXPECT_FALSE(resource.hasCompleteDeviceValue());

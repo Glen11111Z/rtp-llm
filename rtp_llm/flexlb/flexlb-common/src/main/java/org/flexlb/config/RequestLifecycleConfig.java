@@ -13,11 +13,14 @@ public final class RequestLifecycleConfig {
     private RequestConfig request = new RequestConfig();
     private DecisionConfig decision = new DecisionConfig();
 
+    /**
+     * Controls how long a request can go without matching Engine activity.
+     */
     @Getter
     @Setter
     public static final class RequestConfig {
         /** Maximum silence since registration or the latest matching Engine request status. */
-        private Long timeoutMs;
+        private Long timeoutMs = 60_000L;
     }
 
     /**

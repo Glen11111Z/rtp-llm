@@ -190,18 +190,32 @@ def _manager(
 
 
 class _ResidentStoreTest(unittest.TestCase):
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
         os.environ["RTP_LLM_RESIDENT_STORE"] = (
             f"rtp_llm_resident_test.{uuid.uuid4().hex}"
         )
-        self.name = store.default_store_name()
-        store.ensure_running(self.name, owner_pid=os.getpid())
+        cls.name = store.default_store_name()
+        store.ensure_running(cls.name, owner_pid=os.getpid())
 
-    def tearDown(self):
+    @classmethod
+    def tearDownClass(cls):
         try:
-            store.stop_store(self.name)
+            store.stop_store(cls.name)
         except ConnectionRefusedError:
             pass
+        super().tearDownClass()
+
+    def setUp(self):
+        os.environ["RTP_LLM_RESIDENT_STORE"] = self.name
+        try:
+            store.drop_slot(self.name)
+        except ConnectionRefusedError:
+            store.ensure_running(self.name, owner_pid=os.getpid())
+
+    def tearDown(self):
+        pass
 
     def _listed(self, role="target"):
         return store.list_store(self.name).slots.get(_slot_key(role))
@@ -285,19 +299,14 @@ class ResidentWeightsTest(_ResidentStoreTest):
             json.dump(expected, f)
         self.addCleanup(os.unlink, f.name)
         child = subprocess.run(
-            [sys.executable, __file__, "restart", f.name],
+            [sys.executable, __file__, "restart_then_write_read_only", f.name],
             capture_output=True,
             text=True,
         )
-        self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+        self.assertIn("RESTART_OK", child.stdout, child.stdout + child.stderr)
         # The weights are mapped read-only: a buggy kernel cannot corrupt the shared copy.
-        fault = subprocess.run(
-            [sys.executable, __file__, "write_read_only"],
-            capture_output=True,
-            text=True,
-        )
-        self.assertNotEqual(fault.returncode, 0)
-        self.assertIn("illegal memory access", fault.stdout + fault.stderr)
+        self.assertNotEqual(child.returncode, 0)
+        self.assertIn("illegal memory access", child.stdout + child.stderr)
         child = subprocess.run(
             [sys.executable, __file__, "restart", f.name],
             capture_output=True,
@@ -558,15 +567,17 @@ def _write_read_only() -> None:
 class IdleOffloadTest(_ResidentStoreTest):
     """The real mover: an idle record leaves the GPU and comes back unchanged and read-only."""
 
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
+        unittest.TestCase.setUpClass()
         os.environ["RTP_LLM_RESIDENT_STORE"] = (
             f"rtp_llm_resident_test.{uuid.uuid4().hex}"
         )
-        self.name = store.default_store_name()
+        cls.name = store.default_store_name()
         store.ensure_running(
-            self.name,
+            cls.name,
             owner_pid=os.getpid(),
-            settings=store.StoreSettings(offload_after_s=1.0, host_reserve_ratio=0.0),
+            settings=store.StoreSettings(offload_after_s=0.3, host_reserve_ratio=0.0),
         )
 
     def _wait_listed(self, condition, what):
@@ -575,7 +586,7 @@ class IdleOffloadTest(_ResidentStoreTest):
             listed = self._listed()
             if listed is not None and condition(listed):
                 return listed
-            time.sleep(0.2)
+            time.sleep(0.05)
         logs = glob.glob(
             os.path.join(tempfile.gettempdir(), "rtp-resident-store.*.log")
         )
@@ -591,7 +602,7 @@ class IdleOffloadTest(_ResidentStoreTest):
         outputs = _initialize(weights)
         expected = _snapshot(weights, outputs)
         manager.finalize()  # publishes and holds
-        time.sleep(2.0)
+        time.sleep(0.6)
         self.assertFalse(self._listed().on_host)  # held: stays on the GPU
         gpu_bytes = self._listed().gpu_bytes
         # This process exits its use of the record: only the store keeps the GPU memory.
@@ -608,7 +619,7 @@ class IdleOffloadTest(_ResidentStoreTest):
             free_after - free_before <= gpu_bytes - (1 << 20)
             and time.monotonic() < deadline
         ):
-            time.sleep(0.1)
+            time.sleep(0.05)
             free_after, _ = torch.cuda.mem_get_info()
         # mem_get_info is device-wide and moves by a few pages on its own.
         self.assertGreater(free_after - free_before, gpu_bytes - (1 << 20))
@@ -617,20 +628,15 @@ class IdleOffloadTest(_ResidentStoreTest):
             json.dump(expected, f)
         self.addCleanup(os.unlink, f.name)
         child = subprocess.run(
-            [sys.executable, __file__, "restart", f.name],
+            [sys.executable, __file__, "restart_then_write_read_only", f.name],
             capture_output=True,
             text=True,
         )
         # The record was in host memory, so this attach waited for the move back.
-        self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+        self.assertIn("RESTART_OK", child.stdout, child.stdout + child.stderr)
         # Moved back as read-only VMM mappings, exactly as published.
-        fault = subprocess.run(
-            [sys.executable, __file__, "write_read_only"],
-            capture_output=True,
-            text=True,
-        )
-        self.assertNotEqual(fault.returncode, 0)
-        self.assertIn("illegal memory access", fault.stdout + fault.stderr)
+        self.assertNotEqual(child.returncode, 0)
+        self.assertIn("illegal memory access", child.stdout + child.stderr)
 
 
 class _FakeLoader:
@@ -1017,6 +1023,7 @@ def _mixed_process(mode, expected_path):
     )
     assert not layer["host"].is_pinned() and layer["pinned"].is_pinned()
     if mode == "mixed_cpu_write":
+        print("MIXED_HOT_OK", flush=True)
         layer["host"][
             0, 0
         ] = 999  # expected CPU protection fault, isolated from the test runner
@@ -1027,13 +1034,16 @@ class MixedResidentWeightsTest(_ResidentStoreTest):
     def test_creator_exits_before_fresh_mixed_restore_and_readonly_fault(self):
         with tempfile.TemporaryDirectory() as directory:
             expected = os.path.join(directory, "expected.json")
-            for mode in ("mixed_cold", "mixed_hot", "mixed_cpu_write", "mixed_hot"):
+            for mode in ("mixed_cold", "mixed_cpu_write", "mixed_hot"):
                 child = subprocess.run(
                     [sys.executable, __file__, mode, expected],
                     capture_output=True,
                     text=True,
                 )
                 if mode == "mixed_cpu_write":
+                    self.assertIn(
+                        "MIXED_HOT_OK", child.stdout, child.stdout + child.stderr
+                    )
                     self.assertEqual(child.returncode, -11, child.stdout + child.stderr)
                 else:
                     self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
@@ -1139,6 +1149,10 @@ class MixedResidentWeightsTest(_ResidentStoreTest):
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1].startswith("mixed_"):
         _mixed_process(sys.argv[1], sys.argv[2])
+    elif len(sys.argv) > 1 and sys.argv[1] == "restart_then_write_read_only":
+        _restart(sys.argv[2])
+        print("RESTART_OK", flush=True)
+        _write_read_only()
     elif len(sys.argv) > 1 and sys.argv[1] == "restart":
         _restart(sys.argv[2])
     elif len(sys.argv) > 1 and sys.argv[1] == "write_read_only":

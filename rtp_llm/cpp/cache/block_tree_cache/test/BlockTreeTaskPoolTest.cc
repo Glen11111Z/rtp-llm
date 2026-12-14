@@ -92,6 +92,51 @@ TEST(BlockTreeTaskPoolTest, CompletionCanArriveAfterIdleAndStopAdmission) {
     EXPECT_EQ(pool.pending_tasks_.load(), 0);
 }
 
+TEST(BlockTreeTaskPoolTest, EarlierCapacityWakeupReplacesLaterWakeupAndStopCancelsPendingWakeup) {
+    std::promise<void> ready;
+    BlockTreeTaskPool  pool(1, 1, "capacity_wakeup");
+    ASSERT_TRUE(pool.start());
+    const auto now = BlockTreeTaskPool::Clock::now();
+    pool.scheduleCapacityWakeup(now + std::chrono::hours(1), [] { ADD_FAILURE(); });
+    const auto when = now + std::chrono::milliseconds(10);
+    pool.scheduleCapacityWakeup(when, [&, when] {
+        EXPECT_GE(BlockTreeTaskPool::Clock::now(), when);
+        ready.set_value();
+    });
+    ASSERT_EQ(ready.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    pool.scheduleCapacityWakeup(now + std::chrono::hours(1), [] { ADD_FAILURE(); });
+    pool.stopAdmission();
+    pool.waitForIdle();
+    EXPECT_FALSE(pool.capacity_wakeup_);
+}
+
+TEST(BlockTreeTaskPoolTest, CapacityWakeupQueuesOneCheckWhileTheOnlyWorkerIsBusy) {
+    std::promise<void> started;
+    std::promise<void> release;
+    std::promise<void> submitted;
+    auto               gate   = release.get_future();
+    int                checks = 0;
+    BlockTreeTaskPool  pool(1, 1, "capacity_wakeup");
+    ASSERT_TRUE(pool.start());
+    ASSERT_FALSE(pool.capacity_thread_.joinable());
+    ASSERT_TRUE(pool.submit(BlockTreeTaskClass::LOAD, [&] {
+        started.set_value();
+        gate.wait();
+    }));
+    started.get_future().wait();
+    const auto check = [] { ADD_FAILURE() << "a full capacity check covers the queued resume"; };
+    EXPECT_TRUE(pool.submit(BlockTreeTaskClass::CAPACITY_RESUME, check));
+    EXPECT_TRUE(pool.submit(BlockTreeTaskClass::CAPACITY_CHECK, [&] { ++checks; }));
+    pool.scheduleCapacityWakeup(BlockTreeTaskPool::Clock::now(), [&, check] {
+        EXPECT_TRUE(pool.submit(BlockTreeTaskClass::CAPACITY_RESUME, check));
+        submitted.set_value();
+    });
+    EXPECT_EQ(submitted.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(pool.queueSizes().background, 1u);
+    release.set_value();
+    pool.waitForIdle();
+    EXPECT_EQ(checks, 1);
+}
 
 TEST(BlockTreeTaskPoolTest, ExternalTransfersDoNotConsumeNormalQueueCapacity) {
     BlockTreeTaskPool pool(1, BlockTreeTaskPool::kLoadReservedSlots + 2, "BlockTreeTaskPoolTest");

@@ -301,11 +301,16 @@ cc_library(
         "DebugUtils.cc",
     ],
     deps = [
+        ":core_utils",
         "//rtp_llm/models_py/bindings/cuda/ops:exec_ctx_fwd",
         "//rtp_llm/models_py/bindings/core:type_convert",
         "//rtp_llm/models_py/bindings/core:common_defines",
-    ] + select({
-        "//:using_cuda": ["//rtp_llm/models_py/bindings/cuda/ops:gpu_base"],
+    ] + torch_deps() + select({
+        "//:using_cuda": ["//rtp_llm/models_py/bindings/cuda:cuda_host_utils"],
+        "@//:using_rocm": [
+            "@local_config_rocm//rocm:rocm_headers",
+            "@local_config_rocm//rocm:rocm",
+        ],
         "//conditions:default": [],
     }),
     copts = copts(),

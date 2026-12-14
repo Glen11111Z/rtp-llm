@@ -36,6 +36,8 @@ from rtp_llm.models_py.utils.arch import get_sm
 class DeepepNormalRouterBase(FusedMoeDataRouter):
     """Base class for DeepEP normal routers."""
 
+    _first_dispatch_synced: bool = False
+
     @classmethod
     def router_type(cls):
         return RouterType.DEEPEP_NORMAL
@@ -76,6 +78,20 @@ class DeepepNormalRouterBase(FusedMoeDataRouter):
         self.async_mode = False
         self.expert_alignment = expert_alignment
         self.handle: Any = None
+        self._first_dispatch_synced = False
+
+    def _sync_before_first_dispatch(self) -> None:
+        if self._first_dispatch_synced:
+            return
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return
+        try:
+            group = self.deepep_buffer_wrapper.group
+        except AttributeError:
+            group = None
+        if group is not None and torch.distributed.is_initialized():
+            torch.distributed.barrier(group=group)
+        self._first_dispatch_synced = True
 
     def prepare(
         self,
@@ -116,6 +132,10 @@ class DeepepNormalRouterBase(FusedMoeDataRouter):
             topk_ids.to(torch.int64), 0, slice_begin, slice_size
         )
         tp_expert_scales = torch.narrow(topk_weights, 0, slice_begin, slice_size)
+
+        # Synchronize peers before the first DeepEP dispatch so cold per-rank
+        # JIT skew does not trip DeepEP's hardcoded C++ CPU recv timeout.
+        self._sync_before_first_dispatch()
 
         (
             num_tokens_per_rank,

@@ -8,6 +8,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import org.flexlb.dao.route.RoleType;
+
 
 /**
  * Checks response copying without losing scheduling or error fields.
@@ -121,5 +123,17 @@ class ResponseCopyTest {
         assertNull(copy.getWorkerSummary());
         assertNull(ServerStatus.copyOf(new ServerStatus()).getDebugInfo());
         assertTrue(copy.isReady());
+    }
+
+@Test
+    void copiesExhaustedRoleForInternalMetricsOnly() {
+        Response failure = Response.error(StrategyErrorType.RESOURCE_EXHAUSTED);
+        String message = failure.getErrorMessage();
+        Response copy = Response.copyOf(failure.withExhaustedRole(RoleType.VIT));
+        assertEquals(RoleType.VIT, copy.getExhaustedRole());
+        assertEquals(message, copy.getErrorMessage());
+        assertFalse(mapper.valueToTree(copy).toString().contains("VIT"));
+        assertNull(Response.error(StrategyErrorType.NO_VIT_WORKER)
+                .withExhaustedRole(RoleType.VIT).getExhaustedRole());
     }
 }

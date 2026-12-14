@@ -17,6 +17,14 @@ filegroup(
     visibility = ["//rtp_llm/cpp/models/test:__pkg__"],
 )
 
+filegroup(
+    name = "post_layers_sources",
+    srcs = [
+        "model_desc/post_layers.py",
+    ],
+    visibility = ["//rtp_llm/cpp/models/test:__pkg__"],
+)
+
 py_library(
     name = "utils",
     srcs = glob([
@@ -31,19 +39,16 @@ py_library(
 
 # CPU-only subset of the DSv4 decode package: pure-torch modules plus the
 # package __init__ chain, without the CUDA/testlib closure. The lazily
-# imported paged/pool helpers (pool_slot_mapping, _pool_triton) are part of
-# the closure: without them, enabling the paged or is_cuda branches under
-# sandboxed runfiles raises ModuleNotFoundError instead of running the
-# (pure-torch / triton-optional) helper.
+# imported paged/pool helper (pool_slot_mapping) is part of the closure:
+# without it, enabling the paged branch under sandboxed runfiles raises
+# ModuleNotFoundError instead of running the pure-torch helper.
 py_library(
     name = "dsv4_decode_cpu",
     srcs = [
         "modules/__init__.py",
         "modules/dsv4/__init__.py",
-        "modules/dsv4/_pool_triton.py",
         "modules/dsv4/decode/__init__.py",
         "modules/dsv4/decode/decode_attn_metadata.py",
-        "modules/dsv4/decode/kv_write_decode_op.py",
         "modules/dsv4/fp8/__init__.py",
         "modules/dsv4/fp8/decode/__init__.py",
         "modules/dsv4/fp8/decode/pool_slot_mapping.py",
@@ -59,7 +64,7 @@ py_library(
 )
 
 # flashinfer-python ships in the cuda12 and cuda13 locks
-flashinfer = ["flashinfer-python"]
+flashinfer = ["flashinfer-python", "ninja"]
 deep = ["deep_gemm", "deep_ep"]
 flashmla = ["fast-hadamard-transform", "flash-mla", "tilelang"]
 rtp_kernel = ["rtp-kernel"]
@@ -71,6 +76,33 @@ requirement(flashmla)
 requirement(["flash-mla-legacy"])
 requirement(rtp_kernel)
 requirement(flashattn)
+
+filegroup(
+    name = "collective_projection_gemm_rs_test_sources",
+    srcs = [
+        "modules/factory/linear/impl/cuda/bf16_comm_fusion.py",
+        "modules/factory/linear/impl/cuda/fp8_comm_fusion.py",
+    ],
+    visibility = ["//rtp_llm/models_py/modules/factory/linear/impl/cuda/test:__pkg__"],
+)
+
+filegroup(
+    name = "bounded_projection_jit_test_sources",
+    srcs = [
+        "modules/kimi_k3/bounded_projection_jit_warmup.py",
+        "modules/kimi_k3/kernel_jit_warmup.py",
+        "modules/kimi_k3/linear_ops.py",
+        "modules/factory/attention/mla_prefill_plan.py",
+    ],
+    visibility = ["//rtp_llm/models_py/modules/kimi_k3/test:__pkg__"],
+)
+
+
+filegroup(
+    name = "flash_mla_prefill_api_test_sources",
+    srcs = ["modules/kimi_k3/mla.py"],
+    visibility = ["//rtp_llm/models_py/modules/kimi_k3/test:__pkg__"],
+)
 
 filegroup(
     name = "cutlass_moe_config",
@@ -199,14 +231,17 @@ cc_binary(
 
 py_library(
     name = "modules",
-    srcs = glob([
+    srcs = ["mla_routes.py"] + glob([
         "modules/*.py",
         "modules/**/*.py",
-    ], exclude = _DSV4_PPU_MODULES + ["modules/qwen4_exp/test/**"]) + select({
+    ], exclude = _DSV4_PPU_MODULES + [
+        "modules/qwen4_exp/test/**",
+    ]) + select({
         "@//:using_ppu": glob(_DSV4_PPU_MODULES),
         "//conditions:default": [],
     }),
     data = [
+        "modules/hybrid/glm5_router.cc",
         ":cutlass_moe_config",
         ":dsv41_jit_sources",
         "//rtp_llm/models_py/bindings/cuda/kernels:topk_v3_jit_headers",
@@ -221,18 +256,30 @@ py_library(
         ":kernels",
         ":tile_kernels_mhc",
         "//rtp_llm:warmup",
+        "//rtp_llm:torch_extension_lock",
         "//rtp_llm/models_py/kernel_tuning",
         "//rtp_llm/resident_weights",
         "//rtp_llm/models_py/triton_kernels:triton_kernels",
         "//rtp_llm/models_py/distributed:deepep_wrapper",
         "//rtp_llm/models_py/distributed:moriep_wrapper",
         "//rtp_llm/models_py/distributed:collective_torch",
+        "//rtp_llm/models_py/distributed:custom_tp_collectives",
         "//rtp_llm/models_py/distributed:rank_layout",
         "//rtp_llm/models_py/distributed:user_buffers",
     ] + select({
-        # cuda13 locks ship flashinfer-python and deep-ep.
-        "@//:using_cuda13_x86": flashinfer + deep,
-        "@//:using_cuda13_arm": flashinfer + deep,
+        # K3 FP8 Prefill loads the TRTLLM kernels from the pinned cubin package.
+        "@//:using_cuda13_x86": flashinfer + deep + [
+            "//rtp_llm:flashinfer-cubin",
+            "//rtp_llm:nvidia-cutlass-dsl",
+            "//rtp_llm:cuda-linear-attention",
+            "//rtp_llm:flash-linear-attention",
+        ],
+        "@//:using_cuda13_arm": flashinfer + deep + [
+            "//rtp_llm:flashinfer-cubin",
+            "//rtp_llm:nvidia-cutlass-dsl",
+            "//rtp_llm:cuda-linear-attention",
+            "//rtp_llm:flash-linear-attention",
+        ],
         "@//:using_cuda12": flashinfer + deep,
         "@//:using_ppu": deep,
         "@//:using_rocm": [
@@ -273,7 +320,11 @@ py_library(
 )
 
 # Export sitecustomize.py for test targets to fix nvidia-cutlass-dsl import
-exports_files(["modules/factory/sitecustomize.py"])
+exports_files([
+    "modules/factory/fused_moe/utils/mega_moe/buffer.py",
+    "modules/factory/fused_moe/utils/mega_moe/k3_buffer.py",
+    "modules/factory/sitecustomize.py",
+])
 
 exports_files(
     [
@@ -355,10 +406,12 @@ py_library(
     }),
     data = [
         "//rtp_llm/libs:marlin_nvfp4",
+        "kernels/cuda/mtp_frontend.cu",
         "kernels/cuda/marlin_nvfp4/marlin_kernels/LICENSE",
     ] + glob(["kernels/cuda/qsa/*.cu", "kernels/cuda/qsa/*.cuh"]),
     deps = [
         ":utils",
+        "//rtp_llm/models_py/distributed:collective_torch",
         "//rtp_llm/resident_weights",
         "//rtp_llm:torch",
         "//rtp_llm:torch_extension_lock",
@@ -398,6 +451,10 @@ py_library(
     srcs = glob([
         "model_desc/*.py",
         "model_desc/cuda_graph/*.py",
+        "model_desc/ernie55/*.py",
+        "model_desc/hy4flash/*.py",
+        "model_desc/inkling2/*.py",
+        "model_desc/longcat/*.py",
         "model_desc/qwen4_exp_runtime/*.py",
         "speculative/*.py",
     ]) + select({
@@ -499,4 +556,18 @@ py_library(
         "//rtp_llm:warmup",
     ],
     visibility = ["//visibility:public"],
+)
+
+exports_files(
+    ["model_desc/post_layers.py"],
+    visibility = [
+        "//rtp_llm/models_py/model_desc/test:__pkg__",
+        "//rtp_llm/cpp/models/test:__pkg__",
+    ],
+)
+
+filegroup(
+    name = "dsa_kv_chunk_plan_sources",
+    srcs = ["modules/factory/attention/cuda_mla_impl/dsa_kv_chunk_plan.py"],
+    visibility = ["//rtp_llm/models_py/modules/factory/attention/cuda_mla_impl/test:__pkg__"],
 )

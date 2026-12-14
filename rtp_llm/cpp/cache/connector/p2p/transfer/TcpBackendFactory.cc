@@ -20,7 +20,10 @@ TransferBackendPair createTcpBackend(const TransferBackendConfig&        config,
         const auto sweep_n = config.tcp_channel_sweep_interval_calls > 0 ?
                                  static_cast<std::uint64_t>(config.tcp_channel_sweep_interval_calls) :
                                  std::uint64_t{0};
-        if (!sender->init(config.messager_io_thread_count, std::chrono::milliseconds(idle_ms), sweep_n)) {
+        if (!sender->init(config.messager_io_thread_count,
+                          config.cache_store_tcp_client_queue_limit,
+                          std::chrono::milliseconds(idle_ms),
+                          sweep_n)) {
             RTP_LLM_LOG_ERROR("createTcpBackend: TcpKVCacheSender init failed");
             return {};
         }

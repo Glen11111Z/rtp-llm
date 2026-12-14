@@ -1,13 +1,16 @@
 #include "topk_v3.h"
 #include "topk_v3.cuh"
+#include "dsa_range_topk.cuh"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <torch/all.h>
+#include <c10/cuda/CUDAException.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <climits>
 #include <limits>
 
 namespace torch_ext {
@@ -451,6 +454,259 @@ void dsv41_topk_v3_with_reference(const torch::Tensor& scores,
     } else {
         topk_v3_impl<false>(scores, lengths, output, workspace, k, max_seq_len, reference_rows, reference_width);
     }
+}
+
+struct BoundedDsaTopKParams {
+    const float*   scores;
+    const int32_t* positions;
+    const int32_t* starts;
+    const int32_t* ends;
+    float*         selected_scores;
+    int32_t*       selected_positions;
+    int64_t        score_stride, position_stride;
+    uint32_t       width, topk;
+    __device__ device::k31_range_topk::TopKProblem problem(uint32_t row) const {
+        const uint32_t start = min(static_cast<uint32_t>(max(starts ? starts[row] : 0, 0)), width);
+        const uint32_t end =
+            max(start, min(static_cast<uint32_t>(max(ends ? ends[row] : static_cast<int32_t>(width), 0)), width));
+        return device::k31_range_topk::TopKProblem{{scores + row * score_stride + start},
+                                                   positions + row * position_stride + start,
+                                                   selected_scores + static_cast<uint64_t>(row) * topk,
+                                                   selected_positions + static_cast<uint64_t>(row) * topk,
+                                                   topk,
+                                                   end - start};
+    }
+};
+template<class Implementation, class Params>
+__global__
+__launch_bounds__(device::topk::TopKConfig::kBlockSize,
+                  device::topk::TopKConfig::kOccupancy) void select_bounded(const __grid_constant__ Params params) {
+    device::enable_smem_spilling();
+    const auto problem = params.problem(blockIdx.x);
+    for (uint32_t i = threadIdx.x; i < problem.topk; i += blockDim.x) {
+        problem.out[i]           = -1;
+        problem.output_scores[i] = -CUDART_INF_F;
+    }
+    __syncthreads();
+    if (problem.seq_len <= problem.topk) {
+        for (uint32_t i = threadIdx.x; i < problem.seq_len; i += blockDim.x)
+            problem.emit(i, i);
+        return;
+    }
+    __shared__ device::topk::MaxSmem<typename Implementation::Smem> smem;
+    if ((reinterpret_cast<uintptr_t>(problem.score_ptr(0)) & 15u) == 0)
+        Implementation::template forward<true>(problem, &smem);
+    else
+        Implementation::template forward<false>(problem, &smem);
+}
+template<typename Params>
+void launch_bounded_dsa_topk(Params params, int64_t rows, int64_t width, cudaStream_t stream) {
+    if (width <= device::k31_range_topk::TopKRegister<1>::kMaxSeqLen)
+        select_bounded<device::k31_range_topk::TopKRegister<1>>
+            <<<rows, device::topk::TopKConfig::kBlockSize, 0, stream>>>(params);
+    else if (width <= device::k31_range_topk::TopKRegister<2>::kMaxSeqLen)
+        select_bounded<device::k31_range_topk::TopKRegister<2>>
+            <<<rows, device::topk::TopKConfig::kBlockSize, 0, stream>>>(params);
+    else if (width <= device::k31_range_topk::TopKRegister<4>::kMaxSeqLen)
+        select_bounded<device::k31_range_topk::TopKRegister<4>>
+            <<<rows, device::topk::TopKConfig::kBlockSize, 0, stream>>>(params);
+    else
+        select_bounded<device::k31_range_topk::TopKStreaming>
+            <<<rows, device::topk::TopKConfig::kBlockSize, 0, stream>>>(params);
+}
+
+void dsa_select_topk_candidates(torch::Tensor                scores,
+                                torch::Tensor                positions,
+                                c10::optional<torch::Tensor> starts,
+                                c10::optional<torch::Tensor> ends,
+                                torch::Tensor                out_scores,
+                                torch::Tensor                out_positions,
+                                int64_t                      topk) {
+    TORCH_CHECK(scores.is_cuda() && scores.scalar_type() == torch::kFloat32 && scores.dim() == 2
+                    && scores.stride(1) == 1 && scores.stride(0) >= 0,
+                "FP32 CUDA score rows required");
+    const int64_t rows = scores.size(0), width = scores.size(1);
+    TORCH_CHECK(width <= INT32_MAX && (topk == 512 || topk == 1024 || topk == 2048), "Unsupported selector geometry");
+    for (auto v : {positions, out_positions})
+        TORCH_CHECK(v.is_cuda() && v.device() == scores.device() && v.scalar_type() == torch::kInt32,
+                    "INT32 metadata on the score device required");
+    TORCH_CHECK((positions.dim() == 1 && positions.size(0) == width)
+                    || (positions.dim() == 2 && positions.sizes() == scores.sizes()),
+                "Position shape mismatch");
+    TORCH_CHECK(positions.stride(-1) == 1 && (positions.dim() == 1 || positions.stride(0) >= 0),
+                "Range/position layout mismatch");
+    TORCH_CHECK(out_scores.is_cuda() && out_scores.device() == scores.device()
+                    && out_scores.scalar_type() == torch::kFloat32 && out_scores.is_contiguous()
+                    && out_scores.size(0) == rows && out_scores.size(1) == topk,
+                "FP32 output shape mismatch");
+    TORCH_CHECK(out_positions.is_contiguous() && out_positions.size(0) == rows && out_positions.size(1) == topk,
+                "Index output shape mismatch");
+    for (const auto& bound : {starts, ends})
+        if (bound.has_value())
+            TORCH_CHECK(bound->is_cuda() && bound->device() == scores.device() && bound->scalar_type() == torch::kInt32
+                            && bound->dim() == 1 && bound->is_contiguous() && bound->numel() == rows,
+                        "INT32 range metadata required");
+    TORCH_CHECK(rows <= INT32_MAX, "Too many selector rows");
+    if (!rows)
+        return;
+    auto byte_span = [](const torch::Tensor& t) -> std::pair<uintptr_t, uintptr_t> {
+        const uintptr_t base     = reinterpret_cast<uintptr_t>(t.data_ptr());
+        int64_t         max_elem = 0;
+        for (int d = 0; d < t.dim(); ++d) {
+            if (t.size(d) > 1) {
+                max_elem += (t.size(d) - 1) * t.stride(d);
+            }
+        }
+        const size_t bytes = (static_cast<size_t>(max_elem) + 1) * t.element_size();
+        return {base, base + bytes};
+    };
+    auto check_disjoint = [&](const torch::Tensor& a, const torch::Tensor& b) {
+        if (a.numel() == 0 || b.numel() == 0) {
+            return;
+        }
+        const auto [a_lo, a_hi] = byte_span(a);
+        const auto [b_lo, b_hi] = byte_span(b);
+        TORCH_CHECK(a_hi <= b_lo || b_hi <= a_lo, "Selector outputs must not alias input storage or each other");
+    };
+    check_disjoint(out_scores, out_positions);
+    for (const torch::Tensor* out_t : {&out_scores, &out_positions}) {
+        check_disjoint(*out_t, scores);
+        check_disjoint(*out_t, positions);
+        if (starts.has_value())
+            check_disjoint(*out_t, *starts);
+        if (ends.has_value())
+            check_disjoint(*out_t, *ends);
+    }
+    const c10::cuda::CUDAGuard guard(scores.device());
+    BoundedDsaTopKParams       p{scores.data_ptr<float>(),
+                           positions.data_ptr<int32_t>(),
+                           starts ? starts->data_ptr<int32_t>() : nullptr,
+                           ends ? ends->data_ptr<int32_t>() : nullptr,
+                           out_scores.data_ptr<float>(),
+                           out_positions.data_ptr<int32_t>(),
+                           scores.stride(0),
+                           positions.dim() == 2 ? positions.stride(0) : 0,
+                           static_cast<uint32_t>(width),
+                           static_cast<uint32_t>(topk)};
+    const auto                 stream = at::cuda::getCurrentCUDAStream(scores.get_device());
+    launch_bounded_dsa_topk(p, rows, width, stream);
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess, "Bounded selector launch failed");
+}
+
+struct PageRRDsaTopKParams {
+    const float*   scores;
+    const int32_t* query_positions;
+    float*         selected_scores;
+    int32_t*       selected_positions;
+    uint64_t       owner_stride;
+    uint32_t       owner_width, query_offset, query_rows, width, topk;
+    uint32_t       page_shift, owner_shift, page_mask, owner_mask;
+    int32_t        first_position;
+
+    __device__ device::k31_range_topk::PageRRTopKProblem problem(uint32_t row) const {
+        const uint32_t query    = query_offset + row;
+        const int32_t  position = query < query_rows ? query_positions[query] : -1;
+        const uint32_t length =
+            position < first_position ? 0u : min(static_cast<uint32_t>(position - first_position) + 1u, width);
+        const device::k31_range_topk::PageRRScoreInput input{
+            scores + static_cast<uint64_t>(row) * owner_width,
+            owner_stride,
+            page_shift,
+            owner_shift,
+            page_mask,
+            owner_mask,
+            first_position,
+        };
+        return {input,
+                nullptr,
+                selected_scores + static_cast<uint64_t>(row) * topk,
+                selected_positions + static_cast<uint64_t>(row) * topk,
+                topk,
+                length};
+    }
+};
+
+void dsa_select_page_rr_candidates(torch::Tensor received,
+                                   torch::Tensor query_positions,
+                                   torch::Tensor out_scores,
+                                   torch::Tensor out_positions,
+                                   int64_t       topk,
+                                   int64_t       shards,
+                                   int64_t       shard_rank,
+                                   int64_t       page,
+                                   int64_t       start) {
+    TORCH_CHECK(received.is_cuda() && received.scalar_type() == torch::kFloat32 && received.dim() == 2
+                    && received.is_contiguous(),
+                "FP32 CUDA owner-major score rows required");
+    TORCH_CHECK(shards > 0 && shards <= 256 && (shards & (shards - 1)) == 0 && shard_rank >= 0 && shard_rank < shards,
+                "Power-of-two PageRR shard geometry required");
+    TORCH_CHECK(page >= 4 && page <= INT32_MAX && (page & (page - 1)) == 0 && start >= 0 && start % page == 0,
+                "Whole, vector-aligned PageRR pages required");
+    const int64_t owner_width = received.size(1);
+    TORCH_CHECK(owner_width > 0 && owner_width % page == 0 && received.size(0) % shards == 0
+                    && owner_width <= INT32_MAX / shards && start <= INT32_MAX / shards - owner_width,
+                "Owner-major score width or position range does not fit PageRR");
+    const int64_t rows = received.size(0) / shards;
+    TORCH_CHECK(rows <= INT32_MAX && received.size(0) <= INT32_MAX && (topk == 512 || topk == 1024 || topk == 2048),
+                "Unsupported PageRR selector geometry");
+    TORCH_CHECK(query_positions.dim() == 1 && query_positions.numel() <= received.size(0)
+                    && query_positions.is_contiguous() && query_positions.device() == received.device()
+                    && query_positions.scalar_type() == torch::kInt32,
+                "Contiguous INT32 PageRR query positions required");
+    TORCH_CHECK(out_scores.dim() == 2 && out_scores.size(0) == rows && out_scores.size(1) == topk
+                    && out_scores.device() == received.device() && out_scores.is_contiguous()
+                    && out_scores.scalar_type() == torch::kFloat32,
+                "FP32 PageRR score output mismatch");
+    TORCH_CHECK(out_positions.sizes() == out_scores.sizes() && out_positions.is_contiguous()
+                    && out_positions.device() == received.device() && out_positions.scalar_type() == torch::kInt32,
+                "INT32 PageRR position output mismatch");
+    if (rows == 0)
+        return;
+    auto byte_span = [](const torch::Tensor& t) -> std::pair<uintptr_t, uintptr_t> {
+        const uintptr_t base     = reinterpret_cast<uintptr_t>(t.data_ptr());
+        int64_t         max_elem = 0;
+        for (int d = 0; d < t.dim(); ++d) {
+            if (t.size(d) > 1) {
+                max_elem += (t.size(d) - 1) * t.stride(d);
+            }
+        }
+        const size_t bytes = (static_cast<size_t>(max_elem) + 1) * t.element_size();
+        return {base, base + bytes};
+    };
+    auto check_disjoint = [&](const torch::Tensor& a, const torch::Tensor& b) {
+        if (a.numel() == 0 || b.numel() == 0) {
+            return;
+        }
+        const auto [a_lo, a_hi] = byte_span(a);
+        const auto [b_lo, b_hi] = byte_span(b);
+        TORCH_CHECK(a_hi <= b_lo || b_hi <= a_lo, "PageRR outputs must not alias inputs or each other");
+    };
+    check_disjoint(out_scores, out_positions);
+    check_disjoint(out_scores, received);
+    check_disjoint(out_scores, query_positions);
+    check_disjoint(out_positions, received);
+    check_disjoint(out_positions, query_positions);
+    const c10::cuda::CUDAGuard guard(received.device());
+    const PageRRDsaTopKParams  params{
+        received.data_ptr<float>(),
+        query_positions.data_ptr<int32_t>(),
+        out_scores.data_ptr<float>(),
+        out_positions.data_ptr<int32_t>(),
+        static_cast<uint64_t>(rows * owner_width),
+        static_cast<uint32_t>(owner_width),
+        static_cast<uint32_t>(rows * shard_rank),
+        static_cast<uint32_t>(query_positions.numel()),
+        static_cast<uint32_t>(owner_width * shards),
+        static_cast<uint32_t>(topk),
+        static_cast<uint32_t>(__builtin_ctzll(page)),
+        static_cast<uint32_t>(__builtin_ctzll(shards)),
+        static_cast<uint32_t>(page - 1),
+        static_cast<uint32_t>(shards - 1),
+        static_cast<int32_t>(start * shards),
+    };
+    const auto stream = at::cuda::getCurrentCUDAStream(received.get_device());
+    launch_bounded_dsa_topk(params, rows, owner_width * shards, stream);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 }  // namespace torch_ext

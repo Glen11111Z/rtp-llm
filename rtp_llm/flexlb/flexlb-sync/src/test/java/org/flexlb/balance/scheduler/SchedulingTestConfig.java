@@ -9,6 +9,9 @@ import org.flexlb.config.SchedulerConfig;
 import org.flexlb.config.VictimStage;
 
 import java.util.EnumSet;
+import org.flexlb.testfixture.BatchSchedulingFixture;
+import org.flexlb.testfixture.PriorityQueueFixture;
+
 
 /**
  * Test-only builders for the public scheduler and dispatcher variants.
@@ -23,8 +26,7 @@ public final class SchedulingTestConfig {
     }
 
     public static FlexlbConfig newConfig() {
-        FlexlbConfig config = new FlexlbConfig();
-        config.getDispatcher().setMaxInflightPerPrefillWorker(2);
+        FlexlbConfig config = BatchSchedulingFixture.create();
         configureRequiredValues(config);
         return config;
     }
@@ -43,7 +45,7 @@ public final class SchedulingTestConfig {
         if (config.getDispatcher().getType() == DispatcherConfig.Type.BATCH) {
             return config.getDispatcher();
         }
-        DispatcherConfig batch = new DispatcherConfig();
+        DispatcherConfig batch = DispatcherConfig.batch();
         batch.setMaxInflightPerPrefillWorker(2);
         config.setDispatcher(batch);
         return batch;
@@ -51,7 +53,7 @@ public final class SchedulingTestConfig {
 
     public static SchedulerConfig useFifoQueue(FlexlbConfig config) {
         SchedulerConfig queue = activeQueueOrNew(config);
-        queue.setOrdering(new QueueOrderingConfig());
+        queue.setOrdering(QueueOrderingConfig.fifo());
         config.setScheduler(queue);
         return queue;
     }
@@ -64,10 +66,11 @@ public final class SchedulingTestConfig {
 
     public static DecisionPolicyConfig useFixedWindowDecision(FlexlbConfig config) {
         SchedulerConfig queue = activeQueueOrNew(config);
-        if (queue.getDecision().getType() == DecisionPolicyConfig.Type.FIXED_WINDOW) {
+        if (queue.getDecision().getType()
+                == DecisionPolicyConfig.Type.FIXED_WINDOW) {
             return queue.getDecision();
         }
-        DecisionPolicyConfig fixedWindow = new DecisionPolicyConfig();
+        DecisionPolicyConfig fixedWindow = DecisionPolicyConfig.fixedWindow();
         queue.setDecision(fixedWindow);
         config.setScheduler(queue);
         return fixedWindow;
@@ -75,10 +78,11 @@ public final class SchedulingTestConfig {
 
     public static DispatcherConfig useNonBatchDispatcher(FlexlbConfig config) {
         configureRequiredValues(config);
-        if (config.getDispatcher().getType() == DispatcherConfig.Type.NON_BATCH) {
+        if (config.getDispatcher().getType()
+                == DispatcherConfig.Type.NON_BATCH) {
             return config.getDispatcher();
         }
-        DispatcherConfig nonBatch = DispatcherConfig.nonBatch();
+        DispatcherConfig nonBatch = BatchSchedulingFixture.unpacedNonBatch();
         nonBatch.setMaxInflightPerPrefillWorker(64);
         config.setDispatcher(nonBatch);
         return nonBatch;
@@ -126,6 +130,13 @@ public final class SchedulingTestConfig {
 
     private static SchedulerConfig activeQueueOrNew(FlexlbConfig config) {
         configureRequiredValues(config);
-        return config.isQueue() ? config.getScheduler() : new SchedulerConfig();
+        return config.isQueue() ? config.getScheduler() : PriorityQueueFixture.singlePriorityQueue();
+    }
+
+public static SchedulerConfig usePrefillCostOrder(FlexlbConfig config) {
+        SchedulerConfig queue = useFifoQueue(config);
+        useSingleDecision(config);
+        config.getDispatcher().setPrefillCostOrder(true);
+        return queue;
     }
 }

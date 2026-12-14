@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import importlib
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 import torch
@@ -231,8 +233,11 @@ class Glm5Cmp:
         q_b_projection = get_weight_and_scale_from_linear(self.self_attn.q_b_proj)
         output_projection = get_weight_and_scale_from_linear(self.self_attn.o_proj)
         if self.has_indexer:
-            indexer_k_projection = get_weight_and_scale_from_linear(
-                self.self_attn.indexer.wk
+            indexer = self.self_attn.indexer
+            indexer_k_projection = (
+                get_weight_and_scale_from_linear(indexer.wk)
+                if indexer.packed_index_weight is None
+                else None
             )
             indexer_q_projection = get_weight_and_scale_from_linear(
                 self.self_attn.indexer.wq_b
@@ -448,6 +453,35 @@ class Glm5Cmp:
             event.record()
         return events
 
+    @staticmethod
+    def _begin_offload_selection(
+        plan: Any, implementation: Any, topk_indices: torch.Tensor
+    ) -> None:
+        sparse_op = implementation.fmha_impl
+        selection = sparse_op.translate_selection(topk_indices)
+        plan.runtime.begin(
+            selection,
+            request_keys=sparse_op.block_table[:, 0],
+            request_ids=sparse_op.mla_params.batch_indice_d[: selection.shape[0]],
+        )
+
+    def _write_offload_staged(
+        self,
+        plan: Any,
+        offload_writer: Any,
+        implementation: Any,
+        params: Any,
+        rows: int,
+    ) -> None:
+        write_ids = implementation._offload_write_ids
+        if self.layer_idx == 0 or write_ids is None or write_ids.shape != (rows,):
+            write_ids = offload_writer.pack_write_ids(params, rows)
+            implementation._offload_write_ids = write_ids
+        plan.runtime.write(
+            plan.storage_index,
+            offload_writer.staged_write(params, rows, backing_ids=write_ids),
+        )
+
     def mla_prologue(
         self,
         hidden_states: torch.Tensor,
@@ -468,14 +502,26 @@ class Glm5Cmp:
         attention = self.self_attn
         qkv_weight, qkv_scale = self._qkv_projection
         q_b_weight, q_b_scale = self._q_b_proj
-        mla_cache = kv_cache.kv_cache_base
-        if mla_cache.dtype != torch.uint8:
-            mla_cache = mla_cache.view(torch.uint8)
-        mla_cache = mla_cache.view(-1, 64, 656)
+        offload_plan = attention.offload_plan
+        offload_writer = attention.offload_writer
+        if offload_plan is not None:
+            if offload_writer is None:
+                raise RuntimeError("GLM5 CMP sparse KV offload requires offload_writer")
+            mla_cache, write_slots = offload_writer.staging_target(rows)
+        else:
+            mla_cache = kv_cache.kv_cache_base
+            if mla_cache.dtype != torch.uint8:
+                mla_cache = mla_cache.view(torch.uint8)
+            mla_cache = mla_cache.view(-1, 64, 656)
+            write_slots = params.slot_mapping
 
         if not self.has_indexer or reuse_topk_indices:
             if prev_topk_indices is None:
                 raise RuntimeError("reused Indexer path requires prior TopK indices")
+            if offload_plan is not None and offload_plan.begin:
+                self._begin_offload_selection(
+                    offload_plan, implementation, prev_topk_indices
+                )
             # Residual add + RMSNorm, then group-128 FP8 quantization for the
             # following attention projections.
             residual_out, _, hidden_fp8, hidden_scale = ops.add_norm_quant(
@@ -492,6 +538,8 @@ class Glm5Cmp:
                 qkv_weight,
                 qkv_scale,
             )
+            if offload_plan is not None and not offload_plan.begin:
+                offload_plan.runtime.prefetch(offload_plan.storage_index + 1)
             # Split the projection, RMSNorm and quantize Q/latent-KV, apply
             # RoPE to K-PE, and write the latent KV and K-PE to the MLA cache.
             q_fp8, q_scale, mla_cache = ops.qkv_rmsnorm_quant_rope_cached(
@@ -500,7 +548,7 @@ class Glm5Cmp:
                 attention.kv_a_layernorm.weight.data,
                 implementation._cos_sin_cache,
                 params.positions_d,
-                params.slot_mapping,
+                write_slots,
                 q_epsilon=float(attention.q_a_layernorm.variance_epsilon),
                 kv_epsilon=float(attention.kv_a_layernorm.variance_epsilon),
                 cache=mla_cache,
@@ -522,6 +570,10 @@ class Glm5Cmp:
                 implementation.weights[self.layer_idx][W.mla_kc],
                 out=q_for_sparse_mla,
             )
+            if offload_plan is not None:
+                self._write_offload_staged(
+                    offload_plan, offload_writer, implementation, params, rows
+                )
             return residual_out, q_for_sparse_mla, prev_topk_indices
 
         block_table = _page_block_table(indexer_fmha_impl.attn_inputs)
@@ -533,7 +585,8 @@ class Glm5Cmp:
             hidden_states.device
         )
         indexer = attention.indexer
-        if self._packed_head_gate_weight is None:
+        packed_index = indexer.packed_index_weight is not None
+        if not packed_index and self._packed_head_gate_weight is None:
             if _is_capturing():
                 raise RuntimeError("warm up head-gate weight packing before capture")
             # Pack the FP32 Head-Gate projection weight once for the CUDA
@@ -551,7 +604,6 @@ class Glm5Cmp:
         if indexer_cache.dtype != torch.uint8:
             indexer_cache = indexer_cache.view(torch.uint8)
         indexer_cache = indexer_cache.view(-1, 64, 1, 132)
-        indexer_k_weight, indexer_k_scale = self._indexer_k_projection
         indexer_q_weight, indexer_q_scale = self._indexer_q_projection
         # At long KV, paged Indexer scoring is heavy enough that overlapping it
         # with both main-query projections slows the critical path.
@@ -613,9 +665,14 @@ class Glm5Cmp:
                 self.input_layernorm.weight.data,
                 out=(residual_out, norm_out, hidden_fp8, hidden_scale),
                 epsilon=float(self.input_layernorm.variance_epsilon),
-                head_gate=gate_output,
-                notify_event=events.norm_to_indexer_k,
+                head_gate=None if packed_index else gate_output,
+                notify_event=None if packed_index else events.norm_to_indexer_k,
             )
+            if packed_index:
+                normalized_k, _ = indexer._project_normalized_index_k(
+                    norm_out, gate_out=gate_output
+                )
+                events.norm_to_indexer_k.record()
 
             # Run Q/KV-A projection and the independent Head-Gate linear
             # together; gate_output is raw Linear(norm), before Q-scale folding.
@@ -625,19 +682,20 @@ class Glm5Cmp:
                 qkv_weight,
                 qkv_scale,
                 out=projected,
-                head_gate_norm=norm_out,
+                head_gate_norm=None if packed_index else norm_out,
                 head_gate_weight=self._packed_head_gate_weight,
-                gate_output=gate_output,
+                gate_output=None if packed_index else gate_output,
             )
             # Split Q/KV-A, RMSNorm and quantize Q/latent-KV, apply K-PE RoPE,
-            # and write the latent KV plus K-PE into the paged MLA cache.
+            # and write the latent KV plus K-PE into the paged MLA cache (or
+            # private offload staging when sparse KV offload is enabled).
             q_fp8, q_scale, mla_cache = ops.qkv_rmsnorm_quant_rope_cached(
                 projected,
                 attention.q_a_layernorm.weight.data,
                 attention.kv_a_layernorm.weight.data,
                 implementation._cos_sin_cache,
                 params.positions_d,
-                params.slot_mapping,
+                write_slots,
                 out=(q_fp8, q_scale, mla_cache),
                 q_epsilon=float(attention.q_a_layernorm.variance_epsilon),
                 kv_epsilon=float(attention.kv_a_layernorm.variance_epsilon),
@@ -691,19 +749,26 @@ class Glm5Cmp:
                 events.norm_to_indexer_k.wait()
                 # Project Indexer-K, apply LayerNorm + RoPE + Hadamard + FP8
                 # quantization, and write K plus its scale to the paged cache.
-                ops.indexer_k_cache(
-                    hidden_fp8,
-                    hidden_scale,
-                    indexer_k_weight,
-                    indexer_k_scale,
-                    indexer.k_norm.weight.data,
-                    indexer.k_norm.beta.data,
-                    implementation._cos_sin_cache,
-                    params.positions_d,
-                    indexer_params.slot_mapping,
-                    indexer_cache,
-                    epsilon=float(indexer.k_norm.variance_epsilon),
-                )
+                if packed_index:
+                    key = indexer.indexer_op.apply_rope_and_rotate_k(
+                        normalized_k, params.positions_d
+                    )
+                    indexer.indexer_op.quant_k_only(key, indexer_kv_cache, indexer_params.slot_mapping)
+                else:
+                    indexer_k_weight, indexer_k_scale = self._indexer_k_projection
+                    ops.indexer_k_cache(
+                        hidden_fp8,
+                        hidden_scale,
+                        indexer_k_weight,
+                        indexer_k_scale,
+                        indexer.k_norm.weight.data,
+                        indexer.k_norm.beta.data,
+                        implementation._cos_sin_cache,
+                        params.positions_d,
+                        indexer_params.slot_mapping,
+                        indexer_cache,
+                        epsilon=float(indexer.k_norm.variance_epsilon),
+                    )
                 events.indexer_q_to_score.wait()
                 if serialize_score_after_q_path:
                     events.q_path_complete.wait()
@@ -716,11 +781,21 @@ class Glm5Cmp:
                     indexer_params,
                     indexer_implementation.attn_inputs,
                 )
+                if offload_plan is not None and offload_plan.begin:
+                    self._begin_offload_selection(
+                        offload_plan, implementation, topk_indices
+                    )
                 events.indexer_complete.record()
 
             events.indexer_complete.wait()
             events.side_streams_complete.record()
         events.side_streams_complete.wait()
+        if offload_plan is not None:
+            if not offload_plan.begin:
+                offload_plan.runtime.prefetch(offload_plan.storage_index + 1)
+            self._write_offload_staged(
+                offload_plan, offload_writer, implementation, params, rows
+            )
         return residual_out, q_for_sparse_mla, topk_indices
 
     def sparse_mla(
@@ -731,6 +806,17 @@ class Glm5Cmp:
         kv_cache: Any,
     ) -> torch.Tensor:
         implementation = self._attention_impl(fmha_impl)
+        plan = self.self_attn.offload_plan
+        if plan is not None:
+            view = plan.runtime.acquire(plan.storage_index)
+            if plan.begin:
+                plan.runtime.prefetch(plan.storage_index + 1)
+            output = implementation.fmha_impl.forward_resident(
+                query, view, layer_id=self.layer_idx
+            )
+            if plan.drain:
+                plan.runtime.drain()
+            return output
         cache = kv_cache.kv_cache_base
         if not implementation.fmha_impl.expects_paged_kv:
             cache = cache.view(-1, 1, cache.size(-1))
@@ -818,15 +904,21 @@ def should_enable_glm5_cmp(
     fmha_impl: Any,
     kv_cache: Any,
     force_reuse_topk_indices: bool = False,
+    offload_plans: Mapping[tuple[int, str], Any] = MappingProxyType({}),
 ) -> bool:
     """Return whether the complete model forward should use GLM5 CMP."""
     if layer_num <= 0:
         return False
 
     cmps = []
-    for layer in layers[:layer_num]:
+    for idx, layer in enumerate(layers[:layer_num]):
         layer_cmp = layer.cmp
         if layer_cmp is None or layer_cmp._disabled_reason is not None:
+            return False
+        if (idx, "default") in offload_plans and (
+            layer_cmp.self_attn.offload_plan is None
+            or layer_cmp.self_attn.offload_writer is None
+        ):
             return False
         cmps.append(layer_cmp)
     if len(cmps) != layer_num:
@@ -835,9 +927,16 @@ def should_enable_glm5_cmp(
     # Layer 0 must seed the request-local TopK indices reused by main-only layers.
     # It validates the dynamic attention contract shared by the complete model.
     cmp = cmps[0]
-    first_cache = (
-        kv_cache.get_layer_cache(0, "default") if kv_cache is not None else None
-    )
+    if kv_cache is None:
+        first_cache = None
+    elif (0, "default") in offload_plans:
+        first_cache = (
+            kv_cache.get_layer_cache(0, "indexer_kv")
+            if cmp.has_indexer and not force_reuse_topk_indices
+            else cmp.self_attn.offload_plan
+        )
+    else:
+        first_cache = kv_cache.get_layer_cache(0, "default")
     call_disabled_reason = (
         cmp._unsupported_reuse_call_reason(hidden_states, fmha_impl, first_cache)
         if force_reuse_topk_indices

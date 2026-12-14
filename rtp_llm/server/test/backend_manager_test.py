@@ -8,6 +8,7 @@ from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.config.server_config_setup import set_parallelism_config
 from rtp_llm.ops import (
     NcclCommConfig,
+    ParallelismConfig,
     RoleType,
     SpeculativeType,
     TaskType,
@@ -279,7 +280,9 @@ class BackendManagerServiceStartTest(unittest.TestCase):
             render_config=object(),
             eplb_config=object(),
             vit_config=object(),
-            py_hw_kernel_config=SimpleNamespace(glm5_cp_opt=False),
+            py_hw_kernel_config=SimpleNamespace(
+                glm5_cp_opt=False, glm5_cp_defer_padded_scatter=False
+            ),
         )
 
         engine_config = SimpleNamespace(
@@ -296,6 +299,7 @@ class BackendManagerServiceStartTest(unittest.TestCase):
                 use_deepep_moe=False, use_all_gather=False
             ),
             sp_config=SimpleNamespace(type=SpeculativeType.MTP),
+            active_draft_tokens_per_cycle=1,
             # Graph validation returns early when the master switch is off.
             hw_kernel_config=SimpleNamespace(
                 enable_cuda_graph=False,
@@ -386,6 +390,337 @@ class BackendManagerServiceStartTest(unittest.TestCase):
                 manager.start()
 
         create_engine.assert_not_called()
+
+    def test_start_rejects_kimi_k3_auto_moe_strategy_before_deepep_init(self):
+        for model_type in ("kimi_k3", "kimi_k31"):
+            with self.subTest(model_type=model_type):
+                manager, py_config, engine_config, _, engine = (
+                    self._manager_and_config()
+                )
+                parallel = ParallelismConfig()
+                parallel.world_size = parallel.tp_size = parallel.ep_size = 8
+                parallel.local_world_size = 8
+                parallel.role_type = RoleType.PDFUSION
+                py_config.parallelism_config = parallel
+                engine_config.parallelism_config = parallel
+                engine_config.collective_config = None
+                engine_config.runtime_config = SimpleNamespace(
+                    fifo_scheduler_config=SimpleNamespace(
+                        max_context_batch_size=1,
+                        max_batch_tokens_size=0,
+                        prefill_chunk_size=0,
+                    ),
+                    model_name="",
+                    use_batch_decode_scheduler=False,
+                )
+                engine_config.moe_config = SimpleNamespace(
+                    use_deepep_moe=True,
+                    use_all_gather=False,
+                    use_mori_ep=False,
+                    moe_strategy="auto",
+                )
+                model_config = SimpleNamespace(
+                    model_type=model_type,
+                    model_name=model_type,
+                    num_layers=2,
+                    max_seq_len=128,
+                    expert_num=8,
+                    task_type=TaskType.LANGUAGE_MODEL,
+                    attn_config=SimpleNamespace(tokens_per_block=16, is_causal=True),
+                )
+                with (
+                    patch(
+                        "rtp_llm.server.backend_manager.EngineConfig.create",
+                        return_value=engine_config,
+                    ),
+                    patch("rtp_llm.server.backend_manager.get_template_lifecycle"),
+                    patch("rtp_llm.server.backend_manager.init_distributed_environment"),
+                    patch(
+                        "rtp_llm.server.backend_manager.get_world_info",
+                        return_value=None,
+                    ),
+                    patch(
+                        "rtp_llm.server.backend_manager.ModelFactory.create_model_config",
+                        return_value=model_config,
+                    ),
+                    patch(
+                        "rtp_llm.server.backend_manager.ModelFactory.create_propose_model_config",
+                        return_value=None,
+                    ),
+                    patch(
+                        "rtp_llm.models_py.distributed.deepep_wrapper.init_deepep_wrapper"
+                    ) as init_deepep,
+                    patch(
+                        "rtp_llm.server.backend_manager.ModelFactory.from_model_configs",
+                        return_value=engine,
+                    ) as create_engine,
+                ):
+                    manager.py_env_configs = py_config
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        f"{model_type} requires --moe_strategy mega_moe or mega_moe_se, "
+                        "got 'auto'",
+                    ):
+                        manager.start()
+
+                init_deepep.assert_not_called()
+                create_engine.assert_not_called()
+
+    def test_start_accepts_kimi_k3_mega_moe_strategies_and_keeps_other_models_unaffected(
+        self,
+    ):
+        cases = (
+            ("kimi_k31", "mega_moe", False),
+            ("kimi_k31", "mega_moe_se", False),
+            ("qwen_2", "auto", True),
+        )
+        for model_type, strategy, expect_deepep in cases:
+            with self.subTest(model_type=model_type, strategy=strategy):
+                manager, py_config, engine_config, _, engine = (
+                    self._manager_and_config()
+                )
+                parallel = ParallelismConfig()
+                parallel.world_size = parallel.tp_size = parallel.ep_size = 8
+                parallel.local_world_size = 8
+                parallel.role_type = RoleType.PDFUSION
+                py_config.parallelism_config = parallel
+                engine_config.parallelism_config = parallel
+                engine_config.collective_config = None
+                engine_config.runtime_config = SimpleNamespace(
+                    fifo_scheduler_config=SimpleNamespace(
+                        max_context_batch_size=1,
+                        max_batch_tokens_size=0,
+                        prefill_chunk_size=0,
+                    ),
+                    model_name="",
+                    use_batch_decode_scheduler=False,
+                )
+                engine_config.moe_config = SimpleNamespace(
+                    use_deepep_moe=True,
+                    use_all_gather=False,
+                    use_mori_ep=False,
+                    moe_strategy=strategy,
+                )
+                model_config = SimpleNamespace(
+                    model_type=model_type,
+                    model_name=model_type,
+                    num_layers=2,
+                    max_seq_len=128,
+                    expert_num=8,
+                    task_type=TaskType.LANGUAGE_MODEL,
+                    attn_config=SimpleNamespace(tokens_per_block=16, is_causal=True),
+                )
+                with (
+                    patch(
+                        "rtp_llm.server.backend_manager.EngineConfig.create",
+                        return_value=engine_config,
+                    ),
+                    patch("rtp_llm.server.backend_manager.get_template_lifecycle"),
+                    patch("rtp_llm.server.backend_manager.init_distributed_environment"),
+                    patch(
+                        "rtp_llm.server.backend_manager.get_world_info",
+                        return_value=None,
+                    ),
+                    patch(
+                        "rtp_llm.server.backend_manager.ModelFactory.create_model_config",
+                        return_value=model_config,
+                    ),
+                    patch(
+                        "rtp_llm.server.backend_manager.ModelFactory.create_propose_model_config",
+                        return_value=None,
+                    ),
+                    patch(
+                        "rtp_llm.models_py.distributed.deepep_wrapper.init_deepep_wrapper"
+                    ) as init_deepep,
+                    patch(
+                        "rtp_llm.server.backend_manager.ModelFactory.from_model_configs",
+                        return_value=engine,
+                    ) as create_engine,
+                ):
+                    manager.py_env_configs = py_config
+                    manager.start()
+
+                if expect_deepep:
+                    init_deepep.assert_called_once_with(engine_config, model_config)
+                else:
+                    init_deepep.assert_not_called()
+                create_engine.assert_called_once()
+
+
+class BackendManagerGcHardeningTest(unittest.TestCase):
+    def test_serve_forever_aligns_full_gc_across_boundaries_and_restores_gc(self):
+        manager = BackendManager.__new__(BackendManager)
+        manager._shutdown_requested = MagicMock()
+        manager._shutdown_requested.is_set.return_value = False
+        wait_timeouts = []
+        # 7 active loop iterations, then shutdown event signaled during wait on iter 8.
+        wait_results = iter([False, False, False, False, False, False, False, True])
+
+        def fake_wait(timeout=None):
+            wait_timeouts.append(timeout)
+            return next(wait_results)
+
+        manager._shutdown_requested.wait.side_effect = fake_wait
+        manager.stop = Mock()
+
+        events = []
+        # Initial=10.0 (next=300.0); 100.0 (idle); 299.96 (idle, clamps next sleep to 0.04s);
+        # 305.0 (>=300 -> collect, next=600.0); 310.0 (no double-fire);
+        # 600.0 (exact boundary -> collect, next=900.0);
+        # 1205.0 (multi-interval skip -> single collect, next=1500.0); 1210.0 (no double-fire).
+        wall_times = iter([10.0, 100.0, 299.96, 305.0, 310.0, 600.0, 1205.0, 1210.0])
+
+        def record(name):
+            def _fn(*args, **kwargs):
+                events.append((name, args))
+
+            return _fn
+
+        with (
+            patch(
+                "rtp_llm.server.backend_manager.time.time",
+                side_effect=lambda: next(wall_times),
+            ),
+            patch("rtp_llm.server.backend_manager.gc.isenabled", return_value=True),
+            patch(
+                "rtp_llm.server.backend_manager.gc.collect",
+                side_effect=record("collect"),
+            ) as mock_collect,
+            patch(
+                "rtp_llm.server.backend_manager.gc.freeze",
+                side_effect=record("freeze"),
+            ) as mock_freeze,
+            patch(
+                "rtp_llm.server.backend_manager.gc.disable",
+                side_effect=record("disable"),
+            ) as mock_disable,
+            patch(
+                "rtp_llm.server.backend_manager.gc.enable",
+                side_effect=record("enable"),
+            ) as mock_enable,
+        ):
+            manager.serve_forever()
+
+        # Verify exact collect -> freeze -> disable startup ordering and full-GC cadence.
+        self.assertEqual(
+            events,
+            [
+                ("collect", ()),
+                ("freeze", ()),
+                ("disable", ()),
+                ("collect", ()),
+                ("collect", ()),
+                ("collect", ()),
+                ("enable", ()),
+            ],
+        )
+        mock_freeze.assert_called_once()
+        mock_disable.assert_called_once()
+        mock_enable.assert_called_once()
+        self.assertEqual(mock_collect.call_args_list, [(), (), (), ()])
+        self.assertEqual(len(wait_timeouts), 8)
+        self.assertAlmostEqual(wait_timeouts[0], 0.1, places=6)
+        self.assertAlmostEqual(wait_timeouts[2], 0.04, places=6)
+        manager.stop.assert_called_once()
+
+    def test_serve_forever_preserves_initially_disabled_gc(self):
+        for raise_in_loop in (False, True):
+            with self.subTest(raise_in_loop=raise_in_loop):
+                manager = BackendManager.__new__(BackendManager)
+                manager._shutdown_requested = MagicMock()
+                manager._shutdown_requested.is_set.return_value = False
+                if raise_in_loop:
+                    manager._shutdown_requested.wait.side_effect = RuntimeError(
+                        "wait boom"
+                    )
+                else:
+                    manager._shutdown_requested.wait.return_value = True
+                manager.stop = Mock()
+
+                events = []
+                with (
+                    patch(
+                        "rtp_llm.server.backend_manager.time.time", return_value=10.0
+                    ),
+                    patch(
+                        "rtp_llm.server.backend_manager.gc.isenabled",
+                        return_value=False,
+                    ),
+                    patch(
+                        "rtp_llm.server.backend_manager.gc.collect",
+                        side_effect=lambda: events.append("collect"),
+                    ),
+                    patch(
+                        "rtp_llm.server.backend_manager.gc.freeze",
+                        side_effect=lambda: events.append("freeze"),
+                    ),
+                    patch(
+                        "rtp_llm.server.backend_manager.gc.disable",
+                        side_effect=lambda: events.append("disable"),
+                    ),
+                    patch("rtp_llm.server.backend_manager.gc.enable") as mock_enable,
+                ):
+                    if raise_in_loop:
+                        with self.assertRaisesRegex(RuntimeError, "wait boom"):
+                            manager.serve_forever()
+                    else:
+                        manager.serve_forever()
+
+                self.assertEqual(events, ["collect", "freeze", "disable"])
+                mock_enable.assert_not_called()
+
+    def test_serve_forever_realigns_on_backward_wall_clock_jump(self):
+        manager = BackendManager.__new__(BackendManager)
+        manager._shutdown_requested = MagicMock()
+        manager._shutdown_requested.is_set.return_value = False
+        manager._shutdown_requested.wait.side_effect = [
+            False,
+            False,
+            False,
+            False,
+            True,
+        ]
+        manager.stop = Mock()
+
+        # Start at 500.0 (next=600.0); NTP step backward to 100.0 realigns next=300.0;
+        # 250.0 (still before 300.0); 300.0 fires aligned full GC (next=600.0); 310.0 idle.
+        wall_times = iter([500.0, 100.0, 250.0, 300.0, 310.0])
+        with (
+            patch(
+                "rtp_llm.server.backend_manager.time.time",
+                side_effect=lambda: next(wall_times),
+            ),
+            patch("rtp_llm.server.backend_manager.gc.isenabled", return_value=True),
+            patch("rtp_llm.server.backend_manager.gc.collect") as mock_collect,
+            patch("rtp_llm.server.backend_manager.gc.freeze"),
+            patch("rtp_llm.server.backend_manager.gc.disable"),
+            patch("rtp_llm.server.backend_manager.gc.enable") as mock_enable,
+        ):
+            manager.serve_forever()
+
+        self.assertEqual(mock_collect.call_args_list, [(), ()])
+        mock_enable.assert_called_once()
+        manager.stop.assert_called_once()
+
+    def test_serve_forever_restores_gc_when_loop_raises(self):
+        manager = BackendManager.__new__(BackendManager)
+        manager._shutdown_requested = MagicMock()
+        manager._shutdown_requested.is_set.side_effect = RuntimeError("poll boom")
+        manager.stop = Mock()
+
+        with (
+            patch("rtp_llm.server.backend_manager.time.time", return_value=10.0),
+            patch("rtp_llm.server.backend_manager.gc.isenabled", return_value=True),
+            patch("rtp_llm.server.backend_manager.gc.collect"),
+            patch("rtp_llm.server.backend_manager.gc.freeze"),
+            patch("rtp_llm.server.backend_manager.gc.disable"),
+            patch("rtp_llm.server.backend_manager.gc.enable") as mock_enable,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "poll boom"):
+                manager.serve_forever()
+
+        mock_enable.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

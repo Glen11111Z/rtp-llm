@@ -5,6 +5,8 @@ import ch.qos.logback.core.read.ListAppender;
 import org.flexlb.cache.domain.CacheMatchSource;
 import org.flexlb.cache.telemetry.CacheMetricsReporter;
 import org.flexlb.config.CacheMatchConfiguration;
+import org.flexlb.config.FlexlbConfig;
+import org.flexlb.config.LocalGlobalCacheMatchingConfig;
 import org.flexlb.config.ModelMetaConfig;
 import org.flexlb.dao.kvcm.KvcmHealthSnapshot;
 import org.flexlb.dao.kvcm.KvcmHealthState;
@@ -266,5 +268,24 @@ class CacheMatchFailoverManagerTest {
         ModelMetaConfig config = new ModelMetaConfig();
         config.putServiceRoute(route.getServiceId(), route);
         return kvcm(config, runtime -> runtime.getLocalStandby().setAutoSwitch(autoSwitch));
+    }
+
+    @Test
+    void reportsLocalGlobalCacheAsActiveSource() {
+        ModelMetaConfig modelMeta = mock(ModelMetaConfig.class);
+        when(modelMeta.getServiceRoutes()).thenReturn(java.util.List.of());
+        FlexlbConfig config = new FlexlbConfig();
+        config.setCacheMatching(new LocalGlobalCacheMatchingConfig());
+        CacheMatchConfiguration cacheConfig = new CacheMatchConfiguration(modelMeta, config);
+        CacheMetricsReporter reporter = mock(CacheMetricsReporter.class);
+
+        CacheMatchFailoverManager manager =
+                new CacheMatchFailoverManager(cacheConfig, mock(KvcmGrpcClient.class), reporter);
+
+        assertEquals(
+                CacheMatchSource.LOCAL_GLOBAL_CACHE,
+                manager.activeSource(),
+                "Failover manager must initialize activeSource to LOCAL_GLOBAL_CACHE when configured");
+        verify(reporter).reportActiveCacheMatchSource(CacheMatchSource.LOCAL_GLOBAL_CACHE);
     }
 }

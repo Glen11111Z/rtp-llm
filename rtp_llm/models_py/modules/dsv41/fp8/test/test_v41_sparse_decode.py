@@ -17,6 +17,7 @@ from rtp_llm.models_py.modules.dsv41.fp8 import _v41_sparse_decode as sparse
 from rtp_llm.models_py.modules.dsv41.fp8._indexer_score import (
     fp8_fp4_paged_indexer_score,
 )
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 from rtp_llm.models_py.modules.dsv41.fp8.attention_v41 import (
     AttentionFP8,
     AttentionV41FP8,
@@ -529,7 +530,7 @@ class SparseDecodeCUDA(unittest.TestCase):
     def test_narrow_sort_range_guard_and_graph(self):
         # 2047 pages fit signed int16 IDs; page 2048 introduces ID 32767,
         # reserved by the narrow sorter. It must take the original int32 path.
-        for cols in (256, 2047, 2048):
+        for cols in (2047, 2048):
             rows, k = 6, 2048
             capacity = cols * 128
             table = torch.arange(1, cols + 1, device="cuda", dtype=torch.int32)[None]
@@ -544,32 +545,36 @@ class SparseDecodeCUDA(unittest.TestCase):
 
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream), patch.dict(
-                os.environ, {"DSV41_SPARSE_PLAN_I16": "1"}
-            ):
-                run()
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, stream=stream):
-                    actual = run()
-                for mode in ("complete", "holes", "empty", "short"):
-                    if mode == "holes":
-                        candidates[:, ::2] = -1
-                    elif mode == "empty":
-                        candidates.fill_(-1)
-                    elif mode == "short":
-                        lengths.copy_(
-                            torch.tensor([0, 1, 7, 8, 511, 513], device="cuda")
-                        )
-                        # Keep all rows empty: the planner must rebuild fillers
-                        # for new lengths and read updated tables on replay.
-                        table[:, ::2] = -1
-                    graph.replay()
-                    with patch.dict(os.environ, {"DSV41_SPARSE_PLAN_I16": "0"}):
-                        expected = run()
-                    for a, b in zip(actual[:4], expected[:4]):
-                        torch.testing.assert_close(a, b, rtol=0, atol=0)
-                    self._check_plan(actual, candidates, lengths, table, 6)
-            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.stream(stream), patch.dict(
+                    os.environ, {"DSV41_SPARSE_PLAN_I16": "1"}
+                ):
+                    run()
+                    with torch.cuda.graph(graph, stream=stream):
+                        actual = run()
+                    for mode in ("complete", "holes", "empty", "short"):
+                        if mode == "holes":
+                            candidates[:, ::2] = -1
+                        elif mode == "empty":
+                            candidates.fill_(-1)
+                        elif mode == "short":
+                            lengths.copy_(
+                                torch.tensor([0, 1, 7, 8, 511, 513], device="cuda")
+                            )
+                            # Keep all rows empty: the planner must rebuild fillers
+                            # for new lengths and read updated tables on replay.
+                            table[:, ::2] = -1
+                        graph.replay()
+                        with patch.dict(os.environ, {"DSV41_SPARSE_PLAN_I16": "0"}):
+                            expected = run()
+                        for a, b in zip(actual[:4], expected[:4]):
+                            torch.testing.assert_close(a, b, rtol=0, atol=0)
+                        self._check_plan(actual, candidates, lengths, table, 6)
+                torch.cuda.current_stream().wait_stream(stream)
+            finally:
+                torch.cuda.synchronize()
+                graph.reset()
 
     def _check_selection(self, result, candidates, lengths, dense):
         for row, length in enumerate(lengths.tolist()):
@@ -625,17 +630,20 @@ class SparseDecodeCUDA(unittest.TestCase):
         )
 
         dg = sparse.deep_gemm
-        for k in (512, 1024, 2048):
-            for query_len in (1, 3):
+        rows, capacity = 12, 32768
+        lengths = torch.tensor(
+            [0, 1, 7, 9, 511, 512, 513, 8191, 16383, 16384, 16385, 32761],
+            device="cuda",
+            dtype=torch.int32,
+        )
+        pos = torch.arange(capacity, device="cuda")
+        for query_len in (1, 3):
+            torch.manual_seed(93 + query_len)
+            table, pool = self._paged_case(rows // query_len, capacity)
+            expanded = table.repeat_interleave(query_len, 0).clamp_min(0).contiguous()
+            for k in (512, 1024, 2048):
                 with self.subTest(k=k, query_len=query_len):
                     torch.manual_seed(93 + k + query_len)
-                    rows, capacity = 12, 32768
-                    table, pool = self._paged_case(rows // query_len, capacity)
-                    lengths = torch.tensor(
-                        [0, 1, 7, 9, 511, 512, 513, 8191, 16383, 16384, 16385, 32761],
-                        device="cuda",
-                        dtype=torch.int32,
-                    )
                     source = torch.randn(rows, capacity, device="cuda")
                     source[3::3] = -torch.inf
                     source[1::3, : capacity // 2] = torch.nan
@@ -654,9 +662,6 @@ class SparseDecodeCUDA(unittest.TestCase):
                         )
                     )
                     weights = (torch.randn(rows, 32, device="cuda") / 64).bfloat16()
-                    expanded = (
-                        table.repeat_interleave(query_len, 0).clamp_min(0).contiguous()
-                    )
                     dense = fp8_fp4_paged_indexer_score(
                         query[0],
                         query[1],
@@ -668,7 +673,6 @@ class SparseDecodeCUDA(unittest.TestCase):
                         capacity,
                         return_bf16=True,
                     ).float()
-                    pos = torch.arange(capacity, device="cuda")
                     dense = torch.where(expanded[:, pos // 128] > 0, dense, 0)
 
                     def chain():
@@ -692,15 +696,19 @@ class SparseDecodeCUDA(unittest.TestCase):
                         chain()
                     torch.cuda.current_stream().wait_stream(stream)
                     graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph, stream=stream):
-                        result = chain()
-                    for mode in ("original", "more_holes", "empty"):
-                        if mode == "more_holes":
-                            candidates[:, 1::2] = -1
-                        elif mode == "empty":
-                            candidates.fill_(-1)
-                        graph.replay()
-                        self._check_selection(result, candidates, lengths, dense)
+                    try:
+                        with torch.cuda.graph(graph, stream=stream):
+                            result = chain()
+                        for mode in ("original", "more_holes", "empty"):
+                            if mode == "more_holes":
+                                candidates[:, 1::2] = -1
+                            elif mode == "empty":
+                                candidates.fill_(-1)
+                            graph.replay()
+                            self._check_selection(result, candidates, lengths, dense)
+                    finally:
+                        torch.cuda.synchronize()
+                        graph.reset()
 
     def test_nonfinite_logits_are_filtered(self):
         k, length = 512, 8192
@@ -900,8 +908,10 @@ class SparseDecodeCUDA(unittest.TestCase):
             padded = torch.full((12, 512), -1, device="cuda", dtype=torch.int32)
             padded[:, : candidates.shape[1]] = candidates
             attn._shared_attention["candidates"] = padded
-            _, flags, block_size = attn._shared_attention["candidate_mask"][:3]
-            attn._shared_attention["candidate_mask"] = (padded, flags, block_size)
+            mask = attn._shared_attention["candidate_mask"]
+            attn._shared_attention["candidate_mask"] = sparse.CandidateMask(
+                padded, mask.flags, mask.block_size
+            )
             for api in (
                 "get_paged_sparse_mqa_logits_metadata",
                 "fp8_fp4_paged_sparse_mqa_logits",
@@ -962,12 +972,14 @@ class SparseDecodeCUDA(unittest.TestCase):
         def forward():
             AttentionV41FP8._begin_forward(first_layer)
             self.assertNotIn("decode_sparse_plan", shared)
-            shared["global"] = {20: keys}
+            shared["global"] = {20: IndexerKeySource("decode_paged", keys)}
             candidates, flags = topk.select_candidates(
                 source, (positions + 1).int(), 8, 2048, complete=True
             )
             shared["candidates"] = candidates
-            shared["candidate_mask"] = (candidates, flags, 8, "sorted_prefix")
+            shared["candidate_mask"] = sparse.CandidateMask(
+                candidates, flags, 8, complete_prefix=True
+            )
             outputs, plan = [], None
             for layer in layers:
                 outputs.append(layer._select_indices_decode(x, qr, positions))

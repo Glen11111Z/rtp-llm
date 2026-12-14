@@ -350,6 +350,9 @@ public class DefaultBatchDispatcher {
                     task.batchId(),
                     attempt.rpcInvocationStarted,
                     unexpectedFailure);
+            // The RPC will never complete through the observer on this path;
+            // settle the in-flight permit BEFORE notifying callbacks (idempotent).
+            task.permitReservation().settleIfNoRpcRegistered();
             if (attempt.rpcInvocationStarted) {
                 // Once invocation starts, cleanup is unsafe even if the
                 // exception escaped an otherwise defensive post-send path.
@@ -357,9 +360,6 @@ public class DefaultBatchDispatcher {
             } else {
                 failItems(task.items(), task.batchId(), unexpectedFailure, task.observer());
             }
-            // The RPC will never complete through the observer on this path;
-            // settle the in-flight permit (idempotent).
-            task.permitReservation().settleIfNoRpcRegistered();
         }
     }
 
@@ -375,12 +375,17 @@ public class DefaultBatchDispatcher {
             request = buildBatchRequest(batchId, items);
         } catch (Exception e) {
             Logger.error("Failed to build FlexLB batch request batchId: {}", batchId, e);
-            failItems(items, batchId, "Batch request build failed: " + e.getMessage(), observer);
-            // No RPC was invoked; no completion observer will ever run. The
-            // task wrapper's settle also covers this, but settling here makes
-            // the ownership explicit (exactly-once via phase CAS).
+            // No RPC was invoked; no completion observer will ever run. Release
+            // the admission permit BEFORE invoking observers so callbacks
+            // reacting to NOT_SENT can immediately re-admit (exactly-once via phase CAS).
             task.permitReservation().settleIfNoRpcRegistered();
+            failItems(items, batchId, "Batch request build failed: " + e.getMessage(), observer);
             return;
+        }
+
+        // The outbound message now owns the input it needs, including during transport retries.
+        for (ScheduledRequest item : items) {
+            item.ctx().setGenerateInputPb(null);
         }
 
         // 2. Log dispatch
@@ -415,22 +420,22 @@ public class DefaultBatchDispatcher {
             attempt.rpcInvocationStarted = true;
             rpcFuture = grpcClient.batchEnqueueAsync(prefillIp, prefillGrpcPort, request);
         } catch (Throwable invocationFailure) {
+            // No observer was registered; settle the permit BEFORE notifying
+            // callbacks (idempotent with the task wrapper's finally).
+            task.permitReservation().settleIfNoRpcRegistered();
             // Once client invocation starts, a synchronous exception does not
             // prove that no bytes were written. Treat it as ambiguous. The
             // delivery state is uncertain post-invocation; do NOT relabel it
             // as NOT_SENT.
             markUncertain(items, batchId, invocationFailure, observer);
-            // No observer was registered; settle the permit now (idempotent
-            // with the task wrapper's finally).
-            task.permitReservation().settleIfNoRpcRegistered();
             return;
         }
         if (rpcFuture == null) {
+            task.permitReservation().settleIfNoRpcRegistered();
             RuntimeException missingFuture =
                     new RuntimeException(
                             "EnqueueBatch client returned null future after invocation");
             markUncertain(items, batchId, missingFuture, observer);
-            task.permitReservation().settleIfNoRpcRegistered();
             return;
         }
         // Increment while this dispatch still owns its admission permit. That
@@ -564,8 +569,7 @@ public class DefaultBatchDispatcher {
                     "generateInputPb is missing for request " + item.requestId());
         }
         EngineRpcService.GenerateInputPB.Builder input =
-                EngineRpcService.GenerateInputPB.newBuilder();
-        input.mergeFrom(generateInput);
+                GenerateInputPayload.parse(generateInput).toWireBuilder();
         if (!Objects.equals(RequestId.parse(input), item.requestId())) {
             throw new IllegalArgumentException(
                     "request_id mismatch between schedule request and GenerateInputPB");
@@ -914,13 +918,16 @@ public class DefaultBatchDispatcher {
                                                         bytes,
                                                         maxInflightBytes,
                                                         inflightPayloadBytes.get());
+                                                // No RPC, no observer: settle count and bytes BEFORE
+                                                // invoking observers, matching the RPC completion
+                                                // contract so callbacks reacting to NOT_SENT can
+                                                // immediately re-admit.
+                                                settleIfNoRpcRegistered();
                                                 failItems(
                                                         items,
                                                         batchId,
                                                         "in-flight payload byte budget exhausted",
                                                         observer);
-                                                // No RPC, no observer: settle count and bytes.
-                                                settleIfNoRpcRegistered();
                                                 return;
                                             }
                                             doDispatch(

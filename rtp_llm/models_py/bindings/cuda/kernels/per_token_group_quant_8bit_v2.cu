@@ -387,11 +387,7 @@ __global__ void per_token_group_quant_8bit_kernel(const T* __restrict__ input,
             float2 y_scale_repeated = {y_scale, y_scale};
 
             if (lane_id == 0) {
-                if constexpr (PRESERVE_SILU_MUL_ROUNDING) {
-                    *scale_output = static_cast<uint8_t>(static_cast<int>(log2f(y_scale_inv)) + 127);
-                } else {
-                    *scale_output = extract_required_scale_format<SCALE_UE8M0>(y_scale_inv);
-                }
+                *scale_output = extract_required_scale_format<SCALE_UE8M0>(y_scale_inv);
             }
 
             int4 output_buf;

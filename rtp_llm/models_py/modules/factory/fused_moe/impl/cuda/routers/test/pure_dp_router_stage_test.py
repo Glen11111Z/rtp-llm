@@ -25,7 +25,7 @@ from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.pure_dp_route
     PureDpRouterFp8PerBlock,
 )
 from rtp_llm.ops import MoeConfig, NcclCommConfig, ParallelismConfig
-from rtp_llm.test.utils.port_util import PortsContext
+from rtp_llm.test.utils.port_util import PortManager
 
 
 def _inputs(pp_rank, dp_rank, device):
@@ -42,7 +42,7 @@ def _inputs(pp_rank, dp_rank, device):
     return x, weights, ids
 
 
-def _worker(rank, pp_size, nccl_port):
+def _run_stage(rank, pp_size, nccl_port):
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     parallel = ParallelismConfig()
@@ -74,6 +74,14 @@ def _worker(rank, pp_size, nccl_port):
         _check_router(parallel, device)
     finally:
         destroy_distributed_environment()
+
+
+def _worker(rank, port_pp2, port_pp1):
+    # Run pp_size=2 across all 4 ranks first, then reuse ranks 0-1 for pp_size=1
+    # without spawning a second Python/CUDA process pool.
+    _run_stage(rank, 2, port_pp2)
+    if rank < 2:
+        _run_stage(rank, 1, port_pp1)
 
 
 def _check_router(parallel, device):
@@ -129,11 +137,13 @@ def _check_router(parallel, device):
 
 class PureDPStageTest(TestCase):
     def test_stage_communication_with_and_without_pp(self):
-        for pp_size in (1, 2):
-            with self.subTest(pp_size=pp_size), PortsContext() as ports:
-                mp.spawn(
-                    _worker, args=(pp_size, ports[0]), nprocs=pp_size * 2, join=True
-                )
+        port_manager = PortManager()
+        ports, locks = port_manager.get_consecutive_ports(24)
+        try:
+            mp.spawn(_worker, args=(ports[0], ports[12]), nprocs=4, join=True)
+        finally:
+            for lock in locks:
+                lock.__exit__(None, None, None)
 
 
 if __name__ == "__main__":

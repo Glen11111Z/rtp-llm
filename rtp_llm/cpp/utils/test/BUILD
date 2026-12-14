@@ -18,6 +18,7 @@ cc_test(
         "//rtp_llm/cpp/utils:async_profile_trace",
         "@havenask//aios/autil:json",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -25,6 +26,7 @@ cc_test(
     srcs = ["AsyncProfilingScopeTest.cc"],
     copts = copts(),
     deps = google_test_deps + ["//rtp_llm/cpp/utils:async_profiling_scope"],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -33,6 +35,7 @@ cc_test(
     copts = copts(),
     deps = google_test_deps + ["//rtp_llm/cpp/utils:serving_device_health"],
     linkopts = ["-pthread"],
+    env = {"GPU_COUNT": "0"},
 )
 
 test_deps = [
@@ -52,6 +55,7 @@ cc_test(
         "//rtp_llm/cpp/cache:block_ref_counter",
         "//rtp_llm/cpp/utils:core_utils",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -64,6 +68,7 @@ cc_test(
     deps = test_deps + ["//rtp_llm/cpp/utils:lru_cache"],
     env = {
         "TEST_USING_DEVICE": "CUDA",
+        "GPU_COUNT": "0",
     },
 
 )
@@ -78,6 +83,7 @@ cc_test(
     deps = test_deps,
     env = {
         "TEST_USING_DEVICE": "CUDA",
+        "GPU_COUNT": "0",
     },
 )
 
@@ -93,6 +99,7 @@ cc_test(
     deps = test_deps,
     env = {
         "TEST_USING_DEVICE": "CUDA",
+        "GPU_COUNT": "0",
     },
 )
 
@@ -105,6 +112,7 @@ cc_test(
     deps = google_test_deps + ["//rtp_llm/cpp/utils:linear_blocks_util"],
     env = {
         "TEST_USING_DEVICE": "CUDA",
+        "GPU_COUNT": "0",
     },
 )
 
@@ -115,6 +123,7 @@ cc_test(
     ],
     copts = copts(),
     deps = google_test_deps + ["//rtp_llm/cpp/utils:device_pin"],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -122,6 +131,7 @@ cc_test(
     srcs = ["TorchCudaOomTest.cc"],
     copts = copts(),
     deps = google_test_deps + ["//rtp_llm/cpp/utils:torch_cuda_oom"],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -130,6 +140,7 @@ cc_test(
     copts = copts(),
     deps = google_test_deps + ["//rtp_llm/cpp/utils:torch_cuda_oom"],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -137,6 +148,7 @@ cc_test(
     srcs = ["AccessLoggerTest.cc"],
     deps = google_test_deps + ["//rtp_llm/cpp/utils:core_utils"],
     copts = copts(),
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_import(
@@ -156,4 +168,5 @@ cc_test(
     deps = google_test_deps + [
         "//rtp_llm/cpp/utils:signal_utils",
     ] + cuda13_torch_link_deps,
+    env = {"GPU_COUNT": "0"},
 )

@@ -61,13 +61,13 @@ private:
     absl::Status abortIfFailed(bool step_flag, const std::string& where);
     bool         runCheck(const AccuracyScenario& scenario, const std::string& scenario_base_name);
     absl::StatusOr<std::vector<std::string>> listCandidates(const py::object& recorder, const std::string& phase);
-    absl::Status                             forward(const py::object&                     recorder,
-                                                     const std::string&                    scenario_base_name,
-                                                     const std::string&                    impl_name,
-                                                     const std::string&                    phase,
-                                                     const std::vector<GenerateStreamPtr>& active_streams,
-                                                     const std::vector<size_t>&            active_seq_ids,
-                                                     bool                                  build_streams_flag);
+    __attribute__((visibility("default"))) absl::Status forward(const py::object&                     recorder,
+                                                              const std::string&                    scenario_base_name,
+                                                              const std::string&                    impl_name,
+                                                              const std::string&                    phase,
+                                                              const std::vector<GenerateStreamPtr>& active_streams,
+                                                              const std::vector<size_t>&            active_seq_ids,
+                                                              bool                                  build_streams_flag);
 
     const ModelConfig&       model_config_;
     const RuntimeConfig&     runtime_config_;

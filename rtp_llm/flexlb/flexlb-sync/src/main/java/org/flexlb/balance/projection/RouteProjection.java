@@ -84,7 +84,7 @@ public final class RouteProjection {
 
     /** Apply one observed worker admission wait without inventing a release duration. */
     private static CandidateView applyAdmissionPolicy(
-            QueueSnapshot queue, CandidateView candidate) {
+            QueueSnapshot queue, CandidateView candidate, int probePriority, long planningAtMs) {
         QueueSnapshot.AdmissionBlock observation = queue.admissionBlock();
         if (!queue.queueScheduling()
                 || observation == null
@@ -93,28 +93,36 @@ public final class RouteProjection {
                         && !candidate.engineWorkUnmodeled())) {
             return candidate;
         }
+        AdmissionBlockSemantics semantics = observation.semantics();
         if (candidate.engineWorkUnmodeled()) {
+            if (semantics.afterProbe() == AfterProbeAdmission.INDEPENDENT) {
+                return candidate;
+            }
             return copyAdmissionResult(
                     candidate,
                     Candidate.State.BLOCKED,
                     Candidate.UNKNOWN,
-                    observation.semantics().blockedDetail(),
-                    blockerRole(observation.semantics()));
+                    semantics.blockedDetail(),
+                    blockerRole(semantics));
         }
 
         return switch (candidate.initialHeadDisposition()) {
             case TERMINAL_PRUNED -> candidate;
             case BEFORE_PROBE ->
-                    copyAdmissionResult(
-                            candidate,
-                            Candidate.State.BLOCKED,
-                            Candidate.UNKNOWN,
-                            observation.semantics().blockedDetail(),
-                            blockerRole(observation.semantics()));
+                    semantics.afterProbe() == AfterProbeAdmission.INDEPENDENT
+                                    && (!observation.priorityOrdering()
+                                            || canBypassPredecessors(queue, probePriority, planningAtMs))
+                            ? candidate
+                            : copyAdmissionResult(
+                                    candidate,
+                                    Candidate.State.BLOCKED,
+                                    Candidate.UNKNOWN,
+                                    semantics.blockedDetail(),
+                                    blockerRole(semantics));
             case NONE ->
                     throw new IllegalStateException(
                             "admission-blocked ACTIVE head was not projected");
-            case AFTER_PROBE -> applyAfterProbeAdmission(observation.semantics(), candidate);
+            case AFTER_PROBE -> applyAfterProbeAdmission(semantics, candidate);
         };
     }
 
@@ -137,8 +145,20 @@ public final class RouteProjection {
 
     private static RoleType blockerRole(AdmissionBlockSemantics semantics) {
         return semantics.afterProbe() == AfterProbeAdmission.UNAVAILABLE
+                        || semantics.afterProbe() == AfterProbeAdmission.INDEPENDENT
                 ? semantics.blockerRole()
                 : null;
+    }
+
+    private static boolean canBypassPredecessors(
+            QueueSnapshot queue, int probePriority, long planningAtMs) {
+        long nowMs = Math.max(queue.capturedAtMs(), planningAtMs);
+        for (GroupPlanner.Item item : queue.activeItems()) {
+            if (item.expiresAtMs() > nowMs && item.priority() > probePriority) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static CandidateView applyAfterProbeAdmission(
@@ -158,6 +178,7 @@ public final class RouteProjection {
                             Candidate.UNKNOWN,
                             semantics.afterProbeDetail(),
                             blockerRole(semantics));
+            case INDEPENDENT -> candidate;
         };
     }
 
@@ -258,7 +279,8 @@ public final class RouteProjection {
      */
     public enum AfterProbeAdmission {
         BLOCKED,
-        UNAVAILABLE
+        UNAVAILABLE,
+        INDEPENDENT
     }
 
     /**
@@ -411,11 +433,11 @@ public final class RouteProjection {
     /**
      * Queue and committed work captured under one ownership lock.
      */
-    public record Inputs(QueueSnapshot queue, WorkSnapshot work, long ownershipVersion) {
-
-        public Inputs(QueueSnapshot queue, WorkSnapshot work) {
-            this(queue, work, 0L);
-        }
+    public record Inputs(
+            QueueSnapshot queue,
+            WorkSnapshot work,
+            long ownershipVersion,
+            QueuePrefixCache prefixCache) {
 
         public Inputs {
             // Committed work may reuse an older clock base while its ownership
@@ -427,6 +449,41 @@ public final class RouteProjection {
             if (ownershipVersion < 0L) {
                 throw new IllegalArgumentException("ownershipVersion must be non-negative");
             }
+            if (prefixCache == null) {
+                prefixCache = new QueuePrefixCache();
+            }
+        }
+
+        public Inputs(QueueSnapshot queue, WorkSnapshot work) {
+            this(queue, work, 0L, new QueuePrefixCache());
+        }
+
+        public Inputs(QueueSnapshot queue, WorkSnapshot work, long ownershipVersion) {
+            this(queue, work, ownershipVersion, new QueuePrefixCache());
+        }
+
+        /**
+         * Estimate routing cost without treating temporary Prefill pressure as a slower engine.
+         * The actual worker still uses its live queue and admission limits at delivery.
+         */
+        public Inputs forBlockedRoutingRank() {
+            var limits = queue.constraints();
+            var rankingLimits =
+                    new GroupPlanner.Constraints(
+                            limits.maxRequests(),
+                            limits.batchTokenCapacity(),
+                            Long.MAX_VALUE,
+                            limits.predictedExecutionBudgetMs(),
+                            limits.collectionWindowMs());
+            var rankingQueue =
+                    new QueueSnapshot(
+                            queue.capturedAtMs(),
+                            queue.queueScheduling(),
+                            queue.ordering(),
+                            rankingLimits,
+                            queue.activeItems(),
+                            null);
+            return new Inputs(rankingQueue, work, ownershipVersion);
         }
     }
 
@@ -465,8 +522,9 @@ public final class RouteProjection {
                             inputs.work(),
                             evaluator,
                             deliveryProjection,
-                            planningAtMs);
-            return applyAdmissionPolicy(inputs.queue(), candidate);
+                            planningAtMs,
+                            inputs.prefixCache());
+            return applyAdmissionPolicy(inputs.queue(), candidate, priority, planningAtMs);
         }
     }
 }

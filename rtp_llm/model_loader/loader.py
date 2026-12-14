@@ -1,16 +1,32 @@
+import dataclasses
+import enum
+import functools
 import gc
 import json
 import logging
+import operator
 import os
 import time
 from collections import OrderedDict
-from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from collections.abc import Iterable as AbcIterable
+from collections.abc import Mapping as AbcMapping
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import safetensors
 import torch
 import torch.nn.functional as F
 from rtp_llm.config.model_config import ModelConfig
-from rtp_llm.config.quant_config import Fp8PerChannelCompressedQuantConfig
+from rtp_llm.config.quant_config import QuantizationConfig
 from rtp_llm.lora.lora_weights import LoRAWeights
 from rtp_llm.model_loader.ffn_weight import iter_stacked_moe_weights
 from rtp_llm.model_loader.load_config import LoadConfig, LoadMethod
@@ -33,8 +49,105 @@ from rtp_llm.utils.module_util import has_module
 from rtp_llm.utils.time_util import timer_wrapper
 from rtp_llm.utils.util import check_with_info
 
+_INLINE_FP8_EMPTY_CACHE_INTERVAL = 16
+_INLINE_FP8_GC_INTERVAL = 32
+_INLINE_FP8_TENSOR_CHECK_INTERVAL = 512
+_INLINE_FP8_MIN_FREE_BYTES = 48 * 1024**3
+
+
+def _attr_or_none(obj: Any, name: str) -> Any:
+    try:
+        return operator.attrgetter(name)(obj)
+    except AttributeError:
+        return None
+
+
+def _callable_sig(value: Any, _seen: set[int]) -> Any:
+    try:
+        qual = value.__qualname__
+    except AttributeError:
+        return repr(value)
+    closure, defaults, kwdefaults, bound_self = (
+        _attr_or_none(value, n)
+        for n in ("__closure__", "__defaults__", "__kwdefaults__", "__self__")
+    )
+    extras = (defaults, kwdefaults, bound_self)
+    if closure is None and all(e is None for e in extras):
+        return qual
+    cells = tuple(_normalize_sig_value(c.cell_contents, _seen) for c in closure or ())
+    return (
+        qual,
+        cells,
+        *(None if e is None else _normalize_sig_value(e, _seen) for e in extras),
+    )
+
+
+def _normalize_sig_value(value: Any, _seen: Optional[set[int]] = None) -> Any:
+    match value:
+        case None | bool() | int() | float() | str() | bytes():
+            return (type(value).__name__, value)
+        case torch.dtype():
+            return ("dtype", str(value))
+        case enum.Enum():
+            return (type(value).__name__, _normalize_sig_value(value.value, _seen))
+    if _seen is None:
+        _seen = set()
+    obj_id = id(value)
+    if obj_id in _seen:
+        return "<cycle>"
+    _seen.add(obj_id)
+    try:
+        match value:
+            case tuple() | list() | set() | frozenset():
+                items = [_normalize_sig_value(v, _seen) for v in value]
+                if type(value) in (set, frozenset):
+                    items.sort(key=repr)
+                return (type(value).__name__, tuple(items))
+            case AbcMapping():
+                items = (
+                    (_normalize_sig_value(k, _seen), _normalize_sig_value(v, _seen))
+                    for k, v in value.items()
+                )
+                return ("dict", tuple(sorted(items, key=lambda kv: repr(kv[0]))))
+            case functools.partial():
+                return (
+                    "partial",
+                    _callable_sig(value.func, _seen),
+                    tuple(_normalize_sig_value(a, _seen) for a in value.args),
+                    _normalize_sig_value(value.keywords, _seen),
+                )
+        if callable(value):
+            return _callable_sig(value, _seen)
+        if dataclasses.is_dataclass(value):
+            attrs = {
+                f.name: operator.attrgetter(f.name)(value)
+                for f in sorted(dataclasses.fields(value), key=lambda f: f.name)
+            }
+            return (type(value).__name__, _normalize_sig_value(attrs, _seen))
+        model_fields = _attr_or_none(type(value), "model_fields")
+        if model_fields is not None:
+            attrs = {name: _attr_or_none(value, name) for name in sorted(model_fields)}
+            return (type(value).__name__, _normalize_sig_value(attrs, _seen))
+        obj_dict = _attr_or_none(value, "__dict__")
+        if obj_dict is not None:
+            attrs = {
+                k: v
+                for k, v in obj_dict.items()
+                if not k.startswith("_") and not callable(v)
+            }
+            return (type(value).__name__, _normalize_sig_value(attrs, _seen))
+        return (type(value).__name__, repr(value))
+    finally:
+        _seen.discard(obj_id)
+
+
+_RAW_SHAPE_TYPES = (tuple, list, torch.Size)
+_RAW_DTYPE_TYPES = (torch.dtype, str)
+
 
 class ModelLoader:
+    _weights_info: Optional[ModelDeployWeightInfo] = None
+
     WeightInfo = NamedTuple(
         "WeightInfo",
         [
@@ -53,6 +166,7 @@ class ModelLoader:
         load_method: LoadMethod = LoadMethod.AUTO,
         force_cpu_load_weights: bool = False,
         moe_pure_tp_preshard: bool = False,
+        repeat_layer_weights: bool = False,
     ):
         self.model_config = model_config
         self._task_type = model_config.task_type
@@ -60,7 +174,9 @@ class ModelLoader:
         # Some callers construct partial configs (and unit-test loaders bypass
         # __init__ entirely); a missing quant_config simply disables the
         # load-time W8A8 path.
-        self._load_time_w8a8 = is_load_time_w8a8(getattr(model_config, "quant_config", None))
+        self._load_time_w8a8 = is_load_time_w8a8(
+            _attr_or_none(model_config, "quant_config")
+        )
         if self._load_time_w8a8:
             if load_method not in (LoadMethod.AUTO, LoadMethod.SCRATCH):
                 raise ValueError(
@@ -103,6 +219,7 @@ class ModelLoader:
             exported_device=get_current_device(),
             force_cpu_load_weights=force_cpu_load_weights,
             moe_pure_tp_preshard=moe_pure_tp_preshard,
+            repeat_layer_weights=repeat_layer_weights,
         )
         if self._load_time_w8a8 and self._load_config.merge_lora:
             raise ValueError("load-time W8A8 does not support merging LoRA")
@@ -190,7 +307,17 @@ class ModelLoader:
         self._load_config.database.remove_lora(adapter_name)
         return lora_weights
 
+    def _repeat_layer_weights_enabled(self) -> bool:
+        try:
+            return bool(self._load_config.repeat_layer_weights)
+        except AttributeError:
+            return False
+
     def dump_weight_as_ft_style(self, device: str, output_dir: str):
+        check_with_info(
+            not self._repeat_layer_weights_enabled(),
+            "dump_weight_as_ft_style does not support repeat_layer_weights",
+        )
         check_with_info(
             not self._load_config.is_ft_style_weight,
             "dump_weight_as_ft_style only support non-ft-style weight",
@@ -280,6 +407,11 @@ class ModelLoader:
 
     @timer_wrapper(description="load_from_ft_style")
     def _load_from_ft_style(self, device: str):
+        if self._repeat_layer_weights_enabled():
+            logging.warning(
+                "repeat_layer_weights is not supported for pre-sharded ft_style checkpoints; "
+                "loading all layers normally"
+            )
         num_layers = self._load_config.num_layers
         tp_rank = self._load_config.tp_rank
         dp_rank = self._load_config.dp_rank
@@ -446,14 +578,14 @@ class ModelLoader:
             return False
         else:
             free_mem = device_mem_info.free / (1024.0**2)
-        if self._is_online_ptpc():
-            # Online PTPC with inline FP8: MoE expert weights are quantized
+        if self._is_online_ptpc() or self._is_online_per_block_fp8():
+            # Online PTPC / FP8_PER_BLOCK with inline FP8: MoE expert weights are quantized
             # per-expert during loading (no BF16 peak for MoE), but dense
             # weights (attention, embedding, shared experts) still load as
             # BF16 then quantize to FP8, requiring ~2x peak for that portion.
             model_mem_bytes = non_expert_mem * 2 + expert_mem
             logging.info(
-                "online PTPC with inline FP8: non-expert weights use a 2x "
+                "online FP8 with inline quantization: non-expert weights use a 2x "
                 "BF16 conversion peak; routed experts are quantized inline"
             )
         elif self._is_online_quant_without_inline():
@@ -481,12 +613,174 @@ class ModelLoader:
         return (free_mem - model_mem) > transient_mem
 
     @staticmethod
+    def _tensor_meta(database: Any, tensor_name: str) -> Optional[Tuple[Any, Any]]:
+        if database is None:
+            return None
+        try:
+            if database.has_tensor(tensor_name) is not True:
+                return None
+        except Exception:
+            return None
+
+        def probe(method: str) -> Any:
+            try:
+                return operator.attrgetter(method)(database)(tensor_name)
+            except Exception:
+                return None
+
+        raw_shape, raw_dtype = probe("get_tensor_shape"), probe("get_tensor_type")
+        return (
+            (
+                tuple(int(d) for d in raw_shape)
+                if type(raw_shape) in _RAW_SHAPE_TYPES
+                else None
+            ),
+            str(raw_dtype) if type(raw_dtype) in _RAW_DTYPE_TYPES else None,
+        )
+
+    def _component_archetype_signature(
+        self, component: WeightModule, layer_id: int
+    ) -> Tuple[Any, ...]:
+        database = self._load_config.database
+        ckpt_templates = []
+        for ckpt_w in component.weights or ():
+            try:
+                meta = self._tensor_meta(database, ckpt_w.tensor_name(layer_id))
+            except Exception:
+                meta = None
+            ckpt_templates.append(
+                (
+                    _attr_or_none(ckpt_w, "name"),
+                    _normalize_sig_value(_attr_or_none(ckpt_w, "merge_fun")),
+                    meta,
+                )
+            )
+
+        expanded_meta: List[Any] = []
+        try:
+            tensor_names = component.get_tensor_names(layer_id, self._load_config)
+            match tensor_names:
+                case AbcIterable():
+                    expanded_meta = [
+                        self._tensor_meta(database, t) for t in sorted(tensor_names)
+                    ]
+        except Exception:
+            expanded_meta = []
+
+        match component.sub_weights:
+            case AbcMapping():
+                sub_sig: Any = tuple(
+                    (str(k), self._component_archetype_signature(v, layer_id))
+                    for k, v in sorted(component.sub_weights.items())
+                )
+            case list() | tuple() if component.sub_weights:
+                sub_sig = tuple(
+                    self._component_archetype_signature(v, layer_id)
+                    for v in component.sub_weights
+                )
+            case _:
+                sub_sig = None
+
+        return (
+            type(component).__name__,
+            component.name,
+            str(component.data_type),
+            component.resident_device,
+            tuple(sorted((component.resident_output_devices or {}).items())),
+            tuple(component.additional_output_names or ()),
+            bool(component.is_moe_weight),
+            component.inline_fp8_mode,
+            component.group_size,
+            bool(component.stacked_ckpt_keys),
+            _normalize_sig_value(component.config),
+            _normalize_sig_value(component.process_fun),
+            _normalize_sig_value(component.split_func),
+            tuple(ckpt_templates),
+            tuple(expanded_meta),
+            sub_sig,
+        )
+
+    def _layer_archetype_signature(self, layer_id: int) -> Tuple[Any, ...]:
+        layer_weights = self._model_weights_info.layer_weights[layer_id]
+        match layer_weights:
+            case WeightModule():
+                modules: Iterable[WeightModule] = [layer_weights]
+            case _:
+                modules = layer_weights
+        comp_sigs = tuple(
+            self._component_archetype_signature(component, layer_id)
+            for weight in modules
+            for component in weight.get_components()
+        )
+        is_moe = layer_id in (self._load_config.moe_layer_index or ())
+        selected_experts: Tuple[int, ...] = ()
+        expert_num = int(self._load_config.expert_num or 0)
+        if is_moe and expert_num > 0:
+            try:
+                selected_experts = tuple(
+                    int(e)
+                    for e in self._load_config.get_selected_experts(
+                        layer_id, expert_num
+                    )
+                )
+            except AttributeError:
+                selected_experts = ()
+        return (comp_sigs, is_moe, selected_experts)
+
+    def _build_repeat_layer_plan(self) -> Tuple[List[int], Dict[int, int]]:
+        load_config = _attr_or_none(self, "_load_config")
+        if load_config is None:
+            return [], {}
+        if not (
+            self._repeat_layer_weights_enabled()
+            and self._model_weights_info
+            and self._model_weights_info.layer_weights
+        ):
+            return list(load_config.layer_range), {}
+
+        loaded_layers: List[int] = []
+        repeat_map: Dict[int, int] = {}
+        seen: Dict[Tuple[Any, ...], int] = {}
+        for layer_id in self._load_config.layer_range:
+            sig = self._layer_archetype_signature(layer_id)
+            if sig not in seen:
+                seen[sig] = layer_id
+                loaded_layers.append(layer_id)
+            else:
+                repeat_map[layer_id] = seen[sig]
+
+        if repeat_map:
+            logging.warning(
+                "REPEAT_LAYER_WEIGHTS ENABLED (UNSAFE BENCHMARK MODE: outputs are invalid): "
+                "loading %d/%d archetype layers %s from checkpoint and cloning into %d repeated layers",
+                len(loaded_layers),
+                len(loaded_layers) + len(repeat_map),
+                loaded_layers,
+                len(repeat_map),
+            )
+        return loaded_layers, repeat_map
+
+    @staticmethod
+    def _populate_repeated_layers(
+        model_weights: ModelWeights, repeat_map: Dict[int, int]
+    ) -> None:
+        for dst_layer_id, src_layer_id in sorted(repeat_map.items()):
+            for name, src_tensor in model_weights.weights[src_layer_id].items():
+                dst_tensor = src_tensor.clone()
+                was_shuffled = _attr_or_none(src_tensor, "is_shuffled")
+                if was_shuffled is not None:
+                    dst_tensor.is_shuffled = was_shuffled
+                model_weights.set_layer_weight(dst_layer_id, name, dst_tensor)
+
+    @staticmethod
     def _build_stacked_key_config(
         model_weights_info: ModelWeightInfo,
         misc_weights_info: Iterable[WeightModule] = (),
+        layer_ids: Optional[Iterable[int]] = None,
     ) -> Dict[str, str]:
         """Use full-model descriptors so all PP stages share the same split rules."""
         stacked_key_config = {}
+        allowed_layers = None if layer_ids is None else set(layer_ids)
 
         def add_weight(weight: WeightModule, layer_id: Optional[int]):
             for moe_weight in iter_stacked_moe_weights(weight):
@@ -502,6 +796,8 @@ class ModelLoader:
                         stacked_key_config[stacked_key] = template
 
         for layer_id, layer_weights in enumerate(model_weights_info.layer_weights):
+            if allowed_layers is not None and layer_id not in allowed_layers:
+                continue
             if isinstance(layer_weights, WeightModule):
                 layer_weights = [layer_weights]
             for weight in layer_weights:
@@ -513,51 +809,104 @@ class ModelLoader:
             add_weight(weight, None)
         return stacked_key_config
 
+    def _quant_config_or_none(self) -> Optional[QuantizationConfig]:
+        if self._weights_info is None:
+            return None
+        return self._weights_info._quant_config
+
     def _is_online_ptpc(self) -> bool:
-        quant_config = getattr(self._weights_info, "_quant_config", None)
+        quant_config = self._quant_config_or_none()
         return (
             quant_config is not None
-            and isinstance(quant_config, Fp8PerChannelCompressedQuantConfig)
+            and quant_config.is_per_channel_fp8_compressed()
+            and not quant_config.is_quanted()
+        )
+
+    def _is_online_per_block_fp8(self) -> bool:
+        quant_config = self._quant_config_or_none()
+        return (
+            quant_config is not None
+            and quant_config.is_per_block_fp8()
             and not quant_config.is_quanted()
         )
 
     def _is_online_quant_without_inline(self) -> bool:
-        """Check if online quantization is active but NOT the inline PTPC path."""
+        """Check if online quantization is active but NOT an inline FP8 path."""
         quant_algo = self._weights_info.model_config.quant_algo
-        quant_config = getattr(self._weights_info, "_quant_config", None)
+        quant_config = self._quant_config_or_none()
         return (
             quant_algo is not None
             and quant_algo.getWeightBits() == 8
             and quant_config is not None
             and not quant_config.is_quanted()
             and not self._is_online_ptpc()
+            and not self._is_online_per_block_fp8()
         )
 
     def _should_inline_fp8_quantize(self, weight_info) -> bool:
-        from rtp_llm.model_loader.ffn_weight import MoeAtomicWeight
-        from rtp_llm.model_loader.per_channel_fp8_quant_weight import (
-            LoadQuantPerChannelFp8Weight,
-        )
-
-        weight = weight_info.weight
-        if not isinstance(weight, LoadQuantPerChannelFp8Weight):
-            return False
-        return isinstance(weight.kernel, MoeAtomicWeight) and weight.scale is not None
+        return weight_info.weight.supports_inline_fp8_moe()
 
     def _load_from_fastsafetensor(self, device: str):
         logging.info(f"load weight by device: {device}")
         model_weights = self._create_model_weights(device)
 
-        # All PP stages must use the same split rules for WORLD-wide broadcasts.
-        stacked_key_config = self._build_stacked_key_config(
-            self._model_weights_info, self._misc_weights_info
-        )
+        loaded_layers, repeat_map = self._build_repeat_layer_plan()
+        if self._repeat_layer_weights_enabled():
+            layer_range = self._load_config.layer_range
+            full_range = range(self._load_config.num_layers)
+            if layer_range == full_range:
+                stacked_layer_ids: Optional[Sequence[int]] = loaded_layers
+            elif (
+                torch.distributed.is_initialized()
+                and torch.distributed.get_world_size() > 1
+            ):
+                # All PP ranks participate unconditionally so stages with empty repeat_map never deadlock.
+                gathered_layers = [None] * torch.distributed.get_world_size()
+                torch.distributed.all_gather_object(
+                    gathered_layers, list(loaded_layers)
+                )
+                stacked_layer_ids = sorted(
+                    {lid for row in gathered_layers if row for lid in row}
+                )
+            else:
+                stacked_layer_ids = None
+            # Restrict stacked split rules to archetype root layers so unused shards stay unread.
+            stacked_key_config = self._build_stacked_key_config(
+                self._model_weights_info,
+                self._misc_weights_info,
+                layer_ids=stacked_layer_ids,
+            )
+            tensor_to_weight_map, weight_info_list = self._generate_weight_info(
+                layer_ids=loaded_layers if repeat_map else None
+            )
+        else:
+            # All PP stages must use the same split rules for WORLD-wide broadcasts.
+            stacked_key_config = self._build_stacked_key_config(
+                self._model_weights_info, self._misc_weights_info
+            )
+            tensor_to_weight_map, weight_info_list = self._generate_weight_info()
         if stacked_key_config:
             logging.info(
                 f"fastsafetensors per-expert split enabled for {len(stacked_key_config)} stacked keys"
             )
 
-        tensor_to_weight_map, weight_info_list = self._generate_weight_info()
+        is_ptpc = self._is_online_ptpc()
+        is_per_block = self._is_online_per_block_fp8()
+        inline_fp8 = is_ptpc or is_per_block
+        if is_ptpc:
+            from rtp_llm.model_loader.per_channel_fp8_quant_weight import (
+                per_channel_cast_to_fp8_expert,
+            )
+        if is_per_block:
+            from rtp_llm.model_loader.per_block_fp8_quant_weight import (
+                per_block_cast_to_fp8_expert,
+            )
+        if inline_fp8:
+            logging.info(
+                "online FP8 detected: enabling inline per-expert quantization "
+                "during fastsafetensors loading to reduce peak GPU memory"
+            )
+
         all_tensors = self._load_config.database.fastsafetensors_weights_iterator(
             device,
             True,
@@ -565,12 +914,20 @@ class ModelLoader:
             local_copyout_filter=tensor_to_weight_map.__contains__,
         )
 
-        inline_fp8 = self._is_online_ptpc()
         load_start = time.monotonic()
         completed_load_units = set()
+        inline_fp8_units: set[int] = set()
         iterator_tensor_count = 0
         collector_delivery_count = 0
         materialized_count = 0
+        inline_fp8_materialized = 0
+        inline_fp8_quantized_tensors = 0
+
+        def low_gpu_memory() -> bool:
+            return (
+                torch.cuda.is_available()
+                and torch.cuda.mem_get_info()[0] < _INLINE_FP8_MIN_FREE_BYTES
+            )
 
         def materialize(weight_info, tensor_source):
             tensors = weight_info.weight.load(
@@ -594,28 +951,76 @@ class ModelLoader:
                 if load_unit_id in completed_load_units:
                     continue
                 collector_delivery_count += 1
+                quant_pair = None
                 if (
                     inline_fp8
                     and self._should_inline_fp8_quantize(weight_info)
                     and loaded_tensor.dtype != torch.float8_e4m3fn
                     and loaded_tensor.dim() == 2
                 ):
-                    from rtp_llm.model_loader.per_channel_fp8_quant_weight import (
-                        per_channel_cast_to_fp8_expert,
-                    )
-
-                    fp8_tensor, scale = per_channel_cast_to_fp8_expert(loaded_tensor)
+                    w_mod = weight_info.weight
+                    # Rows that must be group-aligned for each stacked MoE layout.
+                    n = loaded_tensor.shape[0]
+                    aligned_rows = {
+                        "stack_moe_w1": n,
+                        "transpose_stack_moe_w1": n // 2,
+                        "stack_": 0,
+                    }
+                    fun_name = w_mod.kernel._process_fun_name
+                    if is_ptpc and w_mod.inline_fp8_mode == "per_channel":
+                        quant_pair = per_channel_cast_to_fp8_expert(loaded_tensor)
+                    elif (
+                        is_per_block
+                        and w_mod.inline_fp8_mode == "per_block"
+                        and fun_name in aligned_rows
+                        and aligned_rows[fun_name] % w_mod.group_size == 0
+                    ):
+                        quant_pair = per_block_cast_to_fp8_expert(
+                            loaded_tensor, group_size=w_mod.group_size
+                        )
+                if quant_pair is not None:
+                    fp8_tensor, scale = quant_pair
                     complete = weight_info.collector.store_fp8_quantized(
                         key, fp8_tensor, scale
                     )
-                    del fp8_tensor, scale
+                    inline_fp8_units.add(load_unit_id)
+                    del fp8_tensor, scale, quant_pair
+                    inline_fp8_quantized_tensors += 1
+                    if (
+                        inline_fp8_quantized_tensors % _INLINE_FP8_TENSOR_CHECK_INTERVAL
+                        == 0
+                        and low_gpu_memory()
+                    ):
+                        torch.cuda.empty_cache()
                 else:
                     complete = weight_info.collector.store_tensor(key, loaded_tensor)
                 if complete:
+                    is_inline_fp8_unit = load_unit_id in inline_fp8_units
+                    inline_fp8_units.discard(load_unit_id)
                     materialize(weight_info, weight_info.collector)
                     completed_load_units.add(load_unit_id)
                     materialized_count += 1
                     weight_info.collector.clear()
+                    if inline_fp8:
+                        if is_inline_fp8_unit:
+                            inline_fp8_materialized += 1
+                        if (
+                            materialized_count % _INLINE_FP8_EMPTY_CACHE_INTERVAL == 0
+                            and low_gpu_memory()
+                        ):
+                            torch.cuda.empty_cache()
+                        if (
+                            materialized_count % _INLINE_FP8_GC_INTERVAL == 0
+                            and low_gpu_memory()
+                        ):
+                            gc.collect()
+
+        if inline_fp8 and (
+            inline_fp8_materialized > 0 or inline_fp8_quantized_tensors > 0
+        ):
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            gc.collect()
 
         fallback_count = 0
         for weight_info in weight_info_list:
@@ -626,6 +1031,9 @@ class ModelLoader:
             weight_info.collector.clear()
             materialize(weight_info, DatabaseTensorSource(self._load_config.database))
             fallback_count += 1
+        del all_tensors
+        if repeat_map:
+            self._populate_repeated_layers(model_weights, repeat_map)
         logging.info(
             "fastsafetensors materialization: iterator_tensors=%d, "
             "collector_deliveries=%d, loaded_units=%d, fallback_units=%d, "
@@ -638,9 +1046,12 @@ class ModelLoader:
         )
         return model_weights
 
-    def prepare_weights(self, device: str):
+    def prepare_weights(self, device: str, layer_ids: Optional[Sequence[int]] = None):
+        target_layers = (
+            self._load_config.layer_range if layer_ids is None else layer_ids
+        )
         if not self._is_attn_model:
-            for id in self._load_config.layer_range:
+            for id in target_layers:
                 results = self._load_layer_weights(id, device)
                 for name, tensor in results.items():
                     yield (id, name, tensor)
@@ -670,6 +1081,7 @@ class ModelLoader:
 
     def _generate_weight_info(
         self,
+        layer_ids: Optional[Sequence[int]] = None,
     ) -> Tuple[Dict[str, List[WeightInfo]], List[WeightInfo]]:
         # WeightInfo = namedtuple("WeightInfo", ["weight", "layer_id", "collector"])
         WeightInfo = ModelLoader.WeightInfo
@@ -687,7 +1099,10 @@ class ModelLoader:
             weight_info_list.append(weight_info)
 
         if self._model_weights_info.layer_weights != []:
-            for layer_id in self._load_config.layer_range:
+            target_layers = (
+                self._load_config.layer_range if layer_ids is None else layer_ids
+            )
+            for layer_id in target_layers:
                 layer_weights = self._model_weights_info.layer_weights[layer_id]
                 if isinstance(layer_weights, WeightModule):
                     for component in layer_weights.get_components():
@@ -789,6 +1204,8 @@ class ModelLoader:
         if database.lora_ckpt is not None:
             database.lora_ckpt = None
 
+        database.close()
+
         logging.info("Cleaned up database resources to release host memory")
 
     def _create_model_weights(self, device):
@@ -858,7 +1275,13 @@ class ModelLoader:
         logging.info(f"load weight by device: {convert_device}")
         resident_devices = self._resident_weight_devices()
 
-        for layer_id, name, tensor in self.prepare_weights(convert_device):
+        loaded_layers, repeat_map = self._build_repeat_layer_plan()
+        weight_iter = (
+            self.prepare_weights(convert_device, layer_ids=loaded_layers)
+            if repeat_map
+            else self.prepare_weights(convert_device)
+        )
+        for layer_id, name, tensor in weight_iter:
             if convert_device != device:
                 # .to(device) returns a new tensor object and silently drops
                 # python tensor attributes (e.g. AITER's is_shuffled marker
@@ -879,6 +1302,8 @@ class ModelLoader:
                 weights.set_layer_weight(layer_id, name, tensor)
             else:
                 weights.set_global_weight(name, tensor)
+        if repeat_map:
+            self._populate_repeated_layers(weights, repeat_map)
         if getattr(self, "_load_time_w8a8", False):
             logging.info(
                 "w8a8_load_quant_complete seconds=%.3f tp=%d rank=%d",
@@ -1053,6 +1478,7 @@ def get_model_loader(
     load_method: LoadMethod = LoadMethod.AUTO,
     force_cpu_load_weights: bool = False,
     moe_pure_tp_preshard: bool = False,
+    repeat_layer_weights: bool = False,
 ) -> ModelLoader:
     if weights_info._head_num % weights_info.tp_size != 0:
         raise Exception(
@@ -1067,4 +1493,5 @@ def get_model_loader(
         load_method=load_method,
         force_cpu_load_weights=force_cpu_load_weights,
         moe_pure_tp_preshard=moe_pure_tp_preshard,
+        repeat_layer_weights=repeat_layer_weights,
     )

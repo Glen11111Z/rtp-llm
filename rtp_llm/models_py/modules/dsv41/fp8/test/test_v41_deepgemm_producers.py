@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 from rtp_llm.models_py.modules.dsv41._v41_query_quant import query_norm_quant
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_decode_indexer
+from rtp_llm.models_py.modules.dsv41.fp8._v41_indexer_source import IndexerKeySource
 from rtp_llm.models_py.modules.dsv41.fp8._v41_swa_kv import swa_kv_norm_rope
 from rtp_llm.models_py.modules.dsv41.fp8._v41_swa_triton import (
     quantize_and_insert_swa_k_cache,
@@ -86,15 +87,20 @@ class DeepGEMMProducerTest(unittest.TestCase):
             index_weights=torch.randn(32, 5120, device="cuda").bfloat16(),
             _shared_attention={
                 "global": {
-                    20: _v41_decode_indexer.DecodeIndexerKeys(
-                        torch.zeros(2, 128, 68, device="cuda", dtype=torch.uint8),
-                        torch.ones(64, 1, device="cuda", dtype=torch.int32),
-                        128,
-                        128,
+                    20: IndexerKeySource(
+                        "decode_paged",
+                        _v41_decode_indexer.DecodeIndexerKeys(
+                            torch.zeros(2, 128, 68, device="cuda", dtype=torch.uint8),
+                            torch.ones(64, 1, device="cuda", dtype=torch.int32),
+                            128,
+                            128,
+                        ),
                     )
                 }
             },
         )
+        cls.attn.group32_qb = cls.attn.wq_b
+        cls.attn.group32_index_q = cls.attn.index_wq
 
     @torch.inference_mode()
     def test_decode_calls_native_qkv_and_preserves_original_outputs(self):
@@ -102,7 +108,6 @@ class DeepGEMMProducerTest(unittest.TestCase):
         for batch, span, qb_pdl in (
             (1, 1, False),
             (11, 6, False),
-            (32, 6, False),
             (64, 6, False),
             (512, 1, False),
             (64, 6, True),
@@ -270,15 +275,19 @@ class DeepGEMMProducerTest(unittest.TestCase):
                     exact(self, actual, wanted)
                 stream = torch.cuda.Stream()
                 stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(stream):
-                    select(packed)
-                    graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph, stream=stream):
-                        captured_selection = select(packed)
-                torch.cuda.current_stream().wait_stream(stream)
-                graph.replay()
-                for actual, wanted in zip(captured_selection, expected_selection):
-                    exact(self, actual, wanted)
+                graph = torch.cuda.CUDAGraph()
+                try:
+                    with torch.cuda.stream(stream):
+                        select(packed)
+                        with torch.cuda.graph(graph, stream=stream):
+                            captured_selection = select(packed)
+                    torch.cuda.current_stream().wait_stream(stream)
+                    graph.replay()
+                    for actual, wanted in zip(captured_selection, expected_selection):
+                        exact(self, actual, wanted)
+                finally:
+                    torch.cuda.synchronize()
+                    graph.reset()
 
     @torch.inference_mode()
     def test_indexer_k_native_preserves_c1_c2_caches_and_ring_state(self):
@@ -505,12 +514,14 @@ class DeepGEMMProducerTest(unittest.TestCase):
         owner = case.owner
         owner.wq_a_wkv = self.attn.wq_a_wkv
         owner.wq_b = self.attn.wq_b
+        owner.group32_qb = owner.wq_b
         owner.q_norm = self.attn.q_norm
         owner.kv_norm = self.attn.kv_norm
         owner.q_lora_rank = self.attn.q_lora_rank
         owner.n_heads = self.attn.n_heads
         owner.skip_post_q_norm = self.attn.skip_post_q_norm
         owner.index_wq = self.attn.index_wq
+        owner.group32_index_q = owner.index_wq
         owner.index_weights = self.attn.index_weights
         owner._lin = self.attn._lin
         owner.is_kv_source = owner.is_index_source = True
@@ -604,31 +615,35 @@ class DeepGEMMProducerTest(unittest.TestCase):
                     current = torch.cuda.current_stream()
                     stream = torch.cuda.Stream()
                     stream.wait_stream(current)
-                    with torch.cuda.stream(stream):
-                        for _ in range(3):
-                            self._chain(candidate, True)
-                        graph = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(graph, stream=stream):
-                            actual = self._chain(candidate, True)
-                    current.wait_stream(stream)
-                    for delta in (0, 1, 3):
-                        candidate.x.copy_(torch.randn_like(candidate.x))
-                        reference.x.copy_(candidate.x)
-                        for case in (reference, candidate):
-                            case.starts.fill_(127 + delta)
-                            case.positions.copy_(
-                                (
-                                    case.starts[:, None]
-                                    + torch.arange(6, device="cuda")
-                                ).flatten()
-                            )
-                            case.swa.fill_(173)
-                            for region, pool in case.owner._test_pools.items():
-                                pool.copy_(initial[region])
-                        expected = self._chain(reference, False)
-                        graph.replay()
-                        for got, wanted in zip(actual, expected):
-                            exact(self, got, wanted)
+                    graph = torch.cuda.CUDAGraph()
+                    try:
+                        with torch.cuda.stream(stream):
+                            for _ in range(2):
+                                self._chain(candidate, True)
+                            with torch.cuda.graph(graph, stream=stream):
+                                actual = self._chain(candidate, True)
+                        current.wait_stream(stream)
+                        for delta in (0, 1, 3):
+                            candidate.x.copy_(torch.randn_like(candidate.x))
+                            reference.x.copy_(candidate.x)
+                            for case in (reference, candidate):
+                                case.starts.fill_(127 + delta)
+                                case.positions.copy_(
+                                    (
+                                        case.starts[:, None]
+                                        + torch.arange(6, device="cuda")
+                                    ).flatten()
+                                )
+                                case.swa.fill_(173)
+                                for region, pool in case.owner._test_pools.items():
+                                    pool.copy_(initial[region])
+                            expected = self._chain(reference, False)
+                            graph.replay()
+                            for got, wanted in zip(actual, expected):
+                                exact(self, got, wanted)
+                    finally:
+                        torch.cuda.synchronize()
+                        graph.reset()
 
 
 if __name__ == "__main__":

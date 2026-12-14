@@ -21,6 +21,7 @@ class TaskInfo(BaseModel):
     update_lora_infos: Optional[List[LoraUpdateInfo]] = None
     taskinfo_rel_path: str = ""
     grammar_constraint_only: bool = False
+    expected_decode_graph_batches: Optional[List[int]] = None
 
 
 class TaskStates(BaseModel):

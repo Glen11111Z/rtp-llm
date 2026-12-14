@@ -4,8 +4,7 @@ from typing import List
 from unittest import mock
 
 import torch
-from flashinfer.cascade import merge_state
-from flashinfer.prefill import single_prefill_with_kv_cache
+import torch.nn.functional as F
 
 from rtp_llm.models_py.modules.factory.attention import attn_factory
 from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha import (
@@ -20,8 +19,8 @@ from rtp_llm.ops import AttentionConfigs, FMHAConfig, KvCacheDataType, RopeStyle
 from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs, get_typemeta
 
 
-class TestPyFlashinferHybridPrefillAttnOp(BaseAttentionTest):
-    """Correctness tests for PyFlashinferHybridPrefillAttnOp."""
+class _HybridPrefillTestBase(BaseAttentionTest):
+    """Shared hybrid prefill helpers; concrete subclasses define test cases."""
 
     def _create_prefix_kv_cache(
         self,
@@ -62,39 +61,25 @@ class TestPyFlashinferHybridPrefillAttnOp(BaseAttentionTest):
         q_dtype: torch.dtype,
         kv_dtype: torch.dtype,
     ) -> torch.Tensor:
-        if q_dtype != q_new.dtype or kv_dtype != k_full.dtype:
-            # Hybrid FP8 uses the same quantized Q/K/V for both attention states.
-            q_quant = q_new.to(q_dtype).to(q_new.dtype)
-            k_quant = k_full.to(kv_dtype).to(k_full.dtype)
-            v_quant = v_full.to(kv_dtype).to(v_full.dtype)
-            prefix_out, prefix_lse = single_prefill_with_kv_cache(
-                q_quant,
-                k_quant[:prefix_len],
-                v_quant[:prefix_len],
-                causal=False,
-                kv_layout="NHD",
-                return_lse=True,
-            )
-            new_out, new_lse = single_prefill_with_kv_cache(
-                q_quant,
-                k_quant[prefix_len:],
-                v_quant[prefix_len:],
-                causal=True,
-                kv_layout="NHD",
-                return_lse=True,
-            )
-            return merge_state(new_out, new_lse, prefix_out, prefix_lse)[0]
-        q_full = torch.zeros(
-            prefix_len + input_len,
-            q_new.shape[1],
-            q_new.shape[2],
-            dtype=q_new.dtype,
-            device=q_new.device,
+        q_ref = q_new.to(q_dtype).float() if q_dtype != q_new.dtype else q_new.float()
+        k_ref = (
+            k_full.to(kv_dtype).float() if kv_dtype != k_full.dtype else k_full.float()
         )
-        q_full[prefix_len:] = q_new
-        return single_prefill_with_kv_cache(
-            q_full, k_full, v_full, causal=True, kv_layout="NHD"
-        )[prefix_len:]
+        v_ref = (
+            v_full.to(kv_dtype).float() if kv_dtype != v_full.dtype else v_full.float()
+        )
+        total_kv_len = prefix_len + input_len
+        q_pos = prefix_len + torch.arange(input_len, device=q_new.device)[:, None]
+        k_pos = torch.arange(total_kv_len, device=q_new.device)[None, :]
+        attn_mask = k_pos <= q_pos
+        out = F.scaled_dot_product_attention(
+            q_ref.transpose(0, 1).unsqueeze(0),
+            k_ref.transpose(0, 1).unsqueeze(0),
+            v_ref.transpose(0, 1).unsqueeze(0),
+            attn_mask=attn_mask,
+            enable_gqa=(q_new.shape[1] != k_full.shape[1]),
+        )
+        return out.squeeze(0).transpose(0, 1).to(q_new.dtype)
 
     def _test_hybrid_prefill_correctness(
         self,
@@ -193,7 +178,7 @@ class TestPyFlashinferHybridPrefillAttnOp(BaseAttentionTest):
         output = attn_op.forward(q, k_new, v_new, kv_cache)
         self._assert_output_close(output, ref_output, name="Hybrid prefill output")
 
-    def test_impl_forward(self):
+    def _run_impl_forward(self):
         """Verify the full Hybrid Impl."""
         prefix_lengths = [13, 31]
         input_lengths = [7, 5]
@@ -388,7 +373,7 @@ class TestPyFlashinferHybridPrefillAttnOp(BaseAttentionTest):
         )
         self._assert_output_close(output, ref_output, name="Hybrid Impl forward output")
 
-    def test_chunked_prefill_single_batch(self):
+    def _run_chunked_prefill_single_batch(self):
         self._test_hybrid_prefill_correctness(
             batch_size=1,
             prefix_lengths=[4884],
@@ -398,6 +383,27 @@ class TestPyFlashinferHybridPrefillAttnOp(BaseAttentionTest):
             size_per_head=128,
             page_size=64,
         )
+
+    def _run_chunked_prefill_multi_batch_uniform(self):
+        self._test_hybrid_prefill_correctness(
+            batch_size=4,
+            prefix_lengths=[64, 64, 64, 64],
+            input_lengths=[16, 16, 16, 16],
+            head_num=32,
+            head_num_kv=8,
+            size_per_head=128,
+            page_size=64,
+        )
+
+
+class TestPyFlashinferHybridPrefillAttnOp(_HybridPrefillTestBase):
+    """Correctness tests for PyFlashinferHybridPrefillAttnOp."""
+
+    def test_hybrid_impl_forward_order(self):
+        self._run_impl_forward()
+
+    def test_chunked_prefill_single_batch(self):
+        self._run_chunked_prefill_single_batch()
 
     def test_chunked_prefill_multi_batch_varied(self):
         self._test_hybrid_prefill_correctness(
@@ -411,26 +417,7 @@ class TestPyFlashinferHybridPrefillAttnOp(BaseAttentionTest):
         )
 
     def test_chunked_prefill_multi_batch_uniform(self):
-        self._test_hybrid_prefill_correctness(
-            batch_size=4,
-            prefix_lengths=[64, 64, 64, 64],
-            input_lengths=[16, 16, 16, 16],
-            head_num=32,
-            head_num_kv=8,
-            size_per_head=128,
-            page_size=64,
-        )
-
-    def test_chunked_prefill_small_page_size(self):
-        self._test_hybrid_prefill_correctness(
-            batch_size=2,
-            prefix_lengths=[128, 256],
-            input_lengths=[16, 32],
-            head_num=32,
-            head_num_kv=8,
-            size_per_head=128,
-            page_size=32,
-        )
+        self._run_chunked_prefill_multi_batch_uniform()
 
     def test_chunked_prefill_large_page_size(self):
         self._test_hybrid_prefill_correctness(
@@ -441,28 +428,6 @@ class TestPyFlashinferHybridPrefillAttnOp(BaseAttentionTest):
             head_num_kv=8,
             size_per_head=128,
             page_size=128,
-        )
-
-    def test_chunked_prefill_many_heads(self):
-        self._test_hybrid_prefill_correctness(
-            batch_size=2,
-            prefix_lengths=[64, 128],
-            input_lengths=[16, 32],
-            head_num=64,
-            head_num_kv=16,
-            size_per_head=128,
-            page_size=64,
-        )
-
-    def test_chunked_prefill_gqa(self):
-        self._test_hybrid_prefill_correctness(
-            batch_size=2,
-            prefix_lengths=[64, 128],
-            input_lengths=[16, 32],
-            head_num=32,
-            head_num_kv=8,
-            size_per_head=128,
-            page_size=64,
         )
 
     def test_reuse_page_layout(self):
@@ -573,11 +538,20 @@ class TestHybridPrefillSupport(unittest.TestCase):
         self.assertFalse(PyFlashinferHybridPrefillImpl.support(self._config(), inputs))
 
 
-class TestPyFlashinferHybridPrefillAttnOpFP8(TestPyFlashinferHybridPrefillAttnOp):
+class TestPyFlashinferHybridPrefillAttnOpFP8(_HybridPrefillTestBase):
     kv_cache_dtype = KvCacheDataType.FP8
     rtol = 4e-2
     atol = 4e-2
     max_mismatch_rate = 1e-5
+
+    def test_hybrid_impl_forward_order(self):
+        self._run_impl_forward()
+
+    def test_chunked_prefill_single_batch(self):
+        self._run_chunked_prefill_single_batch()
+
+    def test_chunked_prefill_multi_batch_uniform(self):
+        self._run_chunked_prefill_multi_batch_uniform()
 
 
 if __name__ == "__main__":

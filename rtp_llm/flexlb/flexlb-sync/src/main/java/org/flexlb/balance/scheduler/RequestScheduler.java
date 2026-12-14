@@ -13,6 +13,7 @@ import org.flexlb.dao.loadbalance.StrategyErrorType;
 import org.flexlb.dao.route.RequestPhase;
 import org.flexlb.dao.route.RoleType;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
+import org.flexlb.telemetry.FlexlbTrace;
 import org.flexlb.util.Logger;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -21,6 +22,10 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.Map;
+
+import org.flexlb.balance.AdmissionVersion;
+
 
 /**
  * Request submission facade for DIRECT and QUEUE.
@@ -82,7 +87,7 @@ public final class RequestScheduler {
         // Vision lookup owns no request generation, admission, queue or KV reservation.
         if (context.getRequest().isVitRouteOnly()) {
             CompletableFuture<Response> future =
-                    CompletableFuture.completedFuture(router.routeVit(context));
+                    CompletableFuture.completedFuture(routeVit(context));
             context.setFuture(future);
             return future;
         }
@@ -207,6 +212,26 @@ public final class RequestScheduler {
         }
     }
 
+    private Response routeVit(BalanceContext context) {
+        if (isQueueDeadlineExpired(context)) {
+            return expiredVitResponse();
+        }
+        return router.routeVit(context);
+    }
+
+    public static boolean isQueueDeadlineExpired(BalanceContext context) {
+        return context.getConfig() != null
+                && context.getConfig().isQueue()
+                && context.requestExpired(System.currentTimeMillis());
+    }
+
+    public static Response expiredVitResponse() {
+        return error(
+                        StrategyErrorType.RESOURCE_EXHAUSTED,
+                        "request scheduling deadline has expired before placement")
+                .withExhaustedRole(RoleType.VIT);
+    }
+
     private static Response error(StrategyErrorType type, String detail) {
         return Response.buildErrorResponse(type, detail);
     }
@@ -260,47 +285,24 @@ public final class RequestScheduler {
     private void submitDirect(BalanceContext context) {
         Response failure = Response.error(StrategyErrorType.DISPATCH_FAILED);
         try {
-            PlacementResult<RouteAdmission, PlacementKey> selection = router.select(context);
-            context.setSchedulingDiagnostics(selection.diagnostics());
-            switch (selection.status()) {
+            var result = AdmissionVersion.retryConflicts(() -> selectAndCommitDirect(context),
+                    attempt -> attempt.status() == PlacementResult.Status.REPLAN);
+            failure = switch (result.status()) {
                 case SUCCESS -> {
-                    try (RouteAdmission admission = selection.value()) {
-                        var committed = admission.tryCommitDirectRoute(context, requestRegistry);
-                        failure =
-                                switch (committed.status()) {
-                                    case SUCCESS -> {
-                                        var delivery = committed.value();
-                                        requestRegistry.publishRoute(
-                                                delivery.claim(),
-                                                delivery.precedingWork(),
-                                                delivery.unstartedWorkMs());
-                                        yield null;
-                                    }
-                                    case REJECTED -> committed.failure();
-                                    case CLOSED ->
-                                            Response.error(StrategyErrorType.REQUEST_CANCELLED);
-                                    case BLOCKED ->
-                                            Response.error(StrategyErrorType.RESOURCE_EXHAUSTED);
-                                };
-                    }
+                    var delivery = result.value();
+                    requestRegistry.publishRoute(delivery.claim(), delivery.precedingWork(), delivery.unstartedWorkMs());
+                    yield null;
                 }
-                case BLOCKED ->
-                        failure =
-                                selection.failure() != null
-                                        ? selection.failure()
-                                        : Response.error(selection.blocker().role().getErrorType());
-                case REJECTED -> failure = selection.failure();
-                case CLOSED -> failure = Response.error(StrategyErrorType.REQUEST_CANCELLED);
-            }
+                case REPLAN -> Response.error(StrategyErrorType.SCHEDULER_PLAN_CONFLICT);
+                case REJECTED -> result.failure();
+                case BLOCKED -> Response.error(StrategyErrorType.RESOURCE_EXHAUSTED).withExhaustedRole(result.blocker().role());
+                case CLOSED -> Response.error(StrategyErrorType.REQUEST_CANCELLED);
+            };
         } catch (RuntimeException selectionFailure) {
-            Logger.warn(
-                    "DIRECT admission failed: request_id={}",
-                    context.getRequestId(),
-                    selectionFailure);
+            Logger.warn("DIRECT admission failed: request_id={}", context.getRequestId(), selectionFailure);
         } finally {
             if (failure != null) {
-                requestRegistry.publishDecisionResponseAsync(
-                        context.getRequestId(), context.getFuture(), failure);
+                requestRegistry.publishDecisionResponseAsync(context.getRequestId(), context.getFuture(), failure);
             }
         }
     }
@@ -320,5 +322,31 @@ public final class RequestScheduler {
                             StrategyErrorType.DISPATCH_FAILED,
                             "Queue submission failed: " + failure.getMessage()));
         }
+    }
+
+public Map<String, PrefillTrafficTrend.Snapshot> prefillTrafficSnapshot() {
+        return globalQueue == null ? Map.of() : globalQueue.prefillTrafficSnapshot();
+    }
+
+
+
+private PlacementResult<RouteAdmission.RouteDelivery, PlacementKey> selectAndCommitDirect(
+            BalanceContext context) {
+        var selection = FlexlbTrace.scheduleDecision(context.getTraceContext(),
+                () -> router.select(context));
+        context.setSchedulingDiagnostics(selection.diagnostics());
+        return switch (selection.status()) {
+            case SUCCESS -> {
+                try (var admission = selection.value()) {
+                    yield admission.tryCommitDirectRoute(context, requestRegistry);
+                }
+            }
+            case BLOCKED -> PlacementResult.rejected(selection.failure() != null
+                    ? selection.failure() : Response.error(selection.blocker().role().getErrorType()));
+            case REJECTED -> PlacementResult.rejected(selection.failure());
+            case CLOSED -> PlacementResult.closed();
+            // The Prefill selector already exhausted its own conflict retries.
+            case REPLAN -> PlacementResult.rejected(Response.error(StrategyErrorType.SCHEDULER_PLAN_CONFLICT));
+        };
     }
 }

@@ -415,8 +415,11 @@ StorageRequest BlockTreeLoader::makeStorageRequest(const CacheKeysType& cache_ke
             if (skip_linear && group_set->groupType() == CacheGroupType::LINEAR) {
                 continue;
             }
-            for (const auto& tag : group_set->groupTags()) {
-                key_handles.push_back({tag, NULL_BLOCK_IDX});
+            for (const auto& [group, layer_ids] : group_set->members()) {
+                if (layer_ids.empty()) {
+                    continue;
+                }
+                key_handles.push_back({group.tag, NULL_BLOCK_IDX});
             }
         }
     }

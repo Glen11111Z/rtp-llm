@@ -57,6 +57,7 @@ cc_test(
     deps = [
         "//rtp_llm/cpp/cache/block_tree_cache:crc_dump_writer",
         "//rtp_llm/models_py/bindings:crc_block_copy",
+        "//rtp_llm/models_py/bindings/common/kernels:copy_tile_kernel",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
         "@local_config_cuda//cuda:cuda_headers",
@@ -64,9 +65,9 @@ cc_test(
     ],
     exec_properties = select({
         "//:using_cuda13_arm": {"gpu": "SM100_ARM_CU13"},
-        "//conditions:default": {"gpu": "H20_CU13"},
+        "//conditions:default": {"gpu": "L20_CU13"},
     }),
-    tags = ["exclusive-if-local"],
+    tags = ["exclusive-if-local", "L20_CU13"],
 )
 
 CUDA13_ONLY = select({
@@ -93,9 +94,9 @@ cc_test(
     }),
     exec_properties = select({
         "//:using_cuda13_arm": {"gpu": "SM100_ARM_CU13"},
-        "//conditions:default": {"gpu": "H20_CU13"},
+        "//conditions:default": {"gpu": "L20_CU13"},
     }),
-    tags = ["exclusive-if-local"],
+    tags = ["exclusive-if-local", "L20_CU13"],
     target_compatible_with = CUDA13_ONLY,
 )
 
@@ -218,6 +219,7 @@ py_test(
         "staged_memcpy_profile_stats_test.py",
     ],
     main = "staged_memcpy_profile_stats_test.py",
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -242,6 +244,7 @@ py_test(
         "crc_copy_benchmark_stats_test.py",
     ],
     main = "crc_copy_benchmark_stats_test.py",
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -289,4 +292,5 @@ py_test(
         "tile_copy_thread_profile_stats_test.py",
     ],
     main = "tile_copy_thread_profile_stats_test.py",
+    env = {"GPU_COUNT": "0"},
 )

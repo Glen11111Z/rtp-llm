@@ -15,6 +15,9 @@ public final class StandardConfigDocumentParser implements ConfigDocumentParser 
 
     @Override
     public NormalizedConfig parse(String rawFlexlbConfig, String rawModelServiceConfig) {
+        if (rawFlexlbConfig == null || rawFlexlbConfig.isBlank()) {
+            throw new IllegalArgumentException("Configuration document must not be null or blank");
+        }
         return new NormalizedConfig(rawFlexlbConfig, rawModelServiceConfig, schemaVersion());
     }
 

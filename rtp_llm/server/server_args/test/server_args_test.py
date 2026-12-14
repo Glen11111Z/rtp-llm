@@ -1,3 +1,4 @@
+import math
 import argparse
 import importlib
 import io
@@ -13,10 +14,145 @@ from unittest.mock import patch
 from rtp_llm.config.collective_config import CollectiveConfig
 from rtp_llm.config.engine_config import EngineConfig
 from rtp_llm.config.test.kv_cache_event_test_values import KV_CACHE_EVENT_ENV_CASES
-from rtp_llm.ops import CPAllGatherImpl, HWKernelConfig, RoleType, RuntimeConfig, TaskType
+from rtp_llm.ops import (
+    CPAllGatherImpl,
+    HWKernelConfig,
+    RoleType,
+    RuntimeConfig,
+    TaskType,
+)
 from rtp_llm.server.server_args.util import str2_cp_all_gather_impl
 from rtp_llm.utils import backend_registry
 from rtp_llm.utils.backend_registry import register_backend_hook
+
+
+class DSparkConfidenceArgumentsTest(TestCase):
+    def parse_config(self, args, env):
+        from rtp_llm.config.py_config_modules import PyEnvConfigs
+        from rtp_llm.server.server_args.server_args import EnvArgumentParser
+        from rtp_llm.server.server_args.speculative_decoding_group_args import (
+            init_speculative_decoding_group_args,
+        )
+
+        configs = PyEnvConfigs()
+        parser = EnvArgumentParser()
+        parser.set_root_config(configs)
+        init_speculative_decoding_group_args(parser, configs.sp_config)
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(sys, "argv", ["server"]),
+        ):
+            parser.parse_args(args)
+        return configs.sp_config
+
+    def test_fractional_fixed_budget_from_cli_and_env_survives_pickle(self):
+        for args, env, expected in (
+            (
+                ["--sp_dspark_verify_budget", "2.5"],
+                {"SP_DSPARK_VERIFY_BUDGET": "1.5"},
+                2.5,
+            ),
+            ([], {"SP_DSPARK_VERIFY_BUDGET": "1.5"}, 1.5),
+            (None, {"SP_DSPARK_VERIFY_BUDGET": "0.25"}, 0.25),
+        ):
+            with self.subTest(args=args, env=env):
+                config = self.parse_config(
+                    args,
+                    {
+                        "SP_DSPARK_CONFIDENCE_MODE": "bounded",
+                        "GEN_NUM_PER_CIRCLE": "5",
+                        **env,
+                    },
+                )
+                for value in (config, pickle.loads(pickle.dumps(config))):
+                    self.assertEqual(value.sp_dspark_verify_budget, expected)
+                    self.assertIs(type(value.__getstate__()[10]), float)
+                    self.assertEqual(value.sp_dspark_verify_budget_mode, "fixed")
+
+    def test_fractional_packed_decode_batch_cap_matches_graph_capacity(self):
+        from rtp_llm.config.py_config_modules import (
+            PyEnvConfigs,
+            resolve_max_generate_batch_size,
+        )
+
+        configs = PyEnvConfigs()
+        configs.sp_config = self.parse_config(
+            ["--sp_type", "dspark", "--sp_dspark_verify_budget", "2.5"],
+            {"SP_DSPARK_CONFIDENCE_MODE": "bounded", "GEN_NUM_PER_CIRCLE": "5"},
+        )
+        configs.sp_config.sp_dspark_verify_mode = "packed"
+        configs.role_config.role_type = RoleType.DECODE
+        configs.concurrency_config.concurrency_limit = 8
+        configs.max_generate_batch_size_override = 16
+        hw = configs.py_hw_kernel_config
+        hw.enable_cuda_graph = True
+        hw.decode_capture_batch_sizes = []
+        self.assertEqual(resolve_max_generate_batch_size(configs), 8)
+        hw.decode_capture_batch_sizes = [1, 4]
+        self.assertEqual(
+            EngineConfig.create(configs).runtime_config.max_generate_batch_size, 4
+        )
+        hw.decode_capture_batch_sizes = [9]
+        with self.assertRaisesRegex(ValueError, "capture buckets"):
+            resolve_max_generate_batch_size(configs)
+        hw.enable_cuda_graph = False
+        self.assertEqual(resolve_max_generate_batch_size(configs), 16)
+        hw.enable_cuda_graph = True
+        configs.sp_config.sp_dspark_verify_mode = "dense"
+        self.assertEqual(resolve_max_generate_batch_size(configs), 16)
+
+    def test_fixed_draft_rows_follow_final_worker_config_after_pickle(self):
+        from rtp_llm.config.engine_config import (
+            EngineConfig,
+            dspark_draft_rows_by_batch,
+        )
+        from rtp_llm.config.py_config_modules import PyEnvConfigs
+
+        configs = PyEnvConfigs()
+        configs.sp_config = self.parse_config(
+            ["--sp_type", "dspark", "--sp_dspark_verify_budget", "2.5"],
+            {"SP_DSPARK_CONFIDENCE_MODE": "bounded", "GEN_NUM_PER_CIRCLE": "5"},
+        )
+        configs.sp_config = pickle.loads(pickle.dumps(configs.sp_config))
+        configs.concurrency_config.concurrency_limit = 4
+        engine = EngineConfig.create(configs)
+        self.assertEqual(dspark_draft_rows_by_batch(engine), [0, 3, 5, 8, 10])
+        engine.runtime_config.max_generate_batch_size = 0
+        with self.assertRaisesRegex(ValueError, "at least one request"):
+            dspark_draft_rows_by_batch(engine)
+        engine.runtime_config.max_generate_batch_size = 7
+        self.assertEqual(
+            dspark_draft_rows_by_batch(engine), [0, 3, 5, 8, 10, 13, 15, 18]
+        )
+        engine.concurrency_config.concurrency_limit = 88
+        engine.runtime_config.max_generate_batch_size = 100
+        for budget, batch, expected in (
+            (0.1, 3, 1),
+            (math.nextafter(1.1, 0.0), 100, 110),
+            (1.1, 100, 110),
+            (math.nextafter(1.1, math.inf), 100, 111),
+            (3.4, 88, 300),
+            (3.5455, 88, 313),
+            (math.nextafter(0.0, 1.0), 100, 1),
+        ):
+            with self.subTest(budget=budget, batch=batch):
+                engine.sp_config.sp_dspark_verify_budget = budget
+                rows = dspark_draft_rows_by_batch(engine)
+                self.assertEqual(len(rows), 101)
+                self.assertEqual(rows[0], 0)
+                self.assertEqual(rows[batch], expected)
+        engine.runtime_config.max_generate_batch_size = 4
+        self.assertEqual(len(dspark_draft_rows_by_batch(engine)), 89)
+
+        engine.sp_config.sp_dspark_verify_budget = 2
+        self.assertEqual(dspark_draft_rows_by_batch(engine), [])
+        engine.sp_config.sp_dspark_verify_budget = 2.5
+        engine.sp_config.sp_dspark_verify_budget_mode = "adaptive"
+        self.assertEqual(dspark_draft_rows_by_batch(engine), [])
+        engine.sp_config.sp_dspark_verify_budget_mode = "fixed"
+        engine.concurrency_config.concurrency_limit = 2**30
+        with self.assertRaisesRegex(ValueError, "int32"):
+            dspark_draft_rows_by_batch(engine)
 
 
 class ScrArgumentsTest(TestCase):
@@ -33,8 +169,9 @@ class ScrArgumentsTest(TestCase):
             ({"RTPLLM_ENABLE_SCR": "0"}, ["--enable_scr", "1"], True),
             ({"RTPLLM_ENABLE_SCR": "1"}, ["--enable_scr", "false"], False),
         ):
-            with self.subTest(env=env, args=args), patch.dict(
-                os.environ, {**env, "SCR_PHASE": "checkpoint"}, clear=True
+            with (
+                self.subTest(env=env, args=args),
+                patch.dict(os.environ, {**env, "SCR_PHASE": "checkpoint"}, clear=True),
             ):
                 config = setup_args(args)
                 self.assertIs(config.server_config.enable_scr, expected)
@@ -60,10 +197,13 @@ class ScrArgumentsTest(TestCase):
                 "app.c2.io/biz-detail-ganginfo=" + json.dumps(json.dumps(rows))
             )
             for args in ([], ["--gang_annocation_path", str(path)]):
-                with self.subTest(args=args), patch.dict(
-                    os.environ,
-                    {"GANG_ANNOCATION_PATH": str(path) if not args else "/ignored"},
-                    clear=True,
+                with (
+                    self.subTest(args=args),
+                    patch.dict(
+                        os.environ,
+                        {"GANG_ANNOCATION_PATH": str(path) if not args else "/ignored"},
+                        clear=True,
+                    ),
                 ):
                     config = setup_args(args)
                     self.assertEqual(
@@ -76,6 +216,28 @@ class ScrArgumentsTest(TestCase):
 
 
 class Glm5EnvironmentArgumentsTest(TestCase):
+    def test_independent_glm5_rollbacks_and_service_limits(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        with patch.dict(os.environ, {
+            "RTP_LLM_FUSED_ROUTER_PAD": "0",
+            "RTP_LLM_GLM5_CMP_MOE_DUAL_STREAM": "0",
+            "RTP_LLM_INDEXER_NATIVE_MTP": "0",
+            "RTP_LLM_GRPC_KEEPALIVE_TIME_MS": "1234",
+            "RTP_LLM_GRPC_KEEPALIVE_TIMEOUT_MS": "-1",
+            "RTP_LLM_PREFILL_CORE_TIMEOUT_S": "4.5",
+        }, clear=True):
+            config = setup_args([])
+            hw = pickle.loads(pickle.dumps(config.py_hw_kernel_config))
+            self.assertTrue(hw.glm5_eh_fusion)
+            self.assertFalse(hw.fused_router_pad)
+            self.assertFalse(hw.glm5_cmp_moe_dual_stream)
+            self.assertFalse(pickle.loads(pickle.dumps(config.fmha_config)).indexer_native_mtp)
+            grpc = pickle.loads(pickle.dumps(config.grpc_config))
+            self.assertEqual(grpc.grpc_keepalive_time_ms, 1234)
+            self.assertEqual(grpc.grpc_keepalive_timeout_ms, 5000)
+            self.assertEqual(config.server_config.prefill_core_timeout_s, 4.5)
+
     def test_registered_flags_cli_override_env_and_survive_pickle(self):
         from rtp_llm.server.server_args.server_args import setup_args
 
@@ -115,6 +277,52 @@ class Glm5EnvironmentArgumentsTest(TestCase):
             self.assertTrue(config.py_hw_kernel_config.enable_fuse_kernels)
             self.assertFalse(config.py_hw_kernel_config.glm5_cp_opt)
             self.assertFalse(config.py_hw_kernel_config.enable_glm5_cmp)
+
+    def test_prefill_runtime_options_use_registered_cli_and_env(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        def options(config):
+            return (
+                config.py_hw_kernel_config.indexer_fused_topk,
+                config.runtime_config.torch_cuda_pool_prealloc_mb,
+                config.runtime_config.torch_cuda_pool_prealloc_safety_mb,
+                config.server_config.prefill_stall_thresholds,
+                config.server_config.prefill_core_dir,
+                config.server_config.prefill_gpu_core,
+            )
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                options(setup_args([])),
+                (False, -1, 8192, "", "/tmp/rtp_llm_prefill_cores", False),
+            )
+        env = {
+            "RTP_INDEXER_FUSED_TOPK": "1",
+            "TORCH_CUDA_POOL_PREALLOC_MB": "1024",
+            "TORCH_CUDA_POOL_PREALLOC_SAFETY_MB": "4096",
+            "RTP_LLM_PREFILL_STALL_THRESHOLDS": "layer=20",
+            "RTP_LLM_PREFILL_CORE_DIR": "/tmp/watchdog-env",
+            "RTP_LLM_PREFILL_GPU_CORE": "1",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(
+                options(setup_args([])),
+                (True, 1024, 4096, "layer=20", "/tmp/watchdog-env", True),
+            )
+            config = setup_args(
+                [
+                    "--indexer_fused_topk=0",
+                    "--torch_cuda_pool_prealloc_mb=0",
+                    "--torch_cuda_pool_prealloc_safety_mb=2048",
+                    "--prefill_stall_thresholds=prepare=3",
+                    "--prefill_core_dir=/tmp/watchdog-cli",
+                    "--prefill_gpu_core=0",
+                ]
+            )
+            self.assertEqual(
+                options(config),
+                (False, 0, 2048, "prepare=3", "/tmp/watchdog-cli", False),
+            )
 
     def test_old_worker_config_state_defaults_new_options_off(self):
         from rtp_llm.ops import FMHAConfig
@@ -524,6 +732,33 @@ class EnvArgumentParserTest(TestCase):
             self.assertEqual(second_parser.parse_args([]).value, 4)
 
 
+class PrefillArgumentsTest(TestCase):
+    def test_prefill_config_flags_use_cli_over_environment(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        env = {
+            "PREFILL_KV_WORKSPACE_BUDGET_BYTES": "1024",
+            "SHARED_EXPERT_WEIGHT_SHARD": "1",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            args = setup_args([])
+            self.assertEqual(args.fmha_config.prefill_kv_workspace_budget_bytes, 1024)
+            self.assertIs(args.moe_config.shared_expert_weight_shard, True)
+            restored = pickle.loads(pickle.dumps(args.fmha_config))
+            self.assertEqual(restored.prefill_kv_workspace_budget_bytes, 1024)
+
+            args = setup_args(
+                [
+                    "--prefill_kv_workspace_budget_bytes",
+                    "2048",
+                    "--shared_expert_weight_shard",
+                    "0",
+                ]
+            )
+            self.assertEqual(args.fmha_config.prefill_kv_workspace_budget_bytes, 2048)
+            self.assertIs(args.moe_config.shared_expert_weight_shard, False)
+
+
 class LinearReplayArgumentsTest(TestCase):
     def test_default_is_enabled(self):
         from rtp_llm.server.server_args import server_args
@@ -585,24 +820,44 @@ class LinearReplayArgumentsTest(TestCase):
 
     def test_legacy_runtime_config_pickle_uses_default_replay(self):
         config = RuntimeConfig()
-        config.enable_linear_replay = True
+        config.enable_linear_replay = False
+        config.torch_cuda_pool_prealloc_mb = 128
+        config.torch_cuda_pool_prealloc_safety_mb = 64
         config.max_generate_batch_size = 17
         config.model_name = "linear-replay-test"
         config.model_warm_up = False
         config.output_dispatcher_worker_count = 3
+        peers = ["host:8080"]
+        config.shutdown_worker_grpc_addrs = peers
         state = config.__getstate__()
-        self.assertEqual(len(state), 16)
-
-        for size in (12, 13, 14, 15):
-            with self.subTest(size=size):
+        self.assertEqual(len(state), 18)
+        defaults = RuntimeConfig()
+        default_pool = defaults.torch_cuda_pool_prealloc_mb
+        default_safety = defaults.torch_cuda_pool_prealloc_safety_mb
+        for legacy_state, replay, shutdown_peers, pool, safety in (
+            (state[:12], True, [], default_pool, default_safety),
+            (state[:13], True, [], default_pool, default_safety),
+            (state[:14], True, [], default_pool, default_safety),
+            (state[:15], False, [], default_pool, default_safety),
+            (state[:14] + (peers,), True, peers, default_pool, default_safety),
+            (state[:16], False, peers, default_pool, default_safety),
+            (state[:14] + (128, 64), True, [], 128, 64),
+            (state[:14] + (128, 64, False), False, [], 128, 64),
+            (state, False, peers, 128, 64),
+        ):
+            with self.subTest(fields=legacy_state[14:]):
                 restored = RuntimeConfig.__new__(RuntimeConfig)
-                restored.__setstate__(state[:size])
-                self.assertTrue(restored.enable_linear_replay)
+                restored.__setstate__(legacy_state)
+                self.assertIs(restored.enable_linear_replay, replay)
+                self.assertEqual(restored.shutdown_worker_grpc_addrs, shutdown_peers)
+                self.assertEqual(restored.torch_cuda_pool_prealloc_mb, pool)
+                self.assertEqual(restored.torch_cuda_pool_prealloc_safety_mb, safety)
                 self.assertEqual(restored.max_generate_batch_size, 17)
                 self.assertEqual(restored.model_name, "linear-replay-test")
-                self.assertIs(restored.model_warm_up, size < 13)
+                self.assertIs(restored.model_warm_up, len(legacy_state) < 13)
                 self.assertEqual(
-                    restored.output_dispatcher_worker_count, 3 if size >= 14 else 0
+                    restored.output_dispatcher_worker_count,
+                    3 if len(legacy_state) >= 14 else 0,
                 )
 
 
@@ -1436,6 +1691,45 @@ class ServerArgsSetTest(TestCase):
     def test_invalid_cp_all_gather_impl_is_rejected(self):
         with self.assertRaises(argparse.ArgumentTypeError):
             str2_cp_all_gather_impl("fuse")
+
+    def test_grammar_sandbox_pool_default_and_overrides(self):
+        from rtp_llm.config.py_config_modules import GrammarAdmissionConfig
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        self.assertEqual(GrammarAdmissionConfig().sandbox_pool_size, 1)
+        override = {"GRAMMAR_ADMISSION_SANDBOX_POOL_SIZE": "0"}
+        for env, cli, expected in (
+            ({}, [], 1),
+            (override, [], 0),
+            (override, ["--grammar_admission_sandbox_pool_size", "3"], 3),
+        ):
+            with (
+                self.subTest(env=env, cli=cli),
+                patch.dict(os.environ, env, clear=True),
+            ):
+                self.assertEqual(
+                    setup_args(cli).grammar_admission_config.sandbox_pool_size, expected
+                )
+
+    def test_grammar_sandbox_memory_default_and_overrides(self):
+        from rtp_llm.config.py_config_modules import GrammarAdmissionConfig
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        self.assertEqual(
+            GrammarAdmissionConfig().sandbox_process_memory_limit_mb, 10240
+        )
+        flag = "--grammar_admission_sandbox_process_memory_limit_mb"
+        override = {"GRAMMAR_ADMISSION_SANDBOX_PROCESS_MEMORY_LIMIT_MB": "4096"}
+        for env, cli, expected in (
+            ({}, [], 10240),
+            (override, [], 4096),
+            (override, [flag, "16384"], 16384),
+            ({}, [flag, "0"], 0),
+        ):
+            with self.subTest(env=env, cli=cli), patch.dict(os.environ, env, clear=True):
+                admission = setup_args(cli).grammar_admission_config
+                self.assertEqual(admission.sandbox_process_memory_limit_mb, expected)
+                self.assertEqual(admission.compiler_cache_bytes, 1 << 30)
 
     def test_env_vars_set_to_py_env_configs(self):
         """Test that environment variables are correctly set to py_env_configs."""
@@ -2984,18 +3278,35 @@ class CacheStoreArgumentsTest(TestCase):
             parser.parse_args(args)
         return config
 
+    def test_tcp_client_queue_limit(self):
+        self.assertEqual(self.parse_config([], {}).cache_store_tcp_client_queue_limit, 8192)
+        env = {"CACHE_STORE_TCP_CLIENT_QUEUE_LIMIT": "16384"}
+        config = self.parse_config([], env)
+        self.assertEqual(config.cache_store_tcp_client_queue_limit, 16384)
+        config = self.parse_config(["--cache_store_tcp_client_queue_limit", "4096"], env)
+        self.assertEqual(config.cache_store_tcp_client_queue_limit, 4096)
+
     def test_retired_transfer_options_are_ignored_in_env(self):
         config = self.parse_config(
             [],
             {
                 "CACHE_STORE_RDMA_TRANSFER_WAIT_TIMEOUT_MS": "invalid",
-                "P2P_KV_FORCE_RELEASE_TIMEOUT_MS": "invalid",
             },
         )
         self.assertFalse(hasattr(config, "rdma_transfer_wait_timeout_ms"))
-        self.assertFalse(hasattr(config, "p2p_kv_force_release_timeout_ms"))
         self.assertEqual(config.p2p_transfer_not_done_resource_hold_ms, 10000)
         self.assertEqual(config.p2p_lease_query_timeout_ms, 500)
+
+    def test_p2p_kv_force_release_timeout_cli_and_environment(self):
+        env = {"P2P_KV_FORCE_RELEASE_TIMEOUT_MS": "120000"}
+        self.assertEqual(
+            self.parse_config([], {}).p2p_kv_force_release_timeout_ms, 300000
+        )
+        self.assertEqual(
+            self.parse_config([], env).p2p_kv_force_release_timeout_ms, 120000
+        )
+        config = self.parse_config(["--p2p_kv_force_release_timeout_ms", "60000"], env)
+        self.assertEqual(config.p2p_kv_force_release_timeout_ms, 60000)
 
 
 class ResidentWeightsArgsTest(TestCase):
@@ -3133,6 +3444,97 @@ class ResidentWeightsArgsTest(TestCase):
         ).resident_weights_config
         with self.assertRaises(ValueError):
             bad_min_gb.store_host_reserve()
+
+    def test_synthetic_kv_cache_config_requires_token_and_pickles(self):
+        import pickle
+        from unittest import mock
+
+        import rtp_llm.server.server_args.server_args as server_args_mod
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "synthetic_kv_cache_auth_token"):
+                server_args_mod.setup_args(["--enable_synthetic_kv_cache=1"])
+
+            configs = server_args_mod.setup_args(
+                [
+                    "--enable_synthetic_kv_cache=1",
+                    "--synthetic_kv_cache_auth_token=super-secret-token",
+                ]
+            )
+        kv_cfg = configs.kv_cache_config
+        self.assertTrue(kv_cfg.enable_synthetic_kv_cache)
+        self.assertEqual(kv_cfg.synthetic_kv_cache_auth_token, "super-secret-token")
+        self.assertNotIn("super-secret-token", kv_cfg.to_string())
+        self.assertIn("synthetic_kv_cache_auth_configured: 1", kv_cfg.to_string())
+
+        restored = pickle.loads(pickle.dumps(kv_cfg))
+        self.assertTrue(restored.enable_synthetic_kv_cache)
+        self.assertEqual(restored.synthetic_kv_cache_auth_token, "super-secret-token")
+
+
+class CkptCacheArgsTest(TestCase):
+    """--ckpt_cache_socket binds to LoadConfig.ckpt_cache_config cleanly."""
+
+    def test_ckpt_cache_socket_defaults_precedence_and_reader(self):
+        from rtp_llm.config.py_config_modules import PyEnvConfigs
+        from rtp_llm.resident_weights.ckpt_reader import create_shard_reader
+        from rtp_llm.server.server_args.load_group_args import init_load_group_args
+        from rtp_llm.server.server_args.server_args import EnvArgumentParser
+
+        def parse(args, env):
+            cfgs, p = PyEnvConfigs(), EnvArgumentParser()
+            p.set_root_config(cfgs)
+            init_load_group_args(p, cfgs.load_config, cfgs.model_args)
+            with patch.dict(os.environ, env, clear=True):
+                p.parse_args(args)
+            return cfgs.load_config
+
+        cases = (
+            ([], {}, True, "rtp_llm_ckpt_cache"),
+            ([], {"CKPT_CACHE_SOCKET": "env_sock"}, True, "env_sock"),
+            (
+                ["--ckpt_cache_socket", "cli_sock"],
+                {"CKPT_CACHE_SOCKET": "env_sock"},
+                True,
+                "cli_sock",
+            ),
+            (["--ckpt_cache_socket", ""], {}, False, ""),
+        )
+        for args, env, en, s in cases:
+            cfg = parse(args, env).ckpt_cache_config
+            self.assertEqual((cfg.enable, cfg.socket), (en, s))
+            self.assertEqual(create_shard_reader(cfg).is_cache_backed(), en)
+        self.assertIn(
+            "ckpt_cache_socket: s1",
+            parse(["--ckpt_cache_socket", "s1"], {}).to_string(),
+        )
+
+
+class RepeatLayerWeightsArgsTest(TestCase):
+    def parse_load_config(self, args, env):
+        from rtp_llm.config.py_config_modules import PyEnvConfigs
+        from rtp_llm.server.server_args.load_group_args import init_load_group_args
+        from rtp_llm.server.server_args.server_args import EnvArgumentParser
+
+        cfgs = PyEnvConfigs()
+        parser = EnvArgumentParser()
+        parser.set_root_config(cfgs)
+        init_load_group_args(parser, cfgs.load_config, cfgs.model_args)
+        with patch.dict(os.environ, env, clear=True):
+            parser.parse_args(args)
+        return cfgs.load_config
+
+    def test_defaults_and_cli_env_binding(self):
+        self.assertFalse(self.parse_load_config([], {}).repeat_layer_weights)
+        env_cfg = self.parse_load_config([], {"REPEAT_LAYER_WEIGHTS": "1"})
+        self.assertTrue(env_cfg.repeat_layer_weights)
+        cli_on = self.parse_load_config(["--repeat_layer_weights", "1"], {})
+        self.assertTrue(cli_on.repeat_layer_weights)
+        self.assertIn("repeat_layer_weights: True", cli_on.to_string())
+        cli_off = self.parse_load_config(
+            ["--repeat_layer_weights", "0"], {"REPEAT_LAYER_WEIGHTS": "1"}
+        )
+        self.assertFalse(cli_off.repeat_layer_weights)
 
 
 if __name__ == "__main__":

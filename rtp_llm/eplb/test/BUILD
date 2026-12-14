@@ -16,6 +16,7 @@ cuda13_sm100_py_test(
     srcs = ["policy_test.py"],
     data = ["policy_golden.json"],
     env = {"EPLB_POLICY_TEST_DEVICE": "cuda"},
+    only_arm = True,
     deps = ["//rtp_llm:eplb", ":torch"],
 )
 
@@ -38,6 +39,7 @@ cuda13_sm100_py_test(
     srcs = ["policy_fused_test.py", "policy_reference.py"],
     data = ["policy_replay.json"],
     env = {"EPLB_POLICY_TEST_DEVICE": "cuda"},
+    only_arm = True,
     timeout = "long",
     deps = ["//rtp_llm:eplb", ":torch", ":numpy"],
 )
@@ -78,8 +80,27 @@ cuda13_sm100_py_test(
     main = "policy_larges_test.py",
     srcs = ["policy_larges_test.py", "policy_larges_reference.py", "policy_reference.py"],
     env = {"EPLB_POLICY_TEST_DEVICE": "cuda"},
+    only_arm = True,
     timeout = "long",
     deps = ["//rtp_llm:eplb", ":torch"],
+)
+
+cuda13_sm100_py_test(
+    name = "eplb_policy_gpu_group_x86",
+    main = "eplb_policy_gpu_group_test.py",
+    srcs = [
+        "eplb_policy_gpu_group_test.py",
+        "policy_fused_test.py",
+        "policy_larges_reference.py",
+        "policy_larges_test.py",
+        "policy_reference.py",
+        "policy_test.py",
+    ],
+    data = ["policy_golden.json", "policy_replay.json"],
+    env = {"EPLB_POLICY_TEST_DEVICE": "cuda"},
+    only_x86 = True,
+    timeout = "long",
+    deps = ["//rtp_llm:eplb", ":torch", ":numpy"],
 )
 
 cuda13_sm100_py_test(

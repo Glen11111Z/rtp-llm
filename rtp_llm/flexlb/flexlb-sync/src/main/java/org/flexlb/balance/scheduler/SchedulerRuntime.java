@@ -14,6 +14,18 @@ import org.springframework.stereotype.Component;
 import javax.annotation.PreDestroy;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+
+import java.util.OptionalLong;
+
+import java.util.List;
+
+import java.util.HashSet;
+
+import java.util.HashMap;
+
+import java.util.EnumMap;
+
 
 /**
  * Owns scheduler maintenance, metrics traversal, and ordered shutdown.
@@ -75,7 +87,8 @@ final class SchedulerRuntime {
             return;
         }
         reportSchedulerInflight();
-        reportPrefillEndpoints();
+        reportPrefillEndpoints(RoleType.PREFILL);
+        reportPrefillEndpoints(RoleType.PDFUSION);
         reportDecodeEndpoints();
     }
 
@@ -146,32 +159,7 @@ final class SchedulerRuntime {
         }
     }
 
-    private void reportPrefillEndpoints() {
-        final Map<String, PrefillEndpoint> endpoints;
-        try {
-            endpoints = this.endpoints.snapshotPrefillEndpoints();
-        } catch (RuntimeException failure) {
-            warnIsolated("Failed to snapshot Prefill endpoints for metrics", failure);
-            return;
-        }
-        for (Map.Entry<String, PrefillEndpoint> entry : endpoints.entrySet()) {
-            try {
-                entry.getValue().reportBatchMetrics(reporter);
-            } catch (RuntimeException failure) {
-                warnIsolated(
-                        "Failed to report Prefill endpoint metrics: endpoint=" + entry.getKey(),
-                        failure);
-            }
-            try {
-                admissionReporter.reportPrefillQueueDepth(
-                        entry.getKey(), entry.getValue().queuedRequestCount());
-            } catch (RuntimeException failure) {
-                warnIsolated(
-                        "Failed to report Prefill admission metrics: endpoint=" + entry.getKey(),
-                        failure);
-            }
-        }
-    }
+    
 
     private void reportDecodeEndpoints() {
         final Map<String, DecodeEndpoint> endpoints;
@@ -225,4 +213,87 @@ final class SchedulerRuntime {
         }
         throw new IllegalStateException("Scheduler shutdown failed", failure);
     }
+
+private void reportPrefillSchedulingMetrics(String address, PrefillEndpoint endpoint) {
+        try {
+            endpoint.reportBatchMetrics(reporter);
+        } catch (RuntimeException failure) {
+            warnIsolated("Failed to report Prefill endpoint metrics: endpoint=" + address, failure);
+        }
+        try {
+            admissionReporter.reportPrefillQueueDepth(address, endpoint.queuedRequestCount());
+        } catch (RuntimeException failure) {
+            warnIsolated("Failed to report Prefill admission metrics: endpoint=" + address, failure);
+        }
+    }
+
+private record QueuedComputeMetrics(double total, double masterQueued,
+            double dispatchedUnobserved, double workerWaiting, double waitingRequests) {
+        private static final QueuedComputeMetrics UNKNOWN =
+                new QueuedComputeMetrics(Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN);
+
+        private static QueuedComputeMetrics from(WorkerBatcher.QueueMetrics sample) {
+            var snapshot = sample.compute();
+            return new QueuedComputeMetrics(asDouble(snapshot.totalTokens()), asDouble(snapshot.masterQueuedTokens()),
+                    asDouble(snapshot.inTransitTokens()), asDouble(snapshot.workerWaitingTokens()),
+                    sample.waitingRequests());
+        }
+
+        private static double asDouble(OptionalLong tokens) {
+            return tokens.isPresent() ? tokens.getAsLong() : Double.NaN;
+        }
+
+        private QueuedComputeMetrics plus(QueuedComputeMetrics other) {
+            return new QueuedComputeMetrics(total + other.total, masterQueued + other.masterQueued,
+                    dispatchedUnobserved + other.dispatchedUnobserved, workerWaiting + other.workerWaiting,
+                    waitingRequests + other.waitingRequests);
+        }
+    }
+
+private void reportPrefillEndpoints(RoleType role) {
+        List<EndpointRegistry.PrefillRoutingEntry> directory;
+        try {
+            directory = endpoints.prefillRoutingSnapshot(role);
+        } catch (RuntimeException failure) {
+            warnIsolated("Failed to snapshot " + role + " endpoints for metrics", failure);
+            directory = List.of(); // No usable sample for previously published IPs in this role.
+        }
+
+        Map<String, QueuedComputeMetrics> tokensByIp = new HashMap<>();
+        for (var entry : directory) {
+            PrefillEndpoint endpoint = entry.endpoint();
+            if (role == RoleType.PREFILL) {
+                reportPrefillSchedulingMetrics(entry.address(), endpoint);
+            }
+            String ip = endpoint.getIp();
+            QueuedComputeMetrics tokens = QueuedComputeMetrics.UNKNOWN;
+            try {
+                var sample = endpoint.queueMetricsSnapshot();
+                tokens = QueuedComputeMetrics.from(sample);
+                reporter.reportPrefillQueueFlow(role, ip, sample.flow());
+            } catch (RuntimeException failure) {
+                warnIsolated("Failed to sample or report Prefill queue metrics on " + entry.address(), failure);
+            }
+            // Ports on the same host share the engineIp label. A missing constituent makes the sum unknown.
+            tokensByIp.merge(ip, tokens, QueuedComputeMetrics::plus);
+        }
+        Set<String> published = computeGaugeIps.computeIfAbsent(role, ignored -> new HashSet<>());
+        published.addAll(tokensByIp.keySet());
+        published.removeIf(ip -> {
+            boolean retired = !tokensByIp.containsKey(ip);
+            try {
+                var tokens = tokensByIp.getOrDefault(ip, QueuedComputeMetrics.UNKNOWN);
+                reporter.reportPrefillQueuedComputeTokens(role, ip, tokens.total());
+                reporter.reportPrefillQueuedComputeTokensByStage(role, ip,
+                        tokens.masterQueued(), tokens.dispatchedUnobserved(), tokens.workerWaiting());
+                reporter.reportPrefillLocalQueueRequests(role, ip, tokens.waitingRequests());
+                return retired;
+            } catch (RuntimeException failure) {
+                warnIsolated("Failed to report queued compute on " + ip, failure);
+                return false;
+            }
+        });
+    }
+
+private final Map<RoleType, Set<String>> computeGaugeIps = new EnumMap<>(RoleType.class);
 }

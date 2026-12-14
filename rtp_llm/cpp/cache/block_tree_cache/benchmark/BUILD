@@ -155,6 +155,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -230,6 +231,7 @@ py_test(
         "//rtp_llm/cpp/cache/block_tree_cache/benchmark/profiles:deepseek_v4_flash_fp8_tp1_cp1_tpb1024",
         "//rtp_llm/cpp/cache/block_tree_cache/benchmark/profiles:deepseek_v4_pro_fp8_tp1_cp1",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_binary(
@@ -277,6 +279,7 @@ cc_test(
         ":tree_workload_generator",
         "@com_google_googletest//:gtest_main",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_library(
@@ -296,6 +299,7 @@ cc_test(
         ":benchmark_cli",
         "@com_google_googletest//:gtest_main",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -310,4 +314,5 @@ cc_test(
         ":benchmark_common",
         "@com_google_googletest//:gtest_main",
     ],
+    env = {"GPU_COUNT": "0"},
 )

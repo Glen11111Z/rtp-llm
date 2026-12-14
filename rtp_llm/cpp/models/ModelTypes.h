@@ -53,6 +53,7 @@ struct GptModelDescription {
     // description produced by Executor::genModelDescription so every model
     // construction path receives the same fail-closed eligibility inputs.
     MoeConfig moe_runtime_config;
+    bool      uses_glm5_buckets = false;
 };
 
 enum class MtpIndexerRole : int32_t {
@@ -75,8 +76,6 @@ struct GptModelInitParams {
     int64_t                                      max_seq_len = 0;
     int64_t                                      hidden_size = 0;
     std::shared_ptr<KVCacheManager>              cache_manager;
-    // nullopt selects the main-model cache config; otherwise selects this MTP module config.
-    std::optional<int> mtp_cache_config_index;
     // Hyper-connection residual multiplier for the MTP input hidden width.
     int64_t                                    hc_mult = 1;
     std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter;
@@ -98,6 +97,8 @@ struct GptModelInitParams {
     bool accuracy_check_mode = false;
     EPLBConfig              eplb_config;
     QuantAlgo               quant_algo;
+    // PP target layer offset for external cache keys.
+    uint32_t layer_offset = 0;
 };
 
 enum GptModelInputIndex : size_t {
@@ -160,6 +161,7 @@ enum GptModelInputIndex : size_t {
     mmFeaturesSpans,
     engramTokenWindowRows,
     engramTokenWindowWidth,
+    kvCacheGenerationUpdateNum,
     kvCacheCopyTokenLengths,
     recordExecutionId,
     p2pDeadlineSourceTimeMs,
@@ -192,6 +194,7 @@ enum GptModelInputDeviceBit : uint32_t {
     kDeviceBitRequestDeadlineMs   = 1u << 17,
     kDeviceBitEngramWindows       = 1u << 15,
     kDeviceBitMmFeaturesSpans     = 1u << 16,
+    kDeviceBitCacheGenerations    = 1u << 18,
 };
 
 enum GptModelInputControlFlag : uint32_t {
@@ -207,6 +210,8 @@ enum GptModelInputControlFlag : uint32_t {
     kControlShutdown            = 1u << 10,
     kControlMiddleChunkOnly     = 1u << 11,
     kControlDraftExtend         = 1u << 12,
+    kControlUniformVerify       = 1u << 13,
+    kControlHasKvGenerations    = 1u << 14,
 };
 
 GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs);
@@ -214,7 +219,11 @@ torch::Tensor           makeModelInputShapeHintsTensor(const GptModelInputs& inp
 std::array<int64_t, 2>  decodeMtpHiddenStatesShape(int64_t total_numel, int64_t rows);
 std::vector<int64_t> decodeKvBlockTableShape(int64_t rank, int64_t group_num, int64_t batch_size, int64_t max_blocks);
 
+bool hasRealPdPrefillRequest(const GptModelInputs& inputs);
 void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallelism_config);
+void tpSyncKvCacheGenerationUpdates(torch::Tensor&                 updates,
+                                    const std::vector<std::string>& group_tags,
+                                    const ParallelismConfig&        parallelism_config);
 
 struct HiddenStateCaptureFatalState {
     bool        failed{false};
@@ -268,6 +277,9 @@ public:
     /** Builds rank-local PP warmup activations from full model inputs, applying CP padding when enabled. */
     virtual PPIntermediateTensors      makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp);
     virtual void                       releaseBuffers() {}
+    virtual bool usesSparseKvOffload() const {
+        return false;
+    }
     virtual std::optional<DSparkCapturedCapacity> capturedDSparkCapacity(int64_t /*batch*/) const {
         return std::nullopt;
     }

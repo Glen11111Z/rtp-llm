@@ -92,12 +92,17 @@ struct NativeWorker {
     std::shared_ptr<KVCMStorageBackend> backend;
     std::shared_ptr<KVCacheManager> manager;
 
-    bool init(const FilePayload& file, int rank, int ranks, std::shared_ptr<BroadcastManager> broadcast = nullptr) {
+    bool init(const FilePayload& file, int rank, int ranks, std::shared_ptr<BroadcastManager> broadcast = nullptr,
+              std::chrono::milliseconds force_timeout = 0ms, const std::string& peer_uri = {}) {
         kv_cache_manager::Locations locations(1);
-        for (int peer = 0; peer < ranks; ++peer)
-            locations.front().push_back({"tp" + std::to_string(peer) + "_Fdefault", file.uri()});
-        client = std::make_shared<kvcm::ClientWrapper>(std::make_unique<NativeFileFactory>(
-            file.storage(), std::move(locations)));
+        for (int peer = 0; peer < ranks; ++peer) {
+            const auto uri = peer == 1 && !peer_uri.empty() ? peer_uri : file.uri();
+            locations.front().push_back({"tp" + std::to_string(peer) + "_Fdefault", uri});
+        }
+        if (!client) {
+            client = std::make_shared<kvcm::ClientWrapper>(
+                std::make_unique<NativeFileFactory>(file.storage(), std::move(locations)));
+        }
         KVCacheConfig config;
         config.kvcm_server_address = "metadata-fixture";
         config.kvcm_model_sdk_config = R"([{"type":"file"}])";
@@ -107,18 +112,21 @@ struct NativeWorker {
         config.kvcm_get_timeout_ms = 30000;
         config.kvcm_put_timeout_ms = 30000;
         config.kvcm_task_timeout_ms = 30000;
-        config.block_tree_frozen_force_release_timeout_ms = 0;
+        config.block_tree_frozen_force_release_timeout_ms = force_timeout.count();
         auto parallel = singleRankConfig();
         parallel.tp_size = ranks;
         parallel.tp_rank = rank;
         parallel.world_rank = rank;
         RuntimeConfig runtime;
         runtime.model_name = "native_timeout_smoke";
-        backend = std::make_shared<KVCMStorageBackend>(environment.cache_config, config, runtime, parallel,
+        backend = std::make_shared<KVCMStorageBackend>(config, runtime, parallel,
             SpeculativeExecutionConfig{}, broadcast, false, nullptr, client);
         manager = std::make_shared<KVCacheManager>(environment.cache_config, false, nullptr, config, parallel);
         auto full = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{environment.device_pool}, nullptr, nullptr);
-        full->initialize(0, environment.cache_config.topologyPtr(), {"default"}, {}, 0);
+        full->initialize(
+            0,
+            {{environment.cache_config.group("default"), environment.cache_config.layerIdsForGroup("default")}},
+            {}, std::nullopt);
         BlockTreeCacheConfig cache_config;
         cache_config.enable_remote_cache = true;
         block_tree_cache_test::RecoveryTestOptions recovery;
@@ -126,7 +134,7 @@ struct NativeWorker {
         recovery.interval_ms = 10;
         recovery.force_release_timeout_ms = config.block_tree_frozen_force_release_timeout_ms;
         manager->block_tree_cache_ = block_tree_cache_test::makeBlockTreeCacheForTest(
-            {full}, cache_config, backend, std::move(broadcast), nullptr, recovery);
+            {full}, cache_config, backend, std::move(broadcast), nullptr, recovery, &environment.cache_config);
         return manager->block_tree_cache_ != nullptr;
     }
 
@@ -171,32 +179,64 @@ TEST_F(KVCMTimeoutRecoverySmokeTest, ReadRejectsTraceAlreadyRegisteredByBlockTra
     EXPECT_EQ(registry.localState("72"), BlockTreeReclaimer::State::BUFFER_SAFE);
 }
 
-TEST_F(KVCMTimeoutRecoverySmokeTest, LostNativeReadReplyRecoversThroughWorkerQueryAndForget) {
+using block_tree_cache_test::WorkerRecoveryObserver;
+
+class RecoveryMockClient final: public MockClientWrapper {
+public:
+    MOCK_METHOD(bool, queryReadBufferSafety, (const std::string&, int64_t), (override));
+    MOCK_METHOD(void, discardReadRecovery, (const std::string&), (override));
+};
+
+void checkReadTimeoutRecovery(WorkerRecoveryObserver* recovery_peer = nullptr) {
     FilePayload file;
     NativeWorker owner, peer;
     std::atomic<size_t> queries_to_safe_worker{0};
     std::atomic<bool> peer_query_received{false};
     std::atomic<bool> allow_peer_proof{false};
-    std::promise<std::string> lost_read_trace;
-    auto trace_future = lost_read_trace.get_future();
+    std::promise<FunctionRequestPB> original;
+    auto captured = original.get_future().share();
+    if (recovery_peer) {
+        auto sdk = std::make_shared<RecoveryMockClient>();
+        sdk->load_status = Code::ER_SDK_TIMEOUT;
+        EXPECT_CALL(*sdk, initForPools(_, _, _, _)).WillOnce(Return(true));
+        EXPECT_CALL(*sdk, shutdown()).Times(1);
+        if (recovery_peer->missing()) {
+            EXPECT_CALL(*sdk, loadKvCachesForTagWithStatus(_, _, _, _)).Times(0);
+            EXPECT_CALL(*sdk, discardReadRecovery(_)).Times(0);
+        } else {
+            EXPECT_CALL(*sdk, loadKvCachesForTagWithStatus(_, ::testing::ElementsAre("pace://read1"), _, _)).Times(1);
+            const auto same_trace = ::testing::Truly([captured](const std::string& trace) {
+                return captured.wait_for(0s) == std::future_status::ready && trace == captured.get().remote_request().trace_id();
+            });
+            EXPECT_CALL(*sdk, queryReadBufferSafety(same_trace, _)).Times(::testing::AtLeast(1)).WillRepeatedly(Return(false));
+            EXPECT_CALL(*sdk, discardReadRecovery(same_trace)).Times(1);
+        }
+        peer.client = sdk;
+    }
     auto handle = [&](size_t rank, const FunctionRequestPB& request, FunctionResponsePB& response) {
+        const bool peer_read = rank == 1 && request.has_remote_request() && request.remote_request().op() == REMOTE_OPERATION_READ;
+        if (peer_read) {
+            original.set_value(request);
+            if (recovery_peer && recovery_peer->missing())
+                return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "timeout before worker admission");
+        }
         if (request.has_completion_query()) {
             if (rank == 0) {
                 ++queries_to_safe_worker;
             } else {
                 peer_query_received = true;
-                if (!allow_peer_proof)
+                if (recovery_peer ? !recovery_peer->queriesAllowed() : !allow_peer_proof.load()) {
                     return grpc::Status(grpc::StatusCode::UNAVAILABLE, "completion proof withheld");
+                }
             }
         }
         auto& worker = rank == 0 ? owner : peer;
         if (!worker.manager->executeFunction(request, response))
             return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "unhandled request");
-        if (rank == 1 && request.has_remote_request() && request.remote_request().op() == REMOTE_OPERATION_READ
-            && response.remote_response().transfer_status() == REMOTE_TRANSFER_STATUS_SUCCESS) {
-            lost_read_trace.set_value(request.remote_request().trace_id());
+        if (rank == 1 && recovery_peer)
+            recovery_peer->observe(response, request.completion_forget().kvcm_read_released());
+        if (peer_read && !recovery_peer && response.remote_response().transfer_status() == REMOTE_TRANSFER_STATUS_SUCCESS)
             return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "lost read reply");
-        }
         return grpc::Status::OK;
     };
     block_tree_cache_test::CompletionRpcTestServer server0(0, handle), server1(1, handle);
@@ -204,7 +244,8 @@ TEST_F(KVCMTimeoutRecoverySmokeTest, LostNativeReadReplyRecoversThroughWorkerQue
     ASSERT_TRUE(server1.start());
     auto broadcast = std::make_shared<BroadcastManager>(std::vector<std::string>{server0.address(), server1.address()});
     ASSERT_TRUE(broadcast->init());
-    ASSERT_TRUE(owner.init(file, 0, 2, broadcast));
+    const auto force_timeout = recovery_peer && !recovery_peer->missing() ? recovery_peer->force_timeout : 0ms;
+    ASSERT_TRUE(owner.init(file, 0, 2, broadcast, force_timeout, recovery_peer ? "pace://read1" : ""));
     ASSERT_TRUE(peer.init(file, 1, 2));
     ScopedReferencedBlocks target(owner.environment.device_pool, 1);
     ScopedReferencedBlocks replica(peer.environment.device_pool, 1);
@@ -212,22 +253,58 @@ TEST_F(KVCMTimeoutRecoverySmokeTest, LostNativeReadReplyRecoversThroughWorkerQue
     auto meta = owner.matched(target.get());
     ASSERT_NE(meta, nullptr);
     ASSERT_EQ(readResult(*owner.backend, owner.request(10s, target.get()), meta).code(), ErrorCode::DEADLINE_EXCEEDED);
-    ASSERT_EQ(trace_future.wait_for(0s), std::future_status::ready);
-    const auto trace = trace_future.get();
+    ASSERT_EQ(captured.wait_for(0s), std::future_status::ready);
+    const auto request = captured.get();
+    const auto& trace = request.remote_request().trace_id();
     ASSERT_FALSE(trace.empty());
     ASSERT_TRUE(waitForRecovery([&] { return peer_query_received.load(); }));
     ASSERT_TRUE(owner.environment.device_pool->isFrozen(target.get().front()));
     auto& reclaimer = owner.manager->block_tree_cache_->reclaimer();
     auto& peer_reclaimer = peer.manager->block_tree_cache_->reclaimer();
     EXPECT_EQ(reclaimer.localState(trace), BlockTreeReclaimer::State::BUFFER_SAFE);
-    EXPECT_EQ(peer_reclaimer.localState(trace), BlockTreeReclaimer::State::BUFFER_SAFE);
-    allow_peer_proof = true;
+    using State = BlockTreeReclaimer::State;
+    if (recovery_peer) {
+        ASSERT_EQ(peer_reclaimer.localState(trace), recovery_peer->missing() ? State::UNKNOWN : State::RUNNING);
+        recovery_peer->allowQueries();
+        ASSERT_TRUE(recovery_peer->waitForQuery(trace));
+        if (!recovery_peer->missing()) {
+            reclaimer.releaseExpired();
+            ASSERT_TRUE(owner.environment.device_pool->isFrozen(target.get().front()));
+            ASSERT_TRUE(block_tree_cache_test::advanceFrozenTaskToDeadline(reclaimer, trace, recovery_peer->force_timeout));
+        }
+        ASSERT_TRUE(recovery_peer->waitForForget(trace));
+        EXPECT_FALSE(owner.environment.device_pool->isFrozen(target.get().front()));
+        if (recovery_peer->missing()) {
+            ASSERT_EQ(peer_reclaimer.localState(trace), State::REJECTED);
+            FunctionResponsePB late;
+            ASSERT_TRUE(peer.manager->executeFunction(request, late));
+            EXPECT_EQ(late.remote_response().transfer_status(), REMOTE_TRANSFER_STATUS_FAILED);
+            EXPECT_TRUE(late.remote_response().payload_buffer_safe());
+        }
+    } else {
+        EXPECT_EQ(peer_reclaimer.localState(trace), State::BUFFER_SAFE);
+        allow_peer_proof = true;
+    }
     ASSERT_TRUE(waitForRecovery([&] {
         return !owner.environment.device_pool->isFrozen(target.get().front())
-               && reclaimer.localState(trace) == BlockTreeReclaimer::State::UNKNOWN
-               && peer_reclaimer.localState(trace) == BlockTreeReclaimer::State::UNKNOWN;
+               && block_tree_cache_test::workerTaskIsInactive(reclaimer, trace)
+               && block_tree_cache_test::workerTaskIsInactive(peer_reclaimer, trace);
     }));
     EXPECT_EQ(queries_to_safe_worker.load(), 0u);
+}
+
+TEST_F(KVCMTimeoutRecoverySmokeTest, LostNativeReadReplyRecoversThroughWorkerQueryAndForget) {
+    checkReadTimeoutRecovery();
+}
+
+TEST_F(KVCMTimeoutRecoverySmokeTest, ReadForceReleasesWhenPeerStillRunning) {
+    WorkerRecoveryObserver peer(TRANSFER_COMPLETION_RUNNING);
+    checkReadTimeoutRecovery(&peer);
+}
+
+TEST_F(KVCMTimeoutRecoverySmokeTest, ReadMissingAtPeerUnfreezesAndRejectsLateRead) {
+    WorkerRecoveryObserver peer(TRANSFER_COMPLETION_UNKNOWN);
+    checkReadTimeoutRecovery(&peer);
 }
 
 }

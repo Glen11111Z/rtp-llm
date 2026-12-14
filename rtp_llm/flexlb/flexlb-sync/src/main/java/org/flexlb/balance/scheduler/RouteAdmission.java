@@ -21,6 +21,10 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
+import org.flexlb.balance.strategy.PrefillTokenWorkload;
+
+import org.flexlb.balance.strategy.HotspotRedirect;
+
 
 /**
  * Exact selected route and its provisional resources, shared by both scheduling modes.
@@ -68,16 +72,18 @@ public final class RouteAdmission implements AutoCloseable {
                 yield PlacementResult.success(item);
             }
             case BLOCKED -> {
-                blockedEndpoint = prefillEndpoint();
+                noteHotspotAbandon("PREFILL_ADMISSION_BLOCKED"); blockedEndpoint = prefillEndpoint();
                 yield PlacementResult.blocked(
                         PlacementKey.exact(
                                 prefillStatus().getRole(),
                                 prefillStatus().getGroup(),
                                 prefillEndpoint().ipPort()));
             }
-            case CLOSED -> PlacementResult.closed();
-            case REJECTED ->
-                    throw new IllegalStateException("route commit cannot reject with a response");
+            case CLOSED -> {
+                noteHotspotAbandon("REQUEST_CLOSED");
+                yield PlacementResult.closed();
+            } case REJECTED , REPLAN ->
+                    throw new IllegalStateException("unexpected route commit result: " + result);
         };
     }
 
@@ -85,23 +91,15 @@ public final class RouteAdmission implements AutoCloseable {
         return decodeBinding.endpoint();
     }
 
-    public ScheduledRequest createScheduledRequest(
-            BalanceContext context, CompletableFuture<Response> future, long enqueuedAtMs) {
+    public ScheduledRequest createScheduledRequest(BalanceContext context, CompletableFuture<Response> future, long enqueuedAtMs) {
         requireProvisional();
         if (!Objects.equals(context.getRequestId(), requestId)) {
             throw new IllegalArgumentException("admission cannot build another request");
         }
-        return new ScheduledRequest(
-                context,
-                future,
-                response,
-                ServerStatus.copyOf(prefillStatus()),
-                ServerStatus.copyOf(decodeStatus()),
-                prefillEndpoint(),
-                decodeEndpoint(),
-                decodeBinding.reservation(),
-                enqueuedAtMs,
-                decodeBinding);
+        return new ScheduledRequest(context, future, response,
+                ServerStatus.copyOf(prefillStatus()), ServerStatus.copyOf(decodeStatus()),
+                prefillEndpoint(), decodeEndpoint(), decodeBinding.reservation(), enqueuedAtMs, decodeBinding,
+                selection.prefillTokenReservation());
     }
 
     public PrefillEndpoint prefillEndpoint() {
@@ -110,8 +108,9 @@ public final class RouteAdmission implements AutoCloseable {
 
     public boolean commitQueuedRequest(RequestRegistry lifecycle, ScheduledRequest item) {
         requireProvisional();
-        if (lifecycle.commitRoute(item, () -> prefillEndpoint().offerPinned(prefillPin(), item))
-                != PlacementResult.Status.SUCCESS) {
+        var result = lifecycle.commitRoute(item, () -> prefillEndpoint().offerPinned(prefillPin(), item));
+        if (result != PlacementResult.Status.SUCCESS) {
+            noteHotspotAbandon(result == PlacementResult.Status.CLOSED ? "REQUEST_CLOSED" : "PREFILL_ADMISSION_BLOCKED");
             return false;
         }
         markCommitted();
@@ -189,32 +188,48 @@ public final class RouteAdmission implements AutoCloseable {
         WorkerEndpoint.GenerationPin decodePin = null;
         ServerStatus decodeStatus = null;
         long decodePlacementVersion = 0L;
+        PrefillTokenWorkload.Reservation prefillTokenReservation = null;
+        HotspotRedirect hotspotRedirect = null;
 
         try {
             for (SelectedRole selected : selectedRoles) {
                 ServerStatus status = selected.serverStatus();
                 if (!Objects.equals(status.getRequestId(), requestId)) {
-                    throw new IllegalStateException("selected role belongs to another request");
+                    throw new IllegalStateException(
+                            "selected role belongs to another request");
                 }
                 RoleType role = status.getRole();
                 long placementVersion = selected.placementVersion();
-                WorkerEndpoint.GenerationPin pin = selected.takeGenerationPin();
+                WorkerEndpoint.GenerationPin pin =
+                        selected.takeGenerationPin();
+                PrefillTokenWorkload.Reservation tokenReservation =
+                        selected.takeTokenReservation();
                 WorkerEndpoint endpoint = pin.endpoint();
                 if (role != null && role.supportsPrefill()) {
-                    if (prefillPin != null || !(endpoint instanceof PrefillEndpoint prefill)) {
+                    if (prefillPin != null
+                            || !(endpoint instanceof PrefillEndpoint prefill)) {
                         pin.close();
+                        if (tokenReservation != null) {
+                            tokenReservation.close();
+                        }
                         throw new IllegalStateException(
                                 "route requires one exact Prefill selection");
                     }
                     prefillEndpoint = prefill;
                     prefillPin = pin;
+                    prefillTokenReservation = tokenReservation;
+                    hotspotRedirect = selected.takeHotspotRedirect();
                     prefillStatus = status;
                     prefillPlacementVersion = placementVersion;
                     prefillWorkMs = selected.prefillWorkMs();
                     continue;
                 }
+                if (tokenReservation != null) {
+                    tokenReservation.close();
+                }
                 if (role == RoleType.DECODE) {
-                    if (decodePin != null || !(endpoint instanceof DecodeEndpoint decode)) {
+                    if (decodePin != null
+                            || !(endpoint instanceof DecodeEndpoint decode)) {
                         pin.close();
                         throw new IllegalStateException(
                                 "route requires at most one exact Decode selection");
@@ -229,8 +244,10 @@ public final class RouteAdmission implements AutoCloseable {
                 // has been frozen.
                 pin.close();
             }
-            if (prefillPin == null || prefillEndpoint == null || prefillStatus == null) {
-                throw new IllegalStateException("route has no Prefill endpoint generation");
+            if (prefillPin == null || prefillEndpoint == null
+                    || prefillStatus == null) {
+                throw new IllegalStateException(
+                        "route has no Prefill endpoint generation");
             }
             return new RouteAdmission(
                     requestId,
@@ -242,13 +259,14 @@ public final class RouteAdmission implements AutoCloseable {
                             prefillPlacementVersion,
                             prefillWorkMs,
                             decodePin,
-                            decodePlacementVersion),
+                            decodePlacementVersion,
+                            prefillTokenReservation,
+                            hotspotRedirect),
                     decodeRequest.bind(decodeStatus, decodeEndpoint, null));
         } catch (RuntimeException | Error failure) {
             WorkerEndpoint.GenerationPin ownedPrefillPin = prefillPin;
             WorkerEndpoint.GenerationPin ownedDecodePin = decodePin;
-            try (ownedPrefillPin;
-                    ownedDecodePin) {
+            try (ownedPrefillPin; ownedDecodePin; var tokens = prefillTokenReservation; var redirect = hotspotRedirect) {
                 throw failure;
             }
         }
@@ -280,27 +298,25 @@ public final class RouteAdmission implements AutoCloseable {
     PlacementResult<RouteDelivery, PlacementKey> tryCommitDirectRoute(
             BalanceContext context, RequestRegistry lifecycle) {
         requireProvisional();
-        try (AdmissionHandle handle =
-                lifecycle.claimAdmissionHandle(requestId, context.getFuture())) {
+        try (AdmissionHandle handle = lifecycle.claimAdmissionHandle(requestId, context.getFuture())) {
             if (handle == null) {
+                noteHotspotAbandon("REQUEST_CLOSED");
                 return PlacementResult.closed();
             }
             if (!reserveDecode()) {
+                if (decodePlacementVersion() != decodeEndpoint().placementVersion()) { return PlacementResult.replan(); }
                 return PlacementResult.blocked(decodePlacementKey());
             }
-            ScheduledRequest item =
-                    createScheduledRequest(context, context.getFuture(), context.getEnqueueTime());
+            ScheduledRequest item = createScheduledRequest(context, context.getFuture(), context.getEnqueueTime());
             CapacityBoundary.Attempt<PrefillAdmissionResources.Member> attempt =
                     PrefillAdmissionResources.prepareMember(item);
             if (!attempt.accepted()) {
+                noteHotspotAbandon("ADMISSION_PREPARATION_FAILED");
                 return switch (attempt.boundary().status()) {
                     case UNAVAILABLE -> PlacementResult.blocked(decodePlacementKey());
-                    case OWNERSHIP_LOST ->
-                            PlacementResult.rejected(
-                                    Response.error(StrategyErrorType.RESOURCE_EXHAUSTED));
-                    case FAILED ->
-                            throw new IllegalStateException(
-                                    "route admission failed", attempt.boundary().cause());
+                    case OWNERSHIP_LOST -> PlacementResult.rejected(
+                            Response.error(StrategyErrorType.RESOURCE_EXHAUSTED).withExhaustedRole(RoleType.DECODE));
+                    case FAILED -> throw new IllegalStateException("route admission failed", attempt.boundary().cause());
                 };
             }
             PrefillAdmissionResources.Member member = attempt.value();
@@ -308,39 +324,19 @@ public final class RouteAdmission implements AutoCloseable {
                 return commitImmediateRoute(lifecycle, item, member);
             } finally {
                 Throwable cleanup = PrefillAdmissionResources.rollbackMember(member, null);
-                if (cleanup != null) {
-                    PrefillAdmissionResources.throwRollbackFailure(cleanup);
-                }
+                if (cleanup != null) { PrefillAdmissionResources.throwRollbackFailure(cleanup); }
             }
         }
     }
 
     boolean reserveDecode() {
         requireProvisional();
-        if (decodeEndpoint() == null || decodeBinding.reservation() != null) {
-            return true;
-        }
-        DecodeEndpoint.ReservationHandle reservation =
-                switch (decodeBinding.mode()) {
-                    case IMMEDIATE ->
-                            decodeEndpoint()
-                                    .reserve(
-                                            decodePin(),
-                                            requestId,
-                                            decodeBinding.inputKvTokens(),
-                                            decodeBinding.inputAndMaxOutputKvTokens(),
-                                            decodeBinding.priority());
-                    case WAIT_AT_PLACEMENT, PREEMPT_AT_PLACEMENT ->
-                            decodeEndpoint()
-                                    .reserve(
-                                            decodePin(),
-                                            requestId,
-                                            decodeBinding.inputKvTokens(),
-                                            decodeBinding.inputAndMaxOutputKvTokens(),
-                                            decodeBinding.priority(),
-                                            decodeBinding.capacity());
-                };
+        if (decodeEndpoint() == null || decodeBinding.reservation() != null) { return true; }
+        var capacity = decodeBinding.mode() == ScheduledRequest.DecodeMode.IMMEDIATE ? null : decodeBinding.capacity();
+        var reservation = decodeEndpoint().reserve(decodePin(), requestId, decodeBinding.inputKvTokens(),
+                decodeBinding.inputAndMaxOutputKvTokens(), decodeBinding.priority(), capacity, decodePlacementVersion());
         if (reservation == null) {
+            noteHotspotAbandon("DECODE_RESERVATION_FAILED");
             return false;
         }
         try {
@@ -352,9 +348,7 @@ public final class RouteAdmission implements AutoCloseable {
         }
     }
 
-    private ServerStatus prefillStatus() {
-        return selection.prefillStatus();
-    }
+    ServerStatus prefillStatus() { return selection.prefillStatus(); }
 
     private long prefillPlacementVersion() {
         return selection.prefillPlacementVersion();
@@ -368,19 +362,20 @@ public final class RouteAdmission implements AutoCloseable {
             RequestRegistry lifecycle,
             ScheduledRequest item,
             PrefillAdmissionResources.Member member) {
+        var commitAdmission = prefillEndpoint().tryBeginRouteCommitAdmission();
+        if (commitAdmission.status() != PrefillState.CapacityStatus.ACQUIRED) {
+            return PlacementResult.rejected(
+                    Response.error(prefillRejection(commitAdmission.status())).withExhaustedRole(prefillStatus().getRole()));
+        }
         var reservationAttempt = new PrefillReservationAttempt(item);
-        try (PrefillEndpoint.RouteCommitAdmission routeCommit =
-                prefillEndpoint().tryBeginRouteCommitAdmission()) {
-            if (routeCommit == null) {
-                return PlacementResult.rejected(Response.error(StrategyErrorType.DISPATCH_FAILED));
-            }
+        try (PrefillEndpoint.RouteCommitAdmission routeCommit = commitAdmission.reservation()) {
             try (var admission = PrefillAdmissionResources.createCommittedOwner(List.of(member))) {
                 PlacementResult.Status result = lifecycle.commitRoute(item, reservationAttempt);
                 if (result != PlacementResult.Status.SUCCESS) {
                     return result == PlacementResult.Status.CLOSED
                             ? PlacementResult.closed()
                             : PlacementResult.rejected(
-                                    Response.error(reservationAttempt.failure()));
+                                    Response.error(reservationAttempt.failure()).withExhaustedRole(prefillStatus().getRole()));
                 }
                 var handoff =
                         routeCommit.commit(
@@ -402,10 +397,28 @@ public final class RouteAdmission implements AutoCloseable {
         }
     }
 
-    private void markCommitted() {
+    private static StrategyErrorType prefillRejection(PrefillState.CapacityStatus status) {
+        return switch (status) {
+            case CAPACITY_FULL,
+                    STATUS_STALE,
+                    REQUEST_ALREADY_RESERVED,
+                    REQUEST_NOT_ACTIVE,
+                    BATCH_ID_ALREADY_RESERVED ->
+                    StrategyErrorType.RESOURCE_EXHAUSTED;
+            case ENDPOINT_RETIRED -> StrategyErrorType.DISPATCH_FAILED;
+            case ACQUIRED ->
+                    throw new IllegalStateException("successful admission cannot be rejected");
+        };
+    }
+
+    void markCommitted() {
         requireProvisional();
         ownership = Ownership.COMMITTED;
-        closePins();
+        try {
+            if (selection.hotspotRedirect() != null) { selection.hotspotRedirect().commit(); }
+        } finally {
+            closePins();
+        }
     }
 
     private void requireProvisional() {
@@ -415,8 +428,8 @@ public final class RouteAdmission implements AutoCloseable {
     }
 
     private void closePins() {
-        try (var prefill = prefillPin();
-                var decode = decodePin()) {}
+        try (var prefill = prefillPin(); var decode = decodePin();
+                var tokens = selection.prefillTokenReservation(); var redirect = selection.hotspotRedirect()) { }
     }
 
     private WorkerEndpoint.GenerationPin prefillPin() {
@@ -479,23 +492,39 @@ public final class RouteAdmission implements AutoCloseable {
             if (result == null) {
                 return StrategyErrorType.REQUEST_CANCELLED;
             }
-            return switch (result.status()) {
-                case CAPACITY_FULL -> StrategyErrorType.RESOURCE_EXHAUSTED;
-                case ENDPOINT_RETIRED -> StrategyErrorType.DISPATCH_FAILED;
-                case REQUEST_ALREADY_RESERVED, REQUEST_NOT_ACTIVE, BATCH_ID_ALREADY_RESERVED ->
-                        StrategyErrorType.RESOURCE_EXHAUSTED;
-                case ACQUIRED ->
-                        throw new IllegalStateException("successful admission cannot be rejected");
-            };
+            return prefillRejection(result.status());
         }
     }
 
-    private record Selection(
-            PrefillEndpoint prefillEndpoint,
-            WorkerEndpoint.GenerationPin prefillPin,
-            ServerStatus prefillStatus,
-            long prefillPlacementVersion,
-            long prefillWorkMs,
-            WorkerEndpoint.GenerationPin decodePin,
-            long decodePlacementVersion) {}
+    private record Selection(PrefillEndpoint prefillEndpoint, WorkerEndpoint.GenerationPin prefillPin,
+                             ServerStatus prefillStatus, long prefillPlacementVersion, long prefillWorkMs,
+                             WorkerEndpoint.GenerationPin decodePin, long decodePlacementVersion,
+                             PrefillTokenWorkload.Reservation prefillTokenReservation,
+                             HotspotRedirect hotspotRedirect) {}
+
+void noteHotspotAbandon(String reason) {
+        if (selection.hotspotRedirect() != null) { selection.hotspotRedirect().onAbandon(reason); }
+    }
+
+boolean offerMigration(ScheduledRequest replacement) {
+        return prefillEndpoint().offerPinned(prefillPin(), replacement, PrefillQueueFlow.Event.MIGRATION_IN);
+    }
+
+static RouteAdmission prepareMigration(ScheduledRequest original, SelectedRole target) {
+        var from = original.prefill();
+        var to = target.serverStatus();
+        if (to.getRole() != from.getRole() || !Objects.equals(to.getGroup(), from.getGroup())
+                || Objects.equals(to.getServerIp(), from.getServerIp()) && to.getHttpPort() == from.getHttpPort()) {
+            return null;
+        }
+        Response response = Response.copyOf(original.routeResponse());
+        var roles = response.getServerStatus();
+        for (int i = 0; i < roles.size(); i++) {
+            if (roles.get(i).getRole() == from.getRole()) {
+                roles.set(i, ServerStatus.copyOf(to));
+                return prepare(original.ctx(), List.of(target), response, original.decodeBinding());
+            }
+        }
+        throw new IllegalStateException("queued route has no source Prefill");
+    }
 }

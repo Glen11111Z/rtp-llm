@@ -2,11 +2,16 @@ import concurrent.futures
 import json
 import logging
 import os
+import re
+import shlex
 import shutil
 import signal
 import threading
 import time
 import traceback
+from pathlib import Path
+
+import requests
 
 try:
     import torch
@@ -56,6 +61,37 @@ from rtp_llm.test.utils.maga_server_manager import MagaServerManager
 from rtp_llm.utils.util import str_to_bool
 
 
+def _parse_startup_health_check_timeout(
+    smoke_args_str: Optional[str], default: int = 3600
+) -> int:
+    """Resolve explicit ``--startup_health_check_timeout`` from smoke args, honoring values < and > default."""
+    if not smoke_args_str:
+        return default
+    try:
+        tokens = shlex.split(smoke_args_str)
+    except ValueError:
+        tokens = smoke_args_str.split()
+    value: Optional[int] = None
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        raw = None
+        if tok.startswith("--startup_health_check_timeout="):
+            raw = tok.split("=", 1)[1]
+        elif tok == "--startup_health_check_timeout" and i + 1 < len(tokens):
+            raw = tokens[i + 1]
+            i += 1
+        if raw is not None:
+            try:
+                parsed = int(raw)
+                if parsed > 0:
+                    value = parsed
+            except ValueError:
+                pass
+        i += 1
+    return value if value is not None else default
+
+
 def _iterate_modidfy_qr(origin: Dict[str, Any], new: Dict[str, Any]):
     assert isinstance(origin, dict) and isinstance(
         new, dict
@@ -68,6 +104,60 @@ def _iterate_modidfy_qr(origin: Dict[str, Any], new: Dict[str, Any]):
             _iterate_modidfy_qr(origin[key], new[key])
         else:
             origin[key] = new[key]
+
+
+def _enable_debug_log_level(server_manager: MagaServerManager) -> int:
+    """Switch engine logging to DEBUG and return current log byte offset."""
+    with requests.Session() as session:
+        session.trust_env = False
+        response = session.post(
+            f"http://127.0.0.1:{server_manager.port}/set_log_level",
+            json={"log_level": "DEBUG"},
+            timeout=10,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json() == {"status": "ok"}, response.text
+    log_path = (
+        Path(server_manager.log_file_path) if server_manager.log_file_path else None
+    )
+    if log_path is not None and log_path.exists():
+        return log_path.stat().st_size
+    return 0
+
+
+def _verify_decode_graph_batches(
+    server_manager: MagaServerManager,
+    log_offset: int,
+    expected_batches: List[int],
+) -> Optional[str]:
+    """Verify runtime decode CUDA graph replay covers all expected batch sizes."""
+    log_path = (
+        Path(server_manager.log_file_path) if server_manager.log_file_path else None
+    )
+    if log_path is None or not log_path.is_file():
+        return (
+            f"Server log file missing for decode graph check: "
+            f"{server_manager.log_file_path}"
+        )
+    with log_path.open("rb") as log_file:
+        log_file.seek(log_offset)
+        runtime = log_file.read().decode(errors="replace")
+    batches = re.findall(
+        r"\[PyWrappedModel\] using CUDA graph forward, is_target_verify=0, is_prefill=0, graph_bs=(\d+)",
+        runtime,
+    )
+    output_dir = Path(os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR", os.getcwd()))
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "decode_graph_coverage.json").write_text(
+        json.dumps({"runtime_decode_graph_batches": sorted(set(batches))})
+    )
+    expected_str = {str(b) for b in expected_batches}
+    if not expected_str.issubset(batches):
+        return (
+            f"Missing runtime decode graph replay: "
+            f"expected={sorted(expected_str)}, observed={sorted(set(batches))}"
+        )
+    return None
 
 
 class CaseRunner(object):
@@ -323,6 +413,10 @@ class CaseRunner(object):
         return None
 
     def curl_server(self, server_manager: MagaServerManager) -> TaskStates:
+        expected_batches = self.task_info.expected_decode_graph_batches
+        log_offset = 0
+        if expected_batches:
+            log_offset = _enable_debug_log_level(server_manager)
         if self.concurrency_test:
             task_states = TaskStates()
             # Override hardcoded 5-request concurrency via env (used by DSv4
@@ -344,28 +438,34 @@ class CaseRunner(object):
                 task_states = self._run_diverse_stress(
                     server_manager, n_requests, n_workers
                 )
-                return task_states
-
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=n_workers
-            ) as executor:
-                futures = [
-                    executor.submit(
-                        self._curl_server_impl, server_manager, self.task_info
-                    )
-                    for _ in range(n_requests)
-                ]
-                results = []
-                for future in concurrent.futures.as_completed(futures):
-                    results.append(future.result())
-                if results[0].ret == False:
-                    task_states = results[0]
-                else:
-                    for result in results:
-                        if str(result) != str(results[0]):
-                            task_states = result
+            else:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=n_workers
+                ) as executor:
+                    futures = [
+                        executor.submit(
+                            self._curl_server_impl, server_manager, self.task_info
+                        )
+                        for _ in range(n_requests)
+                    ]
+                    results = []
+                    for future in concurrent.futures.as_completed(futures):
+                        results.append(future.result())
+                    if results[0].ret == False:
+                        task_states = results[0]
+                    else:
+                        for result in results:
+                            if str(result) != str(results[0]):
+                                task_states = result
         else:
             task_states = self._curl_server_impl(server_manager, self.task_info)
+        if expected_batches and task_states.ret:
+            err = _verify_decode_graph_batches(
+                server_manager, log_offset, expected_batches
+            )
+            if err is not None:
+                task_states.ret = False
+                task_states.err_msg = err
         return task_states
 
     # Diverse-prompt stress mode for DSv4 cuda-graph + concurrent decode
@@ -810,10 +910,15 @@ class CaseRunner(object):
                     res = future.result()
                     results[res[0]] = res
         else:
-            for item in prepared:
+            last_pos = len(prepared) - 1
+            for pos, item in enumerate(prepared):
                 results[item[0]] = _run_one(item)
-                if self.sleep_time_qr > 0:
-                    time.sleep(self.sleep_time_qr)
+                if pos < last_pos:
+                    sleep_seconds = item[1].get("sleep_after")
+                    if sleep_seconds is None:
+                        sleep_seconds = self.sleep_time_qr
+                    if sleep_seconds > 0:
+                        time.sleep(sleep_seconds)
                 if self.kill_remote and self.remote_kvcm_server is not None:
                     self.remote_kvcm_server.stop_server()
                     logging.info("manually stop remote_kvcm_server")
@@ -926,6 +1031,7 @@ class CaseRunner(object):
             else task_info.model_path
         )
 
+        startup_timeout = _parse_startup_health_check_timeout(smoke_args_str, default=3600)
         ret = server_manager.start_server(
             task_info.model_path,
             task_info.model_type,
@@ -933,7 +1039,7 @@ class CaseRunner(object):
             task_info.lora_infos,
             task_info.ptuning_path,
             True,
-            3600,
+            startup_timeout,
         )
         if task_info.update_lora_infos != None:
             for update_lora_info in task_info.update_lora_infos:

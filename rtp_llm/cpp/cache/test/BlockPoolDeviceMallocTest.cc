@@ -2,9 +2,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
+#include "rtp_llm/cpp/cache/KVCacheSpecDesc.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/DeviceBlockPool.h"
 #include "rtp_llm/cpp/cache/DeviceBlockPoolConfigHelper.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
@@ -24,6 +26,9 @@ namespace {
 class RecordingMemoryUtil: public MemoryUtil {
 public:
     bool regUserMr(void* buf, uint64_t size, bool gpu, uint64_t aligned_size) override {
+        if (fail_on_reg_index.has_value() && reg_calls.size() == *fail_on_reg_index) {
+            return false;
+        }
         reg_calls.push_back({buf, size, gpu, aligned_size});
         return true;
     }
@@ -57,6 +62,7 @@ public:
         bool  gpu;
     };
 
+    std::optional<size_t>  fail_on_reg_index;
     std::vector<RegCall>   reg_calls;
     std::vector<DeregCall> dereg_calls;
 };
@@ -174,7 +180,7 @@ bool synchronizeDevice() {
 DeviceBlockPoolConfig makeSmallBlockPoolConfig() {
     auto cache_config = makeSimpleMhaCacheConfig(1, 4, 1, DataType::TYPE_FP16, 1, 64);
     auto config =
-        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.topology().groups().front());
+        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.groups().front());
     config.pool_name                 = "raw_device_malloc_test";
     config.use_device_malloc_backing = true;
     return config;
@@ -243,6 +249,82 @@ TEST(BlockPoolDeviceMallocTest, PassesGpuBackingToMemoryRegistrationBoundary) {
     EXPECT_TRUE(memory_util->dereg_calls[0].gpu);
 #else
     GTEST_SKIP() << "Raw device allocation is only supported in CUDA and ROCm builds";
+#endif
+}
+
+TEST(BlockPoolDeviceMallocTest, OffloadFp8LayersMaintain64KiBAlignmentAndRollbackOnMrFailure) {
+#if USING_CUDA
+    if (deviceCount() == 0) {
+        GTEST_SKIP() << "No GPU is visible";
+    }
+    // DSV4 FP8 CSA page width is 64 * 584 = 37376 bytes (not a multiple of 4KiB or 64KiB).
+    KVCacheSpecDesc desc;
+    desc.tag               = "csa_kv";
+    desc.cache_type        = OpaqueKV;
+    desc.entry_elems       = 584;
+    desc.entry_dtype       = TYPE_UINT8;
+    desc.entry_count_mode  = OpaqueBlockEntryCountMode::KERNEL_BLOCK_COMPRESSED;
+    desc.compression_ratio = 4;
+    SpecBuildContext ctx;
+    ctx.seq_size_per_block      = 256;
+    ctx.kernel_tokens_per_block = 64;
+    const auto spec             = SpecBuilder::build(desc, ctx);
+    constexpr size_t kLayers    = 3;
+    constexpr uint32_t kTotal   = 6;
+    constexpr uint32_t kHbm     = 2;
+    auto cache                  = makeSingleGroupCacheConfig(spec, CacheGroupType::FULL, kLayers, kTotal);
+    cache.use_mla               = true;
+    cache.tiered_cache_configs.emplace(spec->tag, TieredCacheConfig{kTotal, kHbm, 64});
+
+    for (const bool raw_device : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "raw_device=" << raw_device);
+        auto cfg = DeviceBlockPoolConfigHelper::createConfigForGroup(cache, cache.group(spec->tag));
+        cfg.use_device_malloc_backing = raw_device;
+        auto pool = std::make_shared<DeviceBlockPool>(std::make_shared<const DeviceBlockPoolConfig>(cfg));
+        ASSERT_TRUE(pool->init());
+
+        // Every layer GPU base address must be 64KiB aligned for DMA-BUF GPUDirect RDMA.
+        for (size_t layer = 0; layer < kLayers; ++layer) {
+            const auto bufs = pool->convertIndexToBuffer(static_cast<int>(layer), 0);
+            ASSERT_EQ(bufs.size(), 1u);
+            EXPECT_TRUE(bufs[0].is_cuda);
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(bufs[0].addr) % kOffloadRdmaAlignmentBytes, 0u);
+        }
+
+        // Normal registration: L GPU MRs + 1 consolidated Host MR.
+        auto memory_util = std::make_shared<RecordingMemoryUtil>();
+        auto cache_store = std::make_shared<RecordingCacheStore>(memory_util);
+        pool->regUserMr(/*model_id=*/0, cache_store);
+        ASSERT_EQ(memory_util->reg_calls.size(), kLayers + 1);
+        for (size_t layer = 0; layer < kLayers; ++layer) {
+            EXPECT_TRUE(memory_util->reg_calls[layer].gpu);
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(memory_util->reg_calls[layer].buf) % kOffloadRdmaAlignmentBytes, 0u);
+            EXPECT_EQ(memory_util->reg_calls[layer].size, kHbm * spec->block_size_bytes());
+        }
+        EXPECT_FALSE(memory_util->reg_calls.back().gpu);
+        EXPECT_EQ(memory_util->reg_calls.back().size, kLayers * (kTotal - kHbm) * spec->block_size_bytes());
+
+        pool->deregUserMr();
+        ASSERT_EQ(memory_util->dereg_calls.size(), kLayers + 1);
+        for (size_t i = 0; i < memory_util->reg_calls.size(); ++i) {
+            const auto& reg   = memory_util->reg_calls[memory_util->reg_calls.size() - 1 - i];
+            const auto& dereg = memory_util->dereg_calls[i];
+            EXPECT_EQ(dereg.buf, reg.buf);
+            EXPECT_EQ(dereg.gpu, reg.gpu);
+        }
+
+        // Mid-loop failure at index 2 (layer 2 GPU) must roll back indices 1 and 0 in reverse order.
+        auto failing_util              = std::make_shared<RecordingMemoryUtil>();
+        failing_util->fail_on_reg_index = 2;
+        auto failing_store             = std::make_shared<RecordingCacheStore>(failing_util);
+        EXPECT_ANY_THROW(pool->regUserMr(/*model_id=*/0, failing_store));
+        ASSERT_EQ(failing_util->reg_calls.size(), 2u);
+        ASSERT_EQ(failing_util->dereg_calls.size(), 2u);
+        EXPECT_EQ(failing_util->dereg_calls[0].buf, failing_util->reg_calls[1].buf);
+        EXPECT_EQ(failing_util->dereg_calls[1].buf, failing_util->reg_calls[0].buf);
+    }
+#else
+    GTEST_SKIP() << "Sparse KV offload requires CUDA";
 #endif
 }
 

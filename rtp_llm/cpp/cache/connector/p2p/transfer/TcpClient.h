@@ -23,6 +23,7 @@ public:
     /// @param idle_ttl 为 0 时关闭 idle 淘汰与清扫；否则超过该时长未命中的缓存项可被驱逐
     /// @param sweep_every_n_calls 为 0 时关闭「每 N 次 getChannel 全表清扫」；仅保留 miss 路径清扫
     bool                                  init(int                       io_thread_count,
+                                               int                       queue_limit,
                                                std::chrono::milliseconds idle_ttl = std::chrono::milliseconds::zero(),
                                                std::uint64_t             sweep_every_n_calls = 0);
     std::shared_ptr<arpc::RPCChannelBase> getChannel(const std::string& ip, uint32_t port);
@@ -38,6 +39,7 @@ private:
     /// @pre \p channel_map_mutex_ is held by the caller; this method does not lock.
     void evictIdleExpired(std::chrono::steady_clock::time_point now);
 
+    int                                                queue_limit_ = 0;
     std::mutex                                         channel_map_mutex_;
     std::unordered_map<std::string, ChannelCacheEntry> channel_map_;
 

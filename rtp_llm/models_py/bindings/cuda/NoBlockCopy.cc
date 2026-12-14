@@ -3,6 +3,8 @@
 #include "rtp_llm/models_py/bindings/cuda/SplitKvCacheCopy.h"
 #include "rtp_llm/models_py/bindings/cuda/cuda_host_utils.h"
 
+#include "rtp_llm/models_py/bindings/cuda/CudaBatchCopy.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -289,15 +291,7 @@ std::shared_ptr<DeviceHostCopyStreams> acquireDeviceHostCopyStreams(int device_i
 }
 
 std::mutex& cudaBatchSubmitMutex(int device_index) {
-    static std::mutex                                           registry_mutex;
-    static std::unordered_map<int, std::unique_ptr<std::mutex>> mutexes;
-
-    std::lock_guard<std::mutex> registry_lock(registry_mutex);
-    auto&                       mutex = mutexes[device_index];
-    if (!mutex) {
-        mutex = std::make_unique<std::mutex>();
-    }
-    return *mutex;
+    return deviceBatchSubmitMutex(device_index);
 }
 
 void releaseStagedMemoryCopyScratch(StagedMemoryCopyScratch& scratch) {

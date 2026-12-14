@@ -15,6 +15,33 @@ cuda13_torch_link_deps = select({
     "//conditions:default": [],
 })
 
+cc_test(
+    name = "tiered_cache_config_test",
+    srcs = ["TieredCacheConfigTest.cc"],
+    copts = copts(),
+    deps = [
+        "//rtp_llm/cpp/cache:cache_core",
+        "//rtp_llm/cpp/cache:cache_config",
+    ] + select({
+        "@//:using_rocm": [
+            "//rtp_llm/models_py/bindings/core:exec_ctx_rocm",
+        ],
+        "//conditions:default": [
+            "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
+            "//rtp_llm/models_py/bindings/core:exec_ops_test_lib",
+            "@local_config_cuda//cuda:cuda_headers",
+            "@local_config_cuda//cuda:cudart",
+        ],
+    }) + cuda13_torch_link_deps + torch_deps() + [
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+    env = {},
+    # The linked Torch libraries load libcuda.so.1 at process startup.
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
 test_copts = [
     "-fno-access-control",
 ] + copts()
@@ -61,8 +88,8 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
     env = {},
-    exec_properties = {"gpu": "H20_CU13"},
-    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
 )
 
 cc_library(
@@ -85,11 +112,24 @@ cc_test(
     srcs = ["CacheTopologyTest.cc"],
     copts = test_copts,
     deps = [
+        ":cache_config_test_utils",
         "//rtp_llm/cpp/cache:cache_config",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
-    env = {},
+    env = {"GPU_COUNT": "0"},
+)
+
+cc_test(
+    name = "cache_pool_capacity_test",
+    srcs = ["CachePoolCapacityTest.cc"],
+    copts = test_copts,
+    deps = [
+        "//rtp_llm/cpp/cache:cache_capacity_negotiator",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -126,6 +166,8 @@ cc_test(
         "//rtp_llm/cpp/cache:cache_config",
         "//rtp_llm/cpp/cache:cache_core",
         "//rtp_llm/cpp/cache:kv_cache_specs",
+        "//rtp_llm/cpp/cache/block_tree_cache:block_tree_cache",
+        "//rtp_llm/cpp/cache/block_tree_cache:block_tree_cache_layout",
         "//rtp_llm/cpp/cache:pp_topology_validator",
         "//rtp_llm/cpp/config:model_config",
         "@com_google_googletest//:gtest",
@@ -154,7 +196,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ] + torch_deps(),
-    env = {},
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -169,7 +211,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ] + torch_deps(),
-    env = {},
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -184,7 +226,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
-    env = {},
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -199,7 +241,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
-    env = {},
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_library(
@@ -209,6 +251,8 @@ cc_library(
     copts = copts(),
     deps = [
         "//rtp_llm/cpp/cache:cache_core",
+        "//rtp_llm/cpp/cache:coordinator_cache_manager",
+        "//rtp_llm/models_py/bindings:op_defs",
         "//rtp_llm/cpp/pybind:py_utils",
         "//rtp_llm/cpp/pybind:th_compute_lib",
     ] + torch_deps(),
@@ -276,6 +320,7 @@ cc_test(
     ] + torch_deps() + select({
         "@//:using_cuda": [
             "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
+            "//rtp_llm/models_py/bindings/core:exec_ops_test_lib",
             "@local_config_cuda//cuda:cuda_headers",
             "@local_config_cuda//cuda:cudart",
         ],
@@ -288,7 +333,7 @@ cc_test(
     }),
     exec_properties = select({
         "@//:using_cuda": {
-            "gpu": "H20_CU13",
+            "gpu": "L20_CU13",
             "gpu_count": "2",
         },
         "@//:using_rocm": {
@@ -300,7 +345,7 @@ cc_test(
     env = {
         "GPU_COUNT": "2",
     },
-    tags = ["H20_CU13"],
+    tags = ["L20_CU13"],
 )
 
 cc_test(
@@ -343,6 +388,7 @@ cc_test(
     data = [],
     copts = test_copts,
     deps = test_deps + [
+        "//rtp_llm/cpp/cache/connector/p2p:layer_block_converter",
         "//rtp_llm/cpp/cache/connector/p2p/test:mock_generate_stream",
         ":block_pool_test_helper",
         "//rtp_llm/cpp/cache/block_tree_cache",
@@ -376,8 +422,8 @@ cc_test(
         "//rtp_llm/cpp/normal_engine",
     ],
     env = {},
-    exec_properties = {"gpu": "H20_CU13"},
-    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
 )
 
 cc_test(
@@ -501,7 +547,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
-    env = {},
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -539,4 +585,5 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
+    env = {"GPU_COUNT": "0"},
 )

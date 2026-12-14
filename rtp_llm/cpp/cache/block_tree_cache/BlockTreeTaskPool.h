@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 
 namespace autil {
 class LockFreeThreadPool;
@@ -21,6 +22,7 @@ enum class BlockTreeTaskClass {
     LOAD,
     BACKGROUND,
     CAPACITY_CHECK,
+    CAPACITY_RESUME,
 };
 
 struct BlockTreeQueueSizes {
@@ -52,6 +54,7 @@ public:
                 std::function<void()>            task,
                 std::optional<Clock::time_point> deadline   = std::nullopt,
                 std::function<void()>            on_timeout = {});
+    void scheduleCapacityWakeup(Clock::time_point when, std::function<void()> check);
     bool submitCompletion(std::function<void()> task);
     void stopAdmission();
     // Wait only for queued/running task bodies, including submitted completions.
@@ -71,6 +74,7 @@ private:
     };
 
     void       workerLoop();
+    void       capacityWakeupLoop();
     size_t     backgroundLimit() const;
     size_t     normalQueueSizeLocked() const;
     QueuedTask popNextNormalTaskLocked();
@@ -87,7 +91,12 @@ private:
     std::deque<QueuedTask>                     load_queue_;
     std::deque<QueuedTask>                     background_queue_;
     std::deque<std::function<void()>>          completion_queue_;
-    const QueuedTask*                          queued_capacity_check_{nullptr};
+    std::thread                                capacity_thread_;
+    std::condition_variable                    capacity_cv_;
+    std::function<void()>                      capacity_wakeup_;
+    Clock::time_point                          capacity_wakeup_time_{};
+    QueuedTask*                                queued_capacity_check_{nullptr};
+    bool                                       queued_capacity_resume_{false};
     size_t                                     consecutive_load_dispatches_{0};
     bool                                       started_{false};
     bool                                       admission_stopped_{false};

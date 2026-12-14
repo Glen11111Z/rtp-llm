@@ -25,7 +25,17 @@ _ReportWorker__REPORT_KMONITOR_KEYVALUE_SEP = "^"
 
 
 class ReportWorker(object):
-    def __init__(self, *args):
+    before_report: Optional[Callable[[], Optional[Dict[str, str]]]] = None
+    _before_report_callbacks: Optional[
+        List[Callable[[], Optional[Dict[str, str]]]]
+    ] = None
+
+    def __init__(
+        self,
+        *args,
+        lifecycle_name: str = "python-kmonitor",
+        before_report: Optional[Callable[[], Optional[Dict[str, str]]]] = None,
+    ):
         super(ReportWorker, self).__init__(*args)
         self._runtime_tags = HippoHelper.get_hippo_tags()
         self._runtime_tag_keys: set[str] = set()
@@ -37,14 +47,15 @@ class ReportWorker(object):
         self.metrics: Dict[str, MetricBase] = {}
         self.metric_lock: Lock = Lock()
         self.report_lock: Lock = Lock()
-        self.before_report: Optional[Callable[[], Optional[Dict[str, str]]]] = None
+        self.before_report = before_report
+        self._before_report_callbacks = []
         self.started = False
         self._report_thread: Thread | None = None
         self.flume = None
         self._transport_deferred = template_phase_active()
         if self._transport_deferred:
             logging.info("defer kmonitor transport until SCR steady-point returns")
-            defer_until_release("python-kmonitor", self.start_after_restore)
+            defer_until_release(lifecycle_name, self.start_after_restore)
         elif HippoHelper.is_hippo_env():
             self._activate_hippo_transport()
         else:
@@ -110,10 +121,33 @@ class ReportWorker(object):
                     events.append(event)
         return events
 
+    def register_before_report(
+        self, callback: Callable[[], Optional[Dict[str, str]]]
+    ) -> None:
+        with self.report_lock:
+            if self._before_report_callbacks is None:
+                self._before_report_callbacks = []
+            if callback not in self._before_report_callbacks:
+                self._before_report_callbacks.append(callback)
+
+    def _collect_dynamic_tags(self) -> Optional[Dict[str, str]]:
+        callbacks: List[Callable[[], Optional[Dict[str, str]]]] = []
+        if self.before_report is not None:
+            callbacks.append(self.before_report)
+        if self._before_report_callbacks:
+            callbacks.extend(self._before_report_callbacks)
+        merged: Dict[str, str] = {}
+        for callback in callbacks:
+            tags = callback()
+            if tags is None:
+                return None
+            merged.update(tags)
+        return merged
+
     def do_report(self) -> None:
         # Explicit flushes and the background cycle share one Flume transport.
         with self.report_lock:
-            dynamic_tags = self.before_report() if self.before_report else {}
+            dynamic_tags = self._collect_dynamic_tags()
             # Collect even while suppressed to reset accumulator time windows.
             events = self.get_report_events(dynamic_tags)
             if dynamic_tags is not None and self.flume and events:
@@ -145,9 +179,16 @@ class ReportWorker(object):
 
     def _activate_hippo_transport(self) -> None:
         report_host = os.environ.get("HIPPO_SLAVE_IP", "localhost")
+        report_port = _ReportWorker__REPORT_PORT
+        if report_host.count(":") == 1:
+            host_part, port_part = report_host.rsplit(":", 1)
+            if host_part and port_part.isdigit():
+                parsed_port = int(port_part)
+                if 1 <= parsed_port <= 65535:
+                    report_host, report_port = host_part, parsed_port
         self.flume = FlumeClient(
             report_host,
-            _ReportWorker__REPORT_PORT,
+            report_port,
             timeout=_ReportWorker__FLUME_CLIENT_TIMEOUT_MS,
         )
         self._transport_deferred = False

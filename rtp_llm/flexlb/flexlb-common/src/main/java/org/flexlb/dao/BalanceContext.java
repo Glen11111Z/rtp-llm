@@ -40,7 +40,7 @@ public class BalanceContext {
     private long originalNumericRequestId;
 
     private Response response;
-    @ToString.Exclude private ByteString generateInputPb;
+    @ToString.Exclude private volatile ByteString generateInputPb;
 
     /** Captured at RPC entry and carried through asynchronous scheduling. */
     @ToString.Exclude private Context traceContext;
@@ -181,7 +181,13 @@ public class BalanceContext {
             return schedulingMetadata.expiresAtMs();
         }
         if (config != null && config.isQueue()) {
-            return config.queueScheduler().resolveExpiresAtMs(startTime);
+            return request != null
+                    ? config.queueScheduler()
+                            .resolveExpiresAtMs(
+                                    startTime,
+                                    request.getExpectedMaxTtlMs(),
+                                    request.getRequestReadyTimeMs())
+                    : config.queueScheduler().resolveExpiresAtMs(startTime);
         }
         return Long.MAX_VALUE;
     }
@@ -286,4 +292,16 @@ public class BalanceContext {
     }
 
     public record CacheMatchSelection(RoleType role, String selectedIp, long hitCacheTokens) {}
+
+public synchronized boolean claimPrefillComputeSample() {
+        if (prefillComputeCounted) {
+            return false;
+        }
+        prefillComputeCounted = true;
+        return true;
+    }
+
+@Getter(AccessLevel.NONE)
+    @Setter(AccessLevel.NONE)
+    private boolean prefillComputeCounted;
 }

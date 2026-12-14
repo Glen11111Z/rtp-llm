@@ -287,6 +287,70 @@ class PpuDecodeRopeGraphTest(unittest.TestCase):
                     op.prepare(self._inputs([9, 11]), forbid_reallocation=True)
         torch.testing.assert_close(params.sequence_lengths, before)
 
+    def test_index_factor_three_eager_decode_without_and_with_position_ids(self):
+        # Qwen3.5 MTP uses RopeStyle.Base while inheriting index_factor=3.
+        # Exercise both <=16 and >16 decode kernels with poisoned tails past
+        # sequence_lengths so an out-of-bounds stride-3 read fails immediately.
+        self.config.rope_config.index_factor = 3
+        for batch in (4, 20):
+            with self.subTest(batch=batch, mode="sequence_lengths_fallback"):
+                lengths = [3 + (i % 7) for i in range(batch)]
+                inputs = self._inputs(lengths, graph=False)
+                poisoned_storage = torch.full(
+                    (batch * 4,), 999999, dtype=torch.int32, device="cuda"
+                )
+                poisoned_storage[:batch].copy_(inputs.sequence_lengths)
+                inputs.sequence_lengths = poisoned_storage[:batch]
+                op = FusedRopeKVCacheDecodeOp(self.config)
+                params = op.prepare(inputs)
+                qkv = self._qkv(batch, batch)
+                cache = self._cache(batch)
+                output = op.forward(qkv, cache, params)
+                torch.cuda.synchronize()
+                self._assert_reference_and_sentinels(output, qkv, cache, inputs)
+
+            with self.subTest(batch=batch, mode="explicit_position_ids"):
+                lengths = [10 + (i % 5) for i in range(batch)]
+                rope_positions = [2 + (i % 4) for i in range(batch)]
+                inputs = self._inputs(lengths, graph=False)
+                inputs.sequence_lengths = inputs.sequence_lengths.cuda()
+                pos_rows = torch.tensor(
+                    rope_positions, dtype=torch.int32, device="cuda"
+                )[:, None]
+                inputs.combo_position_ids = (
+                    pos_rows.expand(batch, 3).reshape(-1).contiguous()
+                )
+                op = FusedRopeKVCacheDecodeOp(self.config)
+                params = op.prepare(inputs)
+                qkv = self._qkv(batch, batch)
+                cache = self._cache(batch)
+                output = op.forward(qkv, cache, params)
+                torch.cuda.synchronize()
+                packed = qkv.reshape(batch, self.HEADS + 2 * self.KV_HEADS, self.DIM)
+                q, k, v = packed.split(
+                    (self.HEADS, self.KV_HEADS, self.KV_HEADS), dim=1
+                )
+                torch.testing.assert_close(
+                    output.cpu(),
+                    self._rope_reference(q, rope_positions),
+                    atol=0.02,
+                    rtol=0.02,
+                )
+                seq_pos = torch.tensor(lengths, dtype=torch.long)
+                pages = inputs.kv_cache_kernel_block_id[
+                    torch.arange(batch), seq_pos // self.PAGE
+                ].long()
+                slots = seq_pos % self.PAGE
+                data = cache.kv_cache_base.permute(0, 3, 1, 2, 4)
+                written = data[pages.cuda(), slots.cuda()].cpu()
+                torch.testing.assert_close(
+                    written[:, 0],
+                    self._rope_reference(k, rope_positions),
+                    atol=0.02,
+                    rtol=0.02,
+                )
+                torch.testing.assert_close(written[:, 1], v.cpu(), atol=0, rtol=0)
+
 
 if __name__ == "__main__":
     unittest.main()

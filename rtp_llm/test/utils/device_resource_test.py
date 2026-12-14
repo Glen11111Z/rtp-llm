@@ -839,5 +839,172 @@ class RuntimeWatchdogTest(unittest.TestCase):
                 time.sleep(0.1)
 
 
+def _sm120_dual_socket_topo(
+    socket0_numa="0",
+    socket1_numa="1",
+    *,
+    socket0_cpu="0-47,96-143",
+    socket1_cpu="48-95",
+    socket1_extra_tab=False,
+    intra_socket_pair="PIX",
+    intra_socket_other="PHB",
+):
+    """Build realistic 8-GPU dual-socket RTX PRO 5000/6000 ``nvidia-smi topo -m``."""
+    header_cols = [
+        *(f"GPU{i}" for i in range(8)),
+        "CPU Affinity",
+        "NUMA Affinity",
+        "GPU NUMA ID",
+    ]
+    header = "\t\x1b[4m" + "\t".join(header_cols) + "\x1b[0m"
+    rows = [header]
+    for i in range(8):
+        cells = [f"GPU{i}"]
+        for j in range(8):
+            if i == j:
+                cells.append(" X ")
+            elif (i // 4) != (j // 4):
+                cells.append("SYS")
+            elif (i // 2) == (j // 2):
+                cells.append(intra_socket_pair)
+            else:
+                cells.append(intra_socket_other)
+        if i < 4:
+            row = "\t".join(cells) + f"\t{socket0_cpu}\t{socket0_numa}\t\tN/A"
+        else:
+            sep = "\t\t" if socket1_extra_tab else "\t"
+            row = "\t".join(cells) + f"\t{socket1_cpu}{sep}{socket1_numa}\t\tN/A"
+        rows.append(row)
+    rows.append("")
+    rows.append("Legend:")
+    rows.append("  SYS = Cross-socket NUMA interconnect")
+    return "\n".join(rows) + "\n"
+
+
+class TopologyNumaGroupingTest(unittest.TestCase):
+    def _completed(self, stdout: str):
+        return subprocess.CompletedProcess([], 0, stdout=stdout, stderr="")
+
+    def test_sm120_dual_socket_recovers_socket1_across_numa_formats(self):
+        cases = (
+            ("standard_digits", _sm120_dual_socket_topo("0", "1")),
+            (
+                "tab_shifted_socket1",
+                _sm120_dual_socket_topo("0", "1", socket1_extra_tab=True),
+            ),
+            ("non_digit_ranges", _sm120_dual_socket_topo("0-1", "2-3")),
+            ("socket1_na", _sm120_dual_socket_topo("0", "N/A")),
+            ("all_na_matrix_only", _sm120_dual_socket_topo("N/A", "N/A")),
+            ("same_numa_bios_split_by_sys", _sm120_dual_socket_topo("0", "0")),
+        )
+        for name, topo in cases:
+            with self.subTest(case=name), patch(
+                "rtp_llm.test.utils.device_resource.subprocess.run",
+                return_value=self._completed(topo),
+            ):
+                res_tp2 = _make_resource(required=2, visible=range(8))
+                self.assertEqual(
+                    res_tp2._get_topology_numa_groups(),
+                    [[0, 1, 2, 3], [4, 5, 6, 7]],
+                )
+                candidates_tp2 = res_tp2._candidate_gpu_groups()
+                self.assertEqual(
+                    candidates_tp2,
+                    [[0, 1], [2, 3], [4, 5], [6, 7], [1, 2], [5, 6], [3, 4]],
+                )
+                # Cross-socket [3, 4] must always be tried strictly last.
+                self.assertEqual(candidates_tp2[-1], [3, 4])
+
+                res_tp4 = _make_resource(required=4, visible=range(8))
+                candidates_tp4 = res_tp4._candidate_gpu_groups()
+                self.assertEqual(
+                    candidates_tp4[:2],
+                    [[0, 1, 2, 3], [4, 5, 6, 7]],
+                )
+                self.assertEqual(
+                    candidates_tp4,
+                    [
+                        [0, 1, 2, 3],
+                        [4, 5, 6, 7],
+                        [1, 2, 3, 4],
+                        [2, 3, 4, 5],
+                        [3, 4, 5, 6],
+                    ],
+                )
+
+    def test_sm120_busy_gpus_012_locks_socket1_45_instead_of_cross_socket_34(self):
+        # Regression for CI runs 99186730 / 99172867: GPUs 0,1,2 held while
+        # GPUs 3..7 are free; allocator must pick intra-socket [4, 5] before [3, 4].
+        from filelock import Timeout as FileLockTimeout
+
+        topo = _sm120_dual_socket_topo("0", "N/A", socket1_extra_tab=True)
+        resource = _make_resource(required=2, visible=range(8))
+        busy = {"0", "1", "2"}
+
+        class FakeLock:
+            def __init__(self, path):
+                self.gpu = Path(path).name
+
+            def acquire(self, timeout=0):
+                if self.gpu in busy:
+                    raise FileLockTimeout(self.gpu)
+                return self
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with patch(
+            "rtp_llm.test.utils.device_resource.subprocess.run",
+            return_value=self._completed(topo),
+        ), patch(
+            "rtp_llm.test.utils.device_resource.FileLock", side_effect=FakeLock
+        ), patch.object(
+            resource, "_has_zombie_gpu_contexts", return_value=False
+        ), patch.object(
+            resource, "_gpu_group_idle_problems", return_value=[]
+        ):
+            self.assertTrue(resource._lock_gpus())
+        self.assertEqual(resource.gpu_ids, ["4", "5"])
+
+    def test_nvlink_and_single_numa_node_topologies_preserve_groups(self):
+        # Single-NUMA 3-GPU PCIe + NODE layout (like real dual-root host)
+        topo_3gpu = (
+            "\t\x1b[4mGPU0\tGPU1\tGPU2\tCPU Affinity\tNUMA Affinity\tGPU NUMA ID\x1b[0m\n"
+            "GPU0\t X \tPIX\tNODE\t0-127\t0\t\tN/A\n"
+            "GPU1\tPIX\t X \tNODE\t0-127\t0\t\tN/A\n"
+            "GPU2\tNODE\tNODE\t X \t0-127\t0\t\tN/A\n"
+        )
+        with patch(
+            "rtp_llm.test.utils.device_resource.subprocess.run",
+            return_value=self._completed(topo_3gpu),
+        ):
+            res = _make_resource(required=2, visible=range(3))
+            self.assertEqual(res._get_topology_numa_groups(), [[0, 1, 2]])
+            self.assertEqual(res._candidate_gpu_groups(), [[0, 1], [1, 2]])
+
+        # 8-GPU NVLink H20 with two NUMA domains
+        nv_topo = _sm120_dual_socket_topo(
+            "0",
+            "1",
+            intra_socket_pair="NV18",
+            intra_socket_other="NV18",
+        ).replace("SYS", "NV18")
+        with patch(
+            "rtp_llm.test.utils.device_resource.subprocess.run",
+            return_value=self._completed(nv_topo),
+        ):
+            res = _make_resource(required=2, visible=range(8))
+            self.assertEqual(
+                res._get_topology_numa_groups(), [[0, 1, 2, 3], [4, 5, 6, 7]]
+            )
+            self.assertEqual(
+                res._candidate_gpu_groups(),
+                [[0, 1], [1, 2], [2, 3], [4, 5], [5, 6], [6, 7], [3, 4]],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

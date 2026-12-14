@@ -128,28 +128,40 @@ class LocalLoopCudaIndexValidationTest(unittest.TestCase):
         if torch.cuda.get_device_capability()[0] != 10:
             raise AssertionError("SM100 is required by this dedicated target")
 
-    def _assert_probe_rejects(self, mode: str, invalid: int) -> None:
+    def _assert_probes_reject(self, mode: str, invalids: tuple[int, ...]) -> None:
         env = os.environ.copy()
         env["CUDA_LAUNCH_BLOCKING"] = "1"
-        result = subprocess.run(
-            [sys.executable, "-c", _PROBE, mode, str(invalid)],
-            text=True,
-            capture_output=True,
-            env=env,
-        )
-        output = f"{result.stdout}\n{result.stderr}".lower()
-        self.assertNotEqual(result.returncode, 0, output)
-        self.assertIn("assert", output)
+        procs = [
+            (
+                invalid,
+                subprocess.Popen(
+                    [sys.executable, "-c", _PROBE, mode, str(invalid)],
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                ),
+            )
+            for invalid in invalids
+        ]
+        try:
+            for invalid, proc in procs:
+                stdout, stderr = proc.communicate(timeout=180)
+                with self.subTest(invalid=invalid):
+                    output = f"{stdout}\n{stderr}".lower()
+                    self.assertNotEqual(proc.returncode, 0, output)
+                    self.assertIn("assert", output)
+        finally:
+            for _, proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
 
     def test_eager_rejects_negative_and_out_of_range_indices(self):
-        for invalid in (-1, 2):
-            with self.subTest(invalid=invalid):
-                self._assert_probe_rejects("eager", invalid)
+        self._assert_probes_reject("eager", (-1, 2))
 
     def test_cuda_graph_replay_rejects_negative_and_out_of_range_indices(self):
-        for invalid in (-1, 2):
-            with self.subTest(invalid=invalid):
-                self._assert_probe_rejects("graph", invalid)
+        self._assert_probes_reject("graph", (-1, 2))
 
     def test_w13_layout_preserves_e8m0_scale_dtype_and_bytes(self):
         for device in ("cpu", "cuda"):

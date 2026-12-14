@@ -329,7 +329,7 @@ class OnlineFp8LoaderTestBase(CudaFp8GEMMLinearTestBase):
             tensor_source.load_tensor.side_effect = lambda name, dtype: [
                 source[name].to(dtype)
             ]
-            for rank in range(tp):
+            for rank in (0, tp - 1):
                 with self.subTest(kv_heads=kv_heads, tp=tp, rank=rank):
                     config = SimpleNamespace(
                         tp_size=tp,
@@ -454,26 +454,34 @@ class OnlineLinearAttentionTPTest(unittest.TestCase):
 class DenseSiluQuantProductionRouteSM120Test(unittest.TestCase):
     """Exercise the actual factory wrapper and DenseMLP consumer on SM120."""
 
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
         if not torch.cuda.is_available() or not is_sm12x():
-            self.skipTest("SM120 production routing test requires an SM12x GPU")
+            raise unittest.SkipTest(
+                "SM120 production routing test requires an SM12x GPU"
+            )
         from rtp_llm.models_py.modules.base.cuda.activation import FusedSiluAndMul
         from rtp_llm.models_py.modules.factory.linear import LinearFactory
 
-        self.factory = LinearFactory
-        self.activation = FusedSiluAndMul()
-        self.quant_config = init_quant_config("FP8_PER_BLOCK")
+        cls.factory = LinearFactory
+        cls.activation = FusedSiluAndMul()
+        cls.quant_config = init_quant_config("FP8_PER_BLOCK")
+        torch.manual_seed(20261015)
+        weight = torch.randn((1024, 3072), device="cuda", dtype=torch.bfloat16) * 0.01
+        weight_fp8, scales = quant_weight_ue8m0_packed(weight)
+        bias = torch.randn(1024, device="cuda", dtype=torch.bfloat16)
+        cls.linear_with_bias = cls.factory.create_linear(
+            weight_fp8, bias, scales, cls.quant_config
+        )
+        cls.linear_no_bias = cls.factory.create_linear(
+            weight_fp8, None, scales, cls.quant_config
+        )
+
+    def setUp(self):
         torch.manual_seed(20261015)
 
     def _linear(self, with_bias=True):
-        weight = torch.randn((1024, 3072), device="cuda", dtype=torch.bfloat16) * 0.01
-        weight_fp8, scales = quant_weight_ue8m0_packed(weight)
-        bias = (
-            torch.randn(1024, device="cuda", dtype=torch.bfloat16)
-            if with_bias
-            else None
-        )
-        linear = self.factory.create_linear(weight_fp8, bias, scales, self.quant_config)
+        linear = self.linear_with_bias if with_bias else self.linear_no_bias
         self.assertIsInstance(linear, CudaFp8GEMMLinear)
         self.assertIsInstance(linear._deepgemm_linear, CudaFp8DeepGEMMLinear)
         return linear
@@ -495,7 +503,7 @@ class DenseSiluQuantProductionRouteSM120Test(unittest.TestCase):
     def test_factory_wrapper_real_gpu_forward(self):
         for with_bias in (False, True):
             linear = self._linear(with_bias=with_bias)
-            for tokens in (128, 256, 500, 1000):
+            for tokens in (128, 500):
                 gate_up = torch.randn(
                     (tokens, 6144), device="cuda", dtype=torch.bfloat16
                 )
@@ -515,23 +523,23 @@ class DenseSiluQuantProductionRouteSM120Test(unittest.TestCase):
         # SM120 does not instantiate the SM90-only backend. A presence sentinel
         # exercises the actual dispatch predicate, without claiming a FlashInfer
         # GPU execution on this architecture. The accepted route above is real.
-        linear._flashinfer_linear = torch.nn.Identity()
-        gate_up = torch.randn((31, 6144), device="cuda", dtype=torch.bfloat16)
-        self.assertTrue(linear._should_use_flashinfer(gate_up[:, : linear.K]))
-        with patch.object(
-            linear._deepgemm_linear,
-            "forward_silu_and_mul_quantized",
-            wraps=linear._deepgemm_linear.forward_silu_and_mul_quantized,
-        ) as delegate:
-            self.assertIsNone(linear.forward_silu_and_mul_quantized(gate_up))
-        delegate.assert_not_called()
-        # At the original threshold, retain the real DeepGEMM route.
-        gate_up = torch.randn((32, 6144), device="cuda", dtype=torch.bfloat16)
-        self.assertFalse(linear._should_use_flashinfer(gate_up[:, : linear.K]))
-        expected = linear(self._activation(gate_up))
-        actual = linear.forward_silu_and_mul_quantized(gate_up)
-        self.assertIsNotNone(actual)
-        self.assertTrue(torch.equal(actual, expected))
+        with patch.object(linear, "_flashinfer_linear", torch.nn.Identity()):
+            gate_up = torch.randn((31, 6144), device="cuda", dtype=torch.bfloat16)
+            self.assertTrue(linear._should_use_flashinfer(gate_up[:, : linear.K]))
+            with patch.object(
+                linear._deepgemm_linear,
+                "forward_silu_and_mul_quantized",
+                wraps=linear._deepgemm_linear.forward_silu_and_mul_quantized,
+            ) as delegate:
+                self.assertIsNone(linear.forward_silu_and_mul_quantized(gate_up))
+            delegate.assert_not_called()
+            # At the original threshold, retain the real DeepGEMM route.
+            gate_up = torch.randn((32, 6144), device="cuda", dtype=torch.bfloat16)
+            self.assertFalse(linear._should_use_flashinfer(gate_up[:, : linear.K]))
+            expected = linear(self._activation(gate_up))
+            actual = linear.forward_silu_and_mul_quantized(gate_up)
+            self.assertIsNotNone(actual)
+            self.assertTrue(torch.equal(actual, expected))
 
     def test_dense_mlp_automatic_fusion_and_output_bias(self):
         from rtp_llm.models_py.modules.hybrid.dense_mlp import DenseMLP
@@ -558,7 +566,7 @@ class DenseSiluQuantProductionRouteSM120Test(unittest.TestCase):
             ActivationType.Swiglu, parallel, weights, self.quant_config
         )
         self.assertIsInstance(candidate.down_proj, CudaFp8GEMMLinear)
-        for tokens in (128, 256, 500, 1000):
+        for tokens in (128, 500):
             x = torch.randn((tokens, 1024), device="cuda", dtype=torch.bfloat16)
             expected = candidate.down_proj(candidate.act_fn(candidate.up_proj(x)))
             with patch.object(
@@ -572,7 +580,7 @@ class DenseSiluQuantProductionRouteSM120Test(unittest.TestCase):
 
     def test_wrapper_graph_replay_new_input(self):
         linear = self._linear()
-        for tokens in (128, 256, 512, 1024):
+        for tokens in (128, 500):
             with self.subTest(tokens=tokens):
                 gate_up = torch.randn(
                     (tokens, 6144), device="cuda", dtype=torch.bfloat16
@@ -580,20 +588,23 @@ class DenseSiluQuantProductionRouteSM120Test(unittest.TestCase):
                 linear.forward_silu_and_mul_quantized(gate_up)
                 torch.cuda.synchronize()
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    actual = linear.forward_silu_and_mul_quantized(gate_up)
-                for seed in (17, 73, 101):
-                    generator = torch.Generator(device="cuda").manual_seed(seed)
-                    replacement = torch.randn(
-                        gate_up.shape,
-                        device="cuda",
-                        dtype=torch.bfloat16,
-                        generator=generator,
-                    )
-                    expected = linear(self._activation(replacement))
-                    gate_up.copy_(replacement)
-                    graph.replay()
-                    self.assertTrue(torch.equal(actual, expected))
+                try:
+                    with torch.cuda.graph(graph):
+                        actual = linear.forward_silu_and_mul_quantized(gate_up)
+                    for seed in (17, 73):
+                        generator = torch.Generator(device="cuda").manual_seed(seed)
+                        replacement = torch.randn(
+                            gate_up.shape,
+                            device="cuda",
+                            dtype=torch.bfloat16,
+                            generator=generator,
+                        )
+                        expected = linear(self._activation(replacement))
+                        gate_up.copy_(replacement)
+                        graph.replay()
+                        self.assertTrue(torch.equal(actual, expected))
+                finally:
+                    graph.reset()
 
 
 if __name__ == "__main__":

@@ -83,16 +83,19 @@ with patch("torch.utils.cpp_extension.load", side_effect=AssertionError("runtime
                 model = self.models[rank]
                 model(x, ids, weights)
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    actual = model(x, ids, weights)
-                for _ in range(3):
-                    new = self.inputs(rows, rank)
-                    for dst, src in zip((x, ids, weights), new):
-                        dst.copy_(src)
-                    expected = model(x, ids, weights)
-                    graph.replay()
-                    torch.cuda.synchronize()
-                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                try:
+                    with torch.cuda.graph(graph):
+                        actual = model(x, ids, weights)
+                    for _ in range(3):
+                        new = self.inputs(rows, rank)
+                        for dst, src in zip((x, ids, weights), new):
+                            dst.copy_(src)
+                        expected = model(x, ids, weights)
+                        graph.replay()
+                        torch.cuda.synchronize()
+                        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                finally:
+                    graph.reset()
 
     def test_alignment_stable_order_padding_and_nonlocal_routes(self):
         for rows in (1, 4, 8, 9, 32):
@@ -112,11 +115,13 @@ with patch("torch.utils.cpp_extension.load", side_effect=AssertionError("runtime
                     active = min(routes, 256)
                     capacity = active + (routes - active) // 8
                     flat = ids.flatten().tolist()
+                    buckets = [[] for _ in range(256)]
+                    for i, value in enumerate(flat):
+                        expert = value - first
+                        if 0 <= expert < 256:
+                            buckets[expert].append(i)
                     expected_ids, expected_experts = [], []
-                    for expert in range(256):
-                        selected = [
-                            i for i, value in enumerate(flat) if value == first + expert
-                        ]
+                    for expert, selected in enumerate(buckets):
                         count = (len(selected) + 7) // 8
                         expected_ids.extend(
                             selected + [routes] * (count * 8 - len(selected))

@@ -1,14 +1,12 @@
 #pragma once
 
-#include "rtp_llm/cpp/cache/connector/p2p/transfer/TransferTask.h"
+#include "rtp_llm/cpp/cache/connector/p2p/transfer/TransferMatcher.h"
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/barex_rdma/RdmaInterface.h"
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/barex_rdma/RdmaTaskContext.h"
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/barex_rdma/proto/rdma_service.pb.h"
 #include "autil/LoopThread.h"
 #include "autil/LockFreeThreadPool.h"
-#include <condition_variable>
 #include <list>
-#include <thread>
 #include <mutex>
 #include <memory>
 #include <atomic>
@@ -35,10 +33,10 @@ public:
     /// @param wait_check_interval_us Retained for compatibility with existing callers.
     /// @param worker_thread_count 工作线程数
     /// @param per_connection_block_count 每个connection最多传输的block数，默认UINT64_MAX表示不限制
-    bool init(int64_t wait_check_interval_us = 1000,
-              int worker_thread_count = 16,
+    bool init(int64_t  wait_check_interval_us     = 1000,
+              int      worker_thread_count        = 16,
               uint64_t per_connection_block_count = UINT64_MAX,
-              int worker_queue_size = 100);
+              int      worker_queue_size          = 4096);
 
     void transfer(::google::protobuf::RpcController*                    controller,
                   const ::rdma_transfer::RdmaLayerBlockTransferRequest* request,
@@ -47,8 +45,7 @@ public:
 
 private:
     void transferViaRdma(const std::shared_ptr<RdmaTaskContext>& ctx);
-    void waitForTasks();
-    uint64_t matchWaitingTasks();
+    void dispatchMatched(const std::shared_ptr<RdmaTaskContext>& ctx, const std::shared_ptr<TransferTask>& task);
     void transferDeadlineCheckProc();
 
 private:
@@ -61,18 +58,7 @@ private:
 
     uint64_t                                    per_connection_block_count_{UINT64_MAX};
 
-    std::mutex                                   wait_tasks_mutex_;
-    std::list<std::shared_ptr<RdmaTaskContext>>  wait_tasks_;
-    struct MatchWakeup {
-        std::mutex mutex;
-        std::condition_variable cv;
-        bool changed{false};
-        bool stopping{false};
-
-        void notify();
-    };
-    std::shared_ptr<MatchWakeup> match_wakeup_{std::make_shared<MatchWakeup>()};
-    std::thread match_thread_;
+    TransferMatcher<RdmaTaskContext> matcher_;
 
     struct TransferResources {
         std::atomic<bool>                    physical_done{false};

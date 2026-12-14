@@ -179,15 +179,28 @@ class TypedProtocolTest(unittest.TestCase):
 
 
 class StoreTest(unittest.TestCase):
-    def setUp(self):
-        self.name = f"rtp_llm_resident_test.{uuid.uuid4().hex}"
-        store.ensure_running(self.name)
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.name = f"rtp_llm_resident_test.{uuid.uuid4().hex}"
+        store.ensure_running(cls.name)
 
-    def tearDown(self):
+    @classmethod
+    def tearDownClass(cls):
         try:
-            store.stop_store(self.name)
+            store.stop_store(cls.name)
         except ConnectionRefusedError:
             pass
+        super().tearDownClass()
+
+    def setUp(self):
+        try:
+            store.drop_slot(self.name)
+        except ConnectionRefusedError:
+            store.ensure_running(self.name)
+
+    def tearDown(self):
+        pass
 
     def _publish(self, slot_key, fingerprint, n):
         fds = [_memfd(f"allocation {i}".encode()) for i in range(n)]
@@ -402,7 +415,8 @@ class StoreTest(unittest.TestCase):
             self.assertNotEqual(pid, os.getpid())
 
     def test_owner_death_stops_test_store(self):
-        owner = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        sleep_bin = shutil.which("sleep") or "/bin/sleep"
+        owner = subprocess.Popen([sleep_bin, "60"])
         name = f"rtp_llm_resident_owner.{uuid.uuid4().hex}"
         try:
             store.ensure_running(name, owner_pid=owner.pid)
@@ -415,7 +429,7 @@ class StoreTest(unittest.TestCase):
                 store.list_store(name)
             except ConnectionRefusedError:
                 break
-            time.sleep(0.1)
+            time.sleep(0.03)
         else:
             store.stop_store(name)
             self.fail("test store remained alive after its owner exited")
@@ -466,7 +480,7 @@ class IdleMoveTest(unittest.TestCase):
 
     def _start(
         self,
-        offload_after_s=1.0,
+        offload_after_s=0.3,
         idle_ttl_s=store.DISABLED_TIMER,
         move_timeout_s=store.DEFAULT_MOVE_TIMEOUT_S,
         host_reserve_ratio=0.0,
@@ -506,7 +520,7 @@ class IdleMoveTest(unittest.TestCase):
             value = condition()
             if value:
                 return value
-            time.sleep(0.1)
+            time.sleep(0.03)
         self.fail(f"timed out waiting for {what}: {self._slot()}")
 
     def _attach_until(self, status, slot="gpu0/target", fp="a", hold=False):
@@ -520,7 +534,7 @@ class IdleMoveTest(unittest.TestCase):
     def test_a_held_record_stays_and_an_idle_one_round_trips_through_host_memory(self):
         self._start()
         hold = self._publish(hold=True)
-        time.sleep(2.5)
+        time.sleep(0.7)
         self.assertFalse(self._slot().on_host)
         self.assertEqual(self._slot().holders, 1)
         hold.close()
@@ -564,7 +578,7 @@ class IdleMoveTest(unittest.TestCase):
         self.assertIsNone(slot.moving)
 
     def test_an_idle_record_is_dropped_after_the_ttl(self):
-        self._start(offload_after_s=-1.0, idle_ttl_s=1.5)
+        self._start(offload_after_s=-1.0, idle_ttl_s=0.4)
         self._publish()
         self._wait(lambda: self._slot() is None, "idle drop")
 
@@ -638,7 +652,7 @@ class IdleMoveTest(unittest.TestCase):
     def test_mover_exiting_before_reading_job_does_not_crash_store(self):
         # Early exit triggers BrokenPipeError in _start_mover: the store must drop the
         # un-offloadable slot and keep serving other slots.
-        self._start(offload_after_s=1.0, FAKE_MOVER_EXIT_EARLY="1")
+        self._start(offload_after_s=0.2, FAKE_MOVER_EXIT_EARLY="1")
         keep = self._publish(slot="gpu1/target", fp="keep", hold=True)
         self.addCleanup(keep.close)
         self._publish(slot="gpu0/target", fp="drop")
@@ -660,9 +674,9 @@ class IdleMoveTest(unittest.TestCase):
                 args=(name,),
                 kwargs={
                     "settings": store.StoreSettings(
-                        offload_after_s=0.5, host_reserve_ratio=0.0
+                        offload_after_s=0.2, host_reserve_ratio=0.0
                     ),
-                    "mover_io_timeout_s": 0.5,
+                    "mover_io_timeout_s": 0.25,
                 },
                 daemon=True,
             )
@@ -680,8 +694,8 @@ class IdleMoveTest(unittest.TestCase):
 
     def test_stalled_restore_times_out_in_store_and_keeps_host_copy(self):
         self._start(
-            offload_after_s=0.5,
-            move_timeout_s=2.0,
+            offload_after_s=0.2,
+            move_timeout_s=0.6,
             FAKE_MOVER_DELAY_DIR="to_gpu",
             FAKE_MOVER_DELAY_S="30",
         )
@@ -696,8 +710,8 @@ class IdleMoveTest(unittest.TestCase):
 
     def test_stalled_offload_times_out_in_store_and_drops_slot(self):
         self._start(
-            offload_after_s=0.5,
-            move_timeout_s=2.0,
+            offload_after_s=0.2,
+            move_timeout_s=0.6,
             FAKE_MOVER_DELAY_DIR="to_host",
             FAKE_MOVER_DELAY_S="30",
         )
@@ -707,7 +721,7 @@ class IdleMoveTest(unittest.TestCase):
         )
 
     def test_concurrent_offloads_serialize_one_at_a_time(self):
-        self._start(offload_after_s=0.5, FAKE_MOVER_DELAY_S="1.5")
+        self._start(offload_after_s=0.2, FAKE_MOVER_DELAY_S="0.4")
         self._publish(slot="gpu0/target", fp="a")
         self._publish(slot="gpu1/target", fp="b")
         self._wait(
@@ -754,7 +768,7 @@ class IdleMoveTest(unittest.TestCase):
         self.assertEqual(store.list_store(self.name).settings.offload_after_s, 0.5)
 
     def test_manual_offload_moves_idle_slots_serially_and_skips_held_slots(self):
-        self._start(offload_after_s=-1.0, FAKE_MOVER_DELAY_S="0.5")
+        self._start(offload_after_s=-1.0, FAKE_MOVER_DELAY_S="0.2")
         held = self._publish(slot="gpu0/target", fp="held", hold=True)
         self.addCleanup(held.close)
         self._publish(slot="gpu1/target", fp="a")
@@ -791,36 +805,36 @@ class IdleMoveTest(unittest.TestCase):
         self.assertFalse(slot.on_host)
 
     def test_keepalive_resets_current_stage_timer_without_accumulating(self):
-        # GPU stage (offload_after_s=2.0) and host stage (idle_ttl_s=2.0) are decoupled:
+        # GPU stage (offload_after_s=0.6) and host stage (idle_ttl_s=0.6) are decoupled:
         # keepalive resets whichever stage's clock is active, never stacking unbounded time.
-        self._start(offload_after_s=2.0, idle_ttl_s=2.0)
+        self._start(offload_after_s=0.6, idle_ttl_s=0.6)
         self._publish(slot="gpu0/target", fp="a")
-        time.sleep(1.2)
-        # Still on GPU: keepalive resets the GPU offload countdown back to 2.0 s.
+        time.sleep(0.35)
+        # Still on GPU: keepalive resets the GPU offload countdown back to 0.6 s.
         r1 = store.keepalive_slots(self.name, "gpu0/target")
         self.assertIn(
-            "reset GPU idle timer (offloads in 2 s)", r1.affected["gpu0/target"]
+            "reset GPU idle timer (offloads in 0.6 s)", r1.affected["gpu0/target"]
         )
-        # Calling keepalive twice right away does NOT stack to 4.0 s.
+        # Calling keepalive twice right away does NOT stack to 1.2 s.
         r2 = store.keepalive_slots(self.name, "gpu0/target")
         self.assertIn(
-            "reset GPU idle timer (offloads in 2 s)", r2.affected["gpu0/target"]
+            "reset GPU idle timer (offloads in 0.6 s)", r2.affected["gpu0/target"]
         )
-        time.sleep(1.1)
-        # Past 2.3 s total since publish, still on GPU thanks to the reset at 1.2 s.
+        time.sleep(0.35)
+        # Past 0.7 s total since publish, still on GPU thanks to the reset at 0.35 s.
         self.assertFalse(self._slot("gpu0/target").on_host)
-        # Once 2.0 s passes without another keepalive, it offloads to host and starts TTL fresh.
+        # Once 0.6 s passes without another keepalive, it offloads to host and starts TTL fresh.
         self._wait(lambda: self._slot("gpu0/target").on_host, "offload after reset")
-        time.sleep(1.1)
-        # Now in host memory: keepalive resets the host TTL countdown back to 2.0 s.
+        time.sleep(0.35)
+        # Now in host memory: keepalive resets the host TTL countdown back to 0.6 s.
         r3 = store.keepalive_slots(self.name, "gpu0/target")
         self.assertIn(
-            "reset host idle timer (expires in 2 s)", r3.affected["gpu0/target"]
+            "reset host idle timer (expires in 0.6 s)", r3.affected["gpu0/target"]
         )
-        time.sleep(1.2)
-        # Still alive in host memory (>2.3 s after landing on host).
+        time.sleep(0.35)
+        # Still alive in host memory (>0.7 s after landing on host).
         self.assertIsNotNone(self._slot("gpu0/target"))
-        # Without further keepalive, it expires and drops after 2.0 s.
+        # Without further keepalive, it expires and drops after 0.6 s.
         self._wait(lambda: self._slot("gpu0/target") is None, "host TTL drop")
 
     def test_decoupled_ttl_does_not_preempt_gpu_offload_and_direct_gpu_ttl_works(self):

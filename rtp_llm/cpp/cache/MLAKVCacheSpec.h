@@ -41,12 +41,19 @@ struct MLAKVCacheSpec: public KVCacheSpec {
                                 desc.tag.c_str(),
                                 static_cast<int>(desc.cache_type));
 
-        const bool   is_fp8   = spec->dtype_ == DataType::TYPE_FP8_E4M3 || spec->dtype_ == DataType::TYPE_FP8_E8M0;
-        const size_t no_pe    = static_cast<size_t>(attn.kv_lora_rank);
-        const size_t rope     = static_cast<size_t>(attn.rope_head_dim);
+        const bool   is_fp8 = spec->dtype_ == DataType::TYPE_FP8_E4M3 || spec->dtype_ == DataType::TYPE_FP8_E8M0;
+        const size_t no_pe  = static_cast<size_t>(attn.kv_lora_rank);
+        const size_t rope   = static_cast<size_t>(attn.rope_head_dim);
+        RTP_LLM_CHECK_WITH_INFO(
+            desc.entry_elems == 0 || desc.entry_elems >= no_pe + rope,
+            "MLA KVCacheSpecDesc tag=%s entry_elems=%u must be 0 or >= kv_lora_rank + rope_head_dim (%zu)",
+            desc.tag.c_str(),
+            desc.entry_elems,
+            no_pe + rope);
         spec->nope_per_token  = no_pe;
         spec->rope_per_token  = rope;
-        spec->elems_per_token = is_fp8 ? no_pe + no_pe / 128 * 4 + rope * 2 : no_pe + rope;
+        spec->elems_per_token = desc.entry_elems > 0 ? static_cast<size_t>(desc.entry_elems) :
+                                (is_fp8 ? no_pe + no_pe / 128 * 4 + rope * 2 : no_pe + rope);
 
         return spec;
     }
@@ -77,6 +84,10 @@ struct MLAKVCacheSpec: public KVCacheSpec {
 
     rtp_llm::DataType memoryLayoutDType() const override {
         return dtype_;
+    }
+
+    CacheEntryLayout entryLayout() const override {
+        return {kernel_seq_size_per_block, {{dtype_, 0, static_cast<int64_t>(elems_per_token)}}};
     }
 
     KVCacheSpecPtr clone() const override {

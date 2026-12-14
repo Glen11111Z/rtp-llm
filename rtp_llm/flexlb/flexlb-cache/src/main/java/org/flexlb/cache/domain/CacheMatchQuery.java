@@ -12,4 +12,10 @@ public record CacheMatchQuery(
         List<Long> blockCacheKeys,
         long blockSize,
         RoleType roleType,
-        String group) {}
+        String group,
+        Long leadershipEpoch,
+        Boolean remoteKvsEnabled) {
+    public CacheMatchQuery(String requestId, List<Long> blockCacheKeys, long blockSize, RoleType roleType, String group) {
+        this(requestId, blockCacheKeys, blockSize, roleType, group, null, null);
+    }
+}

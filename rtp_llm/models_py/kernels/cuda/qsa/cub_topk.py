@@ -8,12 +8,16 @@ Compilation occurs during eager warmup; an unprimed CUDA graph falls back.
 
 import hashlib
 import logging
+import sysconfig
 import threading
 from pathlib import Path
 
 import torch
 
-from rtp_llm.utils.torch_extension_lock import locked_build_directory
+from rtp_llm.utils.torch_extension_lock import (
+    load_cached_extension,
+    locked_build_directory,
+)
 
 _TORCH_GIT = "70d99e998b4955e0049d13a98d77ae1b14db1f45"
 _MODULE = None
@@ -82,28 +86,31 @@ def _load_module(device):
                     "--expt-relaxed-constexpr",
                     "-gencode=arch=compute_120,code=sm_120",
                 ]
+                abi = f"{sysconfig.get_config_var('SOABI')}:{torch.version.cuda}"
                 identity = hashlib.sha256(
-                    (_CUDA_SOURCE + _TORCH_GIT + repr(flags)).encode()
+                    (_CUDA_SOURCE + _TORCH_GIT + abi + repr(flags)).encode()
                 ).hexdigest()[:16]
                 name = "qwen4_qsa_topk_" + identity
                 with locked_build_directory(
                     _get_build_directory(name, verbose=False)
                 ) as build_directory:
-                    _MODULE = load_inline(
-                        name=name,
-                        cpp_sources="void qsa_cub_init(); void qsa_cub_topk(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, int64_t threads, bool finite_only, bool merge); void qsa_cub_topk_draft(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, torch::Tensor row_lengths, torch::Tensor cu);",
-                        cuda_sources=_CUDA_SOURCE,
-                        functions=[
-                            "qsa_cub_init",
-                            "qsa_cub_topk",
-                            "qsa_cub_topk_draft",
-                        ],
-                        extra_cflags=["-O2"],
-                        extra_cuda_cflags=flags,
-                        with_cuda=True,
-                        verbose=False,
-                        build_directory=str(build_directory),
-                    )
+                    _MODULE = load_cached_extension(name, build_directory)
+                    if _MODULE is None:
+                        _MODULE = load_inline(
+                            name=name,
+                            cpp_sources="void qsa_cub_init(); void qsa_cub_topk(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, int64_t threads, bool finite_only, bool merge); void qsa_cub_topk_draft(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, torch::Tensor row_lengths, torch::Tensor cu);",
+                            cuda_sources=_CUDA_SOURCE,
+                            functions=[
+                                "qsa_cub_init",
+                                "qsa_cub_topk",
+                                "qsa_cub_topk_draft",
+                            ],
+                            extra_cflags=["-O2"],
+                            extra_cuda_cflags=flags,
+                            with_cuda=True,
+                            verbose=False,
+                            build_directory=str(build_directory),
+                        )
                 _MODULE.qsa_cub_init()
                 _INITIALIZED_DEVICES.add(torch.cuda.current_device())
             except Exception:

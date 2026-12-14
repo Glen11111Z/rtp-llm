@@ -240,12 +240,12 @@ TransferTaskStore::addTask(const std::string& unique_key,
     auto callback = task_added_callback_;
     lock.unlock();
     if (callback) {
-        callback();
+        callback(unique_key);
     }
     return task;
 }
 
-void TransferTaskStore::setTaskAddedCallback(std::function<void()> callback) {
+void TransferTaskStore::setTaskAddedCallback(std::function<void(const std::string&)> callback) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     task_added_callback_ = std::move(callback);
 }

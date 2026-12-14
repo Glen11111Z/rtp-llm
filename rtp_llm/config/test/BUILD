@@ -3,6 +3,7 @@ py_test(
     srcs = ["grammar_compile_threads_test.py"],
     data = ["//rtp_llm:sdk"],
     deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -10,6 +11,7 @@ py_test(
     srcs = ["kernel_tuning_group_args_test.py"],
     data = ["//rtp_llm:sdk"],
     deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -34,6 +36,7 @@ py_test(
     name = "layer_partition_test",
     srcs = ["layer_partition_test.py"],
     deps = ["//rtp_llm:config"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -41,6 +44,7 @@ py_test(
     srcs = ["parallelism_config_pickle_test.py"],
     data = ["//:th_transformer_config"],
     deps = ["//rtp_llm:config_ops"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_library(
@@ -61,6 +65,7 @@ py_test(
         "//rtp_llm:pydantic",
         "//rtp_llm:transformers",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -74,6 +79,7 @@ py_test(
     deps = [
         "//rtp_llm:config",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -88,6 +94,7 @@ py_test(
         ":kv_cache_event_test_values",
         "//rtp_llm:ops",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -96,12 +103,14 @@ py_test(
     deps = [
         "//rtp_llm:config",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
     name = "model_size_test",
     srcs = ["model_size_test.py"],
     deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -110,6 +119,7 @@ py_test(
     deps = [
         "//rtp_llm:config",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -123,6 +133,7 @@ py_test(
     deps = [
         "//rtp_llm:config_ops",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -130,6 +141,7 @@ py_test(
     srcs = ["moe_config_pickle_test.py"],
     data = ["//:th_transformer_config"],
     deps = ["//rtp_llm:ops"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -137,4 +149,5 @@ py_test(
     srcs = ["shutdown_worker_addrs_test.py"],
     data = ["//:th_transformer_config"],
     deps = ["//rtp_llm:config", "//rtp_llm:ops"],
+    env = {"GPU_COUNT": "0"},
 )

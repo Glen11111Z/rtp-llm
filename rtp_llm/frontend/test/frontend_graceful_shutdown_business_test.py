@@ -54,7 +54,7 @@ def get_free_port():
 
 
 class FrontendGracefulShutdownBusinessTest(unittest.TestCase):
-    def build_server(self, port, chunk_delay=0.5):
+    def build_server(self, port, chunk_delay=0.15):
         app_owner = FrontendApp.__new__(FrontendApp)
         app_owner.frontend_server = StreamingFrontendServer(chunk_delay)
         app_owner.shutdown_manager = FrontendShutdownManager()
@@ -84,7 +84,7 @@ class FrontendGracefulShutdownBusinessTest(unittest.TestCase):
                     if response.status == 200:
                         return
             except Exception:
-                time.sleep(0.1)
+                time.sleep(0.02)
         raise TimeoutError("frontend server did not become ready")
 
     def test_streaming_request_finishes_after_shutdown_signal(self):
@@ -135,7 +135,7 @@ class FrontendGracefulShutdownBusinessTest(unittest.TestCase):
 
     def test_streaming_request_finishes_after_direct_sigterm_pre_stop(self):
         port = get_free_port()
-        server, frontend_server = self.build_server(port, chunk_delay=0.5)
+        server, frontend_server = self.build_server(port, chunk_delay=0.15)
         server_thread = threading.Thread(target=server.run, daemon=True)
         server_thread.start()
         self.wait_until_ready(port)
@@ -165,7 +165,7 @@ class FrontendGracefulShutdownBusinessTest(unittest.TestCase):
         stream_thread.start()
         self.assertTrue(frontend_server.first_chunk_sent.wait(timeout=5))
 
-        with patch.dict(os.environ, {"FRONTEND_PRE_STOP_DRAIN_SECONDS": "0.2"}):
+        with patch.dict(os.environ, {"FRONTEND_PRE_STOP_DRAIN_SECONDS": "0.08"}):
             server.handle_exit(signal.SIGTERM, None)
             self.assertTrue(server.wait_for_signal_dispatch())
             self.assertTrue(server.shutdown_manager.is_unavailable())

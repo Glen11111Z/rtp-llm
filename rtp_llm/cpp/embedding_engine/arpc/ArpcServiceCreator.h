@@ -8,7 +8,7 @@
 
 namespace rtp_llm {
 
-std::unique_ptr<::google::protobuf::Service>
+__attribute__((visibility("default"))) std::unique_ptr<::google::protobuf::Service>
 createEmbeddingArpcService(int64_t model_rpc_port,
                            int64_t arpc_thread_num,
                            int64_t arpc_queue_num,

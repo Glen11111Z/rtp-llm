@@ -1,7 +1,6 @@
 package org.flexlb.balance.endpoint;
 
 import org.flexlb.balance.scheduler.ScheduledRequest;
-import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.loadbalance.Request;
@@ -11,6 +10,7 @@ import org.flexlb.dao.master.WorkerStatusResponse;
 import org.flexlb.dao.route.RoleType;
 import org.flexlb.enums.TaskPhase;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
+import org.flexlb.testfixture.BatchSchedulingFixture;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -147,7 +147,7 @@ class TwinOverloadAdmissionTest {
     @Test
     void nonBatchPreservesUnknownEngineBacklogUntilAnAuthoritativeUpdate() {
         FlexlbConfig config = config(null);
-        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
         PrefillEndpoint endpoint = prefill(config);
         applyStatus(endpoint, tasks(101L, 8, 70L, TaskPhase.RUNNING), Map.of());
         assertEquals(8, endpoint.observedRequestCount());

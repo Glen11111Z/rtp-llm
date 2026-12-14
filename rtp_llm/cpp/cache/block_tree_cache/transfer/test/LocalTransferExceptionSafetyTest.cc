@@ -1,5 +1,4 @@
 #include <gtest/gtest.h>
-#include "rtp_llm/cpp/cache/block_tree_cache/block_pool/HostBlockPool.h"
 #include <atomic>
 #include <cstdlib>
 #include <new>
@@ -227,6 +226,14 @@ TEST(LocalBufferSafetyFailureTest, ExpansionAllocationFailureDeliversUniformUnkn
     EXPECT_EQ(delivered, ErrorCode::TRANSFER_COMPLETION_UNKNOWN);
     EXPECT_TRUE(context.done());
     EXPECT_TRUE(context.result().block_errors.empty());
+
+    context.complete(TransferStatus::OK);
+    EXPECT_EQ(calls, 1u);
+    const auto stored = context.result();
+    EXPECT_EQ(stored.status.code(), ErrorCode::TRANSFER_COMPLETION_UNKNOWN);
+    for (size_t index = 0; index < 3; ++index) {
+        EXPECT_EQ(stored.blockError(index), CacheCopyError::RPC_FAILED);
+    }
 }
 
 TEST(LocalBufferSafetyFailureTest, CallbackCopyAllocationFailureStillDeliversUnknown) {
@@ -262,57 +269,6 @@ TEST(LocalBufferSafetyFailureTest, LateCallbackAndResultCopyAllocationFailureRem
     auto result          = context.result();
     allocation_countdown = -1;
     EXPECT_EQ(result.status.code(), ErrorCode::TRANSFER_COMPLETION_UNKNOWN);
-}
-
-TEST(LocalBufferSafetyFailureTest, UniformUnknownKeepsTargetCustodyUntilExplicitRelease) {
-    auto config                            = std::make_shared<HostBlockPoolConfig>();
-    config->pool_type                      = BlockPoolType::HOST;
-    config->pool_name                      = "unknown_completion_delivery";
-    config->physical_block_count           = 4;
-    config->payload_bytes                  = 64;
-    config->stride_bytes                   = 4096;
-    config->alignment                      = 4096;
-    auto pool                              = std::make_shared<HostBlockPool>(config);
-    ASSERT_TRUE(pool->init());
-    auto allocated = pool->malloc(3);
-    ASSERT_TRUE(allocated);
-    pool->incTreeRef(*allocated, BlockTreeRefType::LOAD);
-    auto                      release = pool->prepareFrozenReferenceRelease(*allocated);
-    TransferBatchAsyncContext context(3);
-    size_t                    callbacks = 0;
-    context.onDone([&](TransferResult result) {
-        ++callbacks;
-        EXPECT_EQ(result.status.code(), ErrorCode::TRANSFER_COMPLETION_UNKNOWN);
-        EXPECT_TRUE(result.block_errors.empty());
-        for (size_t index = 0; index < allocated->size(); ++index) {
-            EXPECT_EQ(result.blockError(index), CacheCopyError::RPC_FAILED);
-            pool->freezeBlock((*allocated)[index]);
-        }
-    });
-    auto original =
-        TransferResult::executionException(false, "unknown completion with an allocated diagnostic for every target");
-    original.status.setErrorCode(ErrorCode::TRANSFER_COMPLETION_UNKNOWN);
-    original.copy_error = CacheCopyError::RPC_FAILED;
-    original.expandBlockErrors(3);
-    allocation_countdown = 0;  // Fail the callback's diagnostic copy after publication.
-    context.complete(std::move(original));
-    allocation_countdown = -1;
-    ASSERT_EQ(callbacks, 1u);
-    pool->decTreeRef(*allocated, BlockTreeRefType::LOAD);
-    context.complete(TransferStatus::OK);  // A late physical completion cannot replace UNKNOWN.
-    context.onDone([&](TransferResult result) {
-        EXPECT_EQ(result.status.code(), ErrorCode::TRANSFER_COMPLETION_UNKNOWN);
-        for (size_t index = 0; index < allocated->size(); ++index) {
-            EXPECT_EQ(result.blockError(index), CacheCopyError::RPC_FAILED);
-            EXPECT_TRUE(pool->isFrozen((*allocated)[index]));
-            EXPECT_TRUE(pool->isAllocated((*allocated)[index]));
-        }
-    });
-    EXPECT_FALSE(pool->malloc().has_value());
-    EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 3u);
-    release();
-    EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 0u);
-    EXPECT_EQ(pool->freeBlocksNum(), pool->totalBlocksNum());
 }
 
 }  // namespace

@@ -5,6 +5,8 @@ Usage: python3 -m ci_gate <subcommand> [args...]
 
 import argparse
 import json
+import os
+import re
 import sys
 from typing import List
 
@@ -60,6 +62,7 @@ def main(argv):
     pre_check.add_argument("commit_id")
     pre_check.add_argument("security")
     pre_check.add_argument("repository")
+    pre_check.add_argument("--pr-number", type=int)
     pre_check.add_argument("--max-attempts", type=int, default=6)
     pre_check.add_argument("--sleep-interval", type=int, default=20)
     pre_check.add_argument("--output-file", default="")
@@ -79,6 +82,7 @@ def main(argv):
     trigger.add_argument("github_pr_id")
     trigger.add_argument("github_run_id")
     trigger.add_argument("--repository", required=True)
+    trigger.add_argument("--verify-main-pr", action="store_true")
 
     sync_comment_parser = subparsers.add_parser("sync-comment")
     sync_comment_parser.add_argument("pr_id")
@@ -119,6 +123,7 @@ def main(argv):
     if not args.command:
         parser.print_help()
         return 2
+    native_pr_event = os.getenv("GITHUB_EVENT_NAME") == "pull_request"
     try:
         if args.command == "check-review":
             return 0 if check_review_qualified(
@@ -128,8 +133,17 @@ def main(argv):
         if args.command == "resolve-context":
             return resolve_context(args)
         if args.command == "check-merge":
+            args.strict_mergeable = args.strict_mergeable or native_pr_event
             return check_merge_conflicts(args)
         if args.command == "pre-check-status":
+            if native_pr_event and args.pr_number is None:
+                # Existing runs keep their original workflow on rerun.
+                pr_ref = re.fullmatch(
+                    r"refs/pull/([1-9][0-9]*)/merge", os.getenv("GITHUB_REF", "")
+                )
+                if pr_ref is None:
+                    raise GateError("Could not identify the PR from the workflow ref", 2)
+                args.pr_number = int(pr_ref[1])
             return pre_check_status(args)
         if args.command == "wait-status":
             return wait_status(args)

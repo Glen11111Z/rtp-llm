@@ -2,10 +2,14 @@ package org.flexlb.config;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.flexlb.service.config.merger.FlexlbConfigMerger;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -74,46 +78,102 @@ class ConfigServiceTest {
     @Test
     void grpcExecutorDefaultsAndOverridesAreValidated() {
         FlexlbConfig.GrpcServerConfig defaults = ConfigTestFixtures.parse("{}").getGrpcServer();
-        assertEquals(1000, defaults.getExecutorCoreSize());
-        assertEquals(1000, defaults.getExecutorMaxSize());
+        assertEquals(64, defaults.getExecutorCoreSize());
+        assertEquals(64, defaults.getExecutorMaxSize());
         assertEquals(1000, defaults.getExecutorQueueSize());
-        FlexlbConfig.GrpcServerConfig grpc =
-                ConfigTestFixtures.parse(
-                                """
+        FlexlbConfig.GrpcServerConfig grpc = ConfigTestFixtures.parse("""
                 {"grpcServer":{"executorCoreSize":16,"executorMaxSize":32,"executorQueueSize":256}}
-                """)
-                        .getGrpcServer();
+                """).getGrpcServer();
         assertEquals(16, grpc.getExecutorCoreSize());
         assertEquals(32, grpc.getExecutorMaxSize());
         assertEquals(256, grpc.getExecutorQueueSize());
-        for (String patch :
-                new String[] {
-                    "{\"grpcServer\":{\"executorCoreSize\":-1}}",
-                    "{\"grpcServer\":{\"executorMaxSize\":0}}",
-                    "{\"grpcServer\":{\"executorCoreSize\":32,\"executorMaxSize\":16}}",
-                    "{\"grpcServer\":{\"executorQueueSize\":0}}",
-                    "{\"grpcServer\":{\"executorQueueSize\":-1}}",
-                    "{\"grpcServer\":{\"executorCoreSize\":\"16\"}}"
-                }) {
-            assertThrows(
-                    ConfigValidationException.class, () -> ConfigTestFixtures.parse(patch), patch);
+        for (String patch : new String[]{
+                "{\"grpcServer\":{\"executorCoreSize\":-1}}",
+                "{\"grpcServer\":{\"executorMaxSize\":0}}",
+                "{\"grpcServer\":{\"executorCoreSize\":32,\"executorMaxSize\":16}}",
+                "{\"grpcServer\":{\"executorQueueSize\":0}}",
+                "{\"grpcServer\":{\"executorQueueSize\":-1}}",
+                "{\"grpcServer\":{\"executorCoreSize\":\"16\"}}"}) {
+            assertThrows(ConfigValidationException.class, () -> ConfigTestFixtures.parse(patch), patch);
         }
     }
 
     @Test
-    void requires_explicit_request_timeout_and_defaults_decision_lifetime() {
+    void grpcServerKeepaliveDefaultsAndOverridesAreValidated() {
+        var defaults = ConfigTestFixtures.parse("{}").getGrpcServer();
+        assertEquals(30_000L, defaults.getPermitKeepAliveTimeMs());
+        assertTrue(defaults.isPermitKeepAliveWithoutCalls());
+
+        var configured =
+                ConfigTestFixtures.parse(
+                                """
+                {"grpcServer":{"permitKeepAliveTimeMs":20000,"permitKeepAliveWithoutCalls":false}}
+                """)
+                        .getGrpcServer();
+        assertEquals(20_000L, configured.getPermitKeepAliveTimeMs());
+        assertFalse(configured.isPermitKeepAliveWithoutCalls());
+        assertThrows(
+                ConfigValidationException.class,
+                () -> ConfigTestFixtures.parse("{\"grpcServer\":{\"permitKeepAliveTimeMs\":-1}}"));
+    }
+
+    @Test
+    void engineKvCacheResponseLimitUsesConfigDefaultsAndOverrides() {
+        assertEquals(
+                128 * 1024 * 1024,
+                ConfigTestFixtures.parse("{}").getEngineGrpc().getKvCacheMaxInboundMessageBytes());
+        var configured =
+                ConfigTestFixtures.parse(
+                        "{\"engineGrpc\":{\"kvCacheMaxInboundMessageBytes\":1048576}}");
+        assertEquals(1_048_576, configured.getEngineGrpc().getKvCacheMaxInboundMessageBytes());
+        assertThrows(
+                ConfigValidationException.class,
+                () ->
+                        ConfigTestFixtures.parse(
+                                "{\"engineGrpc\":{\"kvCacheMaxInboundMessageBytes\":0}}"));
+    }
+
+    @Test
+    void engineGrpcExecutorConfigurationUsesDefaultsAndRejectsNonPositiveOverrides() {
+        var defaults = ConfigTestFixtures.parse("{}").getEngineGrpc();
+        assertEquals(32, defaults.getExecutorThreads());
+        assertEquals(10_000, defaults.getExecutorQueueCapacity());
+        assertEquals(8, defaults.getEventLoopThreads());
+
+        var configured =
+                ConfigTestFixtures.parse(
+                                """
+                {"engineGrpc":{"executorThreads":3,"executorQueueCapacity":17,"eventLoopThreads":2}}
+                """)
+                        .getEngineGrpc();
+        assertEquals(3, configured.getExecutorThreads());
+        assertEquals(17, configured.getExecutorQueueCapacity());
+        assertEquals(2, configured.getEventLoopThreads());
+
+        for (String field :
+                List.of("executorThreads", "executorQueueCapacity", "eventLoopThreads")) {
+            for (int value : new int[] {0, -1}) {
+                assertInvalid(
+                        """
+                        {"engineGrpc":{"%s":%d}}
+                        """
+                                .formatted(field, value),
+                        "engineGrpc." + field);
+            }
+        }
+    }
+
+    @Test
+    void defaultsRequestTimeoutAndPreservesExplicitOverrides() {
         assertThrows(ConfigValidationException.class, () -> new ConfigService((String) null));
         assertThrows(ConfigValidationException.class, () -> new ConfigService("   "));
-        for (String patch :
-                new String[] {"{}", "{\"requestLifecycle\":{\"decision\":{\"lifetime\":1}}}"}) {
-            assertThrows(ConfigValidationException.class, () -> ConfigService.parse(patch));
-        }
-        FlexlbConfig config = new ConfigService(ConfigTestFixtures.REQUIRED).loadBalanceConfig();
-        assertEquals(60000L, config.getRequestLifecycle().getRequest().getTimeoutMs());
-        assertEquals(2.0, config.getRequestLifecycle().getDecision().getLifetime());
-        FlexlbConfig defaults =
-                ConfigService.parse("{\"requestLifecycle\":{\"request\":{\"timeoutMs\":1}}}");
-        assertEquals(2.0, defaults.getRequestLifecycle().getDecision().getLifetime());
+        var lifecycle = ConfigService.parse("{}").getRequestLifecycle();
+        assertEquals(60_000L, lifecycle.getRequest().getTimeoutMs());
+        assertEquals(2.0, lifecycle.getDecision().getLifetime());
+        var configured = ConfigService.parse("""
+                {"requestLifecycle":{"request":{"timeoutMs":1}}}
+                """);
+        assertEquals(1L, configured.getRequestLifecycle().getRequest().getTimeoutMs());
     }
 
     @Test
@@ -121,41 +181,42 @@ class ConfigServiceTest {
         FlexlbConfig config = ConfigTestFixtures.parse("{}");
         assertEquals(3, config.getSchemaVersion());
         assertTrue(config.isQueue());
-        assertFalse(config.isPriorityOrdering());
-        assertTrue(config.isFixedWindowDecision());
-        assertEquals(3600000L, config.queueScheduler().getQueueTimeoutMs());
-        assertEquals(8, config.fixedWindowDecision().getMaxRequests());
-        assertEquals(300L, config.fixedWindowDecision().getMaxCollectionWaitMs());
-        assertNull(config.fixedWindowDecision().getMaxPredictedExecutionMs());
-        assertEquals(2, config.getDispatcher().getMaxInflightPerPrefillWorker());
+        assertTrue(config.isPriorityOrdering());
+        assertTrue(config.isSingleDecision());
+        assertEquals(60_000L, config.queueScheduler().getQueueTimeoutMs());
+        assertEquals(128, config.getDispatcher().getMaxInflightPerPrefillWorker());
         var prefill = config.getRouter().getRoles().getPrefill();
         assertEquals(
                 RoutingConfig.EstimatorType.FORMULA, prefill.getExecutionTimeEstimator().getType());
         assertEquals(
-                "sum(computeTokens) + 0.3*sum(hitCacheTokens)",
+                "sum(computeTokens) + 0.02*sum(hitCacheTokens)",
                 prefill.getExecutionTimeEstimator().getExpression());
-        assertNull(prefill.getCacheAffinity());
+        assertTrue(prefill.getCacheAffinity().isEnabled());
         assertNull(config.getRouter().getGroupSelector());
         assertEquals(
-                "kvcache_used_ratio",
+                "1.0 * running_size / max_running_size",
                 config.getRouter().getRoles().getDecode().getCostEstimator().getExpression());
         var decode = config.getRouter().getRoles().getDecode().getAvailability();
-        assertEquals(90, decode.getMaxKvUsagePercent());
-        assertNull(decode.getMaxEngineRequests());
+        assertEquals(-1, decode.getMaxKvUsagePercent());
+        assertEquals(-1, decode.getMaxEngineRequests());
+        assertEquals(64, decode.getMaxRunningStreamSize());
         var health = config.getWorkerRegistry().getHealth();
-        assertEquals(20L, health.getStatusPollIntervalMs());
+        assertEquals(50L, health.getStatusPollIntervalMs());
         assertEquals(5000L, health.getStatusRpcTimeoutMs());
-        assertEquals(10000L, health.getStatusStaleAfterMs());
+        assertNull(health.getStatusStaleAfterMs());
         assertEquals(3000L, health.getCleanupIntervalMs());
         var cache = config.getWorkerRegistry().getCacheStatus();
         assertEquals(30, cache.getTargetDiffSize());
-        assertEquals(50L, cache.getMinRefreshIntervalMs());
+        assertEquals(16, cache.getDiffParallelism());
+        assertEquals(32, cache.getPollExecutorThreads());
+        assertEquals(15_000, cache.getPollExecutorQueueCapacity());
+        assertEquals(200L, cache.getMinRefreshIntervalMs());
         assertEquals(3000L, cache.getMaxRefreshIntervalMs());
         assertFalse(cache.isFullSnapshotDebugMode());
         var observability = config.getObservability().getCacheHit();
         assertTrue(observability.getRecentKeyWindow().isWriteEnabled());
         assertEquals(1800000L, observability.getRecentKeyWindow().getDurationMs());
-        assertEquals(1000000L, observability.getRecentKeyWindow().getMaxKeyOccurrences());
+        assertEquals(400_000_000L, observability.getRecentKeyWindow().getMaxKeyOccurrences());
         assertTrue(observability.isMetricsEnabled());
         assertFalse(observability.isRequestTraceLogEnabled());
         assertNull(observability.getTheoryLog());
@@ -251,7 +312,8 @@ class ConfigServiceTest {
                       "cacheAffinity":{"maxExtraTtftMs":25,"minPrefixHitPercent":10}},
                       "decode":{"availability":{"maxKvUsagePercent":85,"maxEngineRequests":128}}}},
                   "workerRegistry":{"health":{"statusPollIntervalMs":25},
-                    "cacheStatus":{"minRefreshIntervalMs":100,"maxRefreshIntervalMs":2000}},
+                    "cacheStatus":{"minRefreshIntervalMs":100,"maxRefreshIntervalMs":2000,"diffParallelism":2,
+                      "pollExecutorThreads":4,"pollExecutorQueueCapacity":128}},
                   "observability":{"cacheHit":{"recentKeyWindow":{"durationMs":60000,"maxKeyOccurrences":100000},
                     "requestTraceLogEnabled":true,"theoryLog":{}}}
                 }
@@ -261,6 +323,10 @@ class ConfigServiceTest {
         assertTrue(
                 config.priorityOrdering().getPreemption().allows(VictimStage.DECODE_ENGINE_OWNED));
         assertEquals(12, config.fixedWindowDecision().getMaxRequests());
+        var cacheStatus = config.getWorkerRegistry().getCacheStatus();
+        assertEquals(2, cacheStatus.getDiffParallelism());
+        assertEquals(4, cacheStatus.getPollExecutorThreads());
+        assertEquals(128, cacheStatus.getPollExecutorQueueCapacity());
         assertEquals(90L, config.fixedWindowDecision().getMaxPredictedExecutionMs());
         assertEquals(4, config.getDispatcher().getMaxInflightPerPrefillWorker());
         assertEquals(
@@ -277,71 +343,28 @@ class ConfigServiceTest {
 
     @Test
     void decode_cost_estimator_accepts_custom_formulas() {
-        for (String expression :
-                new String[] {
-                    "kvcache_used_ratio",
-                    "running_size",
-                    "sqrt(running_size) + pow(kvcache_used_ratio, 2)",
-                    "0.3 * running_size / max_running_size + 0.7 * kvcache_used_ratio",
-                    "-2"
-                }) {
-            FlexlbConfig config =
-                    ConfigTestFixtures.parse(
-                            """
+        for (String expression : new String[]{"kvcache_used_ratio", "running_size",
+                "sqrt(running_size) + pow(kvcache_used_ratio, 2)",
+                "0.3 * running_size / max_running_size + 0.7 * kvcache_used_ratio", "-2"}) {
+            FlexlbConfig config = ConfigTestFixtures.parse("""
                     {"router":{"roles":{"decode":{"costEstimator":{"expression":"%s"},
                       "availability":{"maxEngineRequests":128}}}}}
-                    """
-                                    .formatted(expression));
-            assertEquals(
-                    expression,
-                    config.getRouter().getRoles().getDecode().getCostEstimator().getExpression());
-            assertEquals(
-                    90,
-                    config.getRouter()
-                            .getRoles()
-                            .getDecode()
-                            .getAvailability()
-                            .getMaxKvUsagePercent());
+                    """.formatted(expression));
+            assertEquals(expression, config.getRouter().getRoles().getDecode().getCostEstimator().getExpression());
+            assertEquals(128L, config.getRouter().getRoles().getDecode().getAvailability().getMaxEngineRequests());
         }
-        FlexlbConfig config =
-                ConfigTestFixtures.parse(
-                        """
-                {"router":{"roles":{"decode":{"costEstimator":{"expression":"running_size"}}}}}
-                """);
-        assertNull(
-                config.getRouter().getRoles().getDecode().getAvailability().getMaxEngineRequests());
     }
 
     @Test
-    void decode_max_running_size_variable_requires_positive_max_engine_requests() {
-        assertInvalid(
-                """
-                {"router":{"roles":{"decode":{"costEstimator":{"expression":"running_size / max_running_size"}}}}}
-                """,
-                "maxEngineRequests");
-        for (int maxRequests : new int[] {0, -1}) {
-            assertInvalid(
-                    """
-                    {"router":{"roles":{"decode":{"costEstimator":{"expression":"max_running_size"},
-                      "availability":{"maxEngineRequests":%s}}}}}
-                    """
-                            .formatted(maxRequests),
-                    "maxEngineRequests");
-        }
-        FlexlbConfig config = ConfigTestFixtures.parse("{}");
-        assertNull(
-                config.getRouter().getRoles().getDecode().getAvailability().getMaxEngineRequests());
-        config.getRouter()
-                .getRoles()
-                .getDecode()
-                .getCostEstimator()
-                .setExpression("max_running_size");
-        var error =
-                assertThrows(
-                        ConfigValidationException.class,
-                        () -> FlexlbConfigValidator.validate(config));
-        assertTrue(error.getMessage().contains("maxEngineRequests"), error.getMessage());
+    void overridingDecodeCostAlonePreservesAvailabilityDefaults() {
+        FlexlbConfig config = ConfigTestFixtures.parse("""
+                {"router":{"roles":{"decode":{"costEstimator":{"expression":"running_size"}}}}}
+                """);
+        assertEquals(-1L, config.getRouter().getRoles().getDecode().getAvailability().getMaxEngineRequests());
+        assertEquals(-1L, config.getRouter().getRoles().getDecode().getAvailability().getMaxKvUsagePercent());
     }
+
+    
 
     @Test
     void decode_cost_estimator_rejects_invalid_formulas_and_json_coercion() {
@@ -442,7 +465,7 @@ class ConfigServiceTest {
             assertEquals(
                     allStages, config.priorityOrdering().getPreemption().getAllowedVictimStages());
             for (VictimStage stage : allStages) {
-                assertTrue(config.allowsPreemption(stage));
+                assertTrue(config.priorityOrdering().getPreemption().allows(stage));
             }
         }
         for (String ordering :
@@ -453,20 +476,26 @@ class ConfigServiceTest {
             FlexlbConfig config =
                     ConfigTestFixtures.parse("{\"scheduler\":{\"ordering\":" + ordering + "}}");
             assertEquals(
-                    java.util.Set.of(VictimStage.PREFILL_QUEUED),
+                    java.util.Set.of(),
                     config.priorityOrdering().getPreemption().getAllowedVictimStages());
-            assertFalse(config.allowsPreemption(VictimStage.DECODE_ENGINE_OWNED));
+            assertFalse(
+                    config.priorityOrdering()
+                            .getPreemption()
+                            .allows(VictimStage.DECODE_ENGINE_OWNED));
         }
-        FlexlbConfig fifo = ConfigTestFixtures.parse("{}");
+        FlexlbConfig fifo = ConfigTestFixtures.parse("{\"scheduler\":{\"ordering\":{\"type\":\"FIFO\"}}}");
         assertTrue(fifo.queueScheduler().getOrdering().preemptionPolicy().isEmpty());
-        for (VictimStage stage : allStages) {
-            assertFalse(fifo.allowsPreemption(stage));
-        }
+        FlexlbConfig disabled =
+                ConfigTestFixtures.parse(
+                        """
+                        {"scheduler":{"ordering":{"type":"PRIORITY","preemption":{"allowedVictimStages":[]}}}}
+                        """);
+        assertTrue(disabled.priorityOrdering().preemptionPolicy().isEmpty());
         assertInvalid(
                 """
-                {"scheduler":{"ordering":{"type":"PRIORITY","preemption":{"allowedVictimStages":[]}}}}
+                {"scheduler":{"ordering":{"type":"PRIORITY","preemption":{"allowedVictimStages":["UNKNOWN"]}}}}
                 """,
-                "allowedVictimStages");
+                "UNKNOWN");
     }
 
     @Test
@@ -517,22 +546,31 @@ class ConfigServiceTest {
     }
 
     @Test
-    void queued_prefill_preemption_is_valid_alone_or_with_decode_preemption() {
+    void legacy_prefill_stage_never_enables_decode_preemption() {
         FlexlbConfig config =
                 ConfigTestFixtures.parse(
                         """
                 {"scheduler":{"ordering":{"type":"PRIORITY","preemption":{
                   "allowedVictimStages":["PREFILL_QUEUED"]}}}}
                 """);
-        assertTrue(config.allowsPreemption(VictimStage.PREFILL_QUEUED));
+        assertTrue(config.priorityOrdering().getPreemption().getAllowedVictimStages().isEmpty());
+        assertTrue(config.priorityOrdering().preemptionPolicy().isEmpty());
+        FlexlbConfig merged =
+                FlexlbConfigMerger.merge(
+                        config,
+                        "{\"scheduler\":{\"ordering\":{\"defaultPriority\":60}}}",
+                        "test override");
+        assertEquals(60, merged.priorityOrdering().getDefaultPriority());
+        assertTrue(merged.priorityOrdering().preemptionPolicy().isEmpty());
         config =
                 ConfigTestFixtures.parse(
                         """
                 {"scheduler":{"ordering":{"type":"PRIORITY","preemption":{
                   "allowedVictimStages":["DECODE_RESERVED","PREFILL_QUEUED"]}}}}
                 """);
-        assertTrue(config.allowsPreemption(VictimStage.PREFILL_QUEUED));
-        assertTrue(config.allowsPreemption(VictimStage.DECODE_RESERVED));
+        assertFalse(
+                config.priorityOrdering().getPreemption().allows(VictimStage.DECODE_ENGINE_OWNED));
+        assertTrue(config.priorityOrdering().getPreemption().allows(VictimStage.DECODE_RESERVED));
         assertInvalid(
                 """
                 {"scheduler":{"ordering":{"type":"PRIORITY","preemption":{
@@ -636,44 +674,7 @@ class ConfigServiceTest {
         }
     }
 
-    @Test
-    void decodeKvUsagePercentageRequiresOneThroughOneHundred() {
-        String field = "router.roles.decode.availability.maxKvUsagePercent";
-        assertEquals(
-                90L,
-                ConfigTestFixtures.parse("{}")
-                        .getRouter()
-                        .getRoles()
-                        .getDecode()
-                        .getAvailability()
-                        .getMaxKvUsagePercent());
-        for (long percent : new long[] {-1L, 0L, 101L}) {
-            ConfigValidationException error =
-                    assertThrows(
-                            ConfigValidationException.class,
-                            () ->
-                                    ConfigTestFixtures.parse(
-                                            "{\"router\":{\"roles\":{\"decode\":{\"availability\":{\"maxKvUsagePercent\":"
-                                                    + percent
-                                                    + "}}}}}"));
-            assertTrue(error.getMessage().contains(field), error.getMessage());
-            assertTrue(error.getMessage().contains("[1.0, 100.0]"), error.getMessage());
-        }
-        for (long percent : new long[] {1L, 90L, 100L}) {
-            var config =
-                    ConfigTestFixtures.parse(
-                            "{\"router\":{\"roles\":{\"decode\":{\"availability\":{\"maxKvUsagePercent\":"
-                                    + percent
-                                    + "}}}}}");
-            assertEquals(
-                    percent,
-                    config.getRouter()
-                            .getRoles()
-                            .getDecode()
-                            .getAvailability()
-                            .getMaxKvUsagePercent());
-        }
-    }
+    
 
     @Test
     void validates_required_values_and_retained_bounds() {
@@ -693,6 +694,15 @@ class ConfigServiceTest {
                     ConfigValidationException.class, () -> ConfigTestFixtures.parse(patch), patch);
         }
         assertInvalid(
+                "{\"workerRegistry\":{\"cacheStatus\":{\"pollExecutorThreads\":0}}}",
+                "workerRegistry.cacheStatus.pollExecutorThreads");
+        assertInvalid(
+                "{\"workerRegistry\":{\"cacheStatus\":{\"pollExecutorQueueCapacity\":-1}}}",
+                "workerRegistry.cacheStatus.pollExecutorQueueCapacity");
+        assertInvalid(
+                "{\"workerRegistry\":{\"cacheStatus\":{\"diffParallelism\":0}}}",
+                "workerRegistry.cacheStatus.diffParallelism");
+        assertInvalid(
                 "{\"router\":{\"roles\":{\"prefill\":{\"executionTimeEstimator\":{\"expression\":\"sum(unknownTokens)\"}}}}}",
                 "expression");
         assertInvalid(
@@ -708,6 +718,32 @@ class ConfigServiceTest {
             assertThrows(
                     ConfigValidationException.class, () -> FlexlbConfigValidator.validate(config));
         }
+    }
+
+    @Test
+    void validatesVitCacheAffinityLoadGap() {
+        assertEquals(
+                32L,
+                ConfigTestFixtures.parse("{}")
+                        .getRouter()
+                        .getRoles()
+                        .getVit()
+                        .getMaxExtraInflightInputs());
+        assertEquals(
+                0L,
+                ConfigTestFixtures.parse(
+                                """
+                                {"router":{"roles":{"vit":{"maxExtraInflightInputs":0}}}}
+                                """)
+                        .getRouter()
+                        .getRoles()
+                        .getVit()
+                        .getMaxExtraInflightInputs());
+        assertInvalid(
+                """
+                {"router":{"roles":{"vit":{"maxExtraInflightInputs":-1}}}}
+                """,
+                "router.roles.vit.maxExtraInflightInputs");
     }
 
     @Test
@@ -728,5 +764,181 @@ class ConfigServiceTest {
                 assertThrows(
                         ConfigValidationException.class, () -> ConfigTestFixtures.parse(patch));
         assertTrue(error.getMessage().contains(field), error.getMessage());
+    }
+
+@Test
+    void localGlobalCacheMatchingSupportsRemoteKvsSwitchAndStrictValidation() {
+        FlexlbConfig defaults = ConfigTestFixtures.parse("""
+                {"cacheMatching":{"type":"LOCAL_GLOBAL_CACHE"}}
+                """);
+        assertEquals(CacheMatchMode.LOCAL_GLOBAL_CACHE, defaults.getCacheMatching().mode());
+        assertFalse(defaults.isKvcmCacheMatching());
+        assertTrue(((LocalGlobalCacheMatchingConfig) defaults.getCacheMatching()).isRemoteKvsEnabled());
+
+        FlexlbConfig disabled = ConfigTestFixtures.parse("""
+                {"cacheMatching":{"type":"LOCAL_GLOBAL_CACHE","remoteKvsEnabled":false}}
+                """);
+        assertEquals(CacheMatchMode.LOCAL_GLOBAL_CACHE, disabled.getCacheMatching().mode());
+        assertFalse(((LocalGlobalCacheMatchingConfig) disabled.getCacheMatching()).isRemoteKvsEnabled());
+
+        ModelMetaConfig meta = org.mockito.Mockito.mock(ModelMetaConfig.class);
+        org.mockito.Mockito.when(meta.getServiceRoute()).thenReturn(new org.flexlb.dao.route.ServiceRoute());
+        CacheMatchConfiguration matchConfig = new CacheMatchConfiguration(meta, defaults);
+        assertEquals(CacheMatchMode.LOCAL_GLOBAL_CACHE, matchConfig.getConfiguredMode());
+        assertTrue(matchConfig.isRemoteKvsEnabled());
+        assertTrue(matchConfig.isLocalSyncEnabled());
+        assertFalse(matchConfig.isKvcmEnabled());
+
+        for (String invalid : new String[]{
+                "{\"cacheMatching\":{\"type\":\"LOCAL_GLOBAL_CACHE\",\"remoteKvsEnabled\":null}}",
+                "{\"cacheMatching\":{\"type\":\"LOCAL_GLOBAL_CACHE\",\"remoteKvsEnabled\":\"true\"}}",
+                "{\"cacheMatching\":{\"type\":\"LOCAL_GLOBAL_CACHE\",\"unknown\":1}}"}) {
+            assertThrows(ConfigValidationException.class, () -> ConfigTestFixtures.parse(invalid), invalid);
+        }
+    }
+
+@Test
+    void kvcmConfigUsesHostCacheStateOptions() {
+        String json = "{\"cacheMatching\":{\"type\":\"KVCM\"%s}}";
+        var defaults = (KvcmCacheMatchingConfig) ConfigTestFixtures.parse(json.formatted("")).getCacheMatching();
+        assertEquals(3, defaults.getTopKHostCount());
+        assertEquals(List.of(KvcmCacheMatchingConfig.BackendType.ST_TAIRMEMPOOL), defaults.getBackendTypes());
+        var p2p = (KvcmCacheMatchingConfig) ConfigTestFixtures.parse(json.formatted(
+                ",\"topKHostCount\":1,\"backendTypes\":[\"ST_EVENT_REPORT_L2\"]")).getCacheMatching();
+        assertEquals(1, p2p.getTopKHostCount());
+        assertEquals(List.of(KvcmCacheMatchingConfig.BackendType.ST_EVENT_REPORT_L2), p2p.getBackendTypes());
+        var local = (KvcmCacheMatchingConfig) ConfigTestFixtures.parse(json.formatted(
+                ",\"backendTypes\":[]")).getCacheMatching();
+        assertTrue(local.getBackendTypes().isEmpty());
+        assertInvalid(json.formatted(",\"backendTypes\":[\"ST_3FS\"]"), "backendTypes");
+        assertInvalid(json.formatted(",\"topKHostCount\":-1"), "topKHostCount");
+        assertTrue(((KvcmCacheMatchingConfig)ConfigTestFixtures.parse(json.formatted(",\"enableP2p\":true")).getCacheMatching()).isEnableP2p());
+        assertEquals(3, ((KvcmCacheMatchingConfig)ConfigTestFixtures.parse(json.formatted(",\"globalKvsHostCount\":3")).getCacheMatching()).getTopKHostCount());
+    }
+
+@Test
+    void independentDecodeLimitsAcceptDisabledOrPositiveRequestCounts() {
+        for (long running : new long[]{-1L, 1L, 64L}) {
+            var config = ConfigTestFixtures.parse("""
+                    {"router":{"roles":{"decode":{"costEstimator":{"expression":"running_size"},"availability":{
+                      "maxEngineRequests":-1,"maxRunningStreamSize":%d,"maxKvUsagePercent":-1}}}}}
+                    """.formatted(running));
+            var availability = config.getRouter().getRoles().getDecode().getAvailability();
+            assertEquals(-1L, availability.getMaxEngineRequests());
+            assertEquals(running, availability.getMaxRunningStreamSize());
+            assertEquals(-1L, availability.getMaxKvUsagePercent());
+        }
+        for (long invalid : new long[]{-2L, 0L}) {
+            assertInvalid("""
+                    {"router":{"roles":{"decode":{"availability":{"maxEngineRequests":%d}}}}}
+                    """.formatted(invalid), "maxEngineRequests");
+            assertInvalid("""
+                    {"router":{"roles":{"decode":{"availability":{"maxRunningStreamSize":%d}}}}}
+                    """.formatted(invalid), "maxRunningStreamSize");
+        }
+    }
+
+@Test
+    void decodeKvUsageAcceptsDisabledOrAPercentage() {
+        String field = "router.roles.decode.availability.maxKvUsagePercent";
+        assertEquals(-1L, ConfigTestFixtures.parse("{}").getRouter().getRoles()
+                .getDecode().getAvailability().getMaxKvUsagePercent());
+        for (long percent : new long[]{-2L, 0L, 101L}) {
+            ConfigValidationException error = assertThrows(ConfigValidationException.class,
+                    () -> ConfigTestFixtures.parse("{\"router\":{\"roles\":{\"decode\":{\"availability\":{\"maxKvUsagePercent\":"
+                            + percent + "}}}}}"));
+            assertTrue(error.getMessage().contains(field), error.getMessage());
+            assertTrue(error.getMessage().contains("[1.0, 100.0]"), error.getMessage());
+        }
+        for (long percent : new long[]{-1L, 1L, 90L, 100L}) {
+            var config = ConfigTestFixtures.parse("{\"router\":{\"roles\":{\"decode\":{\"availability\":{\"maxKvUsagePercent\":"
+                    + percent + "}}}}}");
+            assertEquals(percent, config.getRouter().getRoles().getDecode().getAvailability().getMaxKvUsagePercent());
+        }
+    }
+
+@Test
+    void decode_max_running_size_variable_requires_one_positive_request_limit() {
+        ConfigTestFixtures.parse("""
+                {"router":{"roles":{"decode":{"costEstimator":{"expression":"running_size / max_running_size"}}}}}
+                """);
+        FlexlbConfig config = ConfigTestFixtures.parse("""
+                {"router":{"roles":{"decode":{"costEstimator":{"expression":"1.0 * running_size / max_running_size "},
+                  "availability":{"maxEngineRequests":-1,"maxKvUsagePercent":-1,"maxRunningStreamSize":64}}}}}
+                """);
+        var limits = config.getRouter().getRoles().getDecode().getAvailability();
+        limits.setMaxEngineRequests(null);
+        FlexlbConfigValidator.validate(config);
+        limits.setMaxRunningStreamSize(-1L);
+        var error = assertThrows(ConfigValidationException.class, () -> FlexlbConfigValidator.validate(config));
+        assertTrue(error.getMessage().contains("max_running_size"), error.getMessage());
+        config.getRouter().getRoles().getDecode().getCostEstimator().setExpression("running_size");
+        FlexlbConfigValidator.validate(config);
+    }
+
+@Test
+    void statusStaleAfterMsIsOptInAndValidatedAgainstTheStatusRpcTimeout() {
+        assertNull(ConfigTestFixtures.parse("{}").getWorkerRegistry()
+                .getHealth().getStatusStaleAfterMs());
+        assertEquals(12000L, ConfigTestFixtures.parse("""
+                {"workerRegistry":{"health":{"statusStaleAfterMs":12000}}}
+                """).getWorkerRegistry().getHealth().getStatusStaleAfterMs());
+        for (String patch : new String[]{
+                "{\"workerRegistry\":{\"health\":{\"statusStaleAfterMs\":0}}}",
+                "{\"workerRegistry\":{\"health\":{\"statusStaleAfterMs\":-1}}}",
+                "{\"workerRegistry\":{\"health\":{\"statusStaleAfterMs\":9999}}}",
+                "{\"workerRegistry\":{\"health\":{\"statusStaleAfterMs\":\"12000\"}}}"}) {
+            assertThrows(ConfigValidationException.class,
+                    () -> ConfigTestFixtures.parse(patch), patch);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {800_000_000L, 1_100_000_000L})
+    void validatorRejectsMaxKeyOccurrencesExceedingSingleArrayLoadFactorCap(
+            long maxKeyOccurrences) {
+        FlexlbConfig config = new FlexlbConfig();
+        config.getObservability()
+                .getCacheHit()
+                .getRecentKeyWindow()
+                .setMaxKeyOccurrences(maxKeyOccurrences);
+
+        assertThrows(
+                ConfigValidationException.class,
+                () -> FlexlbConfigValidator.validate(config),
+                "maxKeyOccurrences above single-array 0.67 load-factor capacity (719_407_022) must fail fast at startup");
+    }
+
+    @Test
+    void validatorRejectsLocalGlobalCacheRemoteKvsWhenRecentKeyWindowWriteDisabled() {
+        FlexlbConfig config = new FlexlbConfig();
+        LocalGlobalCacheMatchingConfig localGlobal = new LocalGlobalCacheMatchingConfig();
+        localGlobal.setRemoteKvsEnabled(true);
+        config.setCacheMatching(localGlobal);
+        config.getObservability().getCacheHit().getRecentKeyWindow().setWriteEnabled(false);
+
+        assertThrows(
+                ConfigValidationException.class,
+                () -> FlexlbConfigValidator.validate(config),
+                "LOCAL_GLOBAL_CACHE with remoteKvsEnabled=true depends on recentKeyWindow.writeEnabled=true");
+    }
+
+    @Test
+    void strictConfigMergeRejectsConflictingTopKHostCountAndGlobalKvsHostCount() {
+        String conflictingJson =
+                """
+                {
+                  "cacheMatching": {
+                    "type": "KVCM",
+                    "topKHostCount": 3,
+                    "globalKvsHostCount": 5
+                  }
+                }
+                """;
+
+        assertThrows(
+                ConfigValidationException.class,
+                () -> FlexlbConfigMerger.merge(new FlexlbConfig(), conflictingJson, "test"),
+                "Providing both topKHostCount and legacy alias globalKvsHostCount must fail instead of silently depending on JSON key order");
     }
 }

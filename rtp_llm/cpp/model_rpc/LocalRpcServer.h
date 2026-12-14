@@ -38,9 +38,10 @@ public:
     LocalRpcServer() {}
     virtual ~LocalRpcServer() {}
     // Prepare engine state. The request loop and RPC transports start later.
-    virtual grpc::Status init(const EngineInitParams&                                maga_init_params,
-                              std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
-                              py::object                                             mm_process_engine);
+    __attribute__((visibility("default"))) virtual grpc::Status
+    init(const EngineInitParams&                                maga_init_params,
+         std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
+         py::object                                             mm_process_engine);
 
     // Start services after the startup barrier and before binding model RPC.
     virtual void startServices();
@@ -51,6 +52,8 @@ public:
 
     grpc::Status
     GetCacheStatus(grpc::ServerContext* context, const ::CacheVersionPB* request, ::CacheStatusPB* response);
+
+    grpc::Status runStartupPrefillWarmup(grpc::ServerContext* context, const StartupPrefillWarmupRequestPB& request);
 
     virtual grpc::Status GenerateStreamCall(grpc::ServerContext*                   context,
                                             const GenerateInputPB*                 request,
@@ -87,6 +90,9 @@ public:
 
     grpc::Status
     UpdateSchedulerInfo(grpc::ServerContext* context, const UpdateSchedulerInfoRequestPB* request, EmptyPB* response);
+
+    grpc::Status
+    InsertKVCache(grpc::ServerContext* context, const InsertKVCacheRequestPB* request, InsertKVCacheResponsePB* response);
 
     KVCacheInfo getCacheStatusInfo(int64_t latest_cache_version, bool need_cache_keys);
 
@@ -166,7 +172,7 @@ protected:
     grpc::Status authorizeTorchAllocatorDump(const TorchAllocatorDumpRequestPB& request) const;
     grpc::Status authorizeTorchAllocatorDumpInternal(grpc::ServerContext*               context,
                                                      const TorchAllocatorDumpRequestPB& request) const;
-    virtual bool isTorchAllocatorDumpInternalPeer(grpc::ServerContext* context) const;
+    virtual bool isConfiguredWorkerPeer(grpc::ServerContext* context) const;
     grpc::Status
     beginTorchAllocatorDump(const std::string& dump_id, bool internal_fanout = false, bool* owns_admission = nullptr);
     void                               finishTorchAllocatorDump();

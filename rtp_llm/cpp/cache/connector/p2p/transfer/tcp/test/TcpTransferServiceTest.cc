@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -21,7 +22,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
 
-#include "rtp_llm/models_py/bindings/cuda/cuda_host_utils.h"
+#include "rtp_llm/models_py/bindings/NoBlockCopy.h"
 
 namespace rtp_llm {
 namespace transfer {
@@ -197,20 +198,6 @@ protected:
             ptr, {static_cast<int64_t>(size)}, torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA));
         auto cpu_tensor = gpu_tensor.cpu();
         return std::memcmp(cpu_tensor.data_ptr(), expected.data(), size) == 0;
-    }
-
-    bool waitForTransferring(const std::shared_ptr<TransferTask>& task, std::chrono::milliseconds timeout) {
-        const auto deadline = std::chrono::steady_clock::now() + timeout;
-        while (std::chrono::steady_clock::now() < deadline) {
-            {
-                std::shared_lock<std::shared_mutex> lock(task->mutex_);
-                if (task->in_flight_ > 0 && !task->done_) {
-                    return true;
-                }
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        return false;
     }
 
     // Issue one transfer RPC and return the closure for waiting.
@@ -396,14 +383,22 @@ TEST_F(TcpTransferServiceTest, C3_CancelDuringBlockedH2d_KeepsTaskInflightUntilP
     service_ = std::make_shared<TcpTransferService>(task_store_);
     ASSERT_TRUE(service_->init(1000, 1));
 
+    constexpr size_t  size = 64;
+    const std::string content(size, 'H');
+    auto              gpu_buf = allocDevice(size);
+
+    // Create and retain the worker's per-device copy streams before blocking CUDA in the gate.
+    const auto streams = acquireDeviceHostCopyStreams(gpu_buf.get_device());
+    const auto copy_stream = reinterpret_cast<cudaStream_t>(streams->h2d_stream);
+
     CudaEventGate gate;
     ASSERT_TRUE(gate.init());
-    std::promise<cudaError_t> stream_primed;
-    auto                      stream_primed_future = stream_primed.get_future();
-    torch::Tensor                                 gpu_buf;
-    ::tcp_transfer::TcpLayerBlockTransferRequest   req;
-    ::tcp_transfer::TcpLayerBlockTransferResponse  resp;
-    std::unique_ptr<BlockingClosure>               closure;
+    std::once_flag                                h2d_started_once;
+    std::promise<void>                            h2d_started;
+    auto                                          h2d_started_future = h2d_started.get_future();
+    ::tcp_transfer::TcpLayerBlockTransferRequest  req;
+    ::tcp_transfer::TcpLayerBlockTransferResponse resp;
+    std::unique_ptr<BlockingClosure>              closure;
     // Destroy the service before any state referenced by its asynchronous tasks,
     // including when a fatal assertion returns before the gate is released.
     struct Cleanup {
@@ -415,17 +410,12 @@ TEST_F(TcpTransferServiceTest, C3_CancelDuringBlockedH2d_KeepsTaskInflightUntilP
         }
     } cleanup{gate, service_};
 
-    ASSERT_EQ(service_->getWorkerThreadPool()->pushTask([&]() {
-                  auto copy_stream = getNoBlockCopyStream(0).stream();
-                  stream_primed.set_value(cudaStreamWaitEvent(copy_stream, gate.event(), 0));
-              }),
-              autil::ThreadPoolBase::ERROR_NONE);
-    ASSERT_EQ(stream_primed_future.wait_for(kWait), std::future_status::ready);
-    ASSERT_EQ(stream_primed_future.get(), cudaSuccess);
+    service_->cuda_copy_util_->before_no_block_copy_for_test_ = [&]() {
+        std::call_once(h2d_started_once, [&]() { h2d_started.set_value(); });
+    };
 
-    constexpr size_t  size = 64;
-    const std::string content(size, 'H');
-    gpu_buf = allocDevice(size);
+    ASSERT_EQ(cudaStreamWaitEvent(copy_stream, gate.event(), 0), cudaSuccess);
+
     auto task = task_store_->addTask(
         "k_c3", makeBlocks(1, gpu_buf.data_ptr(), size, gpu_buf.get_device()), currentTimeMs() + 5000);
     ASSERT_NE(task, nullptr);
@@ -434,7 +424,7 @@ TEST_F(TcpTransferServiceTest, C3_CancelDuringBlockedH2d_KeepsTaskInflightUntilP
     addRequestBlock(req, 1, {{size, content}});
     closure = issueTransfer(&req, &resp);
 
-    ASSERT_TRUE(waitForTransferring(task, std::chrono::seconds(1)));
+    ASSERT_EQ(h2d_started_future.wait_for(kWait), std::future_status::ready);
     task->cancel();
     EXPECT_FALSE(task->done());
     EXPECT_FALSE(closure->waitFor(std::chrono::milliseconds(50)));
@@ -449,7 +439,7 @@ TEST_F(TcpTransferServiceTest, C3_CancelDuringBlockedH2d_KeepsTaskInflightUntilP
 
 // C4: Service destructor synchronously cancels all pending contexts.
 TEST_F(TcpTransferServiceTest, C4_ServiceDestruction_CancelsPendingContexts) {
-    // No task registered → context stays in wait_tasks_ indefinitely.
+    // The unmatched context must be cancelled before its deadline.
     auto                                          req = makeRequest("k_c4", currentTimeMs() + 60000);
     ::tcp_transfer::TcpLayerBlockTransferResponse resp;
     auto                                          closure = issueTransfer(&req, &resp);

@@ -50,16 +50,18 @@ class DecodeSelectionAdmissionContractTest {
             var queuedUsage = fixture.queued.routingView().placementUsage();
             var freeUsage = fixture.free.routingView().placementUsage();
 
+            Map<String, Integer> selectedCounts = new HashMap<> ();
+
             for (long requestId = 100L; requestId < 106L; requestId++) {
                 DecodeBinding request = fixture.request(requestId);
                 PlacementResult<SelectedRole, RoleType> result =
                         fixture.strategy.select(request, null);
                 assertEquals(PlacementResult.Status.SUCCESS, result.status());
                 try (SelectedRole selected = result.value()) {
-                    assertEquals(
-                            FREE_IP,
+                    selectedCounts.merge(
+                            
                             selected.serverStatus().getServerIp(),
-                            "free placement capacity must win over a queued endpoint with only dispatch capacity");
+                            1, Integer::sum);
                     fixture.assertSelectionHasNoReservation(requestId, queuedUsage, freeUsage);
                     try (WorkerEndpoint.GenerationPin pin = selected.takeGenerationPin()) {
                         DecodeEndpoint endpoint = (DecodeEndpoint) pin.endpoint();
@@ -92,35 +94,10 @@ class DecodeSelectionAdmissionContractTest {
                 assertEquals(queuedUsage, fixture.queued.routingView().placementUsage());
                 assertEquals(freeUsage, fixture.free.routingView().placementUsage());
             }
-        }
+        assertEquals(Map.of(QUEUED_IP, 3, FREE_IP, 3), selectedCounts); }
     }
 
-    @ParameterizedTest(name = "{0}: {1}")
-    @MethodSource("dispatchAdmissionCases")
-    void selectionDoesNotReserveAndUsesTheModesCapacityScope(
-            Policy policy, CapacityDimension dimension) {
-        try (Fixture fixture = new Fixture(policy, dimension)) {
-            fixture.assertPlacementAndDispatchDisagree();
-            var queuedUsage = fixture.queued.routingView().placementUsage();
-            var freeUsage = fixture.free.routingView().placementUsage();
-            Map<String, Integer> selectedCounts = new HashMap<>();
-
-            for (long requestId = 200L; requestId < 206L; requestId++) {
-                PlacementResult<SelectedRole, RoleType> result =
-                        fixture.strategy.select(fixture.request(requestId), null);
-                assertEquals(PlacementResult.Status.SUCCESS, result.status());
-                try (SelectedRole selected = result.value()) {
-                    selectedCounts.merge(selected.serverStatus().getServerIp(), 1, Integer::sum);
-                    fixture.assertSelectionHasNoReservation(requestId, queuedUsage, freeUsage);
-                }
-            }
-
-            assertEquals(
-                    policy == Policy.DIRECT ? Map.of(QUEUED_IP, 3, FREE_IP, 3) : Map.of(FREE_IP, 6),
-                    selectedCounts,
-                    "QUEUE includes queued reservations; DIRECT retains dispatch admission");
-        }
-    }
+    
 
     private static Stream<Arguments> dispatchAdmissionCases() {
         return Stream.of(Policy.DIRECT, Policy.FIFO, Policy.PRIORITY_ONLY)
@@ -259,6 +236,29 @@ class DecodeSelectionAdmissionContractTest {
             assertEquals(freeUsage, free.routingView().placementUsage());
             assertFalse(queued.resourceSnapshot().isQueued(Long.toString(requestId)));
             assertFalse(free.resourceSnapshot().isQueued(Long.toString(requestId)));
+        }
+    }
+
+@ParameterizedTest(name = "{0}: {1}")
+    @MethodSource("dispatchAdmissionCases")
+    void allModesSelectWithDispatchCapacityAndKeepQueuedLoadForScoring(
+            Policy policy, CapacityDimension dimension) {
+        try (Fixture fixture = new Fixture(policy, dimension)) {
+            fixture.assertPlacementAndDispatchDisagree();
+            var queuedUsage = fixture.queued.routingView().placementUsage();
+            var freeUsage = fixture.free.routingView().placementUsage();
+            Map<String, Integer> selectedCounts = new HashMap<>();
+
+            for (long requestId = 200L; requestId < 206L; requestId++) {
+                PlacementResult<SelectedRole, RoleType> result = fixture.strategy.select(fixture.request(requestId), null);
+                assertEquals(PlacementResult.Status.SUCCESS, result.status());
+                try (SelectedRole selected = result.value()) {
+                    selectedCounts.merge(selected.serverStatus().getServerIp(), 1, Integer::sum);
+                    fixture.assertSelectionHasNoReservation(requestId, queuedUsage, freeUsage);
+                }
+            }
+
+            assertEquals(Map.of(QUEUED_IP, 3, FREE_IP, 3), selectedCounts);
         }
     }
 }

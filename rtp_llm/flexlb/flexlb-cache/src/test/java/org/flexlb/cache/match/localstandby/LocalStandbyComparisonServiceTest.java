@@ -20,6 +20,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.flexlb.cache.CacheMatchTestConfigurations.kvcm;
+import static org.flexlb.cache.CacheMatchTestConfigurations.localSync;
 import static org.flexlb.cache.WorkerStatusTestSupport.workerStatus;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -363,6 +364,44 @@ class LocalStandbyComparisonServiceTest {
         verify(metricsReporter)
                 .reportLocalStandbyPrediction(RoleType.PREFILL, worker.getMetricIpPort(), 0, 100);
         verify(provider, never()).asyncLocalStandbyMatch(query);
+    }
+
+    @Test
+    void populatesPredictionForLocalGlobalCache() throws Exception {
+        LocalStandbyComparisonService comparisonService =
+                new LocalStandbyComparisonService(
+                        localSync(modelMetaConfig()),
+                        mock(LocalStandbyCacheMatchProvider.class),
+                        mock(CacheMetricsReporter.class));
+        CacheHitFeedback feedback =
+                new CacheHitFeedback(
+                        "cache_hit_comparison",
+                        "req-lgc-1",
+                        CacheMatchSource.LOCAL_GLOBAL_CACHE.name(),
+                        "PREFILL",
+                        "default",
+                        "10.0.0.1",
+                        8080,
+                        "running",
+                        1024,
+                        512,
+                        512,
+                        false,
+                        -1,
+                        -1,
+                        512,
+                        0);
+
+        CacheHitComparisonResult result =
+                comparisonService
+                        .captureComparison(feedback.requestId(), RoleType.PREFILL)
+                        .apply(feedback)
+                        .get(1, TimeUnit.SECONDS);
+
+        assertNotNull(
+                result.localSyncPrediction(),
+                "LOCAL_GLOBAL_CACHE must populate localSyncPrediction so CACHE_HIT_COMPARISON_DELTA_TOKENS is not dropped");
+        assertEquals(512L, result.localSyncPrediction().predictedHitTokens());
     }
 
     private ModelMetaConfig modelMetaConfig() {

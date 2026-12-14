@@ -34,7 +34,7 @@ class DecodeStateTest {
     void returnedPermitCannotDispatchOrReleaseItsReplacement() {
         WorkerStatus status = status();
         DecodeState state = new DecodeState(status);
-        var reservation = state.reserve("1", 100, 200, 50, true, CAPACITY);
+        var reservation = state.reserve("1", 100, 200, 50, true, CAPACITY, state.placementVersion() );
         var first = state.acquireDispatchPermit(reservation, CAPACITY).permit();
         assertTrue(state.dispatch(first, DispatchOutcome.ABANDONED).capacityReleased());
         assertTrue(state.resourceSnapshot().isQueued("1"));
@@ -65,7 +65,7 @@ class DecodeStateTest {
     void calibrationConvertsTheSameReservationWithoutDoubleChargingAndSettlesTerminal() {
         WorkerStatus status = status();
         DecodeState state = new DecodeState(status);
-        var reservation = state.reserve("2", 100, 200, 50, true, CAPACITY);
+        var reservation = state.reserve("2", 100, 200, 50, true, CAPACITY, state.placementVersion() );
         var permit = state.acquireDispatchPermit(reservation, CAPACITY).permit();
         TaskInfo task = new TaskInfo();
         task.setRequestId("2");
@@ -118,32 +118,24 @@ class DecodeStateTest {
     }
 
     @ParameterizedTest
-    @EnumSource(
-            value = TaskPhase.class,
-            names = {"RECEIVED", "PENDING"})
-    void regressedActivePhaseRetainsIdentityAcrossRepeatedReportsAndResumption(
-            TaskPhase regressed) {
+    @EnumSource(value = TaskPhase.class, names = {"RECEIVED", "PENDING"})
+    void regressedActivePhaseRetainsIdentityAcrossRepeatedReportsAndResumption(TaskPhase regressed) {
         WorkerStatus status = status();
         DecodeState state = new DecodeState(status);
-        var reservation = state.reserve("10", 100, 200, 50, true, CAPACITY);
+        var reservation = state.reserve("10", 100, 200, 50, true, CAPACITY, state.placementVersion());
         calibrate(state, status, Map.of("10", task(10, TaskPhase.RUNNING)), Map.of());
         for (int i = 0; i < 2; i++) {
             var observation = calibrate(state, status, Map.of("10", task(10, regressed)), Map.of());
-            assertEquals(
-                    1, observation.facts().size(), "each live report must renew the exact request");
+            assertEquals(1, observation.facts().size(), "each live report must renew the exact request");
             assertEquals(reservation, observation.facts().getFirst().reservation());
-            assertTrue(
-                    state.hasOwnedResources(reservation),
-                    "live snapshot membership must preserve ownership");
+            assertTrue(state.hasOwnedResources(reservation), "live snapshot membership must preserve ownership");
         }
         var resumed = calibrate(state, status, Map.of("10", task(10, TaskPhase.RUNNING)), Map.of());
         assertEquals(reservation, resumed.facts().getFirst().reservation());
         assertEquals(1, state.routingView().engineCapacityUsed());
-        var terminal =
-                calibrate(state, status, Map.of(), Map.of("10", task(10, TaskPhase.RECEIVED)));
+        var terminal = calibrate(state, status, Map.of(), Map.of("10", task(10, TaskPhase.RECEIVED)));
         assertEquals(reservation, terminal.facts().getFirst().reservation());
-        assertEquals(
-                DecodeEndpoint.WorkerStatusFact.Kind.TERMINAL, terminal.facts().getFirst().kind());
+        assertEquals(DecodeEndpoint.WorkerStatusFact.Kind.TERMINAL, terminal.facts().getFirst().kind());
         assertFalse(state.hasOwnedResources(reservation));
         assertEquals(0, state.routingView().engineCapacityUsed());
     }
@@ -152,18 +144,10 @@ class DecodeStateTest {
     void expiryOfRegressedRequestDoesNotSubtractAnotherRunningRequestsSlot() {
         WorkerStatus status = status();
         DecodeState state = new DecodeState(status);
-        var regressed = state.reserve("10", 100, 200, 50, true, CAPACITY);
-        var running = state.reserve("11", 100, 200, 50, true, CAPACITY);
-        calibrate(
-                state,
-                status,
-                Map.of("10", task(10, TaskPhase.RUNNING), "11", task(11, TaskPhase.RUNNING)),
-                Map.of());
-        calibrate(
-                state,
-                status,
-                Map.of("10", task(10, TaskPhase.RECEIVED), "11", task(11, TaskPhase.RUNNING)),
-                Map.of());
+        var regressed = state.reserve("10", 100, 200, 50, true, CAPACITY, state.placementVersion());
+        var running = state.reserve("11", 100, 200, 50, true, CAPACITY, state.placementVersion());
+        calibrate(state, status, Map.of("10", task(10, TaskPhase.RUNNING), "11", task(11, TaskPhase.RUNNING)), Map.of());
+        calibrate(state, status, Map.of("10", task(10, TaskPhase.RECEIVED), "11", task(11, TaskPhase.RUNNING)), Map.of());
         // These are local Engine ownership slots, not physical GPU running concurrency.
         assertEquals(2, state.routingView().engineCapacityUsed());
         assertEquals(RELEASED, state.release(regressed, ReleaseReason.EXPIRED));
@@ -173,57 +157,32 @@ class DecodeStateTest {
     }
 
     @ParameterizedTest
-    @EnumSource(
-            value = PreemptionCancelPhase.class,
+    @EnumSource(value = PreemptionCancelPhase.class,
             names = {"CANCEL_REQUESTED", "NOT_FOUND_STALE", "CANCEL_UNKNOWN"})
-    void regressedClaimKeepsOneHoldAndExplicitFinishedWinsOverActiveSnapshot(
-            PreemptionCancelPhase reply) {
+    void regressedClaimKeepsOneHoldAndExplicitFinishedWinsOverActiveSnapshot(PreemptionCancelPhase reply) {
         WorkerStatus status = status();
         DecodeState state = new DecodeState(status);
-        var victim = state.reserve("10", 100, 200, 50, true, CAPACITY);
+        var victim = state.reserve("10", 100, 200, 50, true, CAPACITY, state.placementVersion());
         calibrate(state, status, Map.of("10", task(10, TaskPhase.RUNNING)), Map.of());
-        assertEquals(
-                DecodeEndpoint.PreemptionBeginResult.SUCCESS,
-                state.beginPreemption(
-                        1,
-                        java.util.List.of(victim),
-                        "11",
-                        100,
-                        200,
-                        80,
-                        new AdmissionCapacity(1, 100)));
+        assertEquals(DecodeEndpoint.PreemptionBeginResult.SUCCESS, state.beginPreemption(
+                1, java.util.List.of(victim), "11", 100, 200, 80, new AdmissionCapacity(1, 100)));
         assertTrue(state.updatePreemption(1, DecodeEndpoint.PreemptionUpdate.cancelSending()));
-        assertTrue(
-                state.updatePreemption(
-                        1, DecodeEndpoint.PreemptionUpdate.cancelReply("10", reply)));
+        assertTrue(state.updatePreemption(1, DecodeEndpoint.PreemptionUpdate.cancelReply("10", reply)));
         for (int i = 0; i < 2; i++) {
             calibrate(state, status, Map.of("10", task(10, TaskPhase.RECEIVED)), Map.of());
-            assertEquals(
-                    2,
-                    state.routingView().engineCapacityUsed(),
-                    "one victim hold plus one incoming shadow");
-            assertEquals(
-                    9_800L,
-                    state.routingView().realKvAvailable(),
-                    "hard KV hold must not be lost or duplicated");
+            assertEquals(2, state.routingView().engineCapacityUsed(), "one victim hold plus one incoming shadow");
+            assertEquals(9_800L, state.routingView().realKvAvailable(), "hard KV hold must not be lost or duplicated");
         }
-        var terminal =
-                calibrate(
-                        state,
-                        status,
-                        Map.of("10", task(10, TaskPhase.RECEIVED)),
-                        Map.of("10", task(10, TaskPhase.RECEIVED)));
+        var terminal = calibrate(state, status, Map.of("10", task(10, TaskPhase.RECEIVED)),
+                Map.of("10", task(10, TaskPhase.RECEIVED)));
         assertEquals(1, terminal.facts().size());
-        assertEquals(
-                DecodeEndpoint.WorkerStatusFact.Kind.TERMINAL, terminal.facts().getFirst().kind());
+        assertEquals(DecodeEndpoint.WorkerStatusFact.Kind.TERMINAL, terminal.facts().getFirst().kind());
         assertEquals(victim, terminal.facts().getFirst().reservation());
         assertFalse(state.hasOwnedResources(victim));
         assertTrue(state.finishPreemption(1, DecodeEndpoint.PreemptionDecision.COMMIT));
         assertEquals(1, state.routingView().engineCapacityUsed());
         assertEquals(9_900L, state.routingView().realKvAvailable());
-        assertEquals(
-                RELEASED,
-                state.release(state.reservationHandle("11"), ReleaseReason.LOCAL_ROLLBACK));
+        assertEquals(RELEASED, state.release(state.reservationHandle("11"), ReleaseReason.LOCAL_ROLLBACK));
         assertEquals(0, state.routingView().engineCapacityUsed());
     }
 
@@ -536,5 +495,16 @@ class DecodeStateTest {
         } finally {
             status.lock.unlock();
         }
+    }
+
+@Test
+    void staleDirectPlacementDoesNotRegisterEvenWhenCapacityIsAvailable() {
+        DecodeState state = new DecodeState(status());
+        long version = state.placementVersion();
+        var first = state.reserve("1", 100, 200, 50, true, null, version);
+        org.junit.jupiter.api.Assertions.assertNotNull(first);
+        org.junit.jupiter.api.Assertions.assertNull(state.reserve("2", 100, 200, 50, true, null, version));
+        assertEquals(1, state.routingView().totalLoad());
+        org.junit.jupiter.api.Assertions.assertNotNull(state.reserve("2", 100, 200, 50, true, null, state.placementVersion()));
     }
 }

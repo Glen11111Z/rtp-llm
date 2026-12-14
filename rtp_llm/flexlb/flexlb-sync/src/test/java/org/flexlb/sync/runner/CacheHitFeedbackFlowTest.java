@@ -21,7 +21,6 @@ import org.flexlb.cache.match.localsync.LocalSyncCacheMatchProvider;
 import org.flexlb.cache.telemetry.CacheMetricsReporter;
 import org.flexlb.config.CacheMatchConfiguration;
 import org.flexlb.config.ConfigService;
-import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.LocalStandbyConfig;
 import org.flexlb.config.RoutingConfig;
@@ -37,6 +36,7 @@ import org.flexlb.metric.FlexMonitor;
 import org.flexlb.service.grpc.EngineGrpcService;
 import org.flexlb.service.monitor.EngineHealthReporter;
 import org.flexlb.sync.status.WorkerDirectory;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -93,14 +93,15 @@ class CacheHitFeedbackFlowTest {
 
     @BeforeEach
     void setUp() {
-        config = new FlexlbConfig();
-        config.setDispatcher(DispatcherConfig.nonBatch());
+        config = PriorityQueueFixture.create();
+        config.setDispatcher(PriorityQueueFixture.smoothCostOrderedNonBatch());
         config.getRouter()
                 .getRoles()
                 .getPrefill()
                 .getExecutionTimeEstimator()
                 .setExpression("sum(computeTokens)");
         var affinity = new RoutingConfig.CacheAffinityConfig();
+        affinity.setEnabled(true);
         affinity.setRemoteDiscount(0.5);
         config.getRouter().getRoles().getPrefill().setCacheAffinity(affinity);
         ConfigService configs = mock(ConfigService.class);
@@ -148,7 +149,7 @@ class CacheHitFeedbackFlowTest {
                         failover,
                         comparison,
                         cacheMetrics,
-                        cacheConfig);
+                        cacheConfig, mock(org.flexlb.cache.match.theory.TheoryCacheKeyHistory.class), mock(org.flexlb.dao.master.WorkerStatusProvider.class));
         cache =
                 new CacheAwareService(
                         cacheMetrics,

@@ -42,6 +42,11 @@ public:
     TransferErrorCode batchCopyToDevice(std::vector<CopyTask>& tasks,
                                         int64_t deadline_ms,
                                         const std::function<bool()>& is_cancelled = {});
+
+private:
+    // Test-only hook invoked right after pre-copy cancel/deadline checks and
+    // immediately before execNoBlockCopy() enters the CUDA stream copy.
+    std::function<void()> before_no_block_copy_for_test_;
 };
 
 }  // namespace tcp

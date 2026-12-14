@@ -1,6 +1,8 @@
 """Review qualification and resolve-context subcommand."""
 
 import argparse
+import os
+import re
 from typing import Any, Dict, List
 
 from .common import GateError, is_true, log, short_sha, write_output
@@ -8,6 +10,67 @@ from .github import github_get, github_get_pages
 
 
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+AI_REVIEW_RECEIPT_ENV = "RTP_AI_REVIEW_CI_REVIEW_ID"
+_AI_REVIEW_BOT_ID = 317816634
+_AI_REVIEW_MARKER = re.compile(
+    r"<!-- rtp-llm-agent-platform:ci-ready v1 pr=([1-9][0-9]*)"
+    r" head=([a-f0-9]{40}) run=[1-9][0-9]* after=[0-9]+ -->"
+)
+
+
+def matches_ai_ci_review(review, pr_number, head_sha):
+    """Recognize only a CI receipt attributed to the repository's review account."""
+    try:
+        author = review["user"]
+        line = review["body"].partition("\n")[0]
+        marker = _AI_REVIEW_MARKER.fullmatch(line)
+        return (
+            type(review["id"]) is int
+            and review["id"] > 0
+            and author["id"] == _AI_REVIEW_BOT_ID
+            and author["login"] == "rtp-llm-review-bot"
+            and review["author_association"] in TRUSTED_ASSOCIATIONS
+            and review["state"] == "COMMENTED"
+            and review["commit_id"] == head_sha
+            and marker is not None
+            and marker.groups() == (str(pr_number), head_sha)
+        )
+    except (AttributeError, KeyError, TypeError):
+        return False
+
+
+def _ai_ci_review(pr, reviews, pr_number, repo, head_sha, run_id, github_token):
+    if repo.lower() != "alibaba/rtp-llm" or not run_id:
+        return None
+    try:
+        eligible = (
+            pr["state"] == "open"
+            and pr["draft"] is False
+            and pr["base"]["ref"] == "main"
+            and pr["base"]["repo"]["full_name"].lower() == repo.lower()
+            and pr["head"]["sha"] == head_sha
+            and pr["user"]["id"] != _AI_REVIEW_BOT_ID
+        )
+    except (AttributeError, KeyError, TypeError):
+        return None
+    if not eligible:
+        return None
+    receipt = max(
+        (r for r in reviews if matches_ai_ci_review(r, pr_number, head_sha)),
+        key=lambda r: r["id"],
+        default=None,
+    )
+    if receipt is None:
+        return None
+    pushed_at = _fetch_head_push_time(repo, run_id, github_token)
+    if (
+        pushed_at
+        and "submitted_at" in receipt
+        and type(receipt["submitted_at"]) is str
+        and receipt["submitted_at"] >= pushed_at
+    ):
+        return receipt["id"]
+    return None
 
 
 def latest_fresh_reviews(reviews, head_sha, pr_author):
@@ -106,8 +169,9 @@ def _check_issue_comments_qualified(pr_number, repo, github_token, lgtm_user, pr
     return False
 
 
-def check_review_qualified(pr_number, repo, head_sha, github_token, lgtm_user, run_id=""):
-    # type: (str, str, str, str, str, str) -> bool
+def check_review_qualified(
+    pr_number, repo, head_sha, github_token, lgtm_user, run_id="", *, automatic_ci=False
+):
     pr_data = github_get(repo, "/pulls/%s" % pr_number, "fetching PR #%s" % pr_number, github_token)
     if not isinstance(pr_data, dict):
         raise GateError("::error::Unexpected PR response for #%s" % pr_number, 2)
@@ -134,6 +198,15 @@ def check_review_qualified(pr_number, repo, head_sha, github_token, lgtm_user, r
         body = (review.get("body") or "").lower()
         if user in lgtm_users and review.get("state") == "COMMENTED" and lgtm_phrase in body:
             log("PR #%s has latest fresh LGTM from %s" % (pr_number, user))
+            return True
+
+    if automatic_ci:
+        review_id = _ai_ci_review(
+            pr_data, reviews, pr_number, repo, head_sha, run_id, github_token
+        )
+        if review_id is not None:
+            write_output(AI_REVIEW_RECEIPT_ENV, review_id, os.getenv("GITHUB_ENV", ""))
+            log("PR #%s has an AI Review CI receipt for its current head" % pr_number)
             return True
 
     if _check_issue_comments_qualified(pr_number, repo, github_token, lgtm_user, pr_author, run_id):
@@ -210,7 +283,14 @@ def resolve_context(args):
     # the head push for the pull_request event; a dispatch run starts "now".
     comment_anchor_run = "" if event_name == "workflow_dispatch" else args.run_id
     qualified = check_review_qualified(
-        pr_number, repo, head_sha, args.github_token, args.lgtm_user, comment_anchor_run)
+        pr_number,
+        repo,
+        head_sha,
+        args.github_token,
+        args.lgtm_user,
+        comment_anchor_run,
+        automatic_ci=event_name == "pull_request",
+    )
     write_output("qualified", "true" if qualified else "false", args.output_file)
     if not qualified:
         log("::error::No qualifying review — build check will report failure")

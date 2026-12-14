@@ -1,13 +1,10 @@
 #pragma once
 
-#include "rtp_llm/cpp/cache/connector/p2p/transfer/TransferTask.h"
+#include "rtp_llm/cpp/cache/connector/p2p/transfer/TransferMatcher.h"
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/tcp/CudaCopyUtil.h"
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/tcp/TcpTaskContext.h"
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/tcp/proto/tcp_service.pb.h"
-#include "autil/LoopThread.h"
 #include "autil/LockFreeThreadPool.h"
-#include <list>
-#include <mutex>
 #include <memory>
 
 namespace rtp_llm {
@@ -23,7 +20,7 @@ public:
     ~TcpTransferService();
 
 public:
-    /// @brief 启动 wait-check 轮询线程和 worker 线程池
+    /// @brief 启动按 key 匹配的接收线程和 worker 线程池
     bool init(int64_t wait_check_interval_us = 1000, int worker_thread_count = 4);
 
     void transfer(::google::protobuf::RpcController*                  controller,
@@ -37,16 +34,14 @@ public:
 
 private:
     void transferViaTcp(const std::shared_ptr<TcpTaskContext>& ctx);
-    void waitCheckProc();
+    void dispatchMatched(const std::shared_ptr<TcpTaskContext>& ctx, const std::shared_ptr<TransferTask>& task);
 
 private:
     std::shared_ptr<TransferTaskStore> task_store_;
     kmonitor::MetricsReporterPtr       metrics_reporter_;
     std::unique_ptr<CudaCopyUtil>      cuda_copy_util_;
 
-    std::mutex                                 wait_tasks_mutex_;
-    std::list<std::shared_ptr<TcpTaskContext>> wait_tasks_;
-    autil::LoopThreadPtr                       wait_check_loop_thread_;
+    TransferMatcher<TcpTaskContext> matcher_;
 
     std::shared_ptr<autil::LockFreeThreadPool> worker_thread_pool_;
 };

@@ -1,6 +1,7 @@
 """Unit tests for in-place backend restart: budget, barrier, stop precedence, heartbeats."""
 
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -237,7 +238,7 @@ class RowCoordinatorTest(unittest.TestCase):
             row._store = None  # shut the store server down with its last reference
         self.rows.clear()
 
-    def make_row(self, n=2, hb_timeout=2.0, barrier_timeout=10.0):
+    def make_row(self, n=2, hb_timeout=0.8, barrier_timeout=10.0):
         for node in range(n):
             row = RowCoordinator(
                 n,
@@ -245,7 +246,7 @@ class RowCoordinatorTest(unittest.TestCase):
                 "127.0.0.1",
                 self.port,
                 connect_timeout_s=20,
-                heartbeat_interval_s=0.1,
+                heartbeat_interval_s=0.05,
                 heartbeat_timeout_s=hb_timeout,
                 barrier_timeout_s=barrier_timeout,
             )
@@ -272,13 +273,13 @@ class RowCoordinatorTest(unittest.TestCase):
         leader.report_clean()
         for t in threads:
             t.start()
-        time.sleep(1.0)
+        time.sleep(0.25)
         self.assertEqual(results, {})  # follower has not cleaned yet: nobody moves on
         follower.report_clean()
         for t in threads:
             t.join(10)
         self.assertEqual(results, {0: 1, 1: 1})
-        time.sleep(0.5)
+        time.sleep(0.15)
         self.assertFalse(leader.row_failure_pending())  # the new generation is clean
 
     def test_budget_exhausted_at_leader_gives_up_the_whole_row(self):
@@ -297,7 +298,7 @@ class RowCoordinatorTest(unittest.TestCase):
         self.assertEqual(results, {0: "GiveUp", 1: "GiveUp"})
 
     def test_missing_clean_times_out_into_give_up(self):
-        leader, follower = self.make_row(barrier_timeout=1.0)
+        leader, follower = self.make_row(barrier_timeout=0.4)
         results = {}
         leader.report_clean()
         t = threading.Thread(target=self.run_round, args=(follower, None, results))
@@ -318,8 +319,8 @@ class RowCoordinatorTest(unittest.TestCase):
         self.assertEqual(results, {1: "ShutdownRequested"})
 
     def test_heartbeat_survives_a_blocked_main_thread_and_detects_a_dead_peer(self):
-        leader, follower = self.make_row(hb_timeout=1.0)
-        time.sleep(3.0)  # main thread busy, as during a long model load
+        leader, follower = self.make_row(hb_timeout=0.5)
+        time.sleep(1.2)  # main thread busy, as during a long model load
         self.assertFalse(leader.peer_lost())
         self.assertFalse(follower.peer_lost())
         follower.close()  # the follower's start_server is gone
@@ -333,18 +334,18 @@ class RowCoordinatorTest(unittest.TestCase):
             0,
             "127.0.0.1",
             self.port,
-            heartbeat_interval_s=0.1,
-            heartbeat_timeout_s=0.5,
+            heartbeat_interval_s=0.05,
+            heartbeat_timeout_s=0.3,
         )
         leader.start()
         self.rows.append(leader)
-        time.sleep(2.0)
+        time.sleep(0.8)
         self.assertFalse(leader.peer_lost())
 
     def test_row_ready_requires_every_machine(self):
         leader, follower = self.make_row()
         leader.report_ready()
-        time.sleep(0.5)
+        time.sleep(0.15)
         self.assertFalse(leader.row_ready())
         self.assertIsNone(leader.row_ready_at)
         follower.report_ready()
@@ -379,7 +380,7 @@ class RowCoordinatorTest(unittest.TestCase):
         self.assertTrue(wait_until(follower.row_failure_pending))
         follower.report_clean()
         follower.await_next_generation(None, lambda: False)
-        time.sleep(1.0)  # the leader's backend is ready; the follower's is not yet
+        time.sleep(0.25)  # the leader's backend is ready; the follower's is not yet
         self.assertFalse(os.path.exists(gate))
         self.assertNotIn("outcome", results)
         follower.report_ready()
@@ -493,7 +494,7 @@ class RowConnectTest(unittest.TestCase):
     def test_stop_while_waiting_for_part0_ends_the_wait(self):
         follower = self.row(1)
         stop = threading.Event()
-        threading.Timer(0.5, stop.set).start()
+        threading.Timer(0.15, stop.set).start()
         start = time.monotonic()
         with self.assertRaises(ShutdownRequested):
             follower.start(should_abort=stop.is_set)
@@ -529,8 +530,12 @@ class RowConnectTest(unittest.TestCase):
 
     def test_follower_connects_once_part0_comes_up(self):
         follower, leader = self.row(1), self.row(0)
-        threading.Timer(1.5, leader.start).start()
-        follower.start()
+        timer = threading.Timer(0.3, leader.start)
+        timer.start()
+        try:
+            follower.start()
+        finally:
+            timer.join(timeout=10)
         self.assertTrue(wait_until(lambda: leader._store is not None))
         # The short attempt length does not stay as the store's operation timeout.
         self.assertEqual(follower._store._store.timeout.total_seconds(), 60.0)
@@ -594,7 +599,7 @@ class StalledStoreTest(unittest.TestCase):
 
     def test_bounded_call_raises_instead_of_blocking(self):
         store = self.Stalling(stall_after=0)
-        bounded = _BoundedStore(store, timeout_s=0.5)
+        bounded = _BoundedStore(store, timeout_s=0.2)
         start = time.monotonic()
         with self.assertRaises(RowStoreError):
             bounded("add", "k", 1)
@@ -615,8 +620,8 @@ class StalledStoreTest(unittest.TestCase):
         row = RowCoordinator(
             2,
             1,
-            heartbeat_interval_s=0.05,
-            heartbeat_timeout_s=0.5,
+            heartbeat_interval_s=0.03,
+            heartbeat_timeout_s=0.25,
             store_factory=factory,
         )
         row.start()
@@ -700,13 +705,14 @@ class ProcessManagerRestartHookTest(unittest.TestCase):
 
 class ProcessGroupTest(unittest.TestCase):
     def test_kill_process_group_empties_it(self):
+        sleep_bin = shutil.which("sleep") or "/bin/sleep"
         leader = subprocess.Popen(
             [
                 sys.executable,
                 "-c",
-                "import os,subprocess,sys,time\n"
+                "import os,subprocess,time\n"
                 "os.setpgid(0,0)\n"
-                "[subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']) for _ in range(2)]\n"
+                f"[subprocess.Popen([{sleep_bin!r},'60']) for _ in range(2)]\n"
                 "time.sleep(60)\n",
             ]
         )
@@ -725,7 +731,7 @@ class ProcessGroupTest(unittest.TestCase):
         import multiprocessing
 
         proc = multiprocessing.get_context("spawn").Process(
-            target=_late_group_leader, args=(2.0,)
+            target=_late_group_leader, args=(0.6,)
         )
         proc.start()
         try:
@@ -740,7 +746,7 @@ class ProcessGroupTest(unittest.TestCase):
             self.assertTrue(restarter._clean())
             self.assertFalse(proc.is_alive())
             self.assertEqual(restarter.live, [])
-            time.sleep(3)  # had it survived, it would now lead a group with ranks
+            time.sleep(0.9)  # had it survived, it would now lead a group with ranks
             self.assertEqual(process_group_members(proc.pid), [])
         finally:
             if proc.is_alive():

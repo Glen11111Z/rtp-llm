@@ -60,7 +60,7 @@ public:
     explicit ScriptedPerRankEngine(std::deque<std::shared_ptr<TransferAsyncContext>> contexts  = {},
                                    size_t                                            max_batch = 8,
                                    std::vector<GroupSetPtr>                          groups    = {}):
-        PerRankBlockTransferEngine(std::move(groups), false, 128, max_batch, 4, 10000, nullptr, 0, 4),
+        PerRankBlockTransferEngine(std::move(groups), false, max_batch, 4, 10000, nullptr, 0, 4),
         contexts_(std::move(contexts)) {}
 
     std::shared_ptr<TransferAsyncContext> executeBatch(TransferTask task) override {
@@ -453,7 +453,7 @@ TEST(BlockTransferDispatcherTest, DrainIncludesNextStageSubmittedByCallback) {
 
 class ControlledProducer final: public PerRankBlockTransferEngine {
 public:
-    ControlledProducer(): PerRankBlockTransferEngine({}, false, 128, 1, 1, 8, nullptr, 0, 4) {}
+    ControlledProducer(): PerRankBlockTransferEngine({}, false, 1, 1, 8, nullptr, 0, 4) {}
     std::shared_ptr<TransferAsyncContext> executeBatch(TransferTask batch) override {
         auto context = std::make_shared<TransferBatchAsyncContext>(batch.descriptors().size(), nullptr, batch.completionProof());
         proofs.push_back(batch.completionProof());

@@ -63,6 +63,7 @@ py_test(
     deps = [
         ":test_util",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -72,6 +73,7 @@ py_test(
         ":maga_server_manager",
         "//rtp_llm:testlib",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -81,6 +83,7 @@ py_test(
         ":test_util",
         ":torch",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 
@@ -105,4 +108,5 @@ py_test(
     name = "jit_sys_path_setup_test",
     srcs = ["jit_sys_path_setup_test.py"],
     deps = [":jit_sys_path_setup", ":filelock"],
+    env = {"GPU_COUNT": "0"},
 )

@@ -1,15 +1,13 @@
-"""Reference implementations for attention testing
+"""Reference implementations for attention testing.
 
-This module provides reference attention implementations using flashinfer's
-single_prefill_with_kv_cache and single_decode_with_kv_cache functions.
-These can be used as ground truth for testing custom attention implementations.
+Uses PyTorch native FP32 scaled_dot_product_attention as an independent,
+zero-JIT numerical ground truth for custom attention implementations.
 """
 
 from typing import List
 
 import torch
-from flashinfer.decode import single_decode_with_kv_cache
-from flashinfer.prefill import single_prefill_with_kv_cache
+import torch.nn.functional as F
 
 
 def compute_flashinfer_prefill_reference(
@@ -19,11 +17,7 @@ def compute_flashinfer_prefill_reference(
     cu_seqlens: torch.Tensor,
     causal: bool = True,
 ) -> torch.Tensor:
-    """Compute reference prefill attention output using flashinfer
-
-    This function handles ragged tensor input by splitting into individual sequences
-    and computing attention for each sequence separately using flashinfer's
-    single_prefill_with_kv_cache as reference.
+    """Compute reference prefill attention output via PyTorch SDPA (zero JIT).
 
     Args:
         q: Query tensor [total_tokens, num_heads, head_dim]
@@ -34,49 +28,34 @@ def compute_flashinfer_prefill_reference(
 
     Returns:
         Attention output [total_tokens, num_heads, head_dim]
-
-    Example:
-        >>> batch_size = 2
-        >>> num_heads = 32
-        >>> num_kv_heads = 8
-        >>> head_dim = 128
-        >>> seq_lens = [100, 200]
-        >>> total_tokens = sum(seq_lens)
-        >>>
-        >>> q = torch.randn(total_tokens, num_heads, head_dim, dtype=torch.float16, device="cuda")
-        >>> k = torch.randn(total_tokens, num_kv_heads, head_dim, dtype=torch.float16, device="cuda")
-        >>> v = torch.randn(total_tokens, num_kv_heads, head_dim, dtype=torch.float16, device="cuda")
-        >>>
-        >>> # Create cu_seqlens
-        >>> cu_seqlens = torch.tensor([0, seq_lens[0], seq_lens[0] + seq_lens[1]], device="cuda")
-        >>>
-        >>> ref_output = compute_flashinfer_prefill_reference(
-        ...     q, k, v, cu_seqlens, causal=True
-        ... )
-        >>> assert ref_output.shape == (total_tokens, num_heads, head_dim)
     """
-    batch_size = cu_seqlens.size(0) - 1
+    cu_seqlens_list = cu_seqlens.tolist()
+    num_heads = q.shape[1]
+    num_kv_heads = k.shape[1]
+    enable_gqa = num_heads != num_kv_heads
     outputs = []
 
-    # Process each sequence separately
-    for i in range(batch_size):
-        start_idx = cu_seqlens[i].item()
-        end_idx = cu_seqlens[i + 1].item()
+    for i in range(len(cu_seqlens_list) - 1):
+        start_idx = int(cu_seqlens_list[i])
+        end_idx = int(cu_seqlens_list[i + 1])
+        if end_idx == start_idx:
+            continue
 
-        q_seq = q[start_idx:end_idx]  # [seq_len, num_heads, head_dim]
-        k_seq = k[start_idx:end_idx]  # [seq_len, num_kv_heads, head_dim]
-        v_seq = v[start_idx:end_idx]  # [seq_len, num_kv_heads, head_dim]
+        q_seq = q[start_idx:end_idx].transpose(0, 1).unsqueeze(0).float()
+        k_seq = k[start_idx:end_idx].transpose(0, 1).unsqueeze(0).float()
+        v_seq = v[start_idx:end_idx].transpose(0, 1).unsqueeze(0).float()
 
-        output_seq = single_prefill_with_kv_cache(
+        output_seq = F.scaled_dot_product_attention(
             q_seq,
             k_seq,
             v_seq,
-            causal=causal,
-            kv_layout="NHD",
+            is_causal=causal,
+            enable_gqa=enable_gqa,
         )
-        outputs.append(output_seq)
+        outputs.append(output_seq.squeeze(0).transpose(0, 1).to(q.dtype))
 
-    # Concatenate all outputs
+    if not outputs:
+        return torch.empty_like(q)
     return torch.cat(outputs, dim=0)
 
 
@@ -88,11 +67,7 @@ def compute_flashinfer_decode_reference(
     block_id_list: List[List[int]],
     seq_size_per_block: int,
 ) -> torch.Tensor:
-    """Compute reference decode attention outputs using flashinfer
-
-    This function computes attention outputs for batched decode using flashinfer's
-    single_decode_with_kv_cache as reference. It processes each sequence independently
-    and stacks the results.
+    """Compute reference decode attention outputs via PyTorch SDPA (zero JIT).
 
     Args:
         q: Query tensor [batch_size, num_heads, head_dim]
@@ -102,51 +77,21 @@ def compute_flashinfer_decode_reference(
                  in HND (Head, Num_pages, Dim) layout
         sequence_lengths: List of sequence lengths for each batch element
         block_id_list: List of block ID lists for each sequence.
-                       block_id_list[i] contains the block IDs used by sequence i.
-                       This allows the caller to control block allocation logic.
         seq_size_per_block: Size of each block/page in the KV cache
 
     Returns:
         Reference attention output [batch_size, num_heads, head_dim]
-
-    Example:
-        >>> batch_size = 2
-        >>> num_heads = 32
-        >>> num_kv_heads = 8
-        >>> head_dim = 128
-        >>> seq_lens = [100, 200]
-        >>> block_size = 64
-        >>>
-        >>> q = torch.randn(batch_size, num_heads, head_dim, dtype=torch.float16, device="cuda")
-        >>> total_blocks = sum([math.ceil(s / block_size) for s in seq_lens])
-        >>> k_cache = torch.randn(total_blocks, num_kv_heads, block_size, head_dim,
-        ...                       dtype=torch.float16, device="cuda")
-        >>> v_cache = torch.randn(total_blocks, num_kv_heads, block_size, head_dim,
-        ...                       dtype=torch.float16, device="cuda")
-        >>>
-        >>> # Generate block ID list (sequential allocation in this example)
-        >>> block_id_list = []
-        >>> offset = 0
-        >>> for seq_len in seq_lens:
-        ...     num_blocks = math.ceil(seq_len / block_size)
-        ...     block_id_list.append(list(range(offset, offset + num_blocks)))
-        ...     offset += num_blocks
-        >>>
-        >>> ref_output = compute_flashinfer_decode_reference(
-        ...     q, k_cache, v_cache, seq_lens, block_id_list, block_size
-        ... )
-        >>> assert ref_output.shape == (batch_size, num_heads, head_dim)
     """
+    num_heads = q.shape[1]
     num_kv_heads = k_cache.shape[1]
     head_dim = q.shape[2]
+    enable_gqa = num_heads != num_kv_heads
 
     ref_outputs = []
 
     for i, seq_len in enumerate(sequence_lengths):
-        # Get query for this batch element
-        q_single = q[i]  # [num_heads, head_dim]
+        q_single = q[i].unsqueeze(1).unsqueeze(0).float()  # [1, num_heads, 1, head_dim]
 
-        # Get KV cache blocks for this sequence using provided block IDs
         block_ids = block_id_list[i]
         k_blocks = k_cache[
             block_ids
@@ -155,33 +100,26 @@ def compute_flashinfer_decode_reference(
             block_ids
         ]  # [num_blocks, num_kv_heads, block_size, head_dim]
 
-        # Reshape to contiguous KV format [seq_len, num_kv_heads, head_dim]
-        # HND layout: [blocks, num_kv_heads, block_size, head_dim]
-        # Need to convert to NHD: [seq_len, num_kv_heads, head_dim]
+        # HND layout -> [1, num_kv_heads, seq_len, head_dim]
         k_seq = (
             k_blocks.permute(1, 0, 2, 3)
-            .reshape(num_kv_heads, -1, head_dim)
-            .permute(1, 0, 2)[:seq_len]
-            .contiguous()
+            .reshape(num_kv_heads, -1, head_dim)[:, :seq_len, :]
+            .unsqueeze(0)
+            .float()
         )
-
         v_seq = (
             v_blocks.permute(1, 0, 2, 3)
-            .reshape(num_kv_heads, -1, head_dim)
-            .permute(1, 0, 2)[:seq_len]
-            .contiguous()
+            .reshape(num_kv_heads, -1, head_dim)[:, :seq_len, :]
+            .unsqueeze(0)
+            .float()
         )
 
-        # Compute reference output using flashinfer
-        ref_output = single_decode_with_kv_cache(
+        ref_output = F.scaled_dot_product_attention(
             q_single,
             k_seq,
             v_seq,
-            kv_layout="NHD",
+            enable_gqa=enable_gqa,
         )
-        ref_outputs.append(ref_output)
+        ref_outputs.append(ref_output.squeeze(0).squeeze(1).to(q.dtype))
 
-    # Stack reference outputs [batch_size, num_heads, head_dim]
-    ref_output_stacked = torch.stack(ref_outputs, dim=0)
-
-    return ref_output_stacked
+    return torch.stack(ref_outputs, dim=0)

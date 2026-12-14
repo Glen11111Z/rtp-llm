@@ -412,6 +412,18 @@ _NVCC_VERSION_PREFIX = "Cuda compilation tools, release "
 
 _DEFINE_CUDNN_MAJOR = "#define CUDNN_MAJOR"
 
+def _parse_capability_version(capability):
+    """Returns (major, minor) tuple for valid capability strings, or None."""
+    parts = capability.split(".")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        return (int(parts[0]), int(parts[1]))
+    for prefix in ("compute_", "sm_"):
+        if capability.startswith(prefix):
+            arch = capability[len(prefix):]
+            if len(arch) >= 2 and len(arch) <= 3 and arch.isdigit():
+                return (int(arch[:-1]), int(arch[-1]))
+    return None
+
 def compute_capabilities(repository_ctx):
     """Returns a list of strings representing cuda compute capabilities.
 
@@ -420,18 +432,34 @@ def compute_capabilities(repository_ctx):
     Returns: list of cuda architectures to compile for. 'compute_xy' refers to
       both PTX and SASS, 'sm_xy' refers to SASS only.
     """
-    capabilities = get_host_environ(
-        repository_ctx,
-        _TF_CUDA_COMPUTE_CAPABILITIES,
-        "compute_35,compute_52",
-    ).split(",")
+    raw_capabilities = [
+        c.strip()
+        for c in get_host_environ(
+            repository_ctx,
+            _TF_CUDA_COMPUTE_CAPABILITIES,
+            "compute_35,compute_52",
+        ).split(",")
+    ]
 
-    # Map old 'x.y' capabilities to 'compute_xy'.
-    for i, capability in enumerate(capabilities):
+    # Determine the highest numeric (major, minor) across all entries so bare
+    # 'x.y' capabilities emit PTX ('compute_xy') only for the highest arch and
+    # CUBIN-only ('sm_xy') for all lower arches. Explicit 'compute_xy' / 'sm_xy'
+    # entries are preserved as-is.
+    max_version = None
+    for capability in raw_capabilities:
+        version = _parse_capability_version(capability)
+        if version != None and (max_version == None or version > max_version):
+            max_version = version
+
+    capabilities = []
+    for capability in raw_capabilities:
         parts = capability.split(".")
-        if len(parts) != 2:
-            continue
-        capabilities[i] = "compute_%s%s" % (parts[0], parts[1])
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            version = (int(parts[0]), int(parts[1]))
+            prefix = "compute_" if version == max_version else "sm_"
+            capabilities.append("%s%s%s" % (prefix, parts[0], parts[1]))
+        else:
+            capabilities.append(capability)
 
     # Make list unique
     capabilities = dict(zip(capabilities, capabilities)).keys()

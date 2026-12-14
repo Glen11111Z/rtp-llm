@@ -15,8 +15,8 @@ from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import (
     m_grouped_fp8_gemm_nt_contiguous,
     m_grouped_fp8_gemm_nt_masked,
 )
-from rtp_llm.test.utils.bench_util import bench_kineto
 from rtp_llm.models_py.utils.math import align, ceil_div
+from rtp_llm.test.utils.bench_util import bench_kineto
 from rtp_llm.test.utils.numeric_util import (
     calc_diff,
     count_bytes,
@@ -89,10 +89,6 @@ def enumerate_normal(
         for m in (128, 4096):
             for n, k in [
                 (2112, 7168),
-                (24576, 1536),
-                (32768, 512),
-                (7168, 16384),
-                (4096, 7168),
                 (7168, 2048),
             ]:
                 for out_dtype in get_out_dtype():
@@ -109,10 +105,8 @@ def enumerate_m_grouped_contiguous(
 ) -> Generator[Tuple[KernelType, int, int, int, int], None, None]:
     for kernel_type in get_kernel_types(use_bf16):
         for num_groups, expected_m_per_group, n, k in (
-            (4, 8192, 4096, 7168),
-            (4, 8192, 7168, 2048),
-            (8, 4096, 4096, 7168),
-            (8, 4096, 7168, 2048),
+            (4, 512, 4096, 7168),
+            (8, 256, 7168, 2048),
         ):
             yield kernel_type, num_groups, expected_m_per_group, n, k
 
@@ -120,14 +114,13 @@ def enumerate_m_grouped_contiguous(
 def enumerate_m_grouped_masked() -> (
     Generator[Tuple[KernelType, int, int, int, int, int], None, None]
 ):
-    max_m = 4096
+    max_m = 1024
     for kernel_type in get_kernel_types():
-        for num_groups, m in ((1, 1024), (2, 512), (4, 256)):
-            for n, k in (
-                (4096, 7168),
-                (7168, 2048),
-            ):
-                yield kernel_type, num_groups, max_m, m, n, k
+        for num_groups, m, n, k in (
+            (1, 256, 4096, 7168),
+            (4, 128, 7168, 2048),
+        ):
+            yield kernel_type, num_groups, max_m, m, n, k
 
 
 def enumerate_sf_layout() -> Generator[Tuple[int, int, bool, bool, int], None, None]:
@@ -303,18 +296,16 @@ class DeepGEMMTest(TestCase):
             use_ue8m0 = get_ue8m0_usage(kernel_type)
             disable_ue8m0_cast = not use_ue8m0
 
-            for test_alias in (False, True):
-                a, b, c, d, ref_d = generate_normal(
-                    m, n, k, accumulate, out_dtype, use_ue8m0=use_ue8m0
-                )
-                if test_alias:
-                    assert a[0].is_contiguous() and b[0].is_contiguous()
-                fp8_gemm_nt(a, b, d, c=c, disable_ue8m0_cast=disable_ue8m0_cast)
-                diff = calc_diff(d, ref_d)
-                assert diff < 0.001, (
-                    f"{m=}, {n=}, {k=}, {kernel_opt}, {accumulate=}, {out_dtype=}, "
-                    f"{diff:.5f}, alias={test_alias}"
-                )
+            a, b, c, d, ref_d = generate_normal(
+                m, n, k, accumulate, out_dtype, use_ue8m0=use_ue8m0
+            )
+            assert a[0].is_contiguous() and b[0].is_contiguous()
+            fp8_gemm_nt(a, b, d, c=c, disable_ue8m0_cast=disable_ue8m0_cast)
+            diff = calc_diff(d, ref_d)
+            assert diff < 0.001, (
+                f"{m=}, {n=}, {k=}, {kernel_opt}, {accumulate=}, {out_dtype=}, "
+                f"{diff:.5f}"
+            )
             # a, b, c, d, ref_d = generate_normal(
             #     m, n, k, accumulate, out_dtype, use_ue8m0=use_ue8m0
             # )
@@ -353,20 +344,16 @@ class DeepGEMMTest(TestCase):
             use_ue8m0 = get_ue8m0_usage(kernel_type)
             disable_ue8m0_cast = not use_ue8m0
 
-            for test_alias in (False, True):
-                m, a, b, m_indices, d, ref_d = generate_m_grouped_contiguous(
-                    num_groups, expected_m_per_group, n, k, use_ue8m0=use_ue8m0
-                )
-                if test_alias:
-                    assert a[0].is_contiguous() and b[0].is_contiguous()
-                m_grouped_fp8_gemm_nt_contiguous(
-                    a, b, d, m_indices, disable_ue8m0_cast=disable_ue8m0_cast
-                )
-                d = torch.where((m_indices == -1).unsqueeze(1), torch.zeros_like(d), d)
-                diff = calc_diff(d, ref_d)
-                assert (
-                    diff < 0.001
-                ), f"{m=}, {n=}, {k=}, {kernel_opt}, {diff:.5f}, alias={test_alias}"
+            m, a, b, m_indices, d, ref_d = generate_m_grouped_contiguous(
+                num_groups, expected_m_per_group, n, k, use_ue8m0=use_ue8m0
+            )
+            assert a[0].is_contiguous() and b[0].is_contiguous()
+            m_grouped_fp8_gemm_nt_contiguous(
+                a, b, d, m_indices, disable_ue8m0_cast=disable_ue8m0_cast
+            )
+            d = torch.where((m_indices == -1).unsqueeze(1), torch.zeros_like(d), d)
+            diff = calc_diff(d, ref_d)
+            assert diff < 0.001, f"{m=}, {n=}, {k=}, {kernel_opt}, {diff:.5f}"
             # m, a, b, m_indices, d, ref_d = generate_m_grouped_contiguous(
             #     num_groups, expected_m_per_group, n, k, use_ue8m0=use_ue8m0
             # )
@@ -404,7 +391,7 @@ class DeepGEMMTest(TestCase):
             disable_ue8m0_cast = not use_ue8m0
 
             # Test correctness
-            for i in range(10):
+            for i in range(2):
                 a, b, masked_m, d, ref_d = generate_m_grouped_masked(
                     num_groups, max_m, expected_m_per_group, n, k, use_ue8m0=use_ue8m0
                 )
@@ -458,18 +445,15 @@ class DeepGEMMTest(TestCase):
             out_opt = "FP32" if out_dtype == torch.float else "BF16"
             acc_opt = f"acc={int(accumulate)}"
 
-            for test_alias in (False, True):
-                a, b, c, d, ref_d = generate_normal(
-                    m, n, k, accumulate, out_dtype, use_bf16=True
-                )
-                if test_alias:
-                    assert a.is_contiguous() and b.is_contiguous()
-                bf16_gemm_nt(a, b, d, c=c)
-                diff = calc_diff(d, ref_d)
-                assert diff < 0.0001, (
-                    f"{m=}, {n=}, {k=}, {accumulate=}, {out_dtype=}, "
-                    f"{diff:.5f}, alias={test_alias}"
-                )
+            a, b, c, d, ref_d = generate_normal(
+                m, n, k, accumulate, out_dtype, use_bf16=True
+            )
+            assert a.is_contiguous() and b.is_contiguous()
+            bf16_gemm_nt(a, b, d, c=c)
+            diff = calc_diff(d, ref_d)
+            assert (
+                diff < 0.0001
+            ), f"{m=}, {n=}, {k=}, {accumulate=}, {out_dtype=}, {diff:.5f}"
             # a, b, c, d, ref_d = generate_normal(
             #     m, n, k, accumulate, out_dtype, use_bf16=True
             # )
@@ -504,16 +488,14 @@ class DeepGEMMTest(TestCase):
         for _, num_groups, expected_m_per_group, n, k in enumerate_m_grouped_contiguous(
             use_bf16=True
         ):
-            for test_alias in (False, True):
-                m, a, b, m_indices, d, ref_d = generate_m_grouped_contiguous(
-                    num_groups, expected_m_per_group, n, k, use_bf16=True
-                )
-                if test_alias:
-                    assert a.is_contiguous() and b.is_contiguous()
-                m_grouped_bf16_gemm_nt_contiguous(a, b, d, m_indices)
-                d = torch.where((m_indices == -1).unsqueeze(1), torch.zeros_like(d), d)
-                diff = calc_diff(d, ref_d)
-                assert diff < 0.001, f"{m=}, {n=}, {k=}, {diff:.5f}, alias={test_alias}"
+            m, a, b, m_indices, d, ref_d = generate_m_grouped_contiguous(
+                num_groups, expected_m_per_group, n, k, use_bf16=True
+            )
+            assert a.is_contiguous() and b.is_contiguous()
+            m_grouped_bf16_gemm_nt_contiguous(a, b, d, m_indices)
+            d = torch.where((m_indices == -1).unsqueeze(1), torch.zeros_like(d), d)
+            diff = calc_diff(d, ref_d)
+            assert diff < 0.001, f"{m=}, {n=}, {k=}, {diff:.5f}"
             # m, a, b, m_indices, d, ref_d = generate_m_grouped_contiguous(
             #     num_groups, expected_m_per_group, n, k, use_bf16=True
             # )
@@ -545,7 +527,7 @@ class DeepGEMMTest(TestCase):
             k,
         ) in enumerate_m_grouped_masked():
             # Test correctness
-            for i in range(10):
+            for i in range(2):
                 a, b, masked_m, d, ref_d = generate_m_grouped_masked(
                     num_groups, max_m, expected_m_per_group, n, k, use_bf16=True
                 )

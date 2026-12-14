@@ -37,6 +37,7 @@ struct NormalModelInputGathererConfig {
     std::vector<CacheGroupType> kv_cache_group_types;
     std::vector<std::string>    kv_cache_group_tags;
     bool                        warm_up{};
+    bool                        allow_device_input = true;
     bool                        enable_hidden_state_capture{};
     bool                        enable_detail_log{};
     bool                        enable_model_inputs_log{};
@@ -64,7 +65,8 @@ public:
                                                              TensorHolder&                   host_holder) const;
 
 private:
-    GptModelInputs allocateModelInputBuffers(const StreamGroups& stream_groups) const;
+    GptModelInputs allocateModelInputBuffers(const StreamGroups& stream_groups,
+                                             bool                skip_host_page_tables = false) const;
     void           initializeKvCacheMetadata(GptModelInputs& model_input) const;
     absl::Status   processDecodeStreams(GptModelInputs& model_input, const StreamGroups& stream_groups) const;
     absl::Status   processContextStreams(GptModelInputs&     model_input,

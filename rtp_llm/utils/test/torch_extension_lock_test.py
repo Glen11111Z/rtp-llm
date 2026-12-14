@@ -1,9 +1,13 @@
 import multiprocessing
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
-from rtp_llm.utils.torch_extension_lock import locked_build_directory
+from rtp_llm.utils.torch_extension_lock import (
+    load_cached_extension,
+    locked_build_directory,
+)
 
 
 def _hold_build_lock(root, ready, release):
@@ -73,6 +77,47 @@ class TorchExtensionLockTest(unittest.TestCase):
                     raise RuntimeError("build failed")
             with locked_build_directory(root, timeout_seconds=0):
                 pass
+
+    def test_stale_baton_in_published_directory_does_not_wedge_subsequent_build(self):
+        with tempfile.TemporaryDirectory() as root:
+            with locked_build_directory(root) as initial:
+                (initial / "artifact.so").write_bytes(b"v1")
+            # Simulate a leftover PyTorch FileBaton (`lock`) inside the published
+            # build directory after an abrupt SIGKILL.
+            (initial / "lock").write_text("stale baton")
+            with locked_build_directory(root, timeout_seconds=0) as recovered:
+                self.assertNotEqual(recovered, initial)
+                baton = recovered / "lock"
+                self.assertFalse(os.path.lexists(baton))
+                # Verify an exclusive FileBaton creation succeeds immediately.
+                fd = os.open(baton, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.close(fd)
+                baton.unlink()
+                (recovered / "artifact.so").write_bytes(b"v2")
+            with locked_build_directory(root, timeout_seconds=0) as reused:
+                self.assertEqual(reused, recovered)
+                self.assertEqual((reused / "artifact.so").read_bytes(), b"v2")
+
+    def test_corrupt_current_pointer_and_broken_lock_symlink_recover(self):
+        with tempfile.TemporaryDirectory() as root:
+            with locked_build_directory(root) as initial:
+                (initial / "artifact.so").write_bytes(b"v1")
+            (initial / "lock").symlink_to(initial / "nonexistent-target")
+            with locked_build_directory(root, timeout_seconds=0) as recovered:
+                self.assertNotEqual(recovered, initial)
+                self.assertFalse(os.path.lexists(recovered / "lock"))
+            (Path(root) / "rtp_flock_v1" / "current").write_bytes(b"\xff\xfe")
+            with locked_build_directory(root, timeout_seconds=0) as fresh:
+                self.assertNotEqual(fresh, recovered)
+                self.assertTrue(fresh.is_dir())
+
+    def test_load_cached_extension_missing_and_corrupt_fail_open(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertIsNone(load_cached_extension("missing_ext", root))
+            corrupt = Path(root) / "corrupt_ext.so"
+            corrupt.write_bytes(b"not-a-valid-elf-shared-object")
+            with self.assertLogs(level="WARNING"):
+                self.assertIsNone(load_cached_extension("corrupt_ext", root))
 
 
 if __name__ == "__main__":

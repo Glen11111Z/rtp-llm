@@ -530,6 +530,21 @@ class ModelRpcClientTest(TestCase):
             responses.extend(res.generate_outputs)
         return responses
 
+    def test_startup_prefill_warmup_uses_dedicated_rpc(self):
+        client = ModelRpcClient(["worker:123"], {})
+        channel = object()
+        client._channel_pool.get = AsyncMock(return_value=channel)
+        with patch("rtp_llm.cpp.model_rpc.model_rpc_client.RpcServiceStub") as stub:
+            warmup = stub.return_value.RunStartupPrefillWarmup = AsyncMock()
+            asyncio.run(client.run_startup_prefill_warmup("worker:123", 17, 73, 12.5))
+            client._channel_pool.get.assert_awaited_once_with("worker:123")
+            stub.assert_called_once_with(channel)
+            request = warmup.await_args.args[0]
+            self.assertEqual(request.input_tokens, 17)
+            self.assertEqual(request.request_id, 73)
+            self.assertEqual(warmup.await_args.kwargs, {"timeout": 12.5})
+            stub.return_value.GenerateStreamCall.assert_not_called()
+
     def test_trans_input_serializes_v41_image_patches(self):
         image = SimpleNamespace(
             start=0,
@@ -2171,6 +2186,7 @@ class ModelRpcClientTest(TestCase):
         )
         outputs_pb = GenerateOutputsPB()
         outputs_pb.frontend_metric_only = True
+        outputs_pb.decode_first_token_enqueued_us = 1234567890123456
         outputs_pb.frontend_input_len.value = 19
         outputs_pb.frontend_output_len.value = 23
         outputs_pb.frontend_context_token_num.value = 11
@@ -2189,6 +2205,11 @@ class ModelRpcClientTest(TestCase):
         output = trans_output(input_py, outputs_pb, StreamState())
 
         self.assertTrue(output.frontend_metric_only)
+        self.assertEqual(output.decode_first_token_enqueued_us, 1234567890123456)
+        self.assertNotIn(
+            "decode_first_token_enqueued_us",
+            asdict(output.generate_outputs[0].aux_info),
+        )
         self.assertEqual(output.frontend_input_len, 19)
         self.assertEqual(output.frontend_output_len, 23)
         self.assertEqual(output.frontend_context_token_num, 11)

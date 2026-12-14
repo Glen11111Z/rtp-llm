@@ -24,16 +24,8 @@ from rtp_llm.ops import KvCacheDataType, RopeStyle
 from rtp_llm.ops.compute_ops import get_typemeta
 
 
-class TestTRTLLMFMHAv2PagedPrefillOpBF16(TRTLLMFMHAv2TestBase):
-    """Test suite for TRTLLMFMHAv2PagedPrefillOp in non-padded mode
-
-    TRTLLMFMHAv2PagedPrefillOp:
-    - Paged prefill with prefix cache (prompt caching)
-    - Uses Q_PAGED_KV_HND layout via FlashInfer trtllm_fmha_v2_prefill
-    - prefix_lengths must be > 0 (already cached KV)
-    - Processes new input_lengths tokens with existing prefix_lengths cache
-    - Total KV length = prefix_lengths + input_lengths
-    """
+class _TRTLLMFMHAv2PagedPrefillTestBase(TRTLLMFMHAv2TestBase):
+    """Shared TRTLLMFMHAv2PagedPrefillOp helpers; concrete subclasses select cases."""
 
     kv_cache_dtype = KvCacheDataType.BASE
 
@@ -51,81 +43,7 @@ class TestTRTLLMFMHAv2PagedPrefillOpBF16(TRTLLMFMHAv2TestBase):
             kwargs.setdefault("max_mismatch_rate", 1e-5)
         return super().run_correctness_test(*args, **kwargs)
 
-    def test_basic(self):
-        """Test basic paged prefill with single sequence and prefix cache"""
-        print("\n=== Test FMHAv2PagedPrefill: Basic ===", flush=True)
-
-        batch_size = 1
-        input_lengths = [128]
-        prefix_lengths = [64]
-        head_num = 32
-        head_num_kv = 8
-        size_per_head = 128
-        seq_size_per_block = 64
-
-        attn_configs = self._create_config(
-            head_num=head_num,
-            head_num_kv=head_num_kv,
-            size_per_head=size_per_head,
-            seq_size_per_block=seq_size_per_block,
-        )
-
-        attn_inputs = self._create_prefill_attention_inputs(
-            batch_size, input_lengths, seq_size_per_block, prefix_lengths=prefix_lengths
-        )
-
-        attn_op = TRTLLMFMHAv2PagedPrefillOp(attn_configs)
-
-        self.run_correctness_test(
-            attn_op=attn_op,
-            op_name="TRTLLMFMHAv2PagedPrefillOp",
-            batch_size=batch_size,
-            input_lengths=input_lengths,
-            head_num=head_num,
-            head_num_kv=head_num_kv,
-            size_per_head=size_per_head,
-            seq_size_per_block=seq_size_per_block,
-            attn_configs=attn_configs,
-            attn_inputs=attn_inputs,
-            prefix_lengths=prefix_lengths,
-            use_padded=False,
-        )
-
-    def test_short_sequence(self):
-        batch_size = 1
-        input_lengths = [8]
-        prefix_lengths = [8]
-        head_num = 8
-        head_num_kv = 2
-        size_per_head = 128
-        seq_size_per_block = 64
-
-        attn_configs = self._create_config(
-            head_num=head_num,
-            head_num_kv=head_num_kv,
-            size_per_head=size_per_head,
-            seq_size_per_block=seq_size_per_block,
-        )
-        attn_inputs = self._create_prefill_attention_inputs(
-            batch_size, input_lengths, seq_size_per_block, prefix_lengths=prefix_lengths
-        )
-
-        self.run_correctness_test(
-            attn_op=TRTLLMFMHAv2PagedPrefillOp(attn_configs),
-            op_name="TRTLLMFMHAv2PagedPrefillOp",
-            batch_size=batch_size,
-            input_lengths=input_lengths,
-            head_num=head_num,
-            head_num_kv=head_num_kv,
-            size_per_head=size_per_head,
-            seq_size_per_block=seq_size_per_block,
-            attn_configs=attn_configs,
-            attn_inputs=attn_inputs,
-            prefix_lengths=prefix_lengths,
-            use_padded=False,
-        )
-
-    def test_batch(self):
+    def _run_batch(self):
         """Test paged prefill with multiple sequences and different prefix lengths"""
         print("\n=== Test FMHAv2PagedPrefill: Batch ===", flush=True)
 
@@ -165,45 +83,7 @@ class TestTRTLLMFMHAv2PagedPrefillOpBF16(TRTLLMFMHAv2TestBase):
             use_padded=False,
         )
 
-    def test_non_causal(self):
-        batch_size = 2
-        input_lengths = [24, 32]
-        prefix_lengths = [16, 24]
-        head_num = 8
-        head_num_kv = 2
-        head_dim = 128
-        tokens_per_block = 64
-
-        attn_configs = self._create_config(
-            head_num=head_num,
-            head_num_kv=head_num_kv,
-            size_per_head=head_dim,
-            seq_size_per_block=tokens_per_block,
-        )
-        attn_configs.is_causal = False
-        attn_inputs = self._create_prefill_attention_inputs(
-            batch_size,
-            input_lengths,
-            tokens_per_block,
-            prefix_lengths=prefix_lengths,
-        )
-
-        self.run_correctness_test(
-            attn_op=TRTLLMFMHAv2PagedPrefillOp(attn_configs),
-            op_name="TRTLLMFMHAv2PagedPrefillOp non-causal",
-            batch_size=batch_size,
-            input_lengths=input_lengths,
-            head_num=head_num,
-            head_num_kv=head_num_kv,
-            size_per_head=head_dim,
-            seq_size_per_block=tokens_per_block,
-            attn_configs=attn_configs,
-            attn_inputs=attn_inputs,
-            prefix_lengths=prefix_lengths,
-            use_padded=False,
-        )
-
-    def test_cuda_graph(self):
+    def _run_cuda_graph(self):
         test_cases = [
             ("aligned", [24, 32], [48, 32], [32, 24], [32, 48]),
             ("compact", [32, 24], [48, 32], [24, 32], [48, 32]),
@@ -329,86 +209,6 @@ class TestTRTLLMFMHAv2PagedPrefillOpBF16(TRTLLMFMHAv2TestBase):
 
                 torch.testing.assert_close(graph_output, expect_output, rtol=0, atol=0)
 
-    def test_gqa(self):
-        """Test paged prefill with grouped query attention and prefix cache"""
-        print("\n=== Test FMHAv2PagedPrefill: GQA ===", flush=True)
-
-        batch_size = 2
-        input_lengths = [128, 256]
-        prefix_lengths = [128, 256]
-        head_num = 32
-        head_num_kv = 4
-        size_per_head = 128
-        seq_size_per_block = 64
-
-        attn_configs = self._create_config(
-            head_num=head_num,
-            head_num_kv=head_num_kv,
-            size_per_head=size_per_head,
-            seq_size_per_block=seq_size_per_block,
-        )
-
-        attn_inputs = self._create_prefill_attention_inputs(
-            batch_size, input_lengths, seq_size_per_block, prefix_lengths=prefix_lengths
-        )
-
-        attn_op = TRTLLMFMHAv2PagedPrefillOp(attn_configs)
-
-        self.run_correctness_test(
-            attn_op=attn_op,
-            op_name="TRTLLMFMHAv2PagedPrefillOp",
-            batch_size=batch_size,
-            input_lengths=input_lengths,
-            head_num=head_num,
-            head_num_kv=head_num_kv,
-            size_per_head=size_per_head,
-            seq_size_per_block=seq_size_per_block,
-            attn_configs=attn_configs,
-            attn_inputs=attn_inputs,
-            prefix_lengths=prefix_lengths,
-            use_padded=False,
-        )
-
-    def test_long_sequence(self):
-        """Test paged prefill with long sequences and long prefix cache"""
-        print("\n=== Test FMHAv2PagedPrefill: Long Sequence ===", flush=True)
-
-        batch_size = 2
-        input_lengths = [512, 1024]
-        prefix_lengths = [512, 1024]
-        head_num = 32
-        head_num_kv = 8
-        size_per_head = 128
-        seq_size_per_block = 64
-
-        attn_configs = self._create_config(
-            head_num=head_num,
-            head_num_kv=head_num_kv,
-            size_per_head=size_per_head,
-            seq_size_per_block=seq_size_per_block,
-        )
-
-        attn_inputs = self._create_prefill_attention_inputs(
-            batch_size, input_lengths, seq_size_per_block, prefix_lengths=prefix_lengths
-        )
-
-        attn_op = TRTLLMFMHAv2PagedPrefillOp(attn_configs)
-
-        self.run_correctness_test(
-            attn_op=attn_op,
-            op_name="TRTLLMFMHAv2PagedPrefillOp",
-            batch_size=batch_size,
-            input_lengths=input_lengths,
-            head_num=head_num,
-            head_num_kv=head_num_kv,
-            size_per_head=size_per_head,
-            seq_size_per_block=seq_size_per_block,
-            attn_configs=attn_configs,
-            attn_inputs=attn_inputs,
-            prefix_lengths=prefix_lengths,
-            use_padded=False,
-        )
-
     def _run_impl_rope_correctness(self, rope_style):
         input_lengths = [24, 32]
         prefix_lengths = [48, 17]
@@ -531,6 +331,216 @@ class TestTRTLLMFMHAv2PagedPrefillOpBF16(TRTLLMFMHAv2TestBase):
         else:
             torch.testing.assert_close(actual, expected, rtol=5e-3, atol=5e-3)
 
+
+class TestTRTLLMFMHAv2PagedPrefillOpBF16(_TRTLLMFMHAv2PagedPrefillTestBase):
+    """Test suite for TRTLLMFMHAv2PagedPrefillOp in non-padded mode
+
+    TRTLLMFMHAv2PagedPrefillOp:
+    - Paged prefill with prefix cache (prompt caching)
+    - Uses Q_PAGED_KV_HND layout via FlashInfer trtllm_fmha_v2_prefill
+    - prefix_lengths must be > 0 (already cached KV)
+    - Processes new input_lengths tokens with existing prefix_lengths cache
+    - Total KV length = prefix_lengths + input_lengths
+    """
+
+    def test_basic(self):
+        """Test basic paged prefill with single sequence and prefix cache"""
+        print("\n=== Test FMHAv2PagedPrefill: Basic ===", flush=True)
+
+        batch_size = 1
+        input_lengths = [128]
+        prefix_lengths = [64]
+        head_num = 32
+        head_num_kv = 8
+        size_per_head = 128
+        seq_size_per_block = 64
+
+        attn_configs = self._create_config(
+            head_num=head_num,
+            head_num_kv=head_num_kv,
+            size_per_head=size_per_head,
+            seq_size_per_block=seq_size_per_block,
+        )
+
+        attn_inputs = self._create_prefill_attention_inputs(
+            batch_size, input_lengths, seq_size_per_block, prefix_lengths=prefix_lengths
+        )
+
+        attn_op = TRTLLMFMHAv2PagedPrefillOp(attn_configs)
+
+        self.run_correctness_test(
+            attn_op=attn_op,
+            op_name="TRTLLMFMHAv2PagedPrefillOp",
+            batch_size=batch_size,
+            input_lengths=input_lengths,
+            head_num=head_num,
+            head_num_kv=head_num_kv,
+            size_per_head=size_per_head,
+            seq_size_per_block=seq_size_per_block,
+            attn_configs=attn_configs,
+            attn_inputs=attn_inputs,
+            prefix_lengths=prefix_lengths,
+            use_padded=False,
+        )
+
+    def test_short_sequence(self):
+        batch_size = 1
+        input_lengths = [8]
+        prefix_lengths = [8]
+        head_num = 8
+        head_num_kv = 2
+        size_per_head = 128
+        seq_size_per_block = 64
+
+        attn_configs = self._create_config(
+            head_num=head_num,
+            head_num_kv=head_num_kv,
+            size_per_head=size_per_head,
+            seq_size_per_block=seq_size_per_block,
+        )
+        attn_inputs = self._create_prefill_attention_inputs(
+            batch_size, input_lengths, seq_size_per_block, prefix_lengths=prefix_lengths
+        )
+
+        self.run_correctness_test(
+            attn_op=TRTLLMFMHAv2PagedPrefillOp(attn_configs),
+            op_name="TRTLLMFMHAv2PagedPrefillOp",
+            batch_size=batch_size,
+            input_lengths=input_lengths,
+            head_num=head_num,
+            head_num_kv=head_num_kv,
+            size_per_head=size_per_head,
+            seq_size_per_block=seq_size_per_block,
+            attn_configs=attn_configs,
+            attn_inputs=attn_inputs,
+            prefix_lengths=prefix_lengths,
+            use_padded=False,
+        )
+
+    def test_batch(self):
+        self._run_batch()
+
+    def test_non_causal(self):
+        batch_size = 2
+        input_lengths = [24, 32]
+        prefix_lengths = [16, 24]
+        head_num = 8
+        head_num_kv = 2
+        head_dim = 128
+        tokens_per_block = 64
+
+        attn_configs = self._create_config(
+            head_num=head_num,
+            head_num_kv=head_num_kv,
+            size_per_head=head_dim,
+            seq_size_per_block=tokens_per_block,
+        )
+        attn_configs.is_causal = False
+        attn_inputs = self._create_prefill_attention_inputs(
+            batch_size,
+            input_lengths,
+            tokens_per_block,
+            prefix_lengths=prefix_lengths,
+        )
+
+        self.run_correctness_test(
+            attn_op=TRTLLMFMHAv2PagedPrefillOp(attn_configs),
+            op_name="TRTLLMFMHAv2PagedPrefillOp non-causal",
+            batch_size=batch_size,
+            input_lengths=input_lengths,
+            head_num=head_num,
+            head_num_kv=head_num_kv,
+            size_per_head=head_dim,
+            seq_size_per_block=tokens_per_block,
+            attn_configs=attn_configs,
+            attn_inputs=attn_inputs,
+            prefix_lengths=prefix_lengths,
+            use_padded=False,
+        )
+
+    def test_cuda_graph(self):
+        self._run_cuda_graph()
+
+    def test_gqa(self):
+        """Test paged prefill with grouped query attention and prefix cache"""
+        print("\n=== Test FMHAv2PagedPrefill: GQA ===", flush=True)
+
+        batch_size = 2
+        input_lengths = [128, 256]
+        prefix_lengths = [128, 256]
+        head_num = 32
+        head_num_kv = 4
+        size_per_head = 128
+        seq_size_per_block = 64
+
+        attn_configs = self._create_config(
+            head_num=head_num,
+            head_num_kv=head_num_kv,
+            size_per_head=size_per_head,
+            seq_size_per_block=seq_size_per_block,
+        )
+
+        attn_inputs = self._create_prefill_attention_inputs(
+            batch_size, input_lengths, seq_size_per_block, prefix_lengths=prefix_lengths
+        )
+
+        attn_op = TRTLLMFMHAv2PagedPrefillOp(attn_configs)
+
+        self.run_correctness_test(
+            attn_op=attn_op,
+            op_name="TRTLLMFMHAv2PagedPrefillOp",
+            batch_size=batch_size,
+            input_lengths=input_lengths,
+            head_num=head_num,
+            head_num_kv=head_num_kv,
+            size_per_head=size_per_head,
+            seq_size_per_block=seq_size_per_block,
+            attn_configs=attn_configs,
+            attn_inputs=attn_inputs,
+            prefix_lengths=prefix_lengths,
+            use_padded=False,
+        )
+
+    def test_long_sequence(self):
+        """Test paged prefill with long sequences and long prefix cache"""
+        print("\n=== Test FMHAv2PagedPrefill: Long Sequence ===", flush=True)
+
+        batch_size = 2
+        input_lengths = [512, 1024]
+        prefix_lengths = [512, 1024]
+        head_num = 32
+        head_num_kv = 8
+        size_per_head = 128
+        seq_size_per_block = 64
+
+        attn_configs = self._create_config(
+            head_num=head_num,
+            head_num_kv=head_num_kv,
+            size_per_head=size_per_head,
+            seq_size_per_block=seq_size_per_block,
+        )
+
+        attn_inputs = self._create_prefill_attention_inputs(
+            batch_size, input_lengths, seq_size_per_block, prefix_lengths=prefix_lengths
+        )
+
+        attn_op = TRTLLMFMHAv2PagedPrefillOp(attn_configs)
+
+        self.run_correctness_test(
+            attn_op=attn_op,
+            op_name="TRTLLMFMHAv2PagedPrefillOp",
+            batch_size=batch_size,
+            input_lengths=input_lengths,
+            head_num=head_num,
+            head_num_kv=head_num_kv,
+            size_per_head=size_per_head,
+            seq_size_per_block=seq_size_per_block,
+            attn_configs=attn_configs,
+            attn_inputs=attn_inputs,
+            prefix_lengths=prefix_lengths,
+            use_padded=False,
+        )
+
     def test_impl_without_rope_matches_torch(self):
         self._run_impl_rope_correctness(RopeStyle.No)
 
@@ -538,13 +548,22 @@ class TestTRTLLMFMHAv2PagedPrefillOpBF16(TRTLLMFMHAv2TestBase):
         self._run_impl_rope_correctness(RopeStyle.Base)
 
 
-class TestTRTLLMFMHAv2PagedPrefillOpFP8(TestTRTLLMFMHAv2PagedPrefillOpBF16):
+class TestTRTLLMFMHAv2PagedPrefillOpFP8(_TRTLLMFMHAv2PagedPrefillTestBase):
     kv_cache_dtype = KvCacheDataType.FP8
 
     def setUp(self):
         if torch.cuda.is_available() and is_sm12x():
             self.skipTest("TRT-LLM FMHA v2 does not support FP8 on SM12x")
         super().setUp()
+
+    def test_batch(self):
+        self._run_batch()
+
+    def test_cuda_graph(self):
+        self._run_cuda_graph()
+
+    def test_impl_with_rope_matches_torch(self):
+        self._run_impl_rope_correctness(RopeStyle.Base)
 
 
 if __name__ == "__main__":

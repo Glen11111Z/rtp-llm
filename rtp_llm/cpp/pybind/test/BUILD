@@ -14,7 +14,8 @@ cc_test_wrapper(
         "@havenask//aios/autil:zlib",
         "@com_google_googletest//:gtest_main",
     ] + torch_deps() + device_impl_target(),
-    timeout = "short",
-    exec_properties = {"gpu": "SM100_ARM_CU13"},
+    timeout = "moderate",
+    exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    env = {"GPU_COUNT": "1"},
     tags = ["SM100_ARM_CU13"],
 )

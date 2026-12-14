@@ -26,12 +26,24 @@ class TestCudaGraphDecodePadding(unittest.TestCase):
         self.max_batch_size = 64
         self.device = "cuda:0"
 
-        # Generate decode_capture_batch_sizes from 1 to max_batch_size, excluding some values
-        excluded_batch_sizes = {3, 4, 6, 10, 15, 19, 27}
+        # Capture the exact sizes covering test_batch_decode (including padding
+        # targets for excluded sizes {3, 4, 6, 10, 15, 19, 27}).
         self.decode_capture_batch_sizes = [
-            bs
-            for bs in range(1, self.max_batch_size + 1)
-            if bs not in excluded_batch_sizes
+            1,
+            2,
+            5,
+            7,
+            8,
+            9,
+            11,
+            12,
+            13,
+            14,
+            16,
+            20,
+            28,
+            48,
+            64,
         ]
 
         # Build model using shared model builder
@@ -228,24 +240,6 @@ class TestCudaGraphDecodePadding(unittest.TestCase):
         assert graph_ratio >= 0.999, (
             f"Only {graph_ratio*100:.2f}% elements pass between the graph replay "
             f"and the same-shape eager forward, expected >= 99.9%"
-        )
-
-        # Cross-shape ratio stays informational: different batch sizes select
-        # different kernels and are not required to agree within this tolerance.
-        outputs2 = self.normal_model.forward(
-            self.build_inputs(
-                batch_size,
-                self.max_seq_len,
-                self.kernel_tokens_per_block,
-            )
-        )
-        torch.cuda.synchronize()
-        cross_ratio = self._isclose_ratio(
-            outputs1.hidden_states, outputs2.hidden_states, batch_size
-        )
-        print(
-            f"cross-shape pass ratio (graph@{current_real_graph_size} vs eager@{batch_size}): "
-            f"{cross_ratio*100:.2f}% (informational)"
         )
 
     def test_batch_decode(self):

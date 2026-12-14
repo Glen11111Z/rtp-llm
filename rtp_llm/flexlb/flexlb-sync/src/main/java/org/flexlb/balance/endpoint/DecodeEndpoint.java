@@ -19,6 +19,10 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
+import org.flexlb.balance.prediction.DecodeCostFormula;
+
+import org.flexlb.balance.AdmissionVersion;
+
 
 /**
  * Decode worker boundary: lifecycle pins, resource operations and lock-free notifications.
@@ -73,6 +77,9 @@ public class DecodeEndpoint extends WorkerEndpoint {
             int priority,
             AdmissionCapacity capacity) {
         requirePinnedGeneration(pin);
+        if (!hasFreshSchedulingStatus()) {
+            return null;
+        }
         return state.reserve(
                 requestId, inputKvTokens, inputAndMaxOutputKvTokens, priority, true, capacity);
     }
@@ -87,7 +94,7 @@ public class DecodeEndpoint extends WorkerEndpoint {
         requirePinnedGeneration(pin);
         ReservationHandle reservation =
                 state.reserve(
-                        requestId, inputKvTokens, inputAndMaxOutputKvTokens, priority, false, null);
+                        requestId, inputKvTokens, inputAndMaxOutputKvTokens, priority, false, null, AdmissionVersion.ANY );
         if (reservation == null) {
             throw new IllegalStateException("Decode request id is already owned: " + requestId);
         }
@@ -161,7 +168,7 @@ public class DecodeEndpoint extends WorkerEndpoint {
                     acquired.permit() == null
                             ? null
                             : new EngineDispatchPermit(
-                                    this, reservation.requestId(), acquired.permit()));
+                                    this, reservation, acquired.permit()));
         }
     }
 
@@ -202,7 +209,7 @@ public class DecodeEndpoint extends WorkerEndpoint {
             long inputAndMaxOutputKvTokens,
             int priority,
             AdmissionCapacity capacity) {
-        GenerationPin pin = tryPinGeneration();
+        GenerationPin pin = tryPinSchedulingGeneration();
         if (pin == null) {
             return false;
         }
@@ -287,9 +294,7 @@ public class DecodeEndpoint extends WorkerEndpoint {
 
     public boolean finishPreemption(long attemptToken, PreemptionDecision decision) {
         boolean changed = state.finishPreemption(attemptToken, decision);
-        if (changed && decision == PreemptionDecision.ABORT) {
-            publishCapacityRelease();
-        }
+        if (changed && decision != PreemptionDecision.COMMIT) { publishCapacityRelease(); }
         return changed;
     }
 
@@ -312,6 +317,12 @@ public class DecodeEndpoint extends WorkerEndpoint {
             signalPlacementCapacityChanged();
         }
         return () -> endpointEvents.onDecodeStatus(this, result.facts());
+    }
+
+    @Override
+    public void signalPlacementCapacityChanged() {
+        WorkerStatus.TopologySnapshot topology = getStatus().topologySnapshot();
+        placementAvailability.capacityChanged(RoleType.DECODE, topology.group(), ipPort());
     }
 
     public Runnable initializeFromPreparedStatus(
@@ -437,11 +448,6 @@ public class DecodeEndpoint extends WorkerEndpoint {
         }
     }
 
-    private void signalPlacementCapacityChanged() {
-        WorkerStatus.TopologySnapshot topology = getStatus().topologySnapshot();
-        placementAvailability.capacityChanged(RoleType.DECODE, topology.group(), ipPort());
-    }
-
     /**
      * Identifies one exact request reservation on its original Decode generation.
      */
@@ -482,21 +488,14 @@ public class DecodeEndpoint extends WorkerEndpoint {
      */
     public static final class EngineDispatchPermit {
         private final DecodeEndpoint endpoint;
-        private final String requestId;
+        
         private final DecodeState.DispatchLease lease;
 
         private Resolution resolution = Resolution.ACQUIRED;
 
-        private EngineDispatchPermit(
-                DecodeEndpoint endpoint, String requestId, DecodeState.DispatchLease lease) {
-            this.endpoint = endpoint;
-            this.requestId = requestId;
-            this.lease = lease;
-        }
+        
 
-        public String requestId() {
-            return requestId;
-        }
+        public String requestId() { return reservation.requestId(); }
 
         /**
          * Transfer this acquired slot without a second capacity check.
@@ -545,7 +544,19 @@ public class DecodeEndpoint extends WorkerEndpoint {
             INVALIDATED,
             ENDPOINT_RETIRED
         }
-    }
+    
+public ReservationHandle reservation() { return reservation; }
+
+private EngineDispatchPermit(DecodeEndpoint endpoint,
+                                     ReservationHandle reservation,
+                                     DecodeState.DispatchLease lease) {
+            this.endpoint = endpoint;
+            this.reservation = reservation;
+            this.lease = lease;
+        }
+
+private final ReservationHandle reservation;
+}
 
     /**
      * Returns the acquired dispatch permit or the capacity condition that blocked it.
@@ -606,10 +617,7 @@ public class DecodeEndpoint extends WorkerEndpoint {
         ATTEMPT_ALREADY_EXISTS
     }
 
-    public enum PreemptionDecision {
-        COMMIT,
-        ABORT
-    }
+    public enum PreemptionDecision { COMMIT, RELEASE_CAPACITY, ABORT }
 
     /**
      * Carries the ledger and notification effects of one preemption transition.
@@ -818,12 +826,20 @@ public class DecodeEndpoint extends WorkerEndpoint {
             boolean priorityKnown,
             long reservationToken,
             boolean queued,
-            boolean claimedForPreemption) {
+            boolean claimedForPreemption,
+                                    boolean reportedRunning ) {
 
         public CapacityRelease placementRelease() {
-            return new CapacityRelease(1L, kvTokens, kvBudgetTokens);
+            return new CapacityRelease(1L, reportedRunning ? 1L : 0L, kvTokens, kvBudgetTokens);
         }
-    }
+    
+public DecodeRequestView(String requestId, int priority, long kvTokens, long expectedKvTokens,
+                                 DecodeTaskPhase phase, boolean priorityKnown, long reservationToken,
+                                 boolean queued, boolean claimedForPreemption) {
+            this(requestId, priority, kvTokens, expectedKvTokens, phase, priorityKnown, reservationToken,
+                    queued, claimedForPreemption, phase == DecodeTaskPhase.RUNNING);
+        }
+}
 
     /**
      * Failure-only priority summary, shared until the admission revision changes.
@@ -858,14 +874,16 @@ public class DecodeEndpoint extends WorkerEndpoint {
     /**
      * Validates the Decode limits used when acquiring reservations and dispatch slots.
      */
-    public record AdmissionCapacity(long maxEngineRequests, long maxKvUsagePercent) {
+    public record AdmissionCapacity(
+            long maxEngineRequests,
+            long maxKvUsagePercent,
+            long maxRunningStreamSize) {
 
         public AdmissionCapacity {
-            if (maxEngineRequests < 0L
-                    || maxKvUsagePercent <= 0L
-                    || maxKvUsagePercent > RoutingConfig.PERCENTAGE_SCALE) {
-                throw new IllegalArgumentException(
-                        "Decode admission limits are outside their domain");
+            if (maxEngineRequests < -1L || maxRunningStreamSize < -1L || maxRunningStreamSize == 0L
+                    || (maxKvUsagePercent != -1L && (maxKvUsagePercent <= 0L
+                    || maxKvUsagePercent > RoutingConfig.PERCENTAGE_SCALE))) {
+                throw new IllegalArgumentException("Decode admission limits are outside their domain");
             }
         }
 
@@ -887,18 +905,16 @@ public class DecodeEndpoint extends WorkerEndpoint {
                         "Decode demand must satisfy KV budget >= required KV >= 0");
             }
             long requests =
-                    maxEngineRequests == 0L
-                            ? 0L
-                            : shortfall(
-                                    Math.max(0L, usage.occupiedRequests - release.requests),
-                                    1L,
-                                    maxEngineRequests,
-                                    0L);
-            if (usage.totalKvTokens == 0L) {
-                return new CapacityDeficit(requests, 0L, 0L);
+                    requestShortfall(
+                                     usage.occupiedRequests , release.requests,
+                                    maxEngineRequests);
+            long running = requestShortfall(usage.runningStreams ,
+                                    release.runningStreams, maxRunningStreamSize);
+            if (maxKvUsagePercent == -1L || usage.totalKvTokens == 0L) {
+                return new CapacityDeficit(requests, running, 0L, 0L);
             }
             return new CapacityDeficit(
-                    requests,
+                    requests, running ,
                     shortfall(
                             usage.reservedKvTokens,
                             requiredKvTokens,
@@ -916,6 +932,7 @@ public class DecodeEndpoint extends WorkerEndpoint {
             if (totalKv < 0L) {
                 throw new IllegalArgumentException("negative KV capacity");
             }
+            if (maxKvUsagePercent == -1L) { return Long.MAX_VALUE; }
             return totalKv / 100L * maxKvUsagePercent + totalKv % 100L * maxKvUsagePercent / 100L;
         }
 
@@ -928,19 +945,31 @@ public class DecodeEndpoint extends WorkerEndpoint {
                             remainingUsed - remainingCapacity, incoming)
                     : Math.max(0L, incoming - (remainingCapacity - remainingUsed));
         }
-    }
+    
+private static long requestShortfall(long used, long released, long limit) {
+            return limit > 0L ? shortfall(Math.max(0L, used - released), 1L, limit, 0L) : 0L;
+        }
+
+public long costMaxRunningSize() {
+            return DecodeCostFormula.resolveMaxRunningSize(maxEngineRequests, maxRunningStreamSize);
+        }
+
+public AdmissionCapacity(long maxEngineRequests, long maxKvUsagePercent) {
+            this(maxEngineRequests, maxKvUsagePercent, -1L);
+        }
+}
 
     /**
      * Separates current KV and request-slot usage for admission checks.
      */
     public record CapacityUsage(
-            long occupiedRequests,
+            long occupiedRequests, long runningStreams ,
             long totalKvTokens,
             long availableKvTokens,
             long reservedKvTokens,
             long kvBudgetUsedTokens) {
         public CapacityUsage {
-            if (occupiedRequests < 0L
+            if (occupiedRequests < 0L || runningStreams < 0L
                     || totalKvTokens < 0L
                     || availableKvTokens < 0L
                     || reservedKvTokens < 0L
@@ -952,17 +981,22 @@ public class DecodeEndpoint extends WorkerEndpoint {
         public long availableKvAfterReservations() {
             return Math.max(0L, availableKvTokens - reservedKvTokens);
         }
-    }
+    
+public CapacityUsage(long occupiedRequests, long totalKvTokens, long availableKvTokens,
+                             long hardReservedKvTokens, long expectedKvUsed) {
+            this(occupiedRequests, 0L, totalKvTokens, availableKvTokens, hardReservedKvTokens, expectedKvUsed);
+        }
+}
 
     /**
      * Capacity released by removing a request: before confirmation, input KV
      * and input plus max output; after confirmation, both use engine-reported KV.
      */
-    public record CapacityRelease(long requests, long requiredKvTokens, long kvBudgetTokens) {
+    public record CapacityRelease(long requests, long runningStreams, long requiredKvTokens, long kvBudgetTokens) {
         public static final CapacityRelease NONE = new CapacityRelease(0L, 0L, 0L);
 
         public CapacityRelease {
-            if (requests < 0L || requiredKvTokens < 0L || kvBudgetTokens < requiredKvTokens) {
+            if (requests < 0L || runningStreams < 0L || runningStreams > requests || requiredKvTokens < 0L || kvBudgetTokens < requiredKvTokens) {
                 throw new IllegalArgumentException("invalid Decode capacity release");
             }
         }
@@ -970,18 +1004,21 @@ public class DecodeEndpoint extends WorkerEndpoint {
         public CapacityRelease plus(CapacityRelease other) {
             return new CapacityRelease(
                     DecodeState.saturatedAddNonNegative(requests, other.requests),
+                    DecodeState.saturatedAddNonNegative(runningStreams, other.runningStreams),
                     DecodeState.saturatedAddNonNegative(requiredKvTokens, other.requiredKvTokens),
                     DecodeState.saturatedAddNonNegative(kvBudgetTokens, other.kvBudgetTokens));
         }
-    }
+    
+public CapacityRelease(long requests, long hardKvTokens, long expectedKvTokens) {
+            this(requests, 0L, hardKvTokens, expectedKvTokens);
+        }
+}
 
     /**
      * Remaining shortages against available KV and the configured KV budget.
      */
-    public record CapacityDeficit(long requests, long requiredKvTokens, long kvBudgetTokens) {
-        public boolean fits() {
-            return requests == 0L && !needsKv();
-        }
+    public record CapacityDeficit(long requests, long runningStreams, long requiredKvTokens, long kvBudgetTokens) {
+        public boolean fits() { return requests == 0L && runningStreams == 0L && !needsKv(); }
 
         public boolean needsKv() {
             return requiredKvTokens > 0L || kvBudgetTokens > 0L;
@@ -990,5 +1027,27 @@ public class DecodeEndpoint extends WorkerEndpoint {
         public long kvTokens() {
             return Math.max(requiredKvTokens, kvBudgetTokens);
         }
+    
+public CapacityDeficit(long requests, long hardKvTokens, long expectedKvTokens) {
+            this(requests, 0L, hardKvTokens, expectedKvTokens);
+        }
+}
+
+public void signalEngineOwnerAvailable(int ownerPriority) {
+        placementAvailability.decodeVictimAvailable(getStatus().topologySnapshot().group(), ownerPriority);
+    }
+
+public EngineDispatchPermit reserveForDispatch(GenerationPin pin, String requestId, long hardKv,
+                                                   long expectedKv, int priority, AdmissionCapacity capacity, long expectedVersion) {
+        requirePinnedGeneration(pin);
+        if (!hasFreshSchedulingStatus()) { return null; }
+        DecodeState.DispatchLease lease = state.reserveForDispatch(requestId, hardKv, expectedKv, priority, capacity, expectedVersion);
+        return lease == null ? null : new EngineDispatchPermit(this, lease.handle(pin.generationId()), lease);
+    }
+
+public ReservationHandle reserve(GenerationPin pin, String requestId, long hardKv, long expectedKv,
+                                     int priority, AdmissionCapacity capacity, long expectedVersion) {
+        requirePinnedGeneration(pin);
+        return state.reserve(requestId, hardKv, expectedKv, priority, true, capacity, expectedVersion);
     }
 }

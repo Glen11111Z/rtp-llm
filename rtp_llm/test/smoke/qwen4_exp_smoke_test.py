@@ -132,7 +132,6 @@ class Qwen4SM120ScenariosTest(unittest.TestCase):
         cls.server = MagaServerManager(
             env_args={
                 "RTP_LLM_STREAM_ASYNC": "1",
-                "LOG_LEVEL": "INFO",
                 "FT_SERVER_TEST": "1",
             },
             role_name="qwen4_sm120_scenarios",
@@ -360,7 +359,9 @@ class Qwen4SM120ScenariosTest(unittest.TestCase):
         self.assert_same_tokens(baseline, warm)
 
         other = self.request("changed_suffix_uncached", second, False)
-        fill = self.request("changed_suffix_cache_fill", second, True, output_tokens=1)
+        fill = self.request(
+            "changed_suffix_cache_fill", second, True, output_tokens=1
+        )
         self.assertEqual(fill["output_ids"][0], other["output_ids"][0][:1])
         reused = self.request("changed_suffix_cache_hit", second, True)
         self.assertGreaterEqual(reused["aux_info"]["reuse_len"], PAGE_SIZE)

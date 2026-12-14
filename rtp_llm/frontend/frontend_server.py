@@ -48,6 +48,7 @@ from rtp_llm.config.model_config import (
     update_stop_words_from_env,
     update_tokenizer_special_tokens,
 )
+from rtp_llm.config.py_config_modules import active_draft_tokens_per_cycle
 from rtp_llm.frontend.frontend_request_metrics import (
     FrontendRequestMetrics,
     FrontendRequestMetricState,
@@ -293,6 +294,9 @@ class FrontendServer(object):
         model_config = ModelFactory.create_model_config(
             model_args=self.py_env_configs.model_args,
             lora_config=self.py_env_configs.lora_config,
+            gen_num_per_cycle=active_draft_tokens_per_cycle(
+                self.py_env_configs.sp_config
+            ),
             kv_cache_config=self.py_env_configs.kv_cache_config,
             profiling_debug_logging_config=self.py_env_configs.profiling_debug_logging_config,
             generate_env_config=self.py_env_configs.generate_env_config,
@@ -1485,7 +1489,9 @@ class FrontendServer(object):
                 async for response in response_generator:
                     end_time = current_time_ms()
                     if request_metrics is not None:
-                        request_metrics.observe(response)
+                        request_metrics.observe(
+                            response, visible_payload=_visible_output_count
+                        )
                     if first_response:
                         first_response = False
                         if trace_state is not None and is_streaming:

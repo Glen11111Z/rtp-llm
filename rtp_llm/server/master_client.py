@@ -5,7 +5,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import grpc
 import grpc.aio
@@ -40,7 +40,11 @@ from rtp_llm.metrics import kmonitor
 from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics
 from rtp_llm.server.host_service import HostService
 from rtp_llm.server.mm_cache_metadata import MAX_METADATA_BYTES, metadata_from_proto
-from rtp_llm.server.request_headers import dashscope_greennet_metadata
+from rtp_llm.server.request_headers import (
+    EXPECTED_MAX_TTL_HEADER,
+    REQUEST_READY_TIME_HEADER,
+    dashscope_greennet_metadata,
+)
 from rtp_llm.server.worker_status import _coerce_role_type
 from rtp_llm.telemetry import attributes as trace_attrs
 from rtp_llm.telemetry import start_client_span
@@ -287,6 +291,12 @@ class MasterClient:
                 e.details(),
                 elapsed,
             )
+            if e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
+                raise FtRuntimeException(
+                    exception_type=ExceptionType.RESOURCE_EXHAUSTED,
+                    message=e.details() or "FlexLB schedule capacity exhausted",
+                    admission_reject_reason=AdmissionRejectReason.RESOURCE_EXHAUSTED,
+                ) from e
             if e.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
                 if not request_pb.vit_route_only:
                     await self._best_effort_cancel(
@@ -338,14 +348,31 @@ class MasterClient:
                 exc_info=True,
             )
 
+    @staticmethod
+    def _rejected_without_generate_input(response) -> bool:
+        return (
+            (
+                response.code == ExceptionType.MASTER_GENERATE_INPUT_REQUIRED
+                or (
+                    response.code == ExceptionType.MASTER_INVALID_REQUEST
+                    and response.error_message
+                    == "missing serialized generate_input for batch dispatch"
+                )
+            )
+            and not response.success
+            and not response.enqueued_by_master
+            and not response.server_status
+            and not response.HasField("lifecycle")
+        )
+
     async def get_backend_role_addrs(
         self,
         block_cache_keys: list[int],
         cache_key_block_size: int,
         input: GenerateInput,
         request_id: int,
-        input_pb: Optional["GenerateInputPB"] = None,
         *,
+        input_pb_factory: Optional[Callable[[], "GenerateInputPB"]] = None,
         cache_affinity_keys: Optional[List[str]] = None,
         selected_vit: Optional[Dict[str, Any]] = None,
         seq_len: Optional[int] = None,
@@ -358,7 +385,10 @@ class MasterClient:
         request_id is frontend-generated and only used for logging.
         Only connection_failed triggers slave retry and domain fallback.
         """
-        master_addr = self.host_service.get_master_addr() if self.host_service else None
+        host_service = self.host_service
+        if not host_service:
+            return FlexlbResponse.connection_failed_response()
+        master_addr = host_service.get_master_addr()
         if not master_addr:
             return FlexlbResponse.connection_failed_response()
 
@@ -381,6 +411,12 @@ class MasterClient:
         gc = input.generate_config
         api_key = self._extract_api_key(input)
         priority = self._extract_priority(input)
+        expected_max_ttl_ms = self._extract_positive_int_header(
+            input, EXPECTED_MAX_TTL_HEADER
+        )
+        request_ready_time_ms = self._extract_positive_int_header(
+            input, REQUEST_READY_TIME_HEADER
+        )
         request_pb = FlexlbScheduleRequestPB(
             request_id=request_id,
             block_cache_keys=block_cache_keys,
@@ -395,6 +431,10 @@ class MasterClient:
             cache_key_block_size=cache_key_block_size,
             priority=priority,
         )
+        if expected_max_ttl_ms > 0:
+            request_pb.expected_max_ttl_ms = expected_max_ttl_ms
+        if request_ready_time_ms > 0:
+            request_pb.request_ready_time_ms = request_ready_time_ms
         request_pb.cache_affinity_keys.extend(cache_affinity_keys or [])
         request_pb.vit_route_only = vit_only
         if selected_vit is not None:
@@ -412,12 +452,54 @@ class MasterClient:
                     setattr(request_pb.selected_vit, name, value)
         if vit_only:
             timeout_s = min(timeout_s, 0.5) if timeout_s is not None else 0.5
-        if input_pb is not None and not vit_only:
-            request_pb.generate_input = input_pb.SerializeToString()
+        request_with_input = None
 
-        response = await self._send_schedule_request(
-            master_addr, request_pb, timeout_s, request_id
-        )
+        def with_generate_input():
+            nonlocal request_with_input
+            if request_with_input is None:
+                request_with_input = FlexlbScheduleRequestPB()
+                request_with_input.CopyFrom(request_pb)
+                request_with_input.generate_input = (
+                    input_pb_factory().SerializeToString()
+                )
+            return request_with_input
+
+        async def send_to(addr):
+            if vit_only or input_pb_factory is None:
+                return await self._send_schedule_request(
+                    addr, request_pb, timeout_s, request_id
+                )
+            if not host_service.can_omit_generate_input(addr):
+                return await self._send_schedule_request(
+                    addr, with_generate_input(), timeout_s, request_id
+                )
+            started_at = time.monotonic()
+            response = await self._send_schedule_request(
+                addr, request_pb, timeout_s, request_id
+            )
+            if response is None or not self._rejected_without_generate_input(response):
+                return response
+            full_request = with_generate_input()
+            remaining_s = (
+                None
+                if timeout_s is None
+                else timeout_s - (time.monotonic() - started_at)
+            )
+            if remaining_s is not None and remaining_s <= 0:
+                raise FtRuntimeException(
+                    ExceptionType.DEADLINE_EXCEEDED, "FlexLB schedule deadline exceeded"
+                )
+            response = await self._send_schedule_request(
+                addr, full_request, remaining_s, request_id
+            )
+            if response is None:
+                raise FtRuntimeException(
+                    ExceptionType.RPC_FINISH_FAILED,
+                    "FlexLB schedule transport failed after resending GenerateInput",
+                )
+            return response
+
+        response = await send_to(master_addr)
 
         if response is None and slave_addr:
             route_logger.info(
@@ -425,9 +507,7 @@ class MasterClient:
                 slave_addr,
                 request_id,
             )
-            response = await self._send_schedule_request(
-                slave_addr, request_pb, timeout_s, request_id
-            )
+            response = await send_to(slave_addr)
 
         if response is None:
             return FlexlbResponse.connection_failed_response()
@@ -539,6 +619,21 @@ class MasterClient:
             if qos_priority is not None and qos_priority > 0:
                 return qos_priority
         return 50
+
+    @staticmethod
+    def _extract_positive_int_header(input: GenerateInput, header_name: str) -> int:
+        """Extract a positive integer from GenerateInput.headers; returns 0 if unset."""
+        headers = input.headers
+        if not headers:
+            return 0
+        value = headers.get(header_name)
+        if value is None:
+            return 0
+        try:
+            parsed = int(str(value).strip())
+        except (TypeError, ValueError):
+            return 0
+        return parsed if parsed > 0 else 0
 
     async def get_vit_cache_metadata(
         self, address: RoleAddr, keys: List[str], input: Optional[GenerateInput] = None

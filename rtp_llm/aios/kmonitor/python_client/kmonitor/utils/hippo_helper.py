@@ -4,6 +4,16 @@ import socket
 from typing import Dict, Optional
 
 
+_CLUSTER_ENV_KEYS = (
+    "SHENNONG_TAG_CLUSTER",
+    "HIPPO_CLUSTER",
+    "HIPPO_CLUSTER_NAME",
+    "CLUSTER_NAME",
+    "TAG_DEPLOYMENT_NAME",
+    "SIGMA_APP_SITE",
+)
+
+
 class HippoHelper:
     HIPPO_FUSE_PORT = "HIPPO_FUSE_PORT"
     host_ip = os.environ.get("HIPPO_SLAVE_IP", "")
@@ -42,18 +52,28 @@ class HippoHelper:
         return HippoHelper.role != ""
 
     @staticmethod
+    def get_cluster() -> str:
+        for env_name in _CLUSTER_ENV_KEYS:
+            value = os.environ.get(env_name, "").strip()
+            if value and value.lower() != "unknown":
+                return value
+        return ""
+
+    @staticmethod
     def get_hippo_tags() -> Dict[str, str]:
-        return (
-            {
-                "host_ip": HippoHelper.host_ip,
-                "container_ip": HippoHelper.container_ip,
-                "hippo_role": HippoHelper.role,
-                "hippo_app": HippoHelper.app,
-                "hippo_group": HippoHelper.group,
-            }
-            if HippoHelper.is_hippo_env()
-            else {}
-        )
+        if not HippoHelper.is_hippo_env():
+            return {}
+        tags = {
+            "host_ip": HippoHelper.host_ip,
+            "container_ip": HippoHelper.container_ip,
+            "hippo_role": HippoHelper.role,
+            "hippo_app": HippoHelper.app,
+            "hippo_group": HippoHelper.group,
+        }
+        cluster = HippoHelper.get_cluster()
+        if cluster:
+            tags["cluster"] = cluster
+        return tags
 
     @staticmethod
     def host_fuse_port() -> Optional[str]:

@@ -13,7 +13,13 @@ py_library(
         "@rtp_llm//:using_rocm": [":aiter_gdr_decode_padding_source"],
         "//conditions:default": [],
     }),
-    deps = [":common"] + select({
+    deps = [
+        ":common",
+        "//rtp_llm:torch",
+    ] + triton_deps(["triton"]) + select({
+        "@//:using_cuda": ["//rtp_llm:triton"],
+        "//conditions:default": [],
+    }) + select({
         "@rtp_llm//:using_rocm": [
             requirement_gpu_rocm("amd-aiter"),
             requirement_gpu_rocm("flydsl"),
@@ -32,13 +38,17 @@ genrule(
 )
 
 py_library(
-    name = "kimi_kda",
-    srcs = glob(["kimi_kda/*.py"]),
+    name = "kda",
+    srcs = glob(["kda/*.py"]),
     deps = [
         ":autotune_cache",
         ":common",
         ":fla",
-    ],
+        "//rtp_llm:torch",
+    ] + triton_deps(["triton"]) + select({
+        "@//:using_cuda": ["//rtp_llm:triton"],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"]
 )
 
@@ -46,6 +56,8 @@ py_library(
     name = "causal_conv1d",
     srcs = glob(["causal_conv1d/*.py"]),
     deps = [
+        ":fla",
+        "//rtp_llm:flash-linear-attention",
         "//rtp_llm:numpy",
         "//rtp_llm:torch",
     ] + triton_deps(["triton"]) + select({
@@ -58,7 +70,13 @@ py_library(
 py_library(
     name = "moe",
     srcs = glob(["moe/*.py"]),
-    deps = ["//rtp_llm/models_py:utils"],
+    deps = [
+        "//rtp_llm:torch",
+        "//rtp_llm/models_py:utils",
+    ] + triton_deps(["triton"]) + select({
+        "@//:using_cuda": ["//rtp_llm:triton"],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"],
 )
 
@@ -75,12 +93,26 @@ py_library(
 py_library(
     name = "common",
     srcs = glob(["common/*.py"]),
+    deps = [
+        "//rtp_llm:torch",
+        "//rtp_llm/models_py:utils",
+    ] + triton_deps(["triton"]) + select({
+        "@//:using_cuda": ["//rtp_llm:triton"],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"]
 )
 
 py_library(
     name = "sparse_mla",
     srcs = glob(["sparse_mla/*.py"]),
+    deps = [
+        "//rtp_llm:torch",
+        "//rtp_llm/models_py/distributed:collective_torch",
+    ] + triton_deps(["triton"]) + select({
+        "@//:using_cuda": ["//rtp_llm:triton"],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"]
 )
 
@@ -95,18 +127,49 @@ py_library(
 )
 
 py_library(
+    name = "fast_launch",
+    srcs = ["fast_launch.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "mla",
+    srcs = glob(["mla/*.py"]),
+    deps = ["//rtp_llm:torch"] + triton_deps(["triton"]) + select({
+        "@//:using_cuda": ["//rtp_llm:triton"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "kimi_k3",
+    srcs = glob(["kimi_k3/*.py"]),
+    deps = [
+        "//rtp_llm:torch",
+        "//rtp_llm/models_py:utils",
+    ] + triton_deps(["triton"]) + select({
+        "@//:using_cuda": ["//rtp_llm:triton"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+py_library(
     name = "triton_kernels",
-    srcs = ["legacy_fp8_indexer_score.py", "linear_replay.py"],
+    srcs = ["fast_launch.py", "legacy_fp8_indexer_score.py", "linear_replay.py"],
     deps = [
         ":attention",
         ":autotune_cache",
         ":fla",
-        ":kimi_kda",
+        ":kda",
         ":causal_conv1d",
         ":moe",
         ":common",
+        ":kimi_k3",
         ":gated_residual",
         ":sparse_mla",
+        ":mla",
     ] + triton_deps(["triton"]),
     visibility = ["//visibility:public"]
 )

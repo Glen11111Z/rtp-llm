@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/GroupSet.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/metrics/BlockTreeCacheMetricsReporter.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
@@ -37,26 +36,36 @@ WatermarkEvictionStrategy::WatermarkEvictionStrategy(Tier                       
     watermark_rounds_(group_set_count),
     watermark_triggered_(group_set_count) {}
 
-size_t WatermarkEvictionStrategy::batchSizeWithoutPending(size_t block_bytes) const {
-    if (limits_.max_pending_bytes == 0 || block_bytes == 0) {
-        return limits_.max_descriptors_per_batch;
+void WatermarkEvictionStrategy::updatePending(const GroupSet& group_set, size_t descriptor_count, bool reserve) {
+    auto&        count = watermark_rounds_[group_set.groupSetId()].pending_count;
+    const auto   bytes = static_cast<unsigned __int128>(group_set.blockWriteBytes(target_)) * descriptor_count;
+    if (reserve) {
+        pending_bytes_ += bytes;
+        count += descriptor_count;
+    } else {
+        RTP_LLM_CHECK(count >= descriptor_count && bytes <= pending_bytes_);
+        pending_bytes_ -= bytes;
+        count -= descriptor_count;
     }
-    const size_t blocks = std::max<size_t>(1, limits_.max_pending_bytes / block_bytes);
-    return std::min(limits_.max_descriptors_per_batch, blocks);
 }
 
-void WatermarkEvictionStrategy::updatePending(const GroupSet& group_set, bool reserve) {
-    auto&        count = watermark_rounds_[group_set.groupSetId()].pending_count;
-    const size_t bytes = limits_.max_pending_bytes == 0 ? 0 : group_set.evictionBlockBytes();
-    if (reserve) {
-        RTP_LLM_CHECK(bytes <= std::numeric_limits<size_t>::max() - pending_bytes_);
-        pending_bytes_ += bytes;
-        ++count;
-    } else {
-        RTP_LLM_CHECK(count > 0 && bytes <= pending_bytes_);
-        pending_bytes_ -= bytes;
-        --count;
-    }
+void WatermarkEvictionStrategy::recordAdmission(const GroupSet& group_set, size_t count) {
+    if (limits_.write_mib_per_sec == 0)
+        return;
+    constexpr size_t                         bytes_per_mib = 1024 * 1024;
+    const std::chrono::duration<long double> delay{static_cast<long double>(group_set.blockWriteBytes(target_)) * count
+                                                   / bytes_per_mib / limits_.write_mib_per_sec};
+    const auto                               now = Clock::now();
+    next_admission_                              = delay >= Clock::time_point::max() - now ? Clock::time_point::max() :
+                                                                                             now + std::chrono::ceil<Clock::duration>(delay);
+}
+
+std::optional<WatermarkEvictionStrategy::Clock::time_point> WatermarkEvictionStrategy::nextAdmissionTime() const {
+    // Admit a whole batch while less than 100 ms of configured write volume is pending.
+    const auto watermark_bytes = static_cast<unsigned __int128>(limits_.write_mib_per_sec) * 1024 * 1024 / 10;
+    if (pending_bytes_ < watermark_bytes)
+        return next_admission_;
+    return std::nullopt;
 }
 
 bool WatermarkEvictionStrategy::startWatermark(size_t group_set_id, std::optional<TierWatermark> watermark) {
@@ -70,6 +79,7 @@ bool WatermarkEvictionStrategy::startWatermark(size_t group_set_id, std::optiona
 
 void WatermarkEvictionStrategy::stopWatermark(size_t group_set_id) {
     watermark_rounds_[group_set_id].watermark.reset();
+    watermark_rounds_[group_set_id].waiting_for_bandwidth = false;
 }
 
 void WatermarkEvictionStrategy::finishTransferRound(const GroupSet& group_set) {
@@ -92,26 +102,28 @@ void WatermarkEvictionStrategy::finishWatermarkRound(const GroupSet& group_set) 
 
 size_t
 WatermarkEvictionStrategy::transferBatchSize(const GroupSet& group_set, size_t required, bool& waiting_for_budget) {
-    const size_t group_set_id = group_set.groupSetId();
-    auto&        round        = watermark_rounds_[group_set_id];
+    const size_t group_set_id   = group_set.groupSetId();
+    auto&        round          = watermark_rounds_[group_set_id];
+    round.waiting_for_bandwidth = false;
     if (required == 0) {
         round.freed_blocks_while_waiting = false;
         finishWatermarkRound(group_set);
         return 0;
     }
     if (waiting_for_budget) {
+        round.waiting_for_bandwidth = true;
         return 0;
     }
-    const size_t batch_limit = evictionBatchSize(group_set, required);
-    if (batch_limit != 0) {
+    const size_t batch_limit = evictionBatchSize(required);
+    const auto next = nextAdmissionTime();
+    if (!limits_.write_mib_per_sec || (next && Clock::now() >= *next)) {
         round.freed_blocks_while_waiting = false;
         return batch_limit;
     }
-    next_evict_group_set_id_ = group_set_id;
-    waiting_for_budget       = true;
-    return round.freed_blocks_while_waiting ?
-               0 :
-               std::min(required, batchSizeWithoutPending(group_set.evictionBlockBytes()));
+    next_evict_group_set_id_    = group_set_id;
+    waiting_for_budget          = true;
+    round.waiting_for_bandwidth = true;
+    return round.freed_blocks_while_waiting ? 0 : batch_limit;
 }
 
 size_t WatermarkEvictionStrategy::transferBatchSizeAfterDrop(const GroupSet&            group_set,
@@ -146,13 +158,14 @@ void WatermarkEvictionStrategy::finishTransferBatchScheduling(const GroupSet& gr
 
 size_t WatermarkEvictionStrategy::computeWatermarkEvictCount(
     const GroupSet& group_set, const std::unordered_map<IBlockPool*, size_t>& pending_release_counts) {
-    const auto  group_set_id   = group_set.groupSetId();
-    auto&       round          = watermark_rounds_[group_set_id];
-    const auto& watermark      = *round.watermark;
-    bool        has_pending    = false;
-    bool        high_reached   = false;
-    size_t      required_count = 0;
-    const auto  inspect        = [&](IBlockPool* pool) {
+    const auto  group_set_id              = group_set.groupSetId();
+    auto&       round                     = watermark_rounds_[group_set_id];
+    const auto& watermark                 = *round.watermark;
+    bool        has_pending               = false;
+    bool        high_reached              = false;
+    size_t      required_count            = 0;
+    size_t      selected_pool_evict_count = 0;
+    const auto  inspect                   = [&](IBlockPool* pool, size_t member) {
         const auto   pending       = pending_release_counts.find(pool);
         const size_t pending_count = pending == pending_release_counts.end() ? 0 : pending->second;
         const size_t used          = pool->usedBlocksNum();
@@ -174,17 +187,22 @@ size_t WatermarkEvictionStrategy::computeWatermarkEvictCount(
             static_cast<size_t>(std::ceil(static_cast<double>(total) * watermark.high_ratio));
         const size_t low_used_blocks =
             static_cast<size_t>(std::floor(static_cast<double>(total) * watermark.low_ratio));
-        has_pending  = has_pending || pending_count != 0;
-        high_reached = high_reached || effective_used >= high_used_blocks;
-        required_count =
-            std::max(required_count, effective_used > low_used_blocks ? effective_used - low_used_blocks : 0);
+        has_pending                   = has_pending || pending_count != 0;
+        const bool   high             = effective_used >= high_used_blocks;
+        const size_t pool_evict_count = effective_used > low_used_blocks ? effective_used - low_used_blocks : 0;
+        if ((high && !high_reached) || (high == high_reached && pool_evict_count > selected_pool_evict_count)) {
+            round.device_member       = member;
+            selected_pool_evict_count = pool_evict_count;
+        }
+        high_reached   = high_reached || high;
+        required_count = std::max(required_count, pool_evict_count);
     };
     if (source_ == Tier::DEVICE) {
-        for (const auto& pool : group_set.devicePools()) {
-            inspect(pool.get());
+        for (size_t i = 0; i < group_set.devicePools().size(); ++i) {
+            inspect(group_set.devicePools()[i].get(), i);
         }
     } else if (auto* pool = group_set.hostOrDiskPool(source_)) {
-        inspect(pool);
+        inspect(pool, 0);
     }
     if (required_count == 0 && !has_pending) {
         watermark_triggered_[group_set_id] = false;
@@ -211,16 +229,8 @@ bool WatermarkEvictionStrategy::finishBatchDrop(const GroupSet& group_set, const
     return false;
 }
 
-size_t WatermarkEvictionStrategy::evictionBatchSize(const GroupSet& group_set, size_t required) const {
-    if (target_ == Tier::NONE) {
-        return std::min(required, limits_.max_descriptors_per_batch);
-    }
-    const size_t bytes = group_set.evictionBlockBytes();
-    if (pending_bytes_ == 0 || bytes == 0) {
-        return std::min(required, batchSizeWithoutPending(bytes));
-    }
-    const size_t available = limits_.max_pending_bytes - std::min(limits_.max_pending_bytes, pending_bytes_);
-    return std::min({required, limits_.max_descriptors_per_batch, available / bytes});
+size_t WatermarkEvictionStrategy::evictionBatchSize(size_t required) const {
+    return std::min(required, limits_.max_descriptors_per_batch);
 }
 
 std::unique_ptr<WatermarkEvictionStrategy>
@@ -232,10 +242,9 @@ WatermarkEvictionStrategy::create(Tier                                 tier,
     if (target == Tier::NONE && !config.usesWatermark(tier)) {
         return nullptr;
     }
-    const size_t              pending_bytes = tier == Tier::DEVICE ? config.device_evict_max_pending_bytes :
-                                              tier == Tier::HOST   ? config.host_evict_max_pending_bytes :
-                                                                     0;
-    const EvictionBatchLimits limits{pending_bytes, config.max_descriptors_per_transfer_batch};
+    const size_t rate = target == Tier::HOST ? config.device_evict_mib_per_sec :
+                        target == Tier::DISK ? config.host_evict_mib_per_sec : 0;
+    const EvictionBatchLimits limits{rate, config.max_descriptors_per_transfer_batch};
     return std::make_unique<WatermarkEvictionStrategy>(tier, target, limits, group_set_count, metrics);
 }
 

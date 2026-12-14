@@ -94,6 +94,10 @@ bool RpcMetrics::init(kmonitor::MetricsGroupManager* manager) {
 
     REGISTER_GAUGE_MUTABLE_METRIC(prepare_generate_context_rt_us_metric, "rtp_llm_rpc_prepare_generate_context_rt_us");
     REGISTER_GAUGE_MUTABLE_METRIC(allocate_resource_rt_us_metric, "rtp_llm_rpc_allocate_resource_rt_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(prefill_first_token_to_decode_enqueue_us_metric,
+                                  "rtp_llm_p2p_connector_prefill_first_token_to_decode_enqueue_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(decode_kv_complete_to_second_token_commit_us_metric,
+                                  "rtp_llm_p2p_connector_decode_kv_complete_to_second_token_commit_us");
     REGISTER_GAUGE_MUTABLE_METRIC(load_cache_from_prefill_rt_us_metric, "rtp_llm_rpc_load_cache_from_prefill_rt_us");
     REGISTER_GAUGE_MUTABLE_METRIC(local_generate_rt_us_metric, "rtp_llm_rpc_local_generate_rt_us");
     REGISTER_GAUGE_MUTABLE_METRIC(load_cache_min_rt_us_metric, "rtp_llm_rpc_load_cache_min_rt_us");
@@ -205,6 +209,14 @@ void RpcMetrics::report(const kmonitor::MetricsTags* tags, RpcMetricsCollector* 
     REPORT_GAUGE(prepare_generate_context_rt_us);
     REPORT_GAUGE(allocate_resource_rt_us);
     REPORT_GAUGE(load_cache_from_prefill_rt_us);
+    if (collector->prefill_first_token_to_decode_enqueue_us) {
+        RTP_REPORT_MUTABLE_METRIC(prefill_first_token_to_decode_enqueue_us_metric,
+                                  *collector->prefill_first_token_to_decode_enqueue_us);
+    }
+    if (collector->decode_kv_complete_to_second_token_commit_us) {
+        RTP_REPORT_MUTABLE_METRIC(decode_kv_complete_to_second_token_commit_us_metric,
+                                  *collector->decode_kv_complete_to_second_token_commit_us);
+    }
     REPORT_GAUGE(local_generate_rt_us);
     REPORT_GAUGE(load_cache_min_rt_us);
     REPORT_GAUGE(load_cache_max_rt_us);

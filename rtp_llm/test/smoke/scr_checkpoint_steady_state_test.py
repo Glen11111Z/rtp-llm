@@ -2,6 +2,7 @@
 
 import json
 import os
+import socket
 import unittest
 from pathlib import Path
 
@@ -12,6 +13,12 @@ from rtp_llm.test.smoke.scr_checkpoint_probe import (
     kv_backing_snapshot,
 )
 from rtp_llm.test.utils.maga_server_manager import MagaServerManager
+
+
+def _unused_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
 
 class ScrCheckpointSteadyStateTest(unittest.TestCase):
@@ -26,13 +33,18 @@ class ScrCheckpointSteadyStateTest(unittest.TestCase):
         output.mkdir(parents=True, exist_ok=True)
         barrier = CheckpointBarrier()
         self.addCleanup(barrier.close)
+        closed_flume_port = _unused_loopback_port()
         server = MagaServerManager(
             env_args={
                 "SCR_ENABLE": "1",
                 "SCR_PHASE": "checkpoint",
                 "RTPLLM_ENABLE_SCR": "1",
                 "HIPPO_ROLE_SHORT_NAME": "scr_kmonitor_negative",
-                "HIPPO_SLAVE_IP": "203.0.113.1",  # Reserved example IP, not a real Flume endpoint.
+                # Closed loopback port fails fast with ECONNREFUSED instead of
+                # stalling on blackhole SYN retransmits or hitting host Flume :4141.
+                "HIPPO_SLAVE_IP": f"127.0.0.1:{closed_flume_port}",
+                "kmonitorSinkAddress": "127.0.0.1",
+                "kmonitorPort": str(closed_flume_port),
                 "SCR_TEST_BARRIER_SOCKET": barrier.path,
             },
             role_name="scr_checkpoint",
@@ -80,7 +92,7 @@ class ScrCheckpointSteadyStateTest(unittest.TestCase):
                             "top_p": 1.0,
                         },
                     },
-                    timeout=60,
+                    timeout=180,
                 )
                 (output / "scr_release_response.txt").write_text(response.text)
                 response.raise_for_status()

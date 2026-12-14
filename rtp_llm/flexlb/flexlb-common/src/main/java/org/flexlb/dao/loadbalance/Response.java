@@ -1,6 +1,7 @@
 package org.flexlb.dao.loadbalance;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.Data;
 
@@ -8,6 +9,14 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.flexlb.dao.route.RoleType;
+
+import lombok.Setter;
+
+import lombok.AccessLevel;
+
+import com.fasterxml.jackson.annotation.JsonIgnore;
+
 
 /**
  * Builds frontend scheduling results with consistent error details and selected worker metadata.
@@ -35,6 +44,10 @@ public class Response {
 
     @JsonProperty("enqueued_by_master")
     private boolean enqueuedByMaster = false;
+
+    @JsonProperty("requires_generate_input")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Boolean requiresGenerateInput;
 
     @JsonProperty("worker_summary")
     private Map<String, WorkerRoleSummary> workerSummary;
@@ -72,14 +85,15 @@ public class Response {
         copy.realMasterHost = source.realMasterHost;
         copy.queueLength = source.queueLength;
         copy.enqueuedByMaster = source.enqueuedByMaster;
+        copy.requiresGenerateInput = source.requiresGenerateInput;
         if (source.workerSummary != null) {
             copy.workerSummary = new LinkedHashMap<>();
-            source.workerSummary.forEach(
-                    (role, summary) ->
-                            copy.workerSummary.put(role, WorkerRoleSummary.copyOf(summary)));
+            source.workerSummary.forEach((role, summary) ->
+                    copy.workerSummary.put(role, WorkerRoleSummary.copyOf(summary)));
         }
         copy.ready = source.ready;
         copy.admissionRejectReason = source.admissionRejectReason;
+        copy.exhaustedRole = source.exhaustedRole;
         return copy;
     }
 
@@ -165,4 +179,15 @@ public class Response {
             return copy;
         }
     }
+
+public Response withExhaustedRole(RoleType role) {
+        if (code == StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode()) {
+            exhaustedRole = role;
+        }
+        return this;
+    }
+
+@JsonIgnore
+    @Setter(AccessLevel.NONE)
+    private RoleType exhaustedRole;
 }

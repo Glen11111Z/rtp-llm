@@ -556,6 +556,7 @@ class AnthropicTranslatorTest(TestCase):
         )
         oai = translate_anthropic_request(count_req)
         self.assertEqual((oai.max_tokens, oai.parallel_tool_calls), (None, False))
+        self.assertIsNone(oai.top_p)
         self.assertEqual(
             [m.role for m in oai.messages],
             [

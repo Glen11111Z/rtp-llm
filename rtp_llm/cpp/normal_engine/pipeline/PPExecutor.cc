@@ -162,10 +162,18 @@ void PPExecutor::asyncSendPlan(const torch::Tensor& plan_payload, PPTickets& tic
     asyncSendObject(plan_payload, tickets);
 }
 
+void PPExecutor::validateCachePayloadOrder(const GptModelInputs& model_input) const {
+    if (cache_manager_ && !model_input.skip_run) {
+        RTP_LLM_CHECK_WITH_INFO(model_input.kv_cache_group_tags == cache_manager_->cacheConfig().groupTags(),
+                                "PP cache payload group order differs from the request cache configuration");
+    }
+}
+
 PPExecutionPlan PPExecutor::receivePlan(torch::Tensor& plan_payload) {
     RTP_LLM_PROFILE_SCOPE("executor.pp.recv_plan");
     plan_payload = receiveObject();
     auto plan    = pp_serialization::deserializePlan(plan_payload);
+    validateCachePayloadOrder(plan.model_input);
     if (plan.model_input.shutdown) {
         RTP_LLM_LOG_INFO("received pipeline shutdown sentinel from previous stage");
     }
@@ -256,9 +264,6 @@ void PPExecutor::validateConfig(const EngineInitParams& params) const {
     const char* stream_async = std::getenv("RTP_LLM_STREAM_ASYNC");
     RTP_LLM_CHECK_WITH_INFO(stream_async == nullptr || std::strcmp(stream_async, "1") != 0,
                             "pipeline parallelism does not support RTP_LLM_STREAM_ASYNC=1");
-    const char* device_input = std::getenv("RTP_LLM_DEVICE_INPUT");
-    RTP_LLM_CHECK_WITH_INFO(device_input == nullptr || std::strcmp(device_input, "1") != 0,
-                            "pipeline parallelism does not support RTP_LLM_DEVICE_INPUT=1");
     RTP_LLM_CHECK_WITH_INFO(!parallelism_config.use_ub_comm,
                             "pipeline parallelism does not support user-buffer communication");
 
@@ -342,7 +347,7 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
     GptModelInitParams model_init_params(
         {params.gpt_weights,
          genModelDescription(params.model_config_, params.parallelism_config, params.eplb_config, params.moe_config),
-         cache_manager_ ? std::make_optional(cache_manager_->getMainModelGroupedCacheLayerLayout()) : std::nullopt,
+         cache_manager_ ? std::make_optional(cache_manager_->getGroupedCacheLayerLayout(params.model_id)) : std::nullopt,
          params.model_id,
          params.parallelism_config,
          params.hw_kernel_config,
@@ -353,8 +358,9 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
          params.model_config_.max_seq_len,
          params.model_config_.hidden_size,
          cache_manager_,
-         std::nullopt,
          params.model_config_.hc_mult});
+    model_init_params.layer_offset =
+        stageLayerRange(parallelism_config_, parallelism_config_.pp_rank, params.model_config_.num_layers).begin;
     model_init_params.owns_py_model    = !warm_up_;
     model_init_params.metrics_reporter = metrics_reporter_;
 
@@ -380,7 +386,7 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
             draft_vocab_size_ = draft_params->model_config_.vocab_size;
             std::optional<GroupedCacheLayerLayout> draft_cache_layer_layout;
             if (cache_manager_) {
-                draft_cache_layer_layout = cache_manager_->getMTPModuleGroupedCacheLayerLayout(0);
+                draft_cache_layer_layout = cache_manager_->getGroupedCacheLayerLayout(draft_params->model_id);
             }
 
             GptModelInitParams draft_init_params({draft_params->gpt_weights,
@@ -399,9 +405,12 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
                                                   draft_params->model_config_.max_seq_len,
                                                   draft_params->model_config_.hidden_size,
                                                   cache_manager_,
-                                                  std::make_optional(0),
                                                   draft_params->model_config_.hc_mult});
             draft_init_params.metrics_reporter = metrics_reporter_;
+
+            if (cache_manager_ && model_init_params.kv_cache_layer_layout.has_value()) {
+                mtp::prepareTargetTopkBus(params.py_sp_model, *model_init_params.kv_cache_layer_layout);
+            }
 
             if (!params.py_sp_model.is_none()) {
                 RTP_LLM_LOG_INFO("init PP executor with python draft model");
@@ -435,40 +444,22 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
             } else {
                 RTP_LLM_LOG_WARNING("py_sp_model is None — draft model will not be initialized (test mode)");
             }
-            /** Runtime uses active module 0. */
-            break;
+            break;  // Only the first draft module is active.
         }
         const auto& draft_weights = propose_params->getEngineInitParams().gpt_weights;
+        const auto& draft_config  = propose_params->getEngineInitParams().model_config_;
         d2t_map_                  = draft_model_ ? draft_model_->weights_.d2t_map : draft_weights.d2t_map;
         if (is_dspark_ && role_type_ != RoleType::PREFILL) {
-            dspark_markov_w1_ = draft_weights.dspark_markov_w1;
-            dspark_markov_w2_ = draft_weights.dspark_markov_w2;
-            RTP_LLM_CHECK_WITH_INFO(dspark_markov_w1_.defined() && dspark_markov_w2_.defined(),
-                                    "PP DSpARK requires markov_w1 and markov_w2 weights");
-            const int64_t padded_draft_vocab_size = (static_cast<int64_t>(draft_vocab_size_) + 127) / 128 * 128;
-            RTP_LLM_CHECK_WITH_INFO(dspark_markov_w1_.is_cuda() && dspark_markov_w2_.is_cuda()
-                                        && dspark_markov_w1_.dim() == 2 && dspark_markov_w2_.dim() == 2
-                                        && dspark_markov_w1_.size(1) == dspark_markov_w2_.size(1)
-                                        && dspark_markov_w1_.size(0) >= params.model_config_.vocab_size
-                                        && dspark_markov_w2_.size(0) >= static_cast<int64_t>(draft_vocab_size_)
-                                        && dspark_markov_w2_.size(0) <= padded_draft_vocab_size
-                                        && dspark_markov_w1_.scalar_type() == dspark_markov_w2_.scalar_type(),
-                                    "PP DSpARK Markov weights must be CUDA [target_vocab,rank] and "
-                                    "[draft_vocab,rank] tensors with matching rank and dtype");
-            dspark_markov_w2_ = dspark_markov_w2_.narrow(0, 0, static_cast<int64_t>(draft_vocab_size_));
-            if (draft_vocab_size_ != static_cast<size_t>(params.model_config_.vocab_size)) {
-                RTP_LLM_CHECK_WITH_INFO(d2t_map_.defined() && d2t_map_.is_cuda() && d2t_map_.dim() == 1
-                                            && d2t_map_.scalar_type() == torch::kInt64
-                                            && d2t_map_.numel() == static_cast<int64_t>(draft_vocab_size_),
-                                        "reduced-vocabulary PP DSpARK requires a CUDA int64 d2t map");
-                const auto d2t_min = d2t_map_.min().item<int64_t>();
-                const auto d2t_max = d2t_map_.max().item<int64_t>();
-                RTP_LLM_CHECK_WITH_INFO(d2t_min >= 0 && d2t_max < params.model_config_.vocab_size,
-                                        "PP DSpARK d2t target ids must be in [0,%ld), got range [%ld,%ld]",
-                                        params.model_config_.vocab_size,
-                                        d2t_min,
-                                        d2t_max);
-            }
+            dspark_runtime_ = speculative::prepareDSparkMarkovWeights(
+                draft_weights,
+                params.gpt_weights,
+                d2t_map_,
+                parallelism_config_,
+                static_cast<size_t>(params.model_config_.vocab_size),
+                draft_vocab_size_,
+                draft_config.layernorm_eps);
+            dspark_markov_w1_ = dspark_runtime_.markov_w1;
+            dspark_markov_w2_ = dspark_runtime_.markov_w2;
         }
         speculative_sampler_ = std::make_unique<speculative::SpeculativeSampler>(d2t_map_, propose_step_);
         if (!is_dspark_) {
@@ -834,7 +825,7 @@ void PPExecutor::broadcastPostRejectionInputs(GptModelInputs& draft_input) {
 
 GptModelOutputs PPExecutor::forwardDraftModel(ModelBase& draft_model, GptModelInputs& draft_input) {
     if (cache_manager_) {
-        mtp::applyCacheStrideToModelInput(draft_input, cache_manager_->getMTPModuleCacheConfig(0));
+        mtp::applyCacheStrideToModelInput(draft_input, cache_manager_->cacheConfig(), draft_model.model_id_);
     }
     if (model_inputs_logger_) {
         model_inputs_logger_->log(draft_input, ModelInputsModelRole::DRAFT, draft_model.model_id_);
@@ -940,8 +931,13 @@ PPDraftOutput PPExecutor::runDraftStep(const PPExecutionPlan&  plan,
                                                                             buffer_holder_);
                 } else {
                     batch_stream_processor_->prepareDraftPrefillAfterTargetPrefill(
-                        draft_input, target_hidden_states, sampler_output.token_ids, draft_next_position_ids, buffer_holder_,
-                        plan.middle_chunk_boundary_tokens);
+                        draft_input,
+                        target_hidden_states,
+                        sampler_output.token_ids,
+                        draft_next_position_ids,
+                        buffer_holder_,
+                        plan.middle_chunk_boundary_tokens,
+                        plan.middle_chunk_multimodal_boundaries);
                 }
             } else if (is_verify && draft_input_layout_ == mtp::DraftInputLayout::FIXED_WIDTH) {
                 /** Fixed-width rejection sync skips shape exchange; allocate peer buffers for its CUDA broadcasts. */
@@ -1025,19 +1021,40 @@ PPDraftOutput PPExecutor::runDraftStep(const PPExecutionPlan&  plan,
                 round_state = batch_stream_processor_->prepareDSparkProposeRound(
                     draft_input, plan, sampling_output, buffer_holder_);
             }
+            if (dspark_runtime_.corr_gate_up_w_t.defined()) {
+                draft_input.skip_lm_head = true;
+            }
             tpSyncModelInputs(draft_input, parallelism_config_);
             auto draft_output = forwardDraftModel(*draft_model_, draft_input);
             if (isStageRoot() && !middle_only) {
-                const auto batch_size        = draft_input.input_lengths.numel();
-                auto       draft_temperature = batch_stream_processor_->prepareDSparkDraftTemperature(
-                    sampling_plan, draft_output.logits.device(), buffer_holder_);
-                output.proposals = speculative_sampler_->sampleDSparkDraft(draft_output.logits,
-                                                                           round_state.anchors,
-                                                                           draft_temperature,
-                                                                           dspark_markov_w1_,
-                                                                           dspark_markov_w2_,
-                                                                           draft_vocab_size_,
-                                                                           /*greedy=*/false);  // PP caches dense q below.
+                const auto  batch_size     = draft_input.input_lengths.numel();
+                const auto& propose_hidden = draft_output.hidden_states.defined() ? draft_output.hidden_states :
+                                                                                    draft_output.all_hidden_states;
+                const auto  draft_device   = draft_output.logits.defined() ? draft_output.logits.device() :
+                                             propose_hidden.defined()      ? propose_hidden.device() :
+                                                                             dspark_runtime_.corr_gate_up_w_t.device();
+                auto        draft_temperature =
+                    batch_stream_processor_->prepareDSparkDraftTemperature(sampling_plan, draft_device, buffer_holder_);
+                output.proposals = speculative_sampler_->sampleDSparkDraft(
+                    draft_output.logits,
+                    round_state.anchors,
+                    draft_temperature,
+                    /*top_k=*/torch::Tensor(),
+                    /*top_p=*/torch::Tensor(),
+                    dspark_markov_w1_,
+                    dspark_markov_w2_,
+                    draft_vocab_size_,
+                    /*batch_all_greedy=*/false,
+                    /*force_topk=*/0,
+                    /*joint_max_top_k=*/0,
+                    /*copy_token_ids=*/true,
+                    /*confidence_hidden_logits=*/torch::Tensor(),
+                    /*confidence_head_w=*/torch::Tensor(),
+                    /*confidence_temperature=*/1.0,
+                    speculative::makeDSparkCustomArgs(dspark_runtime_,
+                                                      propose_hidden,
+                                                      draft_output.mtp_target_hidden_states,
+                                                      /*point_mass_greedy=*/false));
                 if (should_cache_draft_probs) {
                     const auto* request_ids = sampling_plan.request_ids.data_ptr<RequestId>();
                     for (int64_t request_idx = 0; request_idx < batch_size; ++request_idx) {
@@ -1160,6 +1177,7 @@ absl::Status PPExecutor::processImpl(const ScheduleOutput& schedule_output, int6
             tpSyncModelInputs(plan.model_input, parallelism_config_);
             executor_collector.tp_sync_input_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
         }
+        validateCachePayloadOrder(plan.model_input);
         plan_payload = pp_serialization::serializePlan(plan);
         if (isStageRoot()) {
             execution_snapshot = PPBatchStreamProcessor::captureExecution(stream_groups);

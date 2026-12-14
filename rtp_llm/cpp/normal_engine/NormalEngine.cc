@@ -21,6 +21,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheFactory.h"
 #include "rtp_llm/cpp/engine_base/system_prompt/SystemPromptConstructor.h"
 #include "rtp_llm/cpp/models/GenerationPrefillCudaGraphEligibility.h"
+#include "rtp_llm/cpp/models/prefill_progress/PrefillProgress.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/DevicePin.h"
@@ -91,14 +92,6 @@ bool shouldUseDeviceMallocKVCacheBacking(const PDSepConfig&      pd_sep_config,
     return cache_store_rdma || remote_cache_gdr;
 }
 
-// Must keep the same parsing semantics as NormalExecutor::useDeviceInput()
-// (RTP_LLM_DEVICE_INPUT == "1"); the guard below rejects combinations that
-// the executor's device-input path cannot handle.
-bool deviceInputEnabled() {
-    const char* env = std::getenv("RTP_LLM_DEVICE_INPUT");
-    return env != nullptr && std::strcmp(env, "1") == 0;
-}
-
 #if USING_CUDA
 size_t positiveDelta(size_t larger, size_t smaller) {
     return larger > smaller ? larger - smaller : 0;
@@ -123,18 +116,17 @@ private:
     std::shared_ptr<KVCacheManager> previous_cache_manager_;
 };
 
-std::shared_ptr<KVCacheManager> createGenerationPrefillCudaGraphWarmUpCacheManager(const EngineInitParams& params) {
+std::shared_ptr<KVCacheManager> createPrefillWarmUpCacheManager(const EngineInitParams& params) {
     auto cache_config = CacheConfigCreator::createWarmupConfig(
         params.model_config_, params.parallelism_config, params.kv_cache_config, /*gen_num_per_cycle=*/0);
 
-    RTP_LLM_CHECK_WITH_INFO(cache_config.seq_size_per_block > 0,
-                            "generation prefill CUDA graph warmup requires a positive KV block size");
+    RTP_LLM_CHECK_WITH_INFO(cache_config.seq_size_per_block > 0, "prefill warmup requires a positive KV block size");
 
     // This temporary pool only supplies the KV tensor bound into the captured
     // model. The warmup config publishes complete per-group capacities before
     // KVCacheManager allocates the reserved block 0, as in decode warmup.
     auto cache_manager = std::make_shared<KVCacheManager>(cache_config, /*warmup=*/true);
-    RTP_LLM_CHECK_WITH_INFO(cache_manager->init(), "init generation prefill CUDA graph warmup KV cache manager failed");
+    RTP_LLM_CHECK_WITH_INFO(cache_manager->init(), "init prefill warmup KV cache manager failed");
     return cache_manager;
 }
 
@@ -173,8 +165,133 @@ private:
     int64_t                      baseline_allocated_  = 0;
     int64_t                      baseline_reserved_   = 0;
 };
+
+size_t releasePythonKvCache(const pybind11::object& py_model, bool measure_offload = false) {
+    if (!py_model || py_model.is_none()) {
+        return 0;
+    }
+    pybind11::gil_scoped_acquire gil;
+    size_t                       offload_fixed_bytes = 0;
+    if (measure_offload && pybind11::hasattr(py_model, "release_sparse_kv_offload")) {
+        const auto device = at::cuda::current_device();
+        const auto before = c10::cuda::CUDACachingAllocator::getDeviceStats(device).allocated_bytes[0].current;
+        py_model.attr("release_sparse_kv_offload")();
+        cudaDeviceSynchronize();
+        const auto after = c10::cuda::CUDACachingAllocator::getDeviceStats(device).allocated_bytes[0].current;
+        if (before > after) {
+            offload_fixed_bytes = static_cast<size_t>(before - after);
+        }
+    }
+    if (pybind11::hasattr(py_model, "release_kv_cache")) {
+        py_model.attr("release_kv_cache")();
+    } else {
+        py_model.attr("initialize")(torch_ext::PyModelInitResources{});
+    }
+    return offload_fixed_bytes;
+}
+#endif
+#if USING_CUDA
+constexpr size_t kMiB = 1024 * 1024;
+
+void preallocateTorchCudaPoolForPrefill(RoleType role_type, int device_id, const RuntimeConfig& config) {
+    if (role_type != RoleType::PREFILL) {
+        return;
+    }
+
+    const int64_t max_mb    = config.torch_cuda_pool_prealloc_mb;
+    const int64_t safety_mb = config.torch_cuda_pool_prealloc_safety_mb;
+    RTP_LLM_CHECK_WITH_INFO(max_mb >= -1 && safety_mb >= 0, "invalid Torch CUDA pool preallocation config");
+    if (max_mb == 0) {
+        return;
+    }
+
+    c10::cuda::CUDAGuard device_guard(device_id);
+    const size_t cuda_free = getGpuExecStatus().device_memory_status.free_bytes;
+
+    // Match large_segment_size_mb=1024: never let allocator rounding consume the safety margin.
+    constexpr int64_t allocation_granularity_mb = 1024;
+    int64_t target_mb = std::max<int64_t>(0, static_cast<int64_t>(cuda_free / kMiB) - safety_mb);
+    if (max_mb > 0) {
+        target_mb = std::min(target_mb, max_mb);
+    }
+    target_mb = target_mb / allocation_granularity_mb * allocation_granularity_mb;
+    if (target_mb == 0) {
+        RTP_LLM_LOG_WARNING("skip Torch CUDA pool preallocation: free=%zu MiB safety=%ld MiB",
+                            cuda_free / kMiB,
+                            safety_mb);
+        return;
+    }
+
+    const int64_t target_bytes = target_mb * static_cast<int64_t>(kMiB);
+    {
+        auto buffer = torch::empty(
+            {target_bytes}, torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA, device_id));
+    }
+
+    const auto stats        = c10::cuda::CUDACachingAllocator::getDeviceStats(device_id);
+    const auto cached_bytes = stats.reserved_bytes[0].current - stats.allocated_bytes[0].current;
+    RTP_LLM_CHECK_WITH_INFO(cached_bytes >= target_bytes,
+                            "Torch CUDA pool preallocation failed: target=%ld MiB cached=%ld MiB",
+                            target_mb,
+                            cached_bytes / static_cast<int64_t>(kMiB));
+    RTP_LLM_LOG_INFO("Torch CUDA pool ready: device=%d target=%ld MiB cached=%ld MiB free_before=%zu MiB "
+                     "safety=%ld MiB",
+                     device_id,
+                     target_mb,
+                     cached_bytes / static_cast<int64_t>(kMiB),
+                     cuda_free / kMiB,
+                     safety_mb);
+}
 #endif
 }  // anonymous namespace
+
+void NormalEngine::validateSparseKvOffloadConfig(const EngineInitParams& params, bool has_propose_model, bool is_cuda) {
+    const auto& cache = params.kv_cache_config;
+    if (!cache.enable_sparse_kv_offload) {
+        return;
+    }
+    const auto& parallel = params.parallelism_config;
+    const auto& cp       = parallel.prefill_cp_config;
+    RTP_LLM_CHECK_WITH_INFO(is_cuda, "sparse KV offload requires CUDA");
+    RTP_LLM_CHECK_WITH_INFO(params.pd_sep_config.role_type == RoleType::DECODE
+                                && parallel.role_type == RoleType::DECODE,
+                            "sparse KV offload requires P/D decode role");
+    // A TP1 V4 decoder can receive pages from CP prefill workers without
+    // executing context parallel attention itself.
+    const bool v4_cp_import = params.model_config_.model_type == "deepseek_v4" && parallel.tp_size == 1
+                              && cp.method == CPRotateMethod::PREFILL_CP;
+    RTP_LLM_CHECK_WITH_INFO((cp.prefill_cp_size <= 1 || v4_cp_import) && !(cp.is_enabled() && parallel.tp_size > 1)
+                                && !(cp.is_prefill_enabled() && cp.prefill_cp_size == 0 && parallel.tp_size > 1),
+                            "sparse KV offload does not support CP > 1");
+    RTP_LLM_CHECK_WITH_INFO(parallel.pp_size == 1, "sparse KV offload does not support PP > 1");
+    const bool glm_mtp = params.model_config_.model_type == "glm_5" && params.sp_config.model_type == "glm_5_mtp"
+                         && params.sp_config.type == SP_TYPE_EAGLE && has_propose_model
+                         && params.sp_config.gen_num_per_cycle > 0;
+    const bool v4_dspark =
+        params.model_config_.model_type == "deepseek_v4" && params.sp_config.model_type == "deepseek_v4_dspark"
+        && params.sp_config.type == SP_TYPE_DSPARK && has_propose_model && params.sp_config.gen_num_per_cycle > 0;
+    RTP_LLM_CHECK_WITH_INFO((params.sp_config.type == SP_TYPE_NONE && !has_propose_model) || glm_mtp || v4_dspark,
+                            "sparse KV offload supports speculative execution only with GLM MTP or V4 DSpark");
+    RTP_LLM_CHECK_WITH_INFO(!cache.reuse_cache, "sparse KV offload requires REUSE_CACHE=0 on DECODE");
+    RTP_LLM_CHECK_WITH_INFO(!cache.enable_memory_cache && !cache.enable_disk_cache && !cache.enable_remote_cache,
+                            "sparse KV offload does not support memory/disk/remote prefix connectors");
+    RTP_LLM_CHECK_WITH_INFO(cache.multi_task_prompt.empty() && cache.multi_task_prompt_str.empty()
+                                && cache.multi_task_prompt_tokens.empty(),
+                            "sparse KV offload does not support multi_task_prompt prefill on DECODE");
+    if (params.runtime_config.use_batch_decode_scheduler) {
+        BatchDecodeScheduler::validateOffloadBatchSize(
+            params.runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size,
+            params.runtime_config.max_generate_batch_size);
+    }
+    bool declared = false;
+    for (const auto& layer : params.model_config_.kv_cache_spec_descs) {
+        for (const auto& desc : layer) {
+            declared |= desc.offload && desc.offload->enabled;
+        }
+    }
+    // Model adapters declare supported tags; the cache creator validates their layout.
+    RTP_LLM_CHECK_WITH_INFO(declared, "model declares no sparse KV offload groups");
+}
 
 int NormalEngine::calculateReserveStep(const EngineInitParams& params) {
     const auto main_reserve = params.sp_config.speculativeReserveStep();
@@ -209,6 +326,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     step_profiler_(params.profiling_debug_logging_config.torch_cuda_profiler_dir,
                    params.parallelism_config.world_rank) {
     RTP_LLM_LOG_INFO(__PRETTY_FUNCTION__);
+    PrefillProgressScope::initialize(runtime_config.prefill_progress_slot.c_str());
     // As in PyWrappedModel, failed construction must release Python references under the GIL.
     auto cleanup_on_failure = [](NormalEngine* engine) noexcept {
         if (engine->custom_output_selector_) {
@@ -217,10 +335,20 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
         }
     };
     std::unique_ptr<NormalEngine, decltype(cleanup_on_failure)> construction_guard(this, cleanup_on_failure);
+    if (kv_cache_config.enable_sparse_kv_offload) {
+#if USING_CUDA
+        constexpr bool is_cuda = true;
+#else
+        constexpr bool is_cuda = false;
+#endif
+        validateSparseKvOffloadConfig(params, propose_params_ != nullptr, is_cuda);
+    }
+
     resource_context_.defer_grammar_to_pp_tail = parallelism_config.pp_size > 1 && parallelism_config.pp_rank == 0;
     if (params.py_model && !params.py_model.is_none()) {
         py::gil_scoped_acquire gil;
-        if (py::hasattr(params.py_model, "custom_output_handler")) {
+        if (py::hasattr(params.py_model, "custom_output_handler")
+            && !params.py_model.attr("custom_output_handler").is_none()) {
             custom_output_selector_ = params.py_model.attr("custom_output_handler").attr("select_token_position");
         }
     }
@@ -246,11 +374,6 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
         // would reach sampling. Reject the combination until that path narrows as well.
         RTP_LLM_CHECK_WITH_INFO(!parallelism_config.prefill_cp_config.is_enabled(),
                                 "output vocabulary pruning does not support prefill context parallelism");
-        // publishNormalDeviceState stores sampler token ids as the next step's device
-        // input without restoration; under pruning those are compact ids, which would
-        // be fed to the embedding lookup as-is. Reject until that path restores them.
-        RTP_LLM_CHECK_WITH_INFO(!deviceInputEnabled(),
-                                "output vocabulary pruning does not support device-input mode (RTP_LLM_DEVICE_INPUT)");
         const auto& output_vocab_ids = model_config_.output_vocab_ids;
         RTP_LLM_CHECK_WITH_INFO(std::is_sorted(output_vocab_ids.begin(), output_vocab_ids.end())
                                     && std::adjacent_find(output_vocab_ids.begin(), output_vocab_ids.end())
@@ -315,7 +438,11 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
         }
         dynamic_decode_gate_enabled_ = gate_result.value();
     }
-    initCacheManager(warm_up_result);
+    const ModelConfig* draft_model_config = params.draft_model_config ? &*params.draft_model_config : nullptr;
+    if (!draft_model_config && propose_params_ && propose_params_->draftModel()) {
+        draft_model_config = &propose_params_->getEngineInitParams().model_config_;
+    }
+    initCacheManager(warm_up_result, draft_model_config);
     RTP_LLM_LOG_INFO("create cache manager done");
 
     initExecutor(params);
@@ -326,7 +453,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     // 此时checkpoint已加载完成，可以将glibc缓存的内存归还给操作系统
     releaseHostMemoryCache();
 
-    initScheduler();
+    initScheduler(fractionalDSparkBatchLimit(params));
     (void)construction_guard.release();
 }
 
@@ -351,7 +478,6 @@ void NormalEngine::initExecutor(const EngineInitParams& params) {
             resource_context_.cache_manager,
             false,
             false,
-            0,
             [this]() { step_profiler_.startStep(); },
             [this]() { step_profiler_.finishStep(); },
             true,
@@ -361,7 +487,31 @@ void NormalEngine::initExecutor(const EngineInitParams& params) {
     serving_device_health_ = executor_->servingDeviceHealth();
 }
 
-void NormalEngine::initScheduler() {
+std::optional<int64_t> NormalEngine::fractionalDSparkBatchLimit(const EngineInitParams& params) {
+    const auto& spec = params.sp_config;
+    const auto  role = params.pd_sep_config.role_type;
+    if (spec.type != SP_TYPE_DSPARK || role == RoleType::PREFILL || spec.sp_dspark_draft_rows_by_batch.empty()) {
+        return std::nullopt;
+    }
+    const int64_t table_limit = spec.sp_dspark_draft_rows_by_batch.size() - 1;
+    // The model sizes persistent decode buffers for max_generate_batch_size even in eager mode.
+    const int64_t model_limit = std::min<int64_t>(table_limit, params.runtime_config.max_generate_batch_size);
+    if (role == RoleType::DECODE && spec.sp_dspark_verify_mode == "packed"
+        && params.hw_kernel_config.enable_cuda_graph) {
+        // Packed target and commit replay require a captured decode bucket for every admitted batch.
+        const auto& buckets     = params.hw_kernel_config.decode_capture_batch_sizes;
+        const int   graph_limit = buckets.empty() ? params.concurrency_config.concurrency_limit :
+                                                    *std::max_element(buckets.begin(), buckets.end());
+        return std::min<int64_t>(model_limit, graph_limit);
+    }
+    return model_limit;
+}
+
+void NormalEngine::initScheduler(std::optional<int64_t> fractional_limit) {
+    auto scheduler_config = runtime_config;
+    if (fractional_limit) {
+        scheduler_config.max_generate_batch_size = *fractional_limit;
+    }
     const auto pdfusion_scheduler_mode =
         parsePDFusionSchedulerMode(runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode);
     if (pdfusion_scheduler_mode == PDFusionSchedulerMode::UNKNOWN) {
@@ -373,7 +523,7 @@ void NormalEngine::initScheduler() {
             RTP_LLM_LOG_WARNING(
                 "pdfusion_scheduler_mode [ratio] is ignored because pipeline parallelism uses PPScheduler");
         }
-        scheduler_.reset(new PPScheduler(runtime_config,
+        scheduler_.reset(new PPScheduler(scheduler_config,
                                          model_config_,
                                          pd_sep_config,
                                          parallelism_config,
@@ -382,12 +532,17 @@ void NormalEngine::initScheduler() {
                                          metrics_reporter_));
         RTP_LLM_LOG_INFO("create pipeline parallel scheduler done");
     } else if (runtime_config.use_batch_decode_scheduler && pd_sep_config.role_type != RoleType::DECODE) {
-        scheduler_.reset(new BatchDecodeScheduler(
-            runtime_config, resource_context_.cache_manager, metrics_reporter_, parallelism_config.dp_rank));
+        scheduler_.reset(new BatchDecodeScheduler(scheduler_config,
+                                                  resource_context_.cache_manager,
+                                                  metrics_reporter_,
+                                                  parallelism_config.dp_rank,
+                                                  std::chrono::seconds(30),
+                                                  std::chrono::steady_clock::now,
+                                                  fractional_limit));
         RTP_LLM_LOG_INFO("create batch decode scheduler done");
     } else if (pdfusion_scheduler_mode == PDFusionSchedulerMode::RATIO
                && pd_sep_config.role_type == RoleType::PDFUSION) {
-        scheduler_.reset(new PDFusionRatioScheduler(runtime_config,
+        scheduler_.reset(new PDFusionRatioScheduler(scheduler_config,
                                                     model_config_,
                                                     pd_sep_config,
                                                     parallelism_config,
@@ -399,7 +554,7 @@ void NormalEngine::initScheduler() {
             RTP_LLM_LOG_WARNING("pdfusion_scheduler_mode [ratio] is ignored because role_type [%d] is not PDFUSION",
                                 static_cast<int>(pd_sep_config.role_type));
         }
-        scheduler_.reset(new FIFOScheduler(runtime_config,
+        scheduler_.reset(new FIFOScheduler(scheduler_config,
                                            model_config_,
                                            pd_sep_config,
                                            parallelism_config,
@@ -449,11 +604,13 @@ absl::StatusOr<GenerateStreamPtr> NormalEngine::preRun(const std::shared_ptr<Gen
     const auto reserve_step = reserveStepForStream(stream->generateConfig()->isPrefillOnly());
     stream->setReserveStep(reserve_step);
     if (mode == preRunMode::decode_warm_up) {
+        stream->setIsFakeStream(true);
         stream->setIsContextStream(false);
         const size_t seq_size_per_block = model_config_.attn_config.tokens_per_block;
         const size_t reserved_blocks = warmUpReservedBlockCount(stream->seqLength(), reserve_step, seq_size_per_block);
         stream->fakeInitKVBlock(reserved_blocks);
     } else if (mode == preRunMode::prefill_warm_up && resource_context_.cache_manager) {
+        stream->setIsFakeStream(true);
         // Generation-prefill CUDA Graph capture needs a temporary real KV pool, while the
         // framework warmup stream deliberately does not allocate request KV
         // blocks. Keep the model-level KV tensor and per-request block table
@@ -580,6 +737,9 @@ int64_t NormalEngine::getLastScheduleTime() {
 }
 
 WarmUpResult NormalEngine::warmUp(const EngineInitParams& params) {
+    if (kv_cache_config.enable_sparse_kv_offload) {
+        return decodeWarmUp(params);
+    }
     if (runtime_config.use_batch_decode_scheduler) {
         RTP_LLM_CHECK_WITH_INFO(parallelism_config.pp_size == 1,
                                 "batch decode scheduler warmup does not support pipeline parallelism");
@@ -647,11 +807,18 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
                                                    /*primary_graph_is_prefill=*/false,
                                                    params.parallelism_config.role_type,
                                                    params.sp_config.type);
-        if (!generation_prefill_cuda_graph_requested) {
+        // Sparse MLA and Page-RR attention need a KV route during long prefill
+        // (including CP eager warmup) even when warmup does not capture a
+        // generation-prefill graph.
+        const bool sparse_mla_requires_kv_cache =
+            model_config_.attn_config.use_mla && model_config_.attn_config.is_sparse;
+        if (parallelism_config.pp_size > 1
+            || (!generation_prefill_cuda_graph_requested && !sparse_mla_requires_kv_cache
+                && !model_config_.use_page_rr_kv_cache)) {
             if (parallelism_config.pp_size > 1) {
                 executor_.reset(new PPExecutor(params, nullptr, true));
             } else {
-                executor_.reset(new NormalExecutor(params, nullptr, true, false, 0));
+                executor_.reset(new NormalExecutor(params, nullptr, true, false));
             }
             THROW_IF_STATUSOR_ERROR(preRun(fake_input, preRunMode::prefill_warm_up));
             const auto max_consumed = getGpuExecStatus().device_memory_status.max_consumed_bytes;
@@ -662,19 +829,18 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
             return WarmUpResult({device_status.device_memory_status.available_bytes, max_consumed});
         }
 
-        // A normal prefill warmup historically has no CacheManager. Generation
-        // prefill CUDA Graph, however, needs a real KV layout and reserved dummy
-        // block 0 during construction. Capture against a minimal temporary pool so
-        // graph-owned tensors and graph-pool reservations are included in the
-        // runtime budget before the production KV pool consumes the remaining
-        // memory. Speculative/MTP models stay on their independent warmup path.
-        auto warmup_cache_manager = createGenerationPrefillCudaGraphWarmUpCacheManager(params);
+        // Sparse MLA indexers, Page-RR attention, and generation-prefill graphs
+        // need a real KV layout. Map logical warmup blocks to reserved block 0
+        // in a minimal temporary pool; production request blocks are allocated
+        // afterwards.
+        auto                warmup_cache_manager = createPrefillWarmUpCacheManager(params);
+        WarmupMemoryTracker memory_tracker;
 
         const auto baseline_status    = getGpuExecStatus().device_memory_status;
         const auto baseline_allocated = cuda_graph::graphAllocatedBytes();
         const auto baseline_reserved  = cuda_graph::graphReservedBytes();
 
-        executor_.reset(new NormalExecutor(params, warmup_cache_manager, true, false, 0));
+        executor_.reset(new NormalExecutor(params, warmup_cache_manager, true, false));
         {
             // NormalGenerateStream snapshots ResourceContext at construction. Bind
             // the same temporary manager used by NormalExecutor so fakeInitKVBlock
@@ -696,7 +862,8 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
             std::max({positiveDelta(baseline_status.available_bytes, measured_status.available_bytes),
                       positiveDelta(measured_allocated, baseline_allocated),
                       positiveDelta(measured_reserved, baseline_reserved),
-                      measured_status.max_consumed_bytes});
+                      measured_status.max_consumed_bytes,
+                      memory_tracker.maxConsumedBytes()});
         RTP_LLM_LOG_INFO("prefill warmup runtime reservation: measured=%zu MiB allocated_delta=%zu MiB "
                          "reserved_delta=%zu MiB free_delta=%zu MiB",
                          measured_runtime_bytes / 1024 / 1024,
@@ -705,6 +872,7 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
                          positiveDelta(baseline_status.available_bytes, measured_status.available_bytes) / 1024 / 1024);
 
         (void)executor_.reset(nullptr);
+        releasePythonKvCache(params.py_model);
         warmup_cache_manager.reset();
         cudaDeviceSynchronize();
         c10::cuda::CUDACachingAllocator::emptyCache();
@@ -723,7 +891,7 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
         if (parallelism_config.pp_size > 1) {
             executor_.reset(new PPExecutor(params, warmup_cache_manager, true));
         } else {
-            executor_.reset(new NormalExecutor(params, warmup_cache_manager, true, false, 0));
+            executor_.reset(new NormalExecutor(params, warmup_cache_manager, true, false));
         }
         auto token_heavy_result = runPrefillWarmupShape(fake_input, warmup_resource_context, 0, token_budget);
         THROW_IF_STATUSOR_ERROR(token_heavy_result);
@@ -757,12 +925,7 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
             max_consumed = std::max(max_consumed, memory_tracker->maxConsumedBytes());
         }
 
-        if (!params.py_model.is_none()) {
-            // PyWrappedModel initializes the shared Python model in place, so destroying the
-            // wrapper alone does not clear Python's references to the temporary KV tensors.
-            pybind11::gil_scoped_acquire gil;
-            params.py_model.attr("initialize")(torch_ext::PyModelInitResources{});
-        }
+        releasePythonKvCache(params.py_model);
         (void)executor_.reset(nullptr);
     }
     cudaDeviceSynchronize();
@@ -781,19 +944,43 @@ WarmUpResult NormalEngine::decodeWarmUp(const EngineInitParams& params) {
     fake_input->generate_config->calculate_loss       = int(runtime_config.warm_up_with_loss);
 
     auto cache_manager = createWarmupCacheManager();
-    if (parallelism_config.pp_size > 1) {
-        executor_.reset(new PPExecutor(params, cache_manager, true));
-    } else {
-        executor_.reset(new NormalExecutor(params, cache_manager, true, false, 0));
+    // The temporary KV backing is outside the runtime measurement. Offload
+    // runtime/writer buffers are created by initialize() below and accounted for
+    // separately by configureOffloadCapacity, so remove their measured footprint.
+    WarmupMemoryTracker memory_tracker;
+    size_t              max_consumed        = 0;
+    size_t              offload_fixed_bytes = 0;
+    try {
+        if (parallelism_config.pp_size > 1) {
+            executor_.reset(new PPExecutor(params, cache_manager, true));
+        } else {
+            executor_.reset(new NormalExecutor(params, cache_manager, true, false));
+        }
+        {
+            ScopedWarmUpCacheManagerBinding cache_binding(resource_context_, cache_manager);
+            THROW_IF_STATUSOR_ERROR(preRun(fake_input, preRunMode::decode_warm_up));
+        }
+        cudaDeviceSynchronize();
+        max_consumed = memory_tracker.maxConsumedBytes();
+        // Drop graph wrappers first, then measure only released offload buffers.
+        // Other cache-bound state (e.g. block tables) stays in the runtime peak.
+        executor_.reset(nullptr);
+        offload_fixed_bytes = releasePythonKvCache(params.py_model, kv_cache_config.enable_sparse_kv_offload);
+        cudaDeviceSynchronize();
+    } catch (...) {
+        executor_.reset(nullptr);
+        try {
+            releasePythonKvCache(params.py_model);
+        } catch (const std::exception& error) {
+            RTP_LLM_LOG_ERROR("failed to release warmup Python KV cache: %s", error.what());
+        }
+        throw;
     }
-    // preRun creates its stream through resource_context_; expose the same
-    // finalized warmup topology that the temporary executor owns.
-    {
-        ScopedWarmUpCacheManagerBinding cache_binding(resource_context_, cache_manager);
-        THROW_IF_STATUSOR_ERROR(preRun(fake_input, preRunMode::decode_warm_up));
-    }
-    const auto max_consumed = getGpuExecStatus().device_memory_status.max_consumed_bytes;
-    (void)executor_.reset(nullptr);
+    max_consumed -= std::min(max_consumed, offload_fixed_bytes);
+    RTP_LLM_LOG_INFO("decode warmup runtime=%zu bytes, separately budgeted offload buffers=%zu bytes",
+                     max_consumed,
+                     offload_fixed_bytes);
+    cache_manager.reset();
     cudaDeviceSynchronize();
     c10::cuda::CUDACachingAllocator::emptyCache();
     const auto device_status = getGpuExecStatus();
@@ -942,7 +1129,7 @@ absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitPar
     check_config.enable_remote_cache = false;
     auto cache_config = CacheConfigCreator::createConfig(model_config_, parallelism_config, check_config);
     if (cache_config.groupNums() != 1
-        || cache_config.topology().groups().front().policy.group_type != CacheGroupType::FULL) {
+        || cache_config.groups().front().get().policy.group_type != CacheGroupType::FULL) {
         RTP_LLM_LOG_WARNING("dynamic decode disabled, falling back to static path: "
                             "attention accuracy check requires one FULL KV cache group");
         return false;
@@ -954,7 +1141,7 @@ absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitPar
         runtime_config);
     accuracy_scenarios = accuracyScenariosForStartup(
         model_config_, runtime_config, check_config, cache_config.seq_size_per_block,
-        cache_config.topology().groups().front().block_num);
+        cache_config.groups().front().get().block_num);
     ResourceContext check_context;
     check_context.initCacheConfig(check_config);
     check_context.role_type  = pd_sep_config.role_type;
@@ -982,7 +1169,7 @@ absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitPar
     bool                            executor_ready = true;
     try {
         check_executor = std::make_unique<NormalExecutor>(
-            params, check_context.cache_manager, false, false, 0, nullptr, nullptr, false, true);
+            params, check_context.cache_manager, false, false, nullptr, nullptr, false, true);
     } catch (const std::exception& e) {
         executor_ready = false;
         RTP_LLM_LOG_ERROR("accuracy check executor construction failed: %s", e.what());
@@ -1042,35 +1229,38 @@ absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitPar
 #endif
 }
 
-void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) {
+void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result, const ModelConfig* draft_model_config) {
     normalizeSystemPromptCacheConfig();
     const bool use_device_malloc_block_pool =
         shouldUseDeviceMallocKVCacheBacking(pd_sep_config, cache_store_config, kv_cache_config);
-    const ModelConfig* draft_model_config   = propose_params_ && propose_params_->draftModel() ?
-                                                  &propose_params_->getEngineInitParams().model_config_ :
-                                                  nullptr;
-    auto               config               = CacheConfigCreator::createConfig(
+    auto config = CacheConfigCreator::createConfig(
         model_config_, parallelism_config, kv_cache_config, sp_config, draft_model_config, isMTPEagle(), isEagle());
     CacheConfigCreator::configureLinearReplay(
         config, model_config_, parallelism_config, runtime_config, sp_config, isMTPEagle());
     auto block_tree_layout = planBlockTreeCacheLayout(config, kv_cache_config);
     RTP_LLM_CHECK_WITH_INFO(block_tree_layout != nullptr, "failed to plan BlockTreeCache layout");
-    const auto local_block_num     = CacheConfigCreator::computeLocalBlockNum(config,
-                                                                          model_config_,
-                                                                          runtime_config,
-                                                                          kv_cache_config,
-                                                                          parallelism_config,
-                                                                          warm_up_result,
-                                                                          sp_config,
-                                                                          &block_tree_layout->crc_workspaces);
-    const auto confirmed_block_num = CacheConfigCreator::synchronizeBlockNum(local_block_num, parallelism_config, config);
+    uint32_t confirmed_block_num;
+    if (kv_cache_config.enable_sparse_kv_offload) {
+        CacheConfigCreator::computeLocalOffloadConfig(
+            config, model_config_, runtime_config, kv_cache_config, parallelism_config, warm_up_result);
+        confirmed_block_num = CacheConfigCreator::synchronizeOffloadConfig(config, parallelism_config);
+    } else {
+        const auto local_block_num = CacheConfigCreator::computeLocalBlockNum(config,
+                                                                              model_config_,
+                                                                              runtime_config,
+                                                                              kv_cache_config,
+                                                                              parallelism_config,
+                                                                              warm_up_result,
+                                                                              sp_config,
+                                                                              &block_tree_layout->crc_workspaces);
+        confirmed_block_num        = CacheConfigCreator::synchronizeBlockNum(local_block_num, parallelism_config, config);
+    }
     if (parallelism_config.pp_size > 1) {
         PPCacheCapacityNegotiator negotiator(parallelism_config.pp_size);
-        const auto                capacity =
+        auto capacity =
             negotiator.negotiate(config, confirmed_block_num, block_tree_layout->sizing, runtime_config);
         config.finalizeBlockNums(capacity.paged_block_num, runtime_config, &capacity.block_num_overrides);
-        block_tree_layout->block_nums = capacity.block_tree;
-        block_tree_layout->eviction_block_bytes = capacity.eviction_block_bytes;
+        block_tree_layout->capacity = std::move(capacity.block_tree);
     } else {
         config.finalizeBlockNums(confirmed_block_num, runtime_config);
     }
@@ -1132,6 +1322,12 @@ absl::Status NormalEngine::startLoop() {
     }
     // System prompts run on the constructor thread; keep Kineto on the engine loop.
     step_profiler_.configureFromConfig(profiling_debug_logging_config);
+#if USING_CUDA
+    // Run after KV cache, executor, scheduler and system-prompt initialization,
+    // but before the engine loop can accept work. The temporary torch::Tensor is
+    // released into the same CUDACachingAllocator used by Prefill model forwards.
+    preallocateTorchCudaPoolForPrefill(pd_sep_config.role_type, getDeviceId(), runtime_config);
+#endif
     RTP_LLM_LOG_INFO("start normal engine loop");
     running_     = true;
     loop_thread_ = autil::Thread::createThread(std::bind(&NormalEngine::loop, this), "normal_engine_loop");
@@ -1223,7 +1419,7 @@ ErrorInfo NormalEngine::checkHealth() const {
     return ErrorInfo::OkStatus();
 }
 
-bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) const {
+bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream, bool require_decode) const {
     if (stream->hasError()) {
         return false;
     }
@@ -1241,6 +1437,23 @@ bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) 
         stream->reportError(ErrorCode::INVALID_PARAMS,
                             "speculative decoding does not support num_return_sequences > 1 or num_beams > 1");
         return false;
+    }
+    const auto& config = *stream->generateConfig();
+    // Warmup uses one internal stream to simulate a full batch. Real requests
+    // must map to one sequence for both the P/D handoff and offload capacity.
+    if (kv_cache_config.enable_sparse_kv_offload && !stream->isFakeStream() && !stream->generateInput()->fake_query) {
+        if (config.num_return_sequences > 1 || config.num_beams > 1 || !config.variable_num_beams.empty()) {
+            stream->reportError(ErrorCode::INVALID_PARAMS,
+                                "sparse KV offload only supports single-sequence requests: num_return_sequences and "
+                                "num_beams must be 1, and variable_num_beams must be empty");
+            return false;
+        }
+        if (require_decode && stream->isContextStream() && !stream->queryPdSep()) {
+            stream->reportError(ErrorCode::INVALID_PARAMS,
+                                "sparse KV offload does not support ordinary context prefill; "
+                                "submit requests through P/D handoff");
+            return false;
+        }
     }
     if (pd_sep_config.role_type != RoleType::DECODE || !stream->generateConfig()->isPrefillOnly()) {
         return true;
@@ -1391,7 +1604,8 @@ std::shared_ptr<GenerateStream> NormalEngine::createStream(const std::shared_ptr
 std::shared_ptr<GenerateStream> NormalEngine::makeStream(const std::shared_ptr<GenerateInput>& input) {
     auto stream = createStream(input);
     stream->setReserveStep(reserveStepForStream(stream->generateConfig()->isPrefillOnly()));
-    if (!validateStreamForScheduling(stream)) {
+    // P/D handoff streams enter the scheduler before the prompt KV arrives.
+    if (!validateStreamForScheduling(stream, /*require_decode=*/false)) {
         stream->cancelHiddenStateCapture();
     }
     return stream;

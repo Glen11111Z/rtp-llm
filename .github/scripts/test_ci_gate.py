@@ -4,20 +4,55 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+from ci_gate.__main__ import main
+from ci_gate.ci import pre_check_status, trigger_ci, wait_status
+from ci_gate.ci_service import BranchNotFoundError, collect_status_tokens, parse_ci_status
 from ci_gate.common import GateError, is_true
-from ci_gate.ci_service import collect_status_tokens, parse_ci_status
+from ci_gate.merge import check_merge_conflicts, trigger_merge, wait_merge
 from ci_gate.review import (
+    AI_REVIEW_RECEIPT_ENV,
     _check_issue_comments_qualified,
     check_review_qualified,
     latest_fresh_reviews,
     resolve_context,
 )
-from ci_gate.ci import pre_check_status, trigger_ci, wait_status
-from ci_gate.merge import check_merge_conflicts, trigger_merge, wait_merge
+
+AI_REVIEW_HEAD = "a" * 40
+
+
+def ai_ci_review():
+    return {
+        "id": 73,
+        "user": {"login": "rtp-llm-review-bot", "id": 317816634, "type": "User"},
+        "author_association": "COLLABORATOR",
+        "commit_id": AI_REVIEW_HEAD,
+        "state": "COMMENTED",
+        "submitted_at": "2026-12-10T03:00:00Z",
+        "body": (
+            "<!-- rtp-llm-agent-platform:ci-ready v1 pr=42 "
+            f"head={AI_REVIEW_HEAD} run=81 after=0 -->\n"
+            "AI Review completed."
+        ),
+    }
+
+
+def ai_ci_pr():
+    return {
+        "user": {"id": 90, "login": "author"},
+        "state": "open",
+        "draft": False,
+        "base": {"ref": "main", "repo": {"full_name": "alibaba/rtp-llm"}},
+        "head": {
+            "sha": AI_REVIEW_HEAD,
+            "repo": {"clone_url": "https://github.com/org/repo.git"},
+        },
+        "mergeable": True,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -382,7 +417,9 @@ class TestResolveContextIssueComment(unittest.TestCase):
         self.assertIn("head_sha=abc111", contents)
         self.assertIn("clone_url=https://github.com/org/repo.git", contents)
         self.assertIn("qualified=true", contents)
-        mock_qualified.assert_called_once_with("42", "org/repo", "abc111", "tok", "LLLLKKKK", "")
+        mock_qualified.assert_called_once_with(
+            "42", "org/repo", "abc111", "tok", "LLLLKKKK", "", automatic_ci=False
+        )
 
     @patch("ci_gate.review.check_review_qualified")
     @patch("ci_gate.review.github_get")
@@ -425,6 +462,72 @@ class TestResolveContext(unittest.TestCase):
         }
         defaults.update(overrides)
         return argparse.Namespace(**defaults)
+
+    @patch("ci_gate.review.github_get_pages")
+    @patch("ci_gate.review.github_get")
+    def test_native_ci_requires_a_fresh_receipt_from_the_review_account(
+        self, get_pr, list_reviews
+    ):
+        valid = ai_ci_review()
+        pr = ai_ci_pr()
+        get_pr.side_effect = lambda repo, path, context, token: (
+            pr if path.startswith("/pulls/") else {"created_at": "2026-12-10T02:00:00Z"}
+        )
+        args = self._base_args(
+            repository="alibaba/rtp-llm", event_head_sha=AI_REVIEW_HEAD, run_id="456"
+        )
+        for changed, expected in (
+            ({}, 0),
+            ({"user": {"login": "rtp-llm-review-bot", "id": 72}}, 1),
+            ({"author_association": "NONE"}, 1),
+            ({"commit_id": "b" * 40}, 1),
+            ({"body": valid["body"].replace("pr=42", "pr=43")}, 1),
+            ({"body": "Withdrawn"}, 1),
+            ({"state": "DISMISSED"}, 1),
+            ({"submitted_at": "2026-12-10T01:59:59Z"}, 1),
+        ):
+            with self.subTest(changed=changed):
+                list_reviews.side_effect = lambda repo, path, context, token: (
+                    [{**valid, **changed}] if path.startswith("/pulls/") else []
+                )
+                with tempfile.NamedTemporaryFile(mode="r+") as env:
+                    with patch.dict(os.environ, {"GITHUB_ENV": env.name}):
+                        self.assertEqual(resolve_context(args), expected)
+                    self.assertEqual(
+                        env.read(), f"{AI_REVIEW_RECEIPT_ENV}=73\n" if expected == 0 else ""
+                    )
+
+        with patch("ci_gate.review.github_get_pages", return_value=[valid]):
+            self.assertFalse(
+                check_review_qualified(
+                    "42", "alibaba/rtp-llm", AI_REVIEW_HEAD, "tok", "LLLLKKKK"
+                )
+            )
+
+    @patch("ci_gate.review.github_get_pages")
+    @patch("ci_gate.review.github_get")
+    def test_bot_receipt_keeps_the_human_veto_and_main_target(self, get_pr, list_reviews):
+        pr = ai_ci_pr()
+        get_pr.side_effect = lambda repo, path, context, token: (
+            pr if path.startswith("/pulls/") else {"created_at": "2026-12-10T02:00:00Z"}
+        )
+        args = self._base_args(
+            repository="alibaba/rtp-llm", event_head_sha=AI_REVIEW_HEAD, run_id="456"
+        )
+        veto = {
+            "id": 74,
+            "user": {"login": "maintainer", "id": 110, "type": "User"},
+            "author_association": "MEMBER",
+            "state": "CHANGES_REQUESTED",
+            "commit_id": AI_REVIEW_HEAD,
+        }
+        list_reviews.return_value = [ai_ci_review(), veto]
+        self.assertEqual(resolve_context(args), 1)
+        pr["base"]["ref"] = "release"
+        list_reviews.side_effect = lambda repo, path, context, token: (
+            [ai_ci_review()] if path.startswith("/pulls/") else []
+        )
+        self.assertEqual(resolve_context(args), 1)
 
     @patch("ci_gate.review.github_get_pages")
     @patch("ci_gate.review.github_get")
@@ -536,6 +639,7 @@ class TestPreCheckStatus(unittest.TestCase):
             "commit_id": "abc123",
             "security": "secret",
             "repository": "repo",
+            "pr_number": None,
             "max_attempts": 2,
             "sleep_interval": 0,
             "output_file": "",
@@ -543,10 +647,10 @@ class TestPreCheckStatus(unittest.TestCase):
         defaults.update(overrides)
         return argparse.Namespace(**defaults)
 
-    def _run_with_output(self, mock_status, status_response):
+    def _run_with_output(self, mock_status, status_response, **overrides):
         mock_status.return_value = status_response
         with tempfile.NamedTemporaryFile(mode="r+") as output:
-            result = pre_check_status(self._args(output_file=output.name))
+            result = pre_check_status(self._args(output_file=output.name, **overrides))
             output.seek(0)
             return result, output.read()
 
@@ -555,6 +659,61 @@ class TestPreCheckStatus(unittest.TestCase):
         result, output = self._run_with_output(mock_status, {"status": "SUCCESS", "commitId": "abc", "taskId": "1"})
         self.assertEqual(result, 0)
         self.assertIn("ci_action=done", output)
+
+    @patch("ci_gate.ci.retrieve_task_status")
+    @patch("ci_gate.ci_service.ci_service_request")
+    def test_cached_ci_for_current_head_requires_its_internal_branch(
+        self, mock_branch, mock_status
+    ):
+        mock_branch.return_value = {
+            "success": False,
+            "errorCode": "SYSTEM_NOT_FOUND_ERROR",
+        }
+        for status in ("SUCCESS", "RUNNING"):
+            with self.subTest(status=status):
+                result, output = self._run_with_output(
+                    mock_status, {"status": status}, pr_number=42
+                )
+                self.assertEqual(result, 1)
+                self.assertEqual(output, "ci_action=trigger\n")
+                self.assertEqual(
+                    mock_branch.call_args.args[0]["branchName"], "open_merge/42"
+                )
+
+    @patch("ci_gate.ci.retrieve_task_status")
+    @patch("ci_gate.ci.get_branch_info")
+    def test_reuses_ci_when_internal_branch_exists(self, mock_branch, mock_status):
+        mock_branch.return_value = {"commit": {"id": "internal123"}}
+        for status, action in (("SUCCESS", "done"), ("RUNNING", "wait")):
+            with self.subTest(status=status):
+                result, output = self._run_with_output(
+                    mock_status, {"status": status}, pr_number=42
+                )
+                self.assertEqual(result, 0)
+                self.assertEqual(output, "ci_action=%s\n" % action)
+
+    @patch.dict(
+        os.environ,
+        {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/42/merge"},
+    )
+    @patch("ci_gate.ci.retrieve_task_status", return_value={"status": "SUCCESS"})
+    @patch("ci_gate.ci.get_branch_info", side_effect=BranchNotFoundError("Missing branch"))
+    def test_rerun_of_old_native_workflow_uses_its_pr_ref(self, mock_branch, mock_status):
+        with tempfile.NamedTemporaryFile(mode="r+") as output:
+            args = ["pre-check-status", "abc123", "fixture", "repo"]
+            self.assertEqual(main([*args, "--output-file", output.name]), 1)
+            self.assertEqual(output.read(), "ci_action=trigger\n")
+        mock_branch.assert_called_once_with(
+            "open_merge/42", "repo", "abc123", "fixture"
+        )
+
+    @patch("ci_gate.ci.retrieve_task_status")
+    @patch("ci_gate.ci.get_branch_info")
+    def test_branch_lookup_failure_cannot_reuse_cached_ci(self, mock_branch, mock_status):
+        mock_branch.side_effect = GateError("Upstream unavailable")
+        with self.assertRaises(GateError) as error:
+            self._run_with_output(mock_status, {"status": "SUCCESS"}, pr_number=42)
+        self.assertEqual(error.exception.exit_code, 2)
 
     @patch("ci_gate.ci.retrieve_task_status")
     def test_failed_returns_1(self, mock_status):
@@ -644,6 +803,7 @@ class TestTriggerCi(unittest.TestCase):
             "github_pr_id": "42",
             "github_run_id": "100",
             "repository": "org/repo",
+            "verify_main_pr": False,
         }
         defaults.update(overrides)
         return argparse.Namespace(**defaults)
@@ -670,6 +830,80 @@ class TestTriggerCi(unittest.TestCase):
         mock_ci.return_value = {"success": True, "status": "CREATED"}
         result = trigger_ci(self._args())
         self.assertEqual(result, 0)
+
+    @patch("ci_gate.ci.ci_service_request")
+    @patch("ci_gate.ci.get_branch_info")
+    def test_missing_branch_is_provisioned_by_the_existing_ci_service(
+        self, mock_branch, mock_ci
+    ):
+        mock_branch.side_effect = BranchNotFoundError("Missing branch")
+        mock_ci.return_value = {"success": True, "status": "CREATED"}
+        result = trigger_ci(self._args())
+        self.assertEqual(result, 0)
+        mock_ci.assert_called_once()
+        payload = mock_ci.call_args.args[0]
+        self.assertEqual(payload["type"], "CREATE-TASK")
+        self.assertEqual(payload["currentInternalCommitId"], "UNKNOWN")
+        self.assertEqual(
+            payload["newBranch"],
+            {"name": "open_merge/42", "ref": "main-internal", "head": "UNKNOWN"},
+        )
+        self.assertEqual(payload["params"]["github_commit"], "abc123")
+
+    @patch.dict(os.environ, {"GITHUB_TOKEN": "fixture"})
+    @patch("ci_gate.ci.ci_service_request")
+    @patch("ci_gate.ci.get_branch_info")
+    @patch("ci_gate.ci.github_get")
+    def test_auto_trigger_checks_current_pr_after_branch_lookup(
+        self, github, mock_branch, mock_ci
+    ):
+        mock_branch.side_effect = BranchNotFoundError("Missing branch")
+        mock_ci.return_value = {"success": True, "status": "CREATED"}
+        ready = {
+            "state": "open",
+            "draft": False,
+            "base": {"ref": "main"},
+            "head": {
+                "sha": "abc123",
+                "repo": {"clone_url": "https://github.com/org/repo.git"},
+            },
+            "mergeable": True,
+        }
+        for change in (
+            {"state": "closed"},
+            {"draft": True},
+            {"base": {"ref": "release"}},
+            {"head": {"sha": "newcommit"}},
+            {"mergeable": False},
+            {"mergeable": None},
+        ):
+            with self.subTest(change=change):
+                github.return_value = {**ready, **change}
+                with self.assertRaises(GateError):
+                    trigger_ci(self._args(verify_main_pr=True))
+                mock_ci.assert_not_called()
+
+        github.return_value = ready
+        self.assertEqual(trigger_ci(self._args(verify_main_pr=True)), 0)
+        mock_ci.assert_called_once()
+
+    @patch.dict(os.environ, {"GITHUB_TOKEN": "fixture", AI_REVIEW_RECEIPT_ENV: "73"})
+    @patch("ci_gate.ci.ci_service_request")
+    @patch("ci_gate.ci.get_branch_info", return_value={"commit": {"id": "internal123"}})
+    @patch("ci_gate.ci.github_get")
+    def test_auto_trigger_rechecks_ci_receipt_before_creating_a_build(
+        self, github, mock_branch, mock_ci
+    ):
+        args = self._args(commit_id=AI_REVIEW_HEAD, verify_main_pr=True)
+        github.side_effect = [ai_ci_pr(), {**ai_ci_review(), "body": "Withdrawn"}]
+        with self.assertRaises(GateError):
+            trigger_ci(args)
+        mock_ci.assert_not_called()
+
+        github.side_effect = [ai_ci_pr(), ai_ci_review()]
+        mock_ci.return_value = {"success": True}
+        self.assertEqual(trigger_ci(args), 0)
+        mock_ci.assert_called_once()
 
     @patch("ci_gate.ci.ci_service_request")
     @patch("ci_gate.ci.get_branch_info")

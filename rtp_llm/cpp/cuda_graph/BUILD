@@ -74,6 +74,7 @@ cc_library(
     ],
     deps = [
         ":dspark_cuda_graph_budget",
+        "//rtp_llm/cpp/utils:math_utils",
         "//rtp_llm/cpp/config:config_modules",
         "//rtp_llm/models_py/bindings:op_defs",
     ],
@@ -105,6 +106,7 @@ cc_library(
         "//rtp_llm/cpp/config:config_modules",
         "//rtp_llm/models_py/bindings/core:exec_ops_hdr",
         "//rtp_llm/cpp/utils:core_utils",
+        "//rtp_llm/cpp/utils:math_utils",
         "//rtp_llm/cpp/utils:profiling_scope",
         "//rtp_llm/cpp/utils:torch_cuda_oom",
         "//rtp_llm/models_py/bindings:op_defs",
@@ -113,7 +115,9 @@ cc_library(
         "@havenask//aios/kmonitor:kmonitor_client_cpp",
     ] + select({
         "//:using_cuda": [
-            "//rtp_llm/models_py/bindings/cuda:cuda",
+            "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+            "@local_config_cuda//cuda:cuda_headers",
+            "@local_config_cuda//cuda:cudart",
             "//rtp_llm/models_py/bindings/cuda/kernels:attention_input_metadata",
             "//rtp_llm/models_py/bindings/cuda/kernels:cuda_graph_prepare",
         ],

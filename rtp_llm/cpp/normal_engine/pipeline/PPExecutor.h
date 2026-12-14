@@ -194,6 +194,7 @@ private:
     void asyncSendPlan(const torch::Tensor& plan_payload, PPTickets& tickets);
 
     PPExecutionPlan receivePlan(torch::Tensor& plan_payload);
+    void            validateCachePayloadOrder(const GptModelInputs& model_input) const;
 
     void asyncSendTensors(const PPIntermediateTensors& tensors, PPTickets& tickets);
 
@@ -272,6 +273,7 @@ private:
     torch::Tensor                                    d2t_map_;
     torch::Tensor                                    dspark_markov_w1_;
     torch::Tensor                                    dspark_markov_w2_;
+    speculative::DSparkMarkovRuntimeWeights          dspark_runtime_;
     std::unique_ptr<SpecLogitsVerifyRunner>          spec_logits_verify_runner_;
     std::unique_ptr<speculative::SpeculativeSampler> speculative_sampler_;
     /** DSpARK separates PROPOSE/COMMIT wrappers over a shared model and KV; eager MTP/EAGLE reuses draft_model_. */

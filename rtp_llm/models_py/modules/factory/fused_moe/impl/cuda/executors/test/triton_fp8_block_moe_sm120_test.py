@@ -56,15 +56,20 @@ class TritonFp8BlockMoeSm120Test(unittest.TestCase):
     HIDDEN_SIZE = 512
     INTERMEDIATE_SIZE = 256
 
-    def setUp(self) -> None:
+    @classmethod
+    def setUpClass(cls) -> None:
         if torch.cuda.get_device_capability()[0] != 12:
-            self.skipTest("SM120-only optimization")
+            raise unittest.SkipTest("SM120-only optimization")
         torch.manual_seed(20260830)
-        self.config = self._make_config()
-        self.executor = self._make_executor()
+        cls.config = cls._make_config()
+        cls.executor = cls._make_executor(config=cls.config)
 
+    def setUp(self) -> None:
+        torch.manual_seed(20260830)
+
+    @classmethod
     def _make_config(
-        self,
+        cls,
         *,
         num_experts: int | None = None,
         top_k: int | None = None,
@@ -72,10 +77,10 @@ class TritonFp8BlockMoeSm120Test(unittest.TestCase):
         intermediate_size: int | None = None,
         enable_cuda_graph: bool = True,
     ) -> MoEConfigAdapter:
-        num_experts = num_experts or self.NUM_EXPERTS
-        top_k = top_k or self.TOP_K
-        hidden_size = hidden_size or self.HIDDEN_SIZE
-        intermediate_size = intermediate_size or self.INTERMEDIATE_SIZE
+        num_experts = num_experts or cls.NUM_EXPERTS
+        top_k = top_k or cls.TOP_K
+        hidden_size = hidden_size or cls.HIDDEN_SIZE
+        intermediate_size = intermediate_size or cls.INTERMEDIATE_SIZE
         model_config = ModelConfig()
         model_config.quant_config = Fp8BlockWiseQuantConfig()
         model_config.data_type = "bf16"
@@ -101,8 +106,9 @@ class TritonFp8BlockMoeSm120Test(unittest.TestCase):
             enable_cuda_graph=enable_cuda_graph,
         )
 
+    @classmethod
     def _make_executor(
-        self,
+        cls,
         *,
         config: MoEConfigAdapter | None = None,
         num_experts: int | None = None,
@@ -110,10 +116,10 @@ class TritonFp8BlockMoeSm120Test(unittest.TestCase):
         intermediate_size: int | None = None,
         vary_k_group_scales: bool = False,
     ) -> DeepGemmHybridExecutor:
-        config = config or self.config
-        num_experts = num_experts or self.NUM_EXPERTS
-        hidden_size = hidden_size or self.HIDDEN_SIZE
-        intermediate_size = intermediate_size or self.INTERMEDIATE_SIZE
+        config = config or cls.config
+        num_experts = num_experts or cls.NUM_EXPERTS
+        hidden_size = hidden_size or cls.HIDDEN_SIZE
+        intermediate_size = intermediate_size or cls.INTERMEDIATE_SIZE
         gate_up = torch.randn(
             num_experts,
             2 * intermediate_size,
@@ -712,44 +718,47 @@ class TritonFp8BlockMoeSm120Test(unittest.TestCase):
             # the stream is actually being captured.
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                graph_output = executor.execute(
+            try:
+                with torch.cuda.graph(graph):
+                    graph_output = executor.execute(
+                        payload,
+                        activation="SiGLU",
+                        expert_map=None,
+                        a2_scale=None,
+                        apply_router_weight_on_input=False,
+                        extra_expert_args=None,
+                    ).fused_expert_output
+
+                replay = self._make_payload(
+                    offset=1,
+                    num_tokens=1,
+                    executor=executor,
+                    num_experts=num_experts,
+                    top_k=top_k,
+                    hidden_size=hidden_size,
+                    vary_k_group_scales=True,
+                )
+                payload.expert_x.copy_(replay.expert_x)
+                payload.expert_x_scale.copy_(replay.expert_x_scale)
+                payload.expert_topk_ids.copy_(replay.expert_topk_ids)
+                payload.expert_topk_weights.copy_(replay.expert_topk_weights)
+                payload.expert_tokens_meta.expert_num_tokens.copy_(
+                    replay.expert_tokens_meta.expert_num_tokens
+                )
+                graph.replay()
+                captured = graph_output.clone()
+                expected = executor.execute_contiguous(
                     payload,
                     activation="SiGLU",
                     expert_map=None,
                     a2_scale=None,
                     apply_router_weight_on_input=False,
                     extra_expert_args=None,
+                    expert_load=None,
                 ).fused_expert_output
-
-            replay = self._make_payload(
-                offset=1,
-                num_tokens=1,
-                executor=executor,
-                num_experts=num_experts,
-                top_k=top_k,
-                hidden_size=hidden_size,
-                vary_k_group_scales=True,
-            )
-            payload.expert_x.copy_(replay.expert_x)
-            payload.expert_x_scale.copy_(replay.expert_x_scale)
-            payload.expert_topk_ids.copy_(replay.expert_topk_ids)
-            payload.expert_topk_weights.copy_(replay.expert_topk_weights)
-            payload.expert_tokens_meta.expert_num_tokens.copy_(
-                replay.expert_tokens_meta.expert_num_tokens
-            )
-            graph.replay()
-            captured = graph_output.clone()
-            expected = executor.execute_contiguous(
-                payload,
-                activation="SiGLU",
-                expert_map=None,
-                a2_scale=None,
-                apply_router_weight_on_input=False,
-                extra_expert_args=None,
-                expert_load=None,
-            ).fused_expert_output
-            self._assert_matches_deepgemm(captured, expected)
+                self._assert_matches_deepgemm(captured, expected)
+            finally:
+                graph.reset()
 
     def test_invalid_fp8_scale_tile_config_is_rejected(self) -> None:
         payload = self._make_payload(offset=0, num_tokens=1)
@@ -836,28 +845,31 @@ class TritonFp8BlockMoeSm120Test(unittest.TestCase):
         self._triton(payload)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            graph_output = self.executor.execute(
-                payload,
-                activation="SiGLU",
-                expert_map=None,
-                a2_scale=None,
-                apply_router_weight_on_input=False,
-                extra_expert_args=None,
-            ).fused_expert_output
+        try:
+            with torch.cuda.graph(graph):
+                graph_output = self.executor.execute(
+                    payload,
+                    activation="SiGLU",
+                    expert_map=None,
+                    a2_scale=None,
+                    apply_router_weight_on_input=False,
+                    extra_expert_args=None,
+                ).fused_expert_output
 
-        replay = self._make_payload(offset=2)
-        payload.expert_x.copy_(replay.expert_x)
-        payload.expert_x_scale.copy_(replay.expert_x_scale)
-        payload.expert_topk_ids.copy_(replay.expert_topk_ids)
-        payload.expert_topk_weights.copy_(replay.expert_topk_weights)
-        payload.expert_tokens_meta.expert_num_tokens.copy_(
-            replay.expert_tokens_meta.expert_num_tokens
-        )
-        graph.replay()
-        captured = graph_output.clone()
-        eager = self._triton(payload)
-        torch.testing.assert_close(captured, eager, rtol=2e-2, atol=2e-2)
+            replay = self._make_payload(offset=2)
+            payload.expert_x.copy_(replay.expert_x)
+            payload.expert_x_scale.copy_(replay.expert_x_scale)
+            payload.expert_topk_ids.copy_(replay.expert_topk_ids)
+            payload.expert_topk_weights.copy_(replay.expert_topk_weights)
+            payload.expert_tokens_meta.expert_num_tokens.copy_(
+                replay.expert_tokens_meta.expert_num_tokens
+            )
+            graph.replay()
+            captured = graph_output.clone()
+            eager = self._triton(payload)
+            torch.testing.assert_close(captured, eager, rtol=2e-2, atol=2e-2)
+        finally:
+            graph.reset()
 
 
 if __name__ == "__main__":

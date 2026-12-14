@@ -123,6 +123,8 @@ class CacheGroupType:
 
 class LinearReplayInputs:
     def __init__(self) -> None: ...
+    @property
+    def pool_tags(self) -> list[str]: ...
     slot_ids: torch.Tensor
     active_block_ids: torch.Tensor
     prev_accept_lengths: torch.Tensor
@@ -171,10 +173,6 @@ class LayerKVCache:
     def kv_scale_base(self, arg0: torch.Tensor) -> None: ...
     linear_replay: LinearReplayLayerCache | None
     @property
-    def group_id(self) -> int:
-        """Physical cache group index, or -1 for a standalone view."""
-
-    @property
     def layer_id(self) -> int:
         """
         Model-local (stage-local) layer id
@@ -192,6 +190,20 @@ class LayerKVCache:
         Sequence size per block
         """
 
+class OffloadStorage:
+    """Read-only tiered KV storage owned by the C++ cache layout."""
+
+    @property
+    def hbm_blocks(self) -> int: ...
+    @property
+    def rows_per_block(self) -> int: ...
+    @property
+    def generations(self) -> torch.Tensor: ...
+    @property
+    def host_planes(self) -> tuple[torch.Tensor, ...]: ...
+    @property
+    def resident_planes(self) -> tuple[torch.Tensor, ...]: ...
+
 class KVCache:
     """Read-only whole-model KV cache created by the C++ runtime."""
 
@@ -199,6 +211,7 @@ class KVCache:
     def group_tags(self) -> list[str]: ...
     @property
     def layer_count(self) -> int: ...
+    def get_offload_storage(self, layer_id: int, tag: str) -> OffloadStorage | None: ...
     @typing.overload
     def get_layer_cache(self, arg0: int) -> LayerKVCache:
         """Return a per-layer LayerKVCache for the given global layer id."""
@@ -261,11 +274,16 @@ class PyAttentionInputs:
     is_cuda_graph: bool
     is_prefill: bool
     is_s_padded: bool
+    is_warmup: bool
     is_target_verify: bool
+    uniform_verify_lengths: bool
+    requires_uniform_verify_lengths: bool
     is_draft_extend: bool
     mtp_indexer_seed_rows: torch.Tensor
     linear_replay: LinearReplayInputs | None
     is_packed_target_verify: bool
+    valid_token_mask: torch.Tensor
+    valid_token_count: int
     padding_offset: torch.Tensor
     prefill_cuda_graph_copy_params: PyPrefillCudaGaphCopyParams | None
     prefix_lengths: torch.Tensor
@@ -332,9 +350,13 @@ class PyModelInitResources:
     @property
     def is_decode_role(self) -> bool: ...
     @property
+    def packed_mtp_draft_update(self) -> bool: ...
+    @property
     def max_context_batch_size(self) -> int: ...
 
 class PyModelInputs:
+    @property
+    def prefill_layer_progress(self) -> typing.Callable[[int], None] | None: ...
     need_all_hidden_states: bool
     need_all_logits: bool
     engram_token_windows: torch.Tensor

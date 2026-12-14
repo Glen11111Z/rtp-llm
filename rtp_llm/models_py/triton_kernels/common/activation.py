@@ -5,6 +5,8 @@ import torch
 import triton
 import triton.language as tl
 
+from rtp_llm.models_py.utils.arch import is_cuda
+
 
 @triton.jit
 def _ieee_rn_div_f32(x, y):
@@ -28,8 +30,11 @@ def _silu_and_mul_kernel(
     # Row strides for jumping between batches
     input_row_stride: tl.int32,
     output_row_stride: tl.int32,
+    # SwiGLU clamp bound (only read when HAS_CLAMP)
+    clamp_limit,
     # Meta-parameter for tuning
     BLOCK_SIZE_N: tl.constexpr,
+    HAS_CLAMP: tl.constexpr,
 ):
     pid_b = tl.program_id(axis=0)  # Batch dimension
     pid_n_block = tl.program_id(axis=1)  # N-dimension block
@@ -47,6 +52,15 @@ def _silu_and_mul_kernel(
     gate = tl.load(gate_ptrs, mask=mask)
     value = tl.load(value_ptrs, mask=mask)
 
+    if HAS_CLAMP:
+        # SwiGLU clamp on the raw halves before the activation. This layout
+        # stores up first and gate second: up (value) clamps symmetrically,
+        # gate clamps upper-only (silu(x) ~ 0 for x << 0 makes a lower bound
+        # redundant). Same convention as silu_mul_fp8_quant.py with the halves
+        # swapped for this kernel's up-first layout.
+        value = tl.clamp(value.to(tl.float32), -clamp_limit, clamp_limit)
+        gate = tl.minimum(gate.to(tl.float32), clamp_limit)
+
     silu_gate = gate * tl.sigmoid(gate.to(tl.float32))
     output = silu_gate * value
 
@@ -54,11 +68,15 @@ def _silu_and_mul_kernel(
 
 
 def silu_and_mul(
-    output_tensor: torch.Tensor, input_tensor: torch.Tensor
+    output_tensor: torch.Tensor,
+    input_tensor: torch.Tensor,
+    clamp_limit: float = 0.0,
 ) -> torch.Tensor:
     """
     Computes SiLU(gate) * value in a fused Triton kernel.
     Assumes input_tensor has shape [B, 2*N] and is contiguous.
+    clamp_limit > 0 enables the SwiGLU clamp (up symmetric, gate max-only);
+    0 keeps the kernel byte-identical to the unclamped version.
     """
     B, D = input_tensor.shape
     assert D % 2 == 0, "Last dimension must be even (2*N)"
@@ -70,13 +88,16 @@ def silu_and_mul(
     # Heuristic for block size
     BLOCK_SIZE_N = 1024 if N > 1024 else triton.next_power_of_2(N)
 
+    has_clamp = clamp_limit > 0
     _silu_and_mul_kernel[grid](
         output_tensor,
         input_tensor,
         N,
         input_tensor.stride(0),
         output_tensor.stride(0),
+        clamp_limit if has_clamp else 0.0,
         BLOCK_SIZE_N=BLOCK_SIZE_N,
+        HAS_CLAMP=has_clamp,
     )
     return output_tensor
 
@@ -562,17 +583,22 @@ def _silu_and_mul_post_quant_kernel(
             input_ptr_offs + token_index * stride_input_1,
             mask=offs_in_d < size_n,
             other=0.0,
-        )
-        gate = gate / (1 + tl.exp(-gate))
-        gate = gate.to(input_ptr.dtype.element_ty)
-        gate_up = up * gate
-        _absmax = tl.maximum(tl.max(tl.abs(gate_up)), 1e-10)
-        output_s = _absmax / fp8_max
+        ).to(tl.float32)
+        # Match _silu_and_mul_kernel + sgl_per_token_group_quant_fp8 and
+        # _silu_and_mul_post_quant_packed_kernel: fp32 silu(gate) * up ->
+        # single storage-dtype rounding -> fp32 group quant with 1e-4 floor
+        # and IEEE-RNE division.
+        silu_gate = gate * tl.sigmoid(gate)
+        gate_up = (silu_gate * up).to(input_ptr.dtype.element_ty).to(tl.float32)
+        _absmax = tl.maximum(tl.max(tl.abs(gate_up)), 1e-4)
+        output_s = _ieee_rn_div_f32(_absmax, fp8_max)
         if SCALE_UE8M0:
             output_s = tl.exp2(tl.ceil(tl.log2(tl.abs(output_s))))
-        output_q = tl.clamp(gate_up / output_s, fp8_min, fp8_max).to(
-            output_ptr.dtype.element_ty
-        )
+        output_q = tl.clamp(
+            _ieee_rn_div_f32(gate_up, tl.full(gate_up.shape, output_s, tl.float32)),
+            fp8_min,
+            fp8_max,
+        ).to(output_ptr.dtype.element_ty)
         tl.store(
             output_ptr_offs + token_index * stride_output_1,
             output_q,
@@ -671,8 +697,10 @@ def _silu_and_mul_post_quant_packed_kernel(
     size_n,
     fp8_max,
     fp8_min,
+    clamp_limit,
     BLOCK_N: tl.constexpr,  # group_size (e.g., 128)
     NUM_STAGE: tl.constexpr,
+    HAS_CLAMP: tl.constexpr,
 ):
     """
     Fused SiLU-and-mul + FP8 quantization with UE8M0 scale packing.
@@ -736,23 +764,31 @@ def _silu_and_mul_post_quant_packed_kernel(
                 input_base + token_index * stride_input_1 + offs_in_d,
                 mask=mask,
                 other=0.0,
-            )
+            ).to(tl.float32)
+            if HAS_CLAMP:
+                # SwiGLU clamp on the raw halves (up symmetric, gate max-only),
+                # matching _silu_and_mul_kernel before the fp32 activation multiply.
+                gate = tl.minimum(gate, clamp_limit)
+                up = tl.clamp(up, -clamp_limit, clamp_limit)
 
-            # SiLU activation
-            gate = gate / (1 + tl.exp(-gate))
-            gate = gate.to(input_ptr.dtype.element_ty)
-            gate_up = up * gate
+            # Match _silu_and_mul_kernel + sgl_per_token_group_quant_fp8:
+            # fp32 silu(gate) * up -> single storage-dtype rounding -> fp32
+            # group quant with 1e-4 floor and IEEE-RNE division.
+            silu_gate = gate * tl.sigmoid(gate)
+            gate_up = (silu_gate * up).to(input_ptr.dtype.element_ty).to(tl.float32)
 
             # Compute scale with UE8M0 rounding (power of 2)
-            _absmax = tl.maximum(tl.max(tl.abs(gate_up)), 1e-10)
-            output_s = _absmax / fp8_max
+            _absmax = tl.maximum(tl.max(tl.abs(gate_up)), 1e-4)
+            output_s = _ieee_rn_div_f32(_absmax, fp8_max)
             # Round to power of 2 (UE8M0 format requires this)
             output_s = tl.exp2(tl.ceil(tl.log2(tl.abs(output_s))))
 
             # Quantize to FP8
-            output_q = tl.clamp(gate_up / output_s, fp8_min, fp8_max).to(
-                output_ptr.dtype.element_ty
-            )
+            output_q = tl.clamp(
+                _ieee_rn_div_f32(gate_up, tl.full(gate_up.shape, output_s, tl.float32)),
+                fp8_min,
+                fp8_max,
+            ).to(output_ptr.dtype.element_ty)
 
             # Store quantized output
             tl.store(
@@ -1036,6 +1072,7 @@ def silu_and_mul_masked_post_quant_packed_fwd(
     output_scale: torch.Tensor,
     quant_group_size: int,
     masked_m: torch.Tensor,
+    clamp_limit: float = 0.0,
 ):
     """
     Fused SiLU-and-mul + FP8 quantization with UE8M0 scale packing.
@@ -1050,6 +1087,7 @@ def silu_and_mul_masked_post_quant_packed_fwd(
                       dtype int32 (packed UE8M0 format), use create_packed_scale_tensor() to create
         quant_group_size: int, typically 128
         masked_m: shape [expert_num], number of valid tokens per expert
+        clamp_limit: SwiGLU clamp bound; 0 (or <= 0) disables the clamp
     """
     assert input.is_contiguous()
     assert output.dtype == torch.float8_e4m3fn
@@ -1089,6 +1127,7 @@ def silu_and_mul_masked_post_quant_packed_fwd(
     fp8_max = finfo.max
     fp8_min = -fp8_max
 
+    has_clamp = clamp_limit > 0
     _silu_and_mul_post_quant_packed_kernel[grid](
         input,
         *input.stride(),
@@ -1100,8 +1139,10 @@ def silu_and_mul_masked_post_quant_packed_fwd(
         size_n,
         fp8_max,
         fp8_min,
+        clamp_limit if has_clamp else 0.0,
         BLOCK_N=BLOCK_N,
         NUM_STAGE=NUM_STAGES,
+        HAS_CLAMP=has_clamp,
     )
     return
 
@@ -1205,9 +1246,11 @@ def _silu_mul_masked_fp8_post_quant_fwd(
     size_n,
     fp8_max,
     fp8_min,
+    clamp_limit,
     BLOCK_N: tl.constexpr,
     NUM_STAGE: tl.constexpr,
     SCALE_UE8M0: tl.constexpr,
+    HAS_CLAMP: tl.constexpr,
 ):
     expert_id = tl.program_id(2)
     token_id = tl.program_id(1)
@@ -1244,6 +1287,12 @@ def _silu_mul_masked_fp8_post_quant_fwd(
             mask=offs_in_d < size_n,
             other=0.0,
         )
+        if HAS_CLAMP:
+            # SwiGLU clamp on the raw halves (up symmetric, gate max-only).
+            # The clamp precedes the silu and the absmax/scale computation, so
+            # the FP8 group scales reflect the clamped values.
+            gate = tl.minimum(gate, clamp_limit)
+            up = tl.clamp(up.to(tl.float32), -clamp_limit, clamp_limit)
         gate = gate / (1 + tl.exp(-gate))
         gate_up = up * gate
         _absmax = tl.maximum(tl.max(tl.abs(gate_up)), 1e-10)
@@ -1273,6 +1322,7 @@ def silu_mul_masked_fp8_post_quant_fwd(
     expected_m: int,
     input_layout: MaskedSiluInputLayout = MaskedSiluInputLayout.PER_EXPERT_CAPACITY,
     scale_ue8m0: bool = False,
+    clamp_limit: float = 0.0,
 ):
     """
     SiLU and multiply with masked FP8 post-quantization forward pass.
@@ -1286,6 +1336,7 @@ def silu_mul_masked_fp8_post_quant_fwd(
         expected_m: Expected number of tokens
         input_layout: Meaning of ``input.shape[1]`` for heuristic selection
         scale_ue8m0: Whether to use ue8m0 scaling format
+        clamp_limit: SwiGLU clamp bound; 0 (or <= 0) disables the clamp
     """
 
     assert input.is_contiguous()
@@ -1322,6 +1373,7 @@ def silu_mul_masked_fp8_post_quant_fwd(
     fp8_max = finfo.max
     fp8_min = -fp8_max
 
+    has_clamp = clamp_limit > 0
     _silu_mul_masked_fp8_post_quant_fwd[grid](
         input,
         *input.stride(),
@@ -1333,10 +1385,12 @@ def silu_mul_masked_fp8_post_quant_fwd(
         size_n,
         fp8_max,
         fp8_min,
+        clamp_limit if has_clamp else 0.0,
         BLOCK_N=BLOCK_N,
         NUM_STAGE=NUM_STAGES,
         num_warps=num_warps,
         SCALE_UE8M0=scale_ue8m0,
+        HAS_CLAMP=has_clamp,
     )
     return
 
@@ -1454,3 +1508,131 @@ def silu_mul_masked_bf16_no_post_quant_fwd(
         num_warps=num_warps,
     )
     return
+
+# MLA NoPE/RoPE key concatenation.
+
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# adapted from sglang/python/sglang/srt/layers/attention/utils.py
+
+
+@triton.jit
+def concat_and_cast_mha_k_kernel(
+    k_ptr,
+    k_nope_ptr,
+    k_rope_ptr,
+    head_cnt: tl.constexpr,
+    head_block: tl.constexpr,
+    k_stride0: tl.constexpr,
+    k_stride1: tl.constexpr,
+    nope_stride0: tl.constexpr,
+    nope_stride1: tl.constexpr,
+    rope_stride0: tl.constexpr,
+    nope_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+):
+    # A long prefix can make row * stride exceed signed 32-bit element offsets.
+    pid_loc = tl.program_id(0).to(tl.int64)
+    head_range = tl.arange(0, head_block)
+    valid_head = head_range[:, None] < head_cnt
+
+    k_head_ptr = k_ptr + pid_loc * k_stride0 + head_range[:, None] * k_stride1
+
+    nope_offs = tl.arange(0, nope_dim)
+
+    src_nope_ptr = (
+        k_nope_ptr
+        + pid_loc * nope_stride0
+        + head_range[:, None] * nope_stride1
+        + nope_offs[None, :]
+    )
+    dst_nope_ptr = k_head_ptr + nope_offs[None, :]
+
+    src_nope = tl.load(src_nope_ptr, mask=valid_head, other=0)
+    tl.store(dst_nope_ptr, src_nope, mask=valid_head)
+
+    rope_offs = tl.arange(0, rope_dim)
+    src_rope_ptr = k_rope_ptr + pid_loc * rope_stride0 + rope_offs[None, :]
+    dst_rope_ptr = k_head_ptr + nope_dim + rope_offs[None, :]
+    src_rope = tl.load(src_rope_ptr)
+    tl.store(dst_rope_ptr, src_rope, mask=valid_head)
+
+
+def concat_and_cast_mha_k_triton(
+    k: torch.Tensor,
+    k_nope: torch.Tensor,
+    k_rope: torch.Tensor,
+):
+    # The source data type will be implicitly converted to the target data type.
+    assert (
+        len(k.shape) == 3 and len(k_nope.shape) == 3 and len(k_rope.shape) == 3
+    ), f"shape should be 3d, but got {k.shape=}, {k_nope.shape=}, {k_rope.shape=}"
+    assert (
+        k.shape[0] == k_nope.shape[0] and k.shape[0] == k_rope.shape[0]
+    ), f"invalid shape, got {k.shape=}, {k_nope.shape=}, {k_rope.shape=}"
+    assert (
+        k.shape[1] == k_nope.shape[1] and 1 == k_rope.shape[1]
+    ), f"invalid shape, got {k.shape=}, {k_nope.shape=}, {k_rope.shape=}"
+    assert (
+        k.shape[-1] == k_nope.shape[-1] + k_rope.shape[-1]
+    ), f"invalid shape, got {k.shape=}, {k_nope.shape=}, {k_rope.shape=}"
+
+    nope_dim = k_nope.shape[-1]
+    rope_dim = k_rope.shape[-1]
+    grid = (k.shape[0],)
+
+    concat_and_cast_mha_k_kernel[grid](
+        k,
+        k_nope,
+        k_rope,
+        k.shape[1],
+        triton.next_power_of_2(k.shape[1]),
+        k.stride(0),
+        k.stride(1),
+        k_nope.stride(0),
+        k_nope.stride(1),
+        k_rope.stride(0),
+        nope_dim,
+        rope_dim,
+    )
+
+
+def concat_and_cast_mha_k(k_nope, k_pe, num_heads, nope_dim, rope_dim):
+    """Build [tokens, heads, nope + rope] keys with a shared RoPE head.
+
+    Reuse the native BF16 binding for the CUDA 128-head/128+64 layout,
+    the Triton implementation for other supported head layouts, and the
+    existing tensor-copy path for remaining layouts and platforms.
+    """
+    k_shape = (
+        k_nope.shape[0],
+        num_heads,
+        nope_dim + rope_dim,
+    )
+    if is_cuda() and (num_heads == 128) and (nope_dim == 128) and (rope_dim == 64):
+        k = k_nope.new_empty(*k_shape)
+        # Keep the compiled binding dependency local to its native dispatch.
+        from rtp_llm.ops.compute_ops import rtp_llm_ops
+
+        rtp_llm_ops.mla_k_merge(k, k_nope, k_pe)
+    elif is_cuda() and _is_triton_compatible(num_heads, nope_dim, rope_dim):
+        # Triton kernel requires dimensions to be power of 2
+        attn_dtype = k_nope.dtype
+        k = k_nope.new_empty(*k_shape, dtype=attn_dtype)
+        concat_and_cast_mha_k_triton(k, k_nope, k_pe)
+    else:
+        # Fallback to PyTorch native operations for non-power-of-2 dimensions
+        k = k_nope.new_empty(*k_shape)
+        k[..., :nope_dim] = k_nope
+        k[..., nope_dim:] = k_pe
+    return k
+
+
+def _is_triton_compatible(num_heads, nope_dim, rope_dim):
+    """Check if dimensions are compatible with Triton kernel (must be power of 2)."""
+
+    def is_power_of_2(n):
+        return n > 0 and (n & (n - 1)) == 0
+
+    compatible = is_power_of_2(nope_dim) and is_power_of_2(rope_dim) and num_heads > 0
+    return compatible

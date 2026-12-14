@@ -6,6 +6,8 @@ import org.flexlb.balance.projection.RouteProjection;
 import org.flexlb.balance.projection.WorkSnapshot;
 import org.flexlb.dao.route.RoleType;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.List;
 import java.util.OptionalLong;
@@ -62,6 +64,27 @@ class RouteAdmissionPolicyTest {
         assertEquals(OptionalLong.empty(), result.projectedTtftMs());
         assertEquals("HEAD_CAPACITY_BLOCKED", result.detail());
         assertFalse(result.selectable());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "false,40,MODELED,BEFORE_PROBE",
+        "false,50,MODELED,BEFORE_PROBE",
+        "false,80,MODELED,BEFORE_PROBE",
+        "true,40,BLOCKED,BEFORE_PROBE",
+        "true,50,MODELED,BEFORE_PROBE",
+        "true,80,MODELED,AFTER_PROBE"
+    })
+    void independentDecodeCapacityUsesPriorityOnlyInPriorityQueues(
+            boolean priorityOrdering, int incomingPriority, RouteProjection.Candidate.State expectedState,
+            RouteProjection.Candidate.InitialHeadDisposition expectedHead) {
+        var head = item(1L, 50, 1L, 100L);
+        var decodeWait = semantics(RouteProjection.AfterProbeAdmission.INDEPENDENT, RoleType.DECODE);
+        var result = project(blockedQueue(priorityOrdering, head, decodeWait), noCommittedWork(),
+                TOKEN_EVALUATOR, probe(99L, incomingPriority, 20L, 0L), ROUTE);
+
+        assertEquals(expectedHead, result.initialHeadDisposition());
+        assertEquals(expectedState, result.state());
     }
 
     @Test
@@ -149,7 +172,17 @@ class RouteAdmissionPolicyTest {
     @Test
     void unknownEngineCursorCannotProveOvertakeOfBlockedHead() {
         GroupPlanner.Item head = item(1L, 50, 1L, 100L);
-        WorkSnapshot unknownWork = RouteProjectionTestSupport.work(List.of(), List.of(), 1L);
+        WorkSnapshot unknownWork =
+                new WorkSnapshot(
+                        RouteProjectionTestSupport.NOW_MS,
+                        List.of(),
+                        List.of(
+                                new WorkSnapshot.BatchWork(
+                                        7L,
+                                        List.of("7"),
+                                        WorkSnapshot.Phase.ENGINE_RUNNING,
+                                        OptionalLong.empty())),
+                        0L);
         RouteProjection.Candidate result =
                 project(
                         blockedQueue(
@@ -193,7 +226,7 @@ class RouteAdmissionPolicyTest {
                         false,
                         constraints(1, 0L),
                         List.of(head),
-                        block(head, semantics(RouteProjection.AfterProbeAdmission.BLOCKED)));
+                        block(false, head, semantics(RouteProjection.AfterProbeAdmission.BLOCKED)));
 
         RouteProjection.Candidate result =
                 project(queue, noCommittedWork(), TOKEN_EVALUATOR, probe(99L, 50, 20L, 0L), ROUTE);
@@ -210,12 +243,12 @@ class RouteAdmissionPolicyTest {
             GroupPlanner.Item head,
             RouteProjection.AdmissionBlockSemantics semantics) {
         return RouteProjectionTestSupport.queue(
-                true, priority, constraints(1, 0L), List.of(head), block(head, semantics));
+                true, priority, constraints(1, 0L), List.of(head), block(priority, head, semantics));
     }
 
     private static QueueSnapshot.AdmissionBlock block(
-            GroupPlanner.Item head, RouteProjection.AdmissionBlockSemantics semantics) {
-        return new QueueSnapshot.AdmissionBlock(head.requestId(), head.enqueueSeq(), semantics);
+            boolean priority, GroupPlanner.Item head, RouteProjection.AdmissionBlockSemantics semantics) {
+        return new QueueSnapshot.AdmissionBlock(head.requestId(), head.enqueueSeq(), semantics, null, priority);
     }
 
     private static RouteProjection.AdmissionBlockSemantics semantics(

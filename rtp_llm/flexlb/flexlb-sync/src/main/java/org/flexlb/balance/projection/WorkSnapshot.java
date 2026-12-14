@@ -8,11 +8,11 @@ import java.util.OptionalLong;
 /**
  * Immutable view of Prefill work which has crossed an endpoint lifecycle boundary.
  *
- * <p>Known request and batch work is intentionally kept separate from
- * {@link #unknownRequestCount()}. A committed batch whose repack prediction is
- * unavailable retains its request identities and carries an empty
- * {@link BatchWork#remainingWorkMs()}. Neither form of unknown work may be
- * converted into fabricated milliseconds by a load projection.
+ * <p>Known request and batch work, plus detailed foreign engine tasks ({@link #foreignRequests()}),
+ * are kept separate from detail-less {@link #unknownRequestCount()}. A committed batch whose repack
+ * prediction is unavailable retains its request identities and carries an empty
+ * {@link BatchWork#remainingWorkMs()}. Neither form of unknown work may be converted into fabricated
+ * milliseconds by a load projection.
  */
 public final class WorkSnapshot {
     private static final long[] EMPTY_LONGS = new long[0];
@@ -22,6 +22,7 @@ public final class WorkSnapshot {
 
     private final List<RequestWork> requests;
     private final List<BatchWork> batches;
+    private final List<ForeignWork> foreignRequests;
 
     private final long unknownRequestCount;
     private final long knownNonRunningWorkMs;
@@ -30,15 +31,28 @@ public final class WorkSnapshot {
     private final String[] requestIds;
 
     private final boolean unknownWork;
+    private final boolean unmodeledBatchWork;
+
+    private volatile PricedForeignWork pricedForeignWork;
 
     public WorkSnapshot(
             long capturedAtMs,
             List<RequestWork> requests,
             List<BatchWork> batches,
             long unknownRequestCount) {
+        this(capturedAtMs, requests, batches, unknownRequestCount, List.of());
+    }
+
+    public WorkSnapshot(
+            long capturedAtMs,
+            List<RequestWork> requests,
+            List<BatchWork> batches,
+            long unknownRequestCount,
+            List<ForeignWork> foreignRequests) {
         this.capturedAtMs = capturedAtMs;
         this.requests = List.copyOf(requests);
         this.batches = List.copyOf(batches);
+        this.foreignRequests = List.copyOf(foreignRequests);
         if (unknownRequestCount < 0L) {
             throw new IllegalArgumentException("unknownRequestCount must be non-negative");
         }
@@ -47,7 +61,7 @@ public final class WorkSnapshot {
         int runningCount = 0;
         int requestIdCount = this.requests.size();
         long nonRunningMs = 0L;
-        boolean hasUnknown = unknownRequestCount > 0L;
+        boolean hasUnmodeledBatch = false;
         for (RequestWork request : this.requests) {
             if (request.phase() == Phase.ENGINE_RUNNING) {
                 runningCount++;
@@ -58,7 +72,7 @@ public final class WorkSnapshot {
         for (BatchWork batch : this.batches) {
             requestIdCount = Math.addExact(requestIdCount, batch.requestIds().size());
             if (batch.remainingWorkMs().isEmpty()) {
-                hasUnknown = true;
+                hasUnmodeledBatch = true;
             } else if (batch.phase() == Phase.ENGINE_RUNNING) {
                 runningCount++;
             } else {
@@ -69,7 +83,8 @@ public final class WorkSnapshot {
         this.knownNonRunningWorkMs = nonRunningMs;
         this.runningWorkMs = runningCount == 0 ? EMPTY_LONGS : new long[runningCount];
         this.requestIds = requestIdCount == 0 ? EMPTY_STRINGS : new String[requestIdCount];
-        this.unknownWork = hasUnknown;
+        this.unmodeledBatchWork = hasUnmodeledBatch;
+        this.unknownWork = unknownRequestCount > 0L || hasUnmodeledBatch;
         int runningIndex = 0;
         int requestIdIndex = 0;
         for (RequestWork request : this.requests) {
@@ -101,6 +116,10 @@ public final class WorkSnapshot {
         return batches;
     }
 
+    public List<ForeignWork> foreignRequests() {
+        return foreignRequests;
+    }
+
     public long unknownRequestCount() {
         return unknownRequestCount;
     }
@@ -118,6 +137,10 @@ public final class WorkSnapshot {
 
     public boolean hasUnknownWork() {
         return unknownWork;
+    }
+
+    public boolean hasUnmodeledBatchWork() {
+        return unmodeledBatchWork;
     }
 
     /**
@@ -150,6 +173,37 @@ public final class WorkSnapshot {
         return total;
     }
 
+    /**
+     * Detailed foreign engine work rebased to a later planning clock, reusing cached model pricing
+     * on the immutable snapshot while {@code modelIdentity} stays identical.
+     */
+    public long foreignRemainingWorkMsAt(
+            long planningAtMs, Object modelIdentity, ForeignDurationPricer pricer) {
+        if (foreignRequests.isEmpty()) {
+            return 0L;
+        }
+        Objects.requireNonNull(pricer, "pricer");
+        PricedForeignWork priced = pricedForeignWork;
+        if (priced == null || priced.modelIdentity() != modelIdentity) {
+            priced = priceForeignWork(modelIdentity, pricer);
+            pricedForeignWork = priced;
+        }
+        long total = priced.nonRunningMs();
+        long[] runningAtCapture = priced.runningRemainingAtCaptureMs();
+        if (runningAtCapture.length == 0) {
+            return total;
+        }
+        long snapshotElapsedMs = planningAtMs <= capturedAtMs ? 0L : planningAtMs - capturedAtMs;
+        for (long remainingAtCaptureMs : runningAtCapture) {
+            long remaining =
+                    snapshotElapsedMs >= remainingAtCaptureMs
+                            ? 0L
+                            : remainingAtCaptureMs - snapshotElapsedMs;
+            total = saturatedAdd(total, remaining);
+        }
+        return total;
+    }
+
     @Override
     public boolean equals(Object other) {
         if (this == other) {
@@ -161,12 +215,13 @@ public final class WorkSnapshot {
         return capturedAtMs == that.capturedAtMs
                 && unknownRequestCount == that.unknownRequestCount
                 && requests.equals(that.requests)
-                && batches.equals(that.batches);
+                && batches.equals(that.batches)
+                && foreignRequests.equals(that.foreignRequests);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(capturedAtMs, requests, batches, unknownRequestCount);
+        return Objects.hash(capturedAtMs, requests, batches, foreignRequests, unknownRequestCount);
     }
 
     @Override
@@ -177,9 +232,37 @@ public final class WorkSnapshot {
                 + requests
                 + ", batches="
                 + batches
+                + ", foreignRequests="
+                + foreignRequests
                 + ", unknownRequestCount="
                 + unknownRequestCount
                 + ']';
+    }
+
+    private PricedForeignWork priceForeignWork(Object modelIdentity, ForeignDurationPricer pricer) {
+        int size = foreignRequests.size();
+        int runningCount = 0;
+        for (int i = 0; i < size; i++) {
+            if (foreignRequests.get(i).phase() == Phase.ENGINE_RUNNING) {
+                runningCount++;
+            }
+        }
+        long[] runningRemainingAtCaptureMs =
+                runningCount == 0 ? EMPTY_LONGS : new long[runningCount];
+        long nonRunningMs = 0L;
+        int runningIndex = 0;
+        for (int i = 0; i < size; i++) {
+            ForeignWork foreign = foreignRequests.get(i);
+            long predictedMs = pricer.estimateMs(foreign.seqLen(), foreign.hitCache());
+            if (foreign.phase() == Phase.ENGINE_RUNNING) {
+                long elapsed = foreign.runningElapsedMs();
+                runningRemainingAtCaptureMs[runningIndex++] =
+                        elapsed >= predictedMs ? 0L : predictedMs - elapsed;
+            } else {
+                nonRunningMs = saturatedAdd(nonRunningMs, predictedMs);
+            }
+        }
+        return new PricedForeignWork(modelIdentity, nonRunningMs, runningRemainingAtCaptureMs);
     }
 
     private static long saturatedAdd(long left, long right) {
@@ -225,4 +308,35 @@ public final class WorkSnapshot {
             this(batchId, requestIds, phase, OptionalLong.of(remainingWorkMs));
         }
     }
+
+    /**
+     * One foreign request reported by the Engine with token lengths for TTFT projection.
+     */
+    public record ForeignWork(
+            String requestId, Phase phase, long seqLen, long hitCache, long runningElapsedMs) {
+        public ForeignWork {
+            Objects.requireNonNull(requestId, "requestId");
+            Objects.requireNonNull(phase, "phase");
+            if (seqLen <= 0L) {
+                throw new IllegalArgumentException("foreign seqLen must be positive");
+            }
+            if (hitCache < 0L || hitCache > seqLen) {
+                throw new IllegalArgumentException("foreign hitCache must be in [0, seqLen]");
+            }
+            if (runningElapsedMs < 0L) {
+                throw new IllegalArgumentException("foreign runningElapsedMs must be non-negative");
+            }
+        }
+    }
+
+    /**
+     * Prices one detailed foreign request's total execution duration from its token counts.
+     */
+    @FunctionalInterface
+    public interface ForeignDurationPricer {
+        long estimateMs(long seqLen, long hitCache);
+    }
+
+    private record PricedForeignWork(
+            Object modelIdentity, long nonRunningMs, long[] runningRemainingAtCaptureMs) {}
 }

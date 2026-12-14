@@ -57,63 +57,15 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.ArgumentMatchers.anyInt;
+
+import static org.mockito.ArgumentMatchers.anyLong;
+
 
 /**
  * DIRECT uses real admission ledgers and lifecycle while bypassing waiting queues.
  */
 class DirectAdmissionContractTest {
-
-    @ParameterizedTest
-    @ValueSource(ints = {1, 2})
-    void concurrentDirectAdmissionsUseCurrentCapacityWithoutRetryingSelection(int prefillCapacity)
-            throws Exception {
-        try (Fixture fixture = new Fixture(prefillCapacity, 2);
-                var executor = Executors.newFixedThreadPool(2)) {
-            var readyToPublish = new CyclicBarrier(2);
-            doAnswer(
-                            call -> {
-                                // Both requests have selected this generation and acquired Decode
-                                // capacity.
-                                // Their Prefill publications must arbitrate against current
-                                // ownership.
-                                readyToPublish.await(2L, TimeUnit.SECONDS);
-                                return call.callRealMethod();
-                            })
-                    .when(fixture.requests)
-                    .commitRoute(any(), any());
-            var first =
-                    executor.submit(
-                            () ->
-                                    fixture.scheduler
-                                            .submit(fixture.context(201L))
-                                            .get(2L, TimeUnit.SECONDS));
-            var second =
-                    executor.submit(
-                            () ->
-                                    fixture.scheduler
-                                            .submit(fixture.context(202L))
-                                            .get(2L, TimeUnit.SECONDS));
-            var responses =
-                    List.of(first.get(3L, TimeUnit.SECONDS), second.get(3L, TimeUnit.SECONDS));
-
-            assertEquals(prefillCapacity, responses.stream().filter(Response::isSuccess).count());
-            responses.stream()
-                    .filter(response -> !response.isSuccess())
-                    .forEach(
-                            response ->
-                                    assertEquals(
-                                            StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(),
-                                            response.getCode()));
-            assertEquals(prefillCapacity, fixture.prefill.observedRequestCount());
-            assertEquals(prefillCapacity, fixture.decode.routingView().engineCapacityUsed());
-            assertEquals(
-                    48L * prefillCapacity,
-                    fixture.decode.routingView().inputAndMaxOutputKvReserved());
-            fixture.assertNoWaitingQueue();
-            verify(fixture.requests, times(2)).commitRoute(any(), any());
-            verify(fixture.prefillSelector, times(2)).select(any(), eq(RoleType.PREFILL), any());
-        }
-    }
 
     @Test
     void directRouteOwnsPrefillAndDecodeUntilEngineTerminalWithoutEnteringWaitingQueues()
@@ -186,7 +138,7 @@ class DirectAdmissionContractTest {
 
             assertFalse(response.isSuccess());
             assertEquals(StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(), response.getCode());
-            fixture.assertNoPrefillOwnership();
+            assertEquals(RoleType.DECODE, response.getExhaustedRole()); fixture.assertNoPrefillOwnership();
             assertNull(fixture.decode.reservationHandle("102"));
             assertEquals(occupant, fixture.decode.reservationHandle("999"));
             assertEquals(1, fixture.decode.routingView().engineCapacityUsed());
@@ -459,6 +411,46 @@ class DirectAdmissionContractTest {
                 result.setPrefillTime(30_000L);
             }
             return result;
+        }
+    }
+
+@ParameterizedTest
+    @ValueSource(ints = {1, 2})
+    void concurrentDirectAdmissionsRerankStaleDecodeAndRespectPrefillCapacity(int prefillCapacity) throws Exception {
+        try (Fixture fixture = new Fixture(prefillCapacity, 2);
+             var executor = Executors.newFixedThreadPool(2)) {
+            var sameVersion = new CyclicBarrier(2);
+            var initialVersion = fixture.decode.placementVersion();
+            doAnswer(call -> {
+                sameVersion.await(2L, TimeUnit.SECONDS);
+                return call.callRealMethod();
+            }).when(fixture.decode).reserve(any(), org.mockito.ArgumentMatchers.anyString(),
+                    anyLong(), anyLong(),
+                    anyInt(), any(), eq(initialVersion));
+            var readyToPublish = new CyclicBarrier(2);
+            doAnswer(call -> {
+                // Both requests have selected this generation and acquired Decode capacity.
+                // Their Prefill publications must arbitrate against current ownership.
+                readyToPublish.await(2L, TimeUnit.SECONDS);
+                return call.callRealMethod();
+            }).when(fixture.requests).commitRoute(any(), any());
+            var first = executor.submit(() -> fixture.scheduler.submit(fixture.context(201L))
+                    .get(2L, TimeUnit.SECONDS));
+            var second = executor.submit(() -> fixture.scheduler.submit(fixture.context(202L))
+                    .get(2L, TimeUnit.SECONDS));
+            var responses = List.of(first.get(3L, TimeUnit.SECONDS), second.get(3L, TimeUnit.SECONDS));
+
+            assertEquals(prefillCapacity, responses.stream().filter(Response::isSuccess).count());
+            responses.stream().filter(response -> !response.isSuccess()).forEach(response -> {
+                assertEquals(StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(), response.getCode());
+                assertEquals(RoleType.PREFILL, response.getExhaustedRole());
+            });
+            assertEquals(prefillCapacity, fixture.prefill.observedRequestCount());
+            assertEquals(prefillCapacity, fixture.decode.routingView().engineCapacityUsed());
+            assertEquals(48L * prefillCapacity, fixture.decode.routingView().inputAndMaxOutputKvReserved());
+            fixture.assertNoWaitingQueue();
+            verify(fixture.requests, times(2)).commitRoute(any(), any());
+            verify(fixture.prefillSelector, org.mockito.Mockito.atLeast(3)).select(any(), eq(RoleType.PREFILL), any());
         }
     }
 }

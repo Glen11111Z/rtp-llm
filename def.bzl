@@ -168,7 +168,7 @@ def cc_test_wrapper(
         size = None,
         exec_properties = None,
         visibility = None,
-        linkstatic = None,
+        linkstatic = False,
         **kwargs):
     if deps == None:
         deps = []
@@ -184,6 +184,8 @@ def cc_test_wrapper(
         args = []
     if tags == None:
         tags = []
+    if linkstatic == None:
+        linkstatic = False
 
     binary_name = name + "_bin"
     native.cc_binary(

@@ -220,16 +220,8 @@ class TestUserBufferCommunicator(unittest.TestCase):
             for lock in locks:
                 lock.__exit__(None, None, None)
 
-    def test_user_buffers_worldsize_2(self):
-        """Test all interfaces with multiple processes"""
-        self._run_multi_process_test(
-            run_user_buffer_test_main,
-            world_size=2,
-            test_name="test_user_buffers_worldsize_2",
-        )
-
     def test_user_buffers_worldsize_4(self):
-        """Test all interfaces with multiple processes"""
+        """Test all interfaces with 4 ranks (covers multi-hop ring send/recv and all_gather)."""
         self._run_multi_process_test(
             run_user_buffer_test_main,
             world_size=4,

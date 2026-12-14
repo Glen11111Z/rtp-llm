@@ -10,12 +10,19 @@ Two operators:
 
 import logging
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import torch
 
+from rtp_llm.models_py.utils.flash_mla_legacy import is_missing_libcuda_error
+
+_FLASH_MLA_AVAILABLE = False
+flash_mla_sparse_fwd: Any = None
+flash_mla_with_kvcache: Any = None
+get_mla_metadata: Any = None
+
 # flash_mla requires CUDA >= 12.9. On unsupported envs the symbols stay
-# undefined and any caller using sparse MLA will fail fast at use time.
+# None and any caller using sparse MLA will fail fast at use time.
 try:
     if torch.version.cuda:
         major, minor = map(int, torch.version.cuda.split(".")[:2])
@@ -28,23 +35,35 @@ try:
 
             _FLASH_MLA_AVAILABLE = True
 except (ImportError, AttributeError, ValueError) as e:
-    import logging
-
     logging.warning(f"flash_mla not available: {e}. Requires CUDA >= 12.9")
+except OSError as e:
+    if not is_missing_libcuda_error(e):
+        raise
+    logging.warning(f"flash_mla unavailable without CUDA driver: {e}")
 
 from rtp_llm.models_py.modules.factory.attention import common
 from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.mla_kv_cache_write_op import (
     MlaKVCacheWriteOp,
 )
 from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import MlaImplBase
+from rtp_llm.models_py.modules.offload.plan import LayerOffloadPlan
+from rtp_llm.models_py.modules.offload.runtime import KVReadView
 from rtp_llm.models_py.triton_kernels.common.strided_slice_copy import (
     strided_slice_copy_,
 )
 from rtp_llm.models_py.triton_kernels.sparse_mla.block_index_to_global import (
     triton_convert_req_index_to_global_index,
 )
+from rtp_llm.models_py.triton_kernels.sparse_mla.bmm_reshape_triton import (
+    fused_bmm_reshape,
+)
 from rtp_llm.models_py.triton_kernels.sparse_mla.fused_qk_rope_cat_cache_mla import (
     fused_qk_rope_cat_cache_mla,
+)
+from rtp_llm.models_py.triton_kernels.sparse_mla.triton_sparse_mla_fwd import (
+    is_flash_mla_gpu_supported,
+    triton_sparse_mla_bf16_fwd,
+    triton_sparse_mla_fp8_ds_fwd,
 )
 from rtp_llm.models_py.utils.arch import is_sm10x
 from rtp_llm.models_py.utils.fuse_config import fuse_kernels_enabled
@@ -58,7 +77,7 @@ from rtp_llm.ops import (
 from rtp_llm.ops.compute_ops import KVCache, PyAttentionInputs, rtp_llm_ops
 from rtp_llm.utils.model_weight import W
 
-from .rope_emb_new import NewMlaRotaryEmbeddingOp
+from .rope_emb_new import NewMlaRotaryEmbeddingOp, NoopMlaRotaryEmbeddingOp
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -98,6 +117,8 @@ def _allocate_prefill_fused_kv(
 class SparseMlaOp(object):
     """BF16 sparse MLA: flash_mla_sparse_fwd on a flat KV buffer."""
 
+    workspace_owner = None
+
     def __init__(
         self,
         num_heads: int,
@@ -125,6 +146,7 @@ class SparseMlaOp(object):
 
     # Sub-classes that consume KV in paged layout override this to True.
     expects_paged_kv: bool = False
+    projects_values: bool = False
 
     def plan(
         self,
@@ -158,6 +180,25 @@ class SparseMlaOp(object):
         )
         return global_2d.unsqueeze(1)
 
+    def translate_selection(self, topk_indices: torch.Tensor) -> torch.Tensor:
+        return self._convert_topk_indices_to_global(topk_indices).contiguous()
+
+    def forward_resident(
+        self, q: torch.Tensor, view: KVReadView, layer_id: int = 0
+    ) -> torch.Tensor:
+        kv = view.planes[0].view(-1, 1, view.planes[0].shape[-1])
+        if not (_FLASH_MLA_AVAILABLE and is_flash_mla_gpu_supported()):
+            return triton_sparse_mla_bf16_fwd(
+                q,
+                kv,
+                view.indices,
+                self.scale,
+                d_v=self.kv_lora_rank,
+            )
+        return flash_mla_sparse_fwd(
+            q, kv, view.indices, self.scale, d_v=self.kv_lora_rank
+        )[0]
+
     def forward(
         self,
         q: torch.Tensor,
@@ -171,6 +212,14 @@ class SparseMlaOp(object):
         Returns [T, H, kv_lora_rank].
         """
         global_indices = self._convert_topk_indices_to_global(topk_indices)
+        if not (_FLASH_MLA_AVAILABLE and is_flash_mla_gpu_supported()):
+            return triton_sparse_mla_bf16_fwd(
+                q,
+                kv,
+                global_indices,
+                self.scale,
+                d_v=self.kv_lora_rank,
+            )
         out, _, _ = flash_mla_sparse_fwd(
             q, kv, global_indices, self.scale, d_v=self.kv_lora_rank
         )
@@ -237,6 +286,10 @@ class SparseMlaFp8Op(SparseMlaOp):
             1,
             True,
         )
+        if not (_FLASH_MLA_AVAILABLE and is_flash_mla_gpu_supported()):
+            self._sched_meta = None
+            self._sched_meta_key = key
+            return
         if self._sched_meta is None or (
             not self.use_cuda_graph and self._sched_meta_key != key
         ):
@@ -364,6 +417,15 @@ class SparseMlaFp8Op(SparseMlaOp):
         raw_global = topk_2d + offsets.unsqueeze(1)
         global_indices = raw_global.masked_fill(padding_mask, -1).unsqueeze(1)
 
+        if not (_FLASH_MLA_AVAILABLE and is_flash_mla_gpu_supported()):
+            return triton_sparse_mla_bf16_fwd(
+                q,
+                fused_kv.unsqueeze(1),
+                global_indices,
+                self.scale,
+                d_v=self.kv_lora_rank,
+            )
+
         out, _, _ = flash_mla_sparse_fwd(
             q,
             fused_kv.unsqueeze(1),  # [total_kv_len, 1, dim]
@@ -381,6 +443,26 @@ class SparseMlaFp8Op(SparseMlaOp):
         layer_id: int = 0,
     ) -> torch.Tensor:
         """flash_mla_with_kvcache directly on FP8 paged cache."""
+        return self._forward_global(
+            q, kv, self.translate_selection(topk_indices), layer_id
+        )
+
+    def forward_resident(
+        self, q: torch.Tensor, view: KVReadView, layer_id: int = 0
+    ) -> torch.Tensor:
+        return self._forward_global(q, view.planes[0], view.indices, layer_id)
+
+    def _forward_global(
+        self, q: torch.Tensor, kv: torch.Tensor, indices: torch.Tensor, layer_id: int
+    ) -> torch.Tensor:
+        if not (_FLASH_MLA_AVAILABLE and is_flash_mla_gpu_supported()):
+            return triton_sparse_mla_fp8_ds_fwd(
+                q,
+                kv,
+                indices,
+                self.scale,
+                d_v=self.kv_lora_rank,
+            )
         assert self._sched_meta is not None
         if layer_id == 0:
             self._sched_meta.tile_scheduler_metadata = None
@@ -394,9 +476,7 @@ class SparseMlaFp8Op(SparseMlaOp):
             kv_cache = kv_cache.unsqueeze(-2)
 
         # Indices: [T, 1, topk] → [1, T, topk] (kernel expects batched layout)
-        global_indices = (
-            self._convert_topk_indices_to_global(topk_indices).squeeze(1).unsqueeze(0)
-        )
+        global_indices = indices.squeeze(1).unsqueeze(0)
 
         if q.shape[0] == 0:
             return q.new_empty((0, q.shape[1], self.kv_lora_rank))
@@ -439,12 +519,15 @@ class SparseMlaFp8Op(SparseMlaOp):
 class SparseMlaImpl(MlaImplBase):
     """Wraps a SparseMlaOp / SparseMlaFp8Op with rope, KV write, and absorbed BMMs."""
 
+    _indexer_native_mtp = True
+    _offload_write_ids: Optional[torch.Tensor] = None
+
     def __init__(
         self,
         attn_configs: AttentionConfigs,
         attn_inputs: PyAttentionInputs,
         weights: List[Dict[str, torch.Tensor]],
-        cos_sin_cache: torch.Tensor,
+        cos_sin_cache: Optional[torch.Tensor],
         fmha_config: Optional[FMHAConfig] = None,
         use_trt_fmha: bool = False,
         quant_config: Optional[object] = None,
@@ -452,6 +535,8 @@ class SparseMlaImpl(MlaImplBase):
         is_cuda_graph: bool = False,
         parallelism_config: Optional[ParallelismConfig] = None,
         fmha_impl: Optional[type] = None,
+        apply_rope: bool = True,
+        fmha_impl_kwargs: Optional[Dict[str, Any]] = None,
     ) -> None:
         super().__init__(
             attn_configs=attn_configs,
@@ -470,8 +555,11 @@ class SparseMlaImpl(MlaImplBase):
         self.kv_lora_rank = attn_configs.kv_lora_rank
         self.rope_head_dim = attn_configs.rope_head_dim
         self.nope_head_dim = attn_configs.nope_head_dim
-        self.is_prefill = attn_inputs.is_prefill
+        self.is_prefill = attn_inputs.is_prefill and not _is_multi_token_decode(
+            attn_inputs
+        )
         self.parallelism_config = parallelism_config
+        self._offload_write_ids = None
 
         # Pick the right op class
         if fmha_impl is not None:
@@ -490,6 +578,7 @@ class SparseMlaImpl(MlaImplBase):
             op_kwargs["deterministic_decode"] = bool(
                 getattr(fmha_config, "deterministic_gemm", False)
             )
+        op_kwargs.update(fmha_impl_kwargs or {})
         self.fmha_impl: SparseMlaOp = op_cls(
             attn_configs.head_num,
             attn_configs.kv_lora_rank,
@@ -501,15 +590,28 @@ class SparseMlaImpl(MlaImplBase):
             **op_kwargs,
         )
 
-        self.rope_impl = NewMlaRotaryEmbeddingOp(
-            cos_sin_cache=cos_sin_cache,
-            is_neox_style=self.attn_configs.rope_config.is_neox_style,
+        self.rope_impl = (
+            NewMlaRotaryEmbeddingOp(
+                cos_sin_cache=cos_sin_cache,
+                is_neox_style=self.attn_configs.rope_config.is_neox_style,
+            )
+            if apply_rope
+            else NoopMlaRotaryEmbeddingOp()
+        )
+        # SM10x flash_mla_with_kvcache(is_fp8_kvcache=True) applies 2^floor(log2(s))
+        # to fp8_ds_mla float32 scales; rounding scales up to exact powers of two
+        # prevents systematic value attenuation while keeping SM89/SM90 unchanged.
+        self._fp8_kv_pow2_scale = (
+            attn_configs.kv_cache_dtype == KvCacheDataType.FP8
+            and is_sm10x(cos_sin_cache.device if cos_sin_cache is not None else None)
         )
         self.kv_cache_write_op = MlaKVCacheWriteOp(
             kv_cache_dtype=attn_configs.kv_cache_dtype,
+            pow2_scale=self._fp8_kv_pow2_scale,
         )
 
-        self._fuse_qk_rope_cat_cache_mla = fuse_kernels_enabled()
+        self._apply_rope = apply_rope
+        self._fuse_qk_rope_cat_cache_mla = apply_rope and fuse_kernels_enabled()
         self._kv_cache_type = (
             "fp8_ds_mla"
             if attn_configs.kv_cache_dtype == KvCacheDataType.FP8
@@ -524,11 +626,22 @@ class SparseMlaImpl(MlaImplBase):
         # create_params is a hook subclasses (e.g. SparseMlaCpImpl) override
         # to attach CP-specific state after the base prepare(). Keep the call
         # — do not inline.
+        self._indexer_native_mtp = fmha_config is None or fmha_config.indexer_native_mtp
         self.create_params(attn_inputs)
+
+    @property
+    def requires_uniform_verify_lengths(self) -> bool:
+        return self.fmha_params.schedule_next_n > 1
+
+    @property
+    def mtp_positions(self) -> Optional[torch.Tensor]:
+        return self.fmha_params.positions_d if self.fmha_params is not None else None
 
     def configure_fusion(self, hw_kernel_config) -> None:
         """Use the same resolved fusion policy as the model's MLA/Indexer layers."""
-        self._fuse_qk_rope_cat_cache_mla = fuse_kernels_enabled(hw_kernel_config)
+        self._fuse_qk_rope_cat_cache_mla = self._apply_rope and fuse_kernels_enabled(
+            hw_kernel_config
+        )
 
     def create_params(self, attn_inputs: PyAttentionInputs) -> None:
         """Allocate fmha_params and run the first prepare(). Override hook."""
@@ -558,7 +671,12 @@ class SparseMlaImpl(MlaImplBase):
             import deep_gemm
         except Exception:
             return
-        if not hasattr(deep_gemm, "get_paged_mqa_logits_metadata"):
+        from rtp_llm.models_py.utils import legacy_mqa
+
+        if not (
+            hasattr(deep_gemm, "get_paged_mqa_logits_metadata")
+            or legacy_mqa.has_restored_api(deep_gemm)
+        ):
             return
 
         if _is_multi_token_decode(attn_inputs):
@@ -569,11 +687,59 @@ class SparseMlaImpl(MlaImplBase):
             return
         from rtp_llm.models_py.modules.base.cuda.indexer_op import (
             _get_paged_mqa_logits_metadata_compat,
+            _paged_mqa_context_lens_dim,
+            _physical_block_table,
         )
 
+        if not forbid_realloc:
+            next_n = 1
+            try:
+                host = attn_inputs.input_lengths
+            except AttributeError:
+                host = None
+            if (
+                self._indexer_native_mtp
+                and _paged_mqa_context_lens_dim == 2
+                and _is_multi_token_decode(attn_inputs)
+                and host is not None
+                and host.numel() > 0
+            ):
+                width, remainder = divmod(lengths.numel(), host.numel())
+                try:
+                    fixed = bool(attn_inputs.uniform_verify_lengths)
+                except AttributeError:
+                    fixed = False
+                # Draft-extend capture can replay with ragged request lengths.
+                try:
+                    in_graph = bool(attn_inputs.is_cuda_graph)
+                except AttributeError:
+                    in_graph = False
+                try:
+                    in_verify = bool(attn_inputs.is_target_verify)
+                except AttributeError:
+                    in_verify = False
+                allow = not in_graph or in_verify
+                block_table = _physical_block_table(attn_inputs)
+                if (
+                    allow
+                    and block_table.shape[0] == host.numel()
+                    and width > 1
+                    and not remainder
+                    and (
+                        fixed
+                        or (host.device.type == "cpu" and bool((host == width).all()))
+                    )
+                ):
+                    next_n = width
+            self.fmha_params.schedule_next_n = next_n
+        next_n = self.fmha_params.schedule_next_n
+        planned_lengths = lengths.reshape(-1, next_n) if next_n > 1 else lengths
         new_schedule = _get_paged_mqa_logits_metadata_compat(
-            lengths, self.seq_size_per_block, deep_gemm.get_num_sms()
+            planned_lengths, self.seq_size_per_block, deep_gemm.get_num_sms()
         )
+
+        if new_schedule is None:
+            return
 
         current = getattr(self.fmha_params, "schedule_metadata", None)
         has_current = False
@@ -626,6 +792,7 @@ class SparseMlaImpl(MlaImplBase):
         self, attn_inputs: PyAttentionInputs, forbid_realloc: bool = False
     ) -> None:
         """Refresh per-forward params + plan. forbid_realloc=True under cuda graph replay."""
+        self._offload_write_ids = None
         self.fmha_params.fill_params(
             attn_inputs, self.seq_size_per_block, forbid_realloc
         )
@@ -640,6 +807,7 @@ class SparseMlaImpl(MlaImplBase):
         )
 
     def prepare_cuda_graph(self, attn_inputs: PyAttentionInputs) -> None:
+        self._offload_write_ids = None
         if (
             _is_multi_token_decode(attn_inputs)
             and isinstance(self.fmha_impl, SparseMlaFp8Op)
@@ -760,6 +928,11 @@ class SparseMlaImpl(MlaImplBase):
         [H, T, V] view via strideC, eliminating a post-bmm .contiguous() copy.
         """
         v_weight = self.weights[layer_id][W.mla_vc]
+        if attn_output.is_cuda and attn_output.dim() == 3:
+            flat_out = fused_bmm_reshape(attn_output, v_weight)
+            return flat_out.view(
+                attn_output.shape[0], attn_output.shape[1], v_weight.shape[-1]
+            )
         output = torch.empty(
             attn_output.shape[0],
             self.num_heads,
@@ -770,7 +943,48 @@ class SparseMlaImpl(MlaImplBase):
         torch.bmm(attn_output.transpose(0, 1), v_weight, out=output.transpose(0, 1))
         return output
 
+    def supports_sparse_kv_offload(self) -> bool:
+        return not self.is_prefill
+
     # -- Main forward --------------------------------------------------------
+
+    def _forward_offload(
+        self,
+        q: torch.Tensor,
+        compressed_kv: torch.Tensor,
+        k_pe: torch.Tensor,
+        layer_id: int,
+        topk_indices: Optional[torch.Tensor],
+        plan: LayerOffloadPlan,
+        offload_writer: Optional[MlaKVCacheWriteOp],
+    ) -> torch.Tensor:
+        assert self.rope_impl is not None and self.rope_params is not None
+        assert topk_indices is not None and offload_writer is not None
+        assert self.fmha_impl is not None, "fmha_impl is not initialized"
+        q_pe = q[:, :, self.nope_head_dim :]
+        self.rope_impl.forward(q_pe, k_pe, self.rope_params)
+        n = compressed_kv.shape[0]
+        write_ids = self._offload_write_ids
+        if layer_id == 0 or write_ids is None or write_ids.shape != (n,):
+            write_ids = offload_writer.pack_write_ids(self.rope_params, n)
+            self._offload_write_ids = write_ids
+        data = offload_writer.pack(
+            compressed_kv, k_pe, self.rope_params, backing_ids=write_ids
+        )
+        # Query transformation does not read KV. Enqueue it before write's
+        # fetch wait so it can overlap Host reads on the transfer stream.
+        q_transformed = self._apply_input_bmm(q, layer_id)
+        plan.runtime.write(plan.storage_index, data)
+        view = plan.runtime.acquire(plan.storage_index)
+        if plan.begin:
+            plan.runtime.prefetch(plan.storage_index + 1)
+        attn_output = self.fmha_impl.forward_resident(
+            q_transformed, view, layer_id=layer_id
+        )
+        output = self._apply_output_bmm(attn_output, layer_id)
+        if plan.drain:
+            plan.runtime.drain()
+        return output
 
     def forward(
         self,
@@ -780,9 +994,22 @@ class SparseMlaImpl(MlaImplBase):
         kv_cache: Optional[KVCache],
         layer_id: int,
         topk_indices: Optional[torch.Tensor] = None,
+        *,
+        offload_plan: Optional[LayerOffloadPlan] = None,
+        offload_writer: Optional[MlaKVCacheWriteOp] = None,
     ) -> torch.Tensor:
         """Sparse MLA forward. q: [T, H, qk_head_dim], topk: [T, (H,) topk] (req-local).
         Returns [T, H, nope_head_dim]."""
+        if offload_plan is not None:
+            return self._forward_offload(
+                q,
+                compressed_kv,
+                k_pe,
+                layer_id,
+                topk_indices,
+                offload_plan,
+                offload_writer,
+            )
         assert topk_indices is not None and kv_cache is not None
 
         # 1. RoPE on q_pe and k_pe; write KV to cache + optional store
@@ -800,16 +1027,11 @@ class SparseMlaImpl(MlaImplBase):
                 rope_head_dim=self.rope_head_dim,
                 is_neox_style=self._is_neox_style,
                 kv_cache_type=self._kv_cache_type,
+                pow2_scale=self._fp8_kv_pow2_scale,
             )
         else:
             self.rope_impl.forward(q_pe, k_pe, self.rope_params)
-            self.kv_cache_write_op.forward(
-                compressed_kv,
-                k_pe,
-                kv_cache,
-                self.rope_params,
-            )
-
+            self._write_kv_cache(compressed_kv, k_pe, kv_cache)
         common.apply_write_cache_store(
             self.write_cache_store_impl, self.attn_inputs, kv_cache
         )
@@ -823,5 +1045,14 @@ class SparseMlaImpl(MlaImplBase):
             q_transformed, kv_input, topk_indices, layer_id=layer_id
         )
 
-        # 4. Project attention output via W_vc → final output
-        return self._apply_output_bmm(attn_output, layer_id)
+        # Apply output BMM to get final output
+        output = (
+            attn_output
+            if self.fmha_impl.projects_values
+            else self._apply_output_bmm(attn_output, layer_id)
+        )
+
+        return output
+
+    def _write_kv_cache(self, compressed_kv, k_pe, kv_cache):
+        self.kv_cache_write_op.forward(compressed_kv, k_pe, kv_cache, self.rope_params)

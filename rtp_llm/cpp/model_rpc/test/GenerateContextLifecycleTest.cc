@@ -23,6 +23,10 @@ public:
 
     void setPdTimings() {
         generate_status_->initial_kv_allocation_rt_us = 11;
+        pd_token_timing_.prefill_first_token_us         = 115;
+        pd_token_timing_.decode_first_token_enqueued_us = 120;
+        pd_token_timing_.decode_kv_complete_us          = 125;
+        pd_token_timing_.decode_second_token_us         = 132;
         loading_cache_start_time_us_                  = 100;
         loading_cache_done_time_us_                   = 123;
         running_started_time_us_                      = 200;
@@ -96,6 +100,8 @@ TEST(GenerateContextLifecycleTest, DecodeRpcMetricsReadAllThreeStreamStages) {
     EXPECT_EQ(collector.allocate_resource_rt_us, 11);
     EXPECT_EQ(collector.load_cache_from_prefill_rt_us, 23);
     EXPECT_EQ(collector.local_generate_rt_us, 45);
+    EXPECT_EQ(collector.prefill_first_token_to_decode_enqueue_us.value(), 5);
+    EXPECT_EQ(collector.decode_kv_complete_to_second_token_commit_us.value(), 7);
 }
 
 TEST(GenerateContextLifecycleTest, TeardownWithoutActiveStreamDoesNotQueryRpcCancellation) {

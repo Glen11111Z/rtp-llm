@@ -4,12 +4,16 @@
 #include <atomic>
 #include <cassert>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
+
+#include "absl/status/statusor.h"
 
 #include "rtp_llm/cpp/cache/Types.h"
 #include "rtp_llm/cpp/cache/BufferTypes.h"
@@ -41,6 +45,9 @@ class KVCacheEventReporter;
 
 class KVCacheManager {
 public:
+    // Safe finite positive normal byte across BF16 (4.4e-5), FP16 (0.527),
+    // FP32 (4.4e-5), FP8 E4M3 (1.0), FP8 E5M2 (0.5), UE8M0 (2^-71), and INT8 (56).
+    static constexpr uint8_t kNonZeroPoolFillByte = 0x38;
     KVCacheManager(const CacheConfig&                 config,
                    bool                               warmup                       = false,
                    const kmonitor::MetricsReporterPtr metrics_reporter             = nullptr,
@@ -69,7 +76,6 @@ public:
     }
 
     const CacheConfig& cacheConfig() const;
-    const CacheConfig& getMTPModuleCacheConfig(int mtp_module_id) const;
 
     // 显存管理和缓存分配
     MallocResult malloc(const MallocInfo& malloc_info);
@@ -83,6 +89,8 @@ public:
     void dropBatchPrivate(int64_t epoch, int64_t owner_stream_id);
     // Debug helper: logs live batch-private entries.
     void dumpBatchPrivate() const;
+    absl::StatusOr<InsertKVCacheResult> insertKVCache(const std::vector<int32_t>& token_ids,
+                                                      const std::string&          auth_token);
 
     // Decode-side P/D admission allocates destination blocks before cache handoff.  When pools are
     // temporarily full, waiters use this generation instead of polling malloc in a tight loop.
@@ -119,6 +127,13 @@ public:
                                   const std::vector<std::string>& group_tags,
                                   const torch::Tensor&            valid_token_lengths = torch::Tensor());
 
+    bool hasSparseKvOffload() const {
+        return !config_.tiered_cache_configs.empty();
+    }
+    void          markOffloadOverwrite(const std::string& tag, const BlockIndicesType& blocks);
+    torch::Tensor takeOffloadVersionUpdates();
+    void          publishOffloadVersions(const torch::Tensor& updates, const std::vector<std::string>& group_tags);
+
     bool updateKVBlock(const BatchKVCacheResourcePtr&  batch_kv_cache_resource,
                        const std::vector<int>&         block_src_batch,
                        bool                            copy_last_block,
@@ -134,7 +149,6 @@ public:
     std::vector<BlockInfo> convertIndexToBuffer(
         int layer_id, const std::string& group_tag, int block_id, int partition_count, int partition_id) const;
 
-    GroupedCacheLayerLayout allLayerCacheBase() const;
     // SCR: every owning GPU KV allocation, including speculative caches, must be
     // registered with the checkpoint so a restore rebinds the captured device memory.
     std::vector<torch::Tensor> gpuCacheTensors() const {
@@ -143,8 +157,9 @@ public:
             return tensors;
         }
         const auto layout = coordinator_manager_->allLayerCacheBase();
-        for (const auto& group_config : layout.topology().groups()) {
-            for (const auto& buffer : layout.group(group_config.tag).layers()) {
+        for (const auto& [tag, group_layout] : layout) {
+            (void)tag;
+            for (const auto& buffer : group_layout.layers()) {
                 // Pinned-host groups (CacheMemoryPlacement::HOST_PINNED) are not
                 // device state; registering them would make the checkpoint
                 // consumer reject the whole KV hint.
@@ -155,13 +170,23 @@ public:
                 }
             }
         }
+        std::unordered_set<const DeviceBlockPool*> seen_offload_pools;
+        for (const auto& pool : coordinator_manager_->groupBlockPools()) {
+            if (!pool || !pool->isOffload() || !seen_offload_pools.insert(pool.get()).second) {
+                continue;
+            }
+            // Export the pool's contiguous HBM backing buffer rather than
+            // strided per-layer/per-plane offload views; pinned host planes
+            // are CPU memory and must not be registered with GPU sCR.
+            const auto& gpu_buffer = pool->backingBuffer();
+            if (gpu_buffer.defined() && gpu_buffer.is_cuda() && gpu_buffer.numel() > 0) {
+                tensors.push_back(gpu_buffer);
+            }
+        }
         return tensors;
     }
 
-    // for main model; grouped layout preserves layers that own multiple cache groups
-    GroupedCacheLayerLayout getMainModelGroupedCacheLayerLayout() const;
-    // for mtp module
-    GroupedCacheLayerLayout getMTPModuleGroupedCacheLayerLayout(int mtp_module_id) const;
+    GroupedCacheLayerLayout getGroupedCacheLayerLayout(size_t model_id) const;
 
     const std::map<std::string, std::vector<std::optional<torch_ext::LinearReplayLayerCache>>>&
     linearReplayByTag() const {
@@ -172,18 +197,21 @@ public:
     // per group; -1 retains the complete active tail.
     std::shared_ptr<LinearReplayBlockHold> holdLinearReplayBlocks(const BatchKVCacheResourcePtr& resource,
                                                                   int state_token_position = -1);
-    bool makeLinearReplayTailsPrivate(const BatchKVCacheResourcePtr& resource,
-                                      int                            min_processed_length                      = -1,
-                                      const std::vector<std::shared_ptr<LinearReplayBlockHold>>& request_holds = {});
+    bool                                   makeLinearReplayTailsPrivate(const BatchKVCacheResourcePtr& resource,
+                                                                        int                            min_processed_length = -1,
+                                                                        const std::vector<std::shared_ptr<LinearReplayBlockHold>>& request_holds = {});
     void markLinearReplayStarted(const BatchKVCacheResourcePtr& resource, int processed_length);
 
     // 资源统计和信息查询
-    size_t      freeBlocksNum() const;
-    size_t      availableBlocksNum() const;
-    size_t      reserveBlocksNum() const;
-    size_t      availableTokensNum() const;
-    size_t      totalBlocksNum() const;
-    size_t      maxAvailableTokensNum() const;
+    size_t freeBlocksNum() const;
+    size_t availableBlocksNum() const;
+    size_t reserveBlocksNum() const;
+    size_t availableTokensNum() const;
+    size_t totalBlocksNum() const;
+    size_t maxAvailableTokensNum() const;
+    int    maxWarmupInputTokens(int max_input_tokens, int reserve_step) const {
+        return coordinator_manager_->maxWarmupInputTokens(max_input_tokens, reserve_step);
+    }
     KVCacheInfo getKVCacheInfo(int64_t latest_version, bool need_cache_keys) const;
 
     // 系统资源管理
@@ -224,21 +252,21 @@ public:
                                   PrefillResultStore::SideChannelData&& data);
     void
     failP2PPublication(int64_t request_id, const std::string& unique_key, int64_t deadline_ms, const ErrorInfo& error);
-    void finishP2PPublication(const torch::Tensor& final_prefill,
-                              const torch::Tensor& pd_separation,
-                              const torch::Tensor& request_ids,
-                              const torch::Tensor& deadlines,
-                              int64_t              clock_offset_ms);
-    bool writeP2PLayer(size_t                               model_id,
-                       int                                  local_layer_id,
-                       const std::string&                   tag,
-                       const std::vector<int64_t>&          cache_keys,
-                       const std::vector<int32_t>&          block_ids,
-                       int64_t                              request_id,
-                       const std::shared_ptr<torch::Event>& event,
-                       int64_t                              deadline_ms,
-                       int64_t                              deadline_clock_offset_ms,
-                       int                                  chunk_id = 0);
+    void              finishP2PPublication(const torch::Tensor& final_prefill,
+                                           const torch::Tensor& pd_separation,
+                                           const torch::Tensor& request_ids,
+                                           const torch::Tensor& deadlines,
+                                           int64_t              clock_offset_ms);
+    bool              writeP2PLayer(size_t                               model_id,
+                                    int                                  local_layer_id,
+                                    const std::string&                   tag,
+                                    const std::vector<int64_t>&          cache_keys,
+                                    const std::vector<int32_t>&          block_ids,
+                                    int64_t                              request_id,
+                                    const std::shared_ptr<torch::Event>& event,
+                                    int64_t                              deadline_ms,
+                                    int64_t                              deadline_clock_offset_ms,
+                                    int                                  chunk_id = 0);
     BlockTreeCachePtr blockTreeCache() const {
         return block_tree_cache_;
     }
@@ -283,25 +311,25 @@ private:
     bool                              initP2PConnector();
     std::shared_ptr<BroadcastManager> createMultiRankBlockTransferManager() const;
     // 成员变量
-    CacheConfig                config_;
-    CoordinatorCacheManagerPtr coordinator_manager_;
+    CacheConfig                                                                          config_;
+    CoordinatorCacheManagerPtr                                                           coordinator_manager_;
     std::map<std::string, std::vector<std::optional<torch_ext::LinearReplayLayerCache>>> linear_replay_by_tag_;
-    std::shared_ptr<LinearReplaySlotPool>        linear_replay_slots_;
-    std::shared_ptr<LinearReplayRetirementQueue> linear_replay_retirement_;
+    std::shared_ptr<LinearReplaySlotPool>                                                linear_replay_slots_;
+    std::shared_ptr<LinearReplayRetirementQueue>                                         linear_replay_retirement_;
 
-    const kmonitor::MetricsReporterPtr metrics_reporter_;
-    KVCacheConfig                      kv_cache_config_;
-    const ParallelismConfig            parallelism_config_;
-    RuntimeConfig                      runtime_config_;
-    const SpeculativeExecutionConfig   sp_config_;
-    const PDSepConfig                  pd_sep_config_;
-    const CacheStoreConfig             cache_store_config_;
-    uint64_t                                            writeback_step_ = 0;
+    const kmonitor::MetricsReporterPtr    metrics_reporter_;
+    KVCacheConfig                         kv_cache_config_;
+    const ParallelismConfig               parallelism_config_;
+    RuntimeConfig                         runtime_config_;
+    const SpeculativeExecutionConfig      sp_config_;
+    const PDSepConfig                     pd_sep_config_;
+    const CacheStoreConfig                cache_store_config_;
+    uint64_t                              writeback_step_ = 0;
     std::shared_ptr<WritebackStepTracker> writeback_step_tracker_;
-    const bool                         use_device_malloc_block_pool_;
-    const bool                         warmup_;
-    const BlockTreeCacheLayoutConstPtr block_tree_layout_;
-    KVCacheEventPublisherPtr           cache_event_publisher_;
+    const bool                            use_device_malloc_block_pool_;
+    const bool                            warmup_;
+    const BlockTreeCacheLayoutConstPtr    block_tree_layout_;
+    KVCacheEventPublisherPtr              cache_event_publisher_;
     void initCacheEventPublisher(std::shared_ptr<KVCacheEventReporter> reporter = nullptr);
     void stopCacheEventPublisher();
 
@@ -311,15 +339,14 @@ private:
     std::atomic<bool> stop_{false};
     std::thread       metrics_reporter_thread_;
 
-
     BlockTreeCachePtr                           block_tree_cache_;
     std::shared_ptr<KVCacheAllocationWaitState> allocation_wait_state_;
 
-    mutable std::mutex                 cache_status_snapshot_mutex_;
-    std::shared_ptr<const KVCacheInfo> cache_status_snapshot_;
-    std::shared_ptr<P2PConnector>      p2p_connector_;
+    mutable std::mutex                     cache_status_snapshot_mutex_;
+    std::shared_ptr<const KVCacheInfo>     cache_status_snapshot_;
+    std::shared_ptr<P2PConnector>          p2p_connector_;
     std::shared_ptr<WritebackSourceBudget> writeback_source_budget_;
-    std::string                        p2p_pipeline_layout_;
+    std::string                            p2p_pipeline_layout_;
 
     mutable std::mutex          cache_store_mutex_;
     std::shared_ptr<CacheStore> cache_store_;

@@ -115,14 +115,14 @@ public:
     std::shared_ptr<TransferTask> stealTask(const std::string& unique_key);
 
     int64_t getTaskCount() const;
-    void setTaskAddedCallback(std::function<void()> callback);
+    void setTaskAddedCallback(std::function<void(const std::string&)> callback);
 
 private:
     mutable std::shared_mutex                            mutex_;
     std::map<std::string, std::shared_ptr<TransferTask>> task_map_;
     std::map<std::string, int64_t> completed_batches_;
     std::multimap<int64_t, std::string> completed_expiry_;
-    std::function<void()> task_added_callback_;
+    std::function<void(const std::string&)> task_added_callback_;
 };
 
 }  // namespace transfer

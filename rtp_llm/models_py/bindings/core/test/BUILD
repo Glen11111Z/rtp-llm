@@ -197,7 +197,7 @@ cc_test_wrapper(
     copts = test_copts,
     exec_properties = select({
         "@//:using_cuda": {
-            "gpu": "H20_CU13",
+            "gpu": "L20_CU13",
             "gpu_count": "2",
         },
         "@//:using_rocm": {
@@ -214,7 +214,7 @@ cc_test_wrapper(
     # selection (ut-sm9x selects it via H20_CU13; MI308X-ROCM7 mirrors the ROCm
     # build branch). Placement is governed by exec_properties, not by tags.
     tags = [
-        "H20_CU13",
+        "L20_CU13",
         "MI308X-ROCM7",
     ],
 )

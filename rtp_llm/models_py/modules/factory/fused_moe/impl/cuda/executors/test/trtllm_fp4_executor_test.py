@@ -687,10 +687,14 @@ def run_moe_dequant(args):
     permute_output = torch.full(
         (total_num_padded_tokens, args.hidden_size), float("nan"), device="cuda"
     ).to(torch.float)
-    for i in range(args.num_tokens):
-        for j in range(args.top_k):
-            permuted_idx = expanded_idx_to_permuted_idx[i * args.top_k + j]
-            permute_output[permuted_idx] = args.hidden_states_dequant[i]
+    permuted_indices_cuda = expanded_idx_to_permuted_idx.to(
+        device="cuda", dtype=torch.long
+    )
+    permute_output.index_copy_(
+        0,
+        permuted_indices_cuda,
+        args.hidden_states_dequant.repeat_interleave(args.top_k, dim=0),
+    )
 
     # Gemm1
     gemm1_output = torch.full(
@@ -772,36 +776,35 @@ def run_moe_dequant(args):
 
     # Finalize
     expert_weight = args.permute_info["topKLogits"].to(torch.float)
-    finalize_output = torch.full(
-        (args.num_tokens, args.hidden_size), float("nan"), device="cuda"
-    ).to(torch.float)
-    for i in range(args.num_tokens):
-        acc = torch.zeros(args.hidden_size, dtype=torch.float, device="cuda")
-        for top_k_idx in range(args.top_k):
-            expanded_idx = i * args.top_k + top_k_idx
-            permuted_idx = expanded_idx_to_permuted_idx[expanded_idx]
-            original_vector = gemm2_output[permuted_idx]
-            weight = (
-                expert_weight[i, top_k_idx]
-                if not args.use_routing_scales_on_input
-                else 1.0
-            )
-            acc += original_vector * weight
-        finalize_output[i] = acc
+    gathered = gemm2_output[permuted_indices_cuda.view(args.num_tokens, args.top_k)]
+    if not args.use_routing_scales_on_input:
+        finalize_output = (gathered * expert_weight.unsqueeze(-1)).sum(dim=1)
+    else:
+        finalize_output = gathered.sum(dim=1)
     return finalize_output
 
 
-def _test_moe(
+_MOE_REFERENCE_CACHE = {}
+
+
+def _get_or_build_moe_reference_case(
     num_tokens,
     hidden_size,
     intermediate_size,
-    moe_impl,
     routing_config,
-    weight_processing,
     gated_act_type,
     ll_num_max_token,
 ):
-    torch.cuda.synchronize()
+    cache_key = (
+        num_tokens,
+        hidden_size,
+        intermediate_size,
+        tuple(sorted(routing_config.items())),
+        gated_act_type,
+        ll_num_max_token,
+    )
+    if cache_key in _MOE_REFERENCE_CACHE:
+        return _MOE_REFERENCE_CACHE[cache_key]
 
     seed = 0
     torch.random.manual_seed(seed)
@@ -887,7 +890,8 @@ def _test_moe(
             f"Routing method {routing_method_type} not implemented"
         )
 
-    weights_data = moe_impl.quantize_weights(
+    base_impl = FP4Moe()
+    weights_data = base_impl.quantize_weights(
         gemm1_weights, gemm2_weights, hidden_states
     )
 
@@ -911,17 +915,41 @@ def _test_moe(
         "routing_method_type": routing_method_type.value,
         "ll_num_max_token": ll_num_max_token,
     }
-    args = moe_args(**moe_info, **weights_data)
+    ref_args = moe_args(**moe_info, **weights_data)
+    output_dequant_reference = base_impl.compute_reference(ref_args)
+    cached = (moe_info, weights_data, ref_args.c_global_sf, output_dequant_reference)
+    _MOE_REFERENCE_CACHE[cache_key] = cached
+    return cached
 
-    output_dequant_reference = moe_impl.compute_reference(args)
+
+def _test_moe(
+    num_tokens,
+    hidden_size,
+    intermediate_size,
+    moe_impl,
+    routing_config,
+    weight_processing,
+    gated_act_type,
+    ll_num_max_token,
+):
+    torch.cuda.synchronize()
+    moe_info, weights_data, c_global_sf, output_dequant_reference = (
+        _get_or_build_moe_reference_case(
+            num_tokens,
+            hidden_size,
+            intermediate_size,
+            routing_config,
+            gated_act_type,
+            ll_num_max_token,
+        )
+    )
+    args = moe_args(**moe_info, **weights_data, c_global_sf=c_global_sf)
+
     moe_impl.prepare_static_weights_for_kernel(args)
     output_dequant_actual = moe_impl.call_moe(args)
 
     # Compare outputs
     tolerances = moe_impl.get_tolerances()
-    print(moe_impl)
-    print("ref", output_dequant_reference)
-    print("actual", output_dequant_actual)
     check_accuracy(
         output_dequant_reference,
         output_dequant_actual,
@@ -1115,7 +1143,11 @@ class TrtllmFp4ExecutorTest(unittest.TestCase):
                                 0, 256, cols // 2, dtype=torch.uint8, device=device
                             ),
                             torch.empty(
-                                0, 256, cols // 16, dtype=torch.float8_e4m3fn, device=device
+                                0,
+                                256,
+                                cols // 16,
+                                dtype=torch.float8_e4m3fn,
+                                device=device,
                             ),
                             (0, 256, cols),
                             findices,

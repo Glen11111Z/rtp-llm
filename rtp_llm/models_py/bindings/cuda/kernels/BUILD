@@ -3,23 +3,16 @@ load("@local_config_cuda//cuda:build_defs.bzl", "cuda_default_copts_without_arch
 load("@arch_config//:arch_select.bzl", "torch_deps")
 package(default_visibility = ["//rtp_llm:__subpackages__"])
 
-sm100_cuda_copts = copts() + cuda_default_copts_without_arch() + [
-    '--cuda-include-ptx=sm_100', '--cuda-gpu-arch=sm_100',
-    '--cuda-include-ptx=sm_100a', '--cuda-gpu-arch=sm_100a',
-    '--cuda-include-ptx=sm_103a', '--cuda-gpu-arch=sm_103a',
-]
-
-# The GLM5 TopK uses CTA clusters and requires SM90+.  CUDA Runtime reports
-# this host as SM103, so emit an exact SM103 cubin alongside production SM100.
-glm5_indexer_topk_cuda_copts = copts() + cuda_default_copts_without_arch() + [
-    '-O3',
-    # TopK is defined by exact FP32 ordering. The global CUDA defaults enable
-    # ftz=true, which collapses distinct subnormal scores to zero in compares.
-    '-nvcc_options=ftz=false',
-    '--cuda-include-ptx=sm_100', '--cuda-gpu-arch=sm_100',
-    '--cuda-include-ptx=sm_100a', '--cuda-gpu-arch=sm_100a',
-    '--cuda-include-ptx=sm_103', '--cuda-gpu-arch=sm_103',
-]
+sm100_cuda_copts = copts() + cuda_default_copts_without_arch() + select({
+    # Emit family-specific code for both SM100 and SM103 FP4 conversion.
+    "@//:using_cuda13_x86": ["--cuda-gpu-arch=sm_100f"],
+    "@//:using_cuda13_arm": ["--cuda-gpu-arch=sm_100f"],
+    "@//:using_cuda12_9": ["--cuda-gpu-arch=sm_100f"],
+    "//conditions:default": [
+        '--cuda-include-ptx=sm_100', '--cuda-gpu-arch=sm_100',
+        '--cuda-include-ptx=sm_100a', '--cuda-gpu-arch=sm_100a',
+    ],
+})
 
 # The DeepSeek V4 TopK uses CTA clusters and requires SM90+. CUDA Runtime reports
 # this host as SM103, so emit an exact SM103 cubin alongside production SM100.
@@ -86,6 +79,30 @@ cc_library(
 )
 
 cc_library(
+    name = "custom_all_gather",
+    srcs = ["custom_all_gather.cu"],
+    hdrs = ["custom_all_gather.h", "collective_poll.cuh"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "push_reduce_scatter",
+    srcs = ["push_reduce_scatter.cu"],
+    hdrs = ["push_reduce_scatter.h", "collective_poll.cuh"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "cuda_utils_common",
     hdrs = [
         "vec_dtypes.cuh",
@@ -145,11 +162,19 @@ cc_library(
 )
 
 cc_library(
+    name = "nvfp4_quant",
+    hdrs = ["nvfp4_quant.cuh"],
+    deps = [
+        "@cutlass4.0//:cutlass",
+        "@local_config_cuda//cuda:cuda_headers",
+    ],
+)
+
+cc_library(
     name = "scaled_fp4_quant",
     srcs = ["scaled_fp4_quant.cu"],
     hdrs = [
         "scaled_fp4_quant.h",
-        "nvfp4_quant.cuh",
     ],
     deps = [
         "@cutlass4.0//:cutlass",
@@ -157,6 +182,7 @@ cc_library(
         "@local_config_cuda//cuda:cudart",
         "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
         ":cuda_utils_common",
+        ":nvfp4_quant",
     ] + torch_deps(),
     copts = sm100_cuda_copts + [
         "-DCUTLASS_ARCH_MMA_SM100_SUPPORTED",
@@ -232,6 +258,22 @@ cc_library(
 # See dsv4_persistent_topk.h for the contract. Distinct from the legacy
 # ``persistent_topk`` (rtp_llm:: namespace) above — the dsv4 variant lives
 # in ``torch_ext::`` and writes -1 padding past per-row lengths inline.
+# Fused LongCat-2.5 router kernel vendored from meituan-longcat/flashinfer
+# (feature/longcat_main routing_flash.cuh, single-warp variant) with the
+# zero_scale output for the identity zero-expert residual. E=896 only;
+# the Triton router remains the fallback for other expert counts.
+cc_library(
+    name = "routing_flash",
+    srcs = ["routing_flash.cu"],
+    hdrs = ["routing_flash.h"],
+    deps = [
+        "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+        "//rtp_llm/cpp/utils:core_utils",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
 cc_library(
     name = "dsv4_persistent_topk",
     srcs = ["dsv4_persistent_topk.cu"],
@@ -265,6 +307,7 @@ cc_library(
     srcs = ["topk_v3.cu"],
     hdrs = [
         "topk_v3.h",
+        "dsa_range_topk.cuh",
         "topk_v3.cuh",
         "topk_v3_compat.cuh",
     ],
@@ -326,10 +369,41 @@ cc_library(
 )
 
 cc_library(
+    name = "mega_topk",
+    srcs = ["mega_topk.cu"],
+    hdrs = ["mega_topk.h"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ] + torch_deps(),
+    copts = dsv4_indexer_topk_cuda_copts,
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "cuda_graph_prepare",
     srcs = ["cuda_graph_prepare.cu"],
     hdrs = ["cuda_graph_prepare.h"],
     deps = ["//rtp_llm/models_py/bindings/common/kernels:fuse_copy_util"] + torch_deps() + select({
+        "@//:using_cuda": [
+            "@local_config_cuda//cuda:cuda_headers",
+            "@local_config_cuda//cuda:cudart",
+        ],
+        "@//:using_rocm": [
+            "@local_config_rocm//rocm:rocm_headers",
+            "@local_config_rocm//rocm:hip",
+        ],
+        "//conditions:default": [],
+    }),
+    copts = any_cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "sequence_parallel_pad",
+    srcs = ["sequence_parallel_pad.cu"],
+    hdrs = ["sequence_parallel_pad.h"],
+    deps = torch_deps() + select({
         "@//:using_cuda": [
             "@local_config_cuda//cuda:cuda_headers",
             "@local_config_cuda//cuda:cudart",
@@ -377,6 +451,66 @@ cc_library(
 )
 
 cc_library(
+    name = "dsv4_vec_utils",
+    hdrs = ["dsv4_vec_utils.cuh"],
+    deps = [
+        "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    target_compatible_with = select({
+        "@//:using_cuda": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+cc_library(
+    name = "dsv4_prefill_rope_quant",
+    srcs = ["dsv4_prefill_rope_quant.cu"],
+    hdrs = ["dsv4_prefill_rope_quant.h"],
+    deps = [
+        ":dsv4_vec_utils",
+        "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+        ":cuda_utils_common",
+        "//rtp_llm/cpp/utils:core_utils",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    target_compatible_with = select({
+        "@//:using_cuda": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "dsv4_mhc_post",
+    srcs = ["dsv4_mhc_post.cu"],
+    hdrs = ["dsv4_mhc_post.h"],
+    deps = [
+        ":dsv4_vec_utils",
+        "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+        "//rtp_llm/cpp/utils:core_utils",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    target_compatible_with = select({
+        "@//:using_cuda": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "ernie55_mhc_kernels",
+    srcs = ["ernie55_mhc_kernels.cu"],
+    hdrs = ["ernie55_mhc_kernels.h"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "mtp_target_verify_prepare",
     srcs = ["mtp_target_verify_prepare.cu"],
     hdrs = ["mtp_target_verify_prepare.h"],
@@ -405,15 +539,34 @@ cc_library(
 
 cc_library(
     name = "mla_quant_kernel",
-    srcs = ["mla_quant_kernel.cu"],
+    srcs = [
+        "mla_quant_kernel.cu",
+        "mla_decode_epilogue.cu",
+    ],
     hdrs = ["mla_quant_kernel.h"],
     deps = [
+        "//rtp_llm/models_py/bindings/cuda:launch_utils",
         "//rtp_llm/models_py/bindings/cuda:cuda_utils_cu",
         "//rtp_llm/cpp/utils:core_utils",
         "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
         ":cuda_utils_common",
     ] + torch_deps(),
     copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "ernie55_vha_ops",
+    srcs = ["ernie55_vha_ops.cu"],
+    hdrs = ["ernie55_vha_ops.h"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    copts = cuda_copts() + [
+        "-O3",
+        "-nvcc_options=ftz=false",
+    ],
     visibility = ["//visibility:public"],
 )
 
@@ -425,6 +578,15 @@ cc_library(
         ":cuda_fused_qk_rmsnorm",
         ":mla_quant_kernel",
     ],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "nvlink_comm_kernels",
+    srcs = ["nvlink_comm_kernels.cu"],
+    hdrs = ["nvlink_comm_kernels.h"],
+    deps = cuda_deps + torch_deps(),
+    copts = cuda_copts(),
     visibility = ["//visibility:public"],
 )
 
@@ -513,7 +675,6 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
-
 cc_library(
     name = "v41_quantization",
     srcs = [
@@ -530,4 +691,72 @@ cc_library(
     ] + torch_deps(),
     # Match legacy BF16 quantization, preserving finite subnormal inputs.
     copts = cuda_copts() + ["-nvcc_options=ftz=false"],
+)
+
+hy4_cuda_copts = [
+    "-DRTP_HY4_CUDA_ENABLED",
+    "-O3",
+    "-U__CUDA_NO_HALF_OPERATORS__",
+    "-U__CUDA_NO_HALF_CONVERSIONS__",
+    "-U__CUDA_NO_HALF2_OPERATORS__",
+    "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+    "-nvcc_options=expt-relaxed-constexpr",
+    "-nvcc_options=expt-extended-lambda",
+    "--cuda-include-ptx=sm_100a", "--cuda-gpu-arch=sm_100a",
+    "--cuda-include-ptx=sm_103a", "--cuda-gpu-arch=sm_103a",
+]
+
+cc_library(
+    name = "hy4_ihc_decode",
+    srcs = ["hy4_ihc_decode.cu"],
+    hdrs = ["hy4_ihc_decode.h"],
+    copts = copts() + cuda_default_copts_without_arch() + select({
+        "@//:using_cuda13_x86": hy4_cuda_copts,
+        "@//:using_cuda13_arm": hy4_cuda_copts,
+        "//conditions:default": [],
+    }),
+    deps = torch_deps() + [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "hy4_indexer_kernels",
+    srcs = ["hy4_indexer_kernels.cu"],
+    hdrs = ["hy4_indexer_kernels.h"],
+    copts = copts() + cuda_default_copts_without_arch() + select({
+        "@//:using_cuda13_x86": hy4_cuda_copts,
+        "@//:using_cuda13_arm": hy4_cuda_copts,
+        "//conditions:default": [],
+    }),
+    deps = torch_deps() + [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "attn_res",
+    srcs = ["attn_res.cu"],
+    hdrs = ["attn_res.h"],
+    deps = torch_deps() + [
+        ":nvfp4_quant",
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    copts = copts() + cuda_default_copts_without_arch() + [
+        "-O3",
+        # Match the pinned vLLM AttnRes translation unit's math and arch flags.
+        # These affect reciprocal/RMSNorm rounding; do not apply globally.
+        "-nvcc_options=use_fast_math",
+        "-nvcc_options=expt-extended-lambda",
+    ] + select({
+        "@//:using_cuda13_x86": ["--cuda-gpu-arch=sm_100f"],
+        "@//:using_cuda13_arm": ["--cuda-gpu-arch=sm_100f"],
+        "@//:using_cuda12_9": ["--cuda-gpu-arch=sm_100f"],
+        "//conditions:default": [],
+    }),
 )

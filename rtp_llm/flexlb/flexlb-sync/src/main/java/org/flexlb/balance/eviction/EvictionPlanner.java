@@ -102,10 +102,10 @@ public final class EvictionPlanner {
             long inputKvTokens, long inputAndMaxOutputKvTokens, DecodeEndpointSnapshot ep) {
         CapacityDeficit deficit =
                 ep.capacity().evaluate(ep.usage(), inputKvTokens, inputAndMaxOutputKvTokens);
-        if (deficit.requests() > 0L && deficit.needsKv()) {
+        if (needsRequestSlots( deficit)  && deficit.needsKv()) {
             return DecodeEvictionProposal.CASE_SLOT_AND_KV;
         }
-        if (deficit.requests() > 0L) {
+        if (needsRequestSlots( deficit) ) {
             return DecodeEvictionProposal.CASE_SLOT;
         }
         return deficit.needsKv() ? DecodeEvictionProposal.CASE_KV : null;
@@ -172,7 +172,7 @@ public final class EvictionPlanner {
             CapacityDeficit deficit,
             VictimOwnership ownership,
             Map<String, String> failures) {
-        if (deficit.requests() > 0L && deficit.needsKv()) {
+        if (needsRequestSlots( deficit)  && deficit.needsKv()) {
             return planDecodeCombined(
                     incomingPriority,
                     inputKvTokens,
@@ -183,9 +183,9 @@ public final class EvictionPlanner {
                     failures);
         }
         DecodeVictimSet set =
-                deficit.requests() > 0L
+                needsRequestSlots( deficit) 
                         ? selectSlotVictims(
-                                incomingPriority, ep, deficit.requests(), Set.of(), ownership)
+                                incomingPriority, ep, deficit, Set.of(), ownership)
                         : selectKvVictims(
                                 incomingPriority,
                                 inputKvTokens,
@@ -206,7 +206,7 @@ public final class EvictionPlanner {
         }
         return buildDecodeProposal(
                 ep,
-                deficit.requests() > 0L
+                needsRequestSlots( deficit) 
                         ? DecodeEvictionProposal.CASE_SLOT
                         : DecodeEvictionProposal.CASE_KV,
                 set.victims(),
@@ -225,7 +225,7 @@ public final class EvictionPlanner {
             VictimOwnership ownership,
             Map<String, String> failures) {
         DecodeVictimSet slotOnly =
-                selectSlotVictims(incomingPriority, ep, deficit.requests(), Set.of(), ownership);
+                selectSlotVictims(incomingPriority, ep, deficit, Set.of(), ownership);
         DecodeEvictionProposal slotSide =
                 slotOnly.ok()
                                 && ep.capacity()
@@ -280,7 +280,8 @@ public final class EvictionPlanner {
         }
 
         double slotPressure =
-                (double) deficit.requests() / Math.max(1L, ep.capacity().maxEngineRequests());
+                Math.max( (double) deficit.requests() / Math.max(1L, ep.capacity().maxEngineRequests()),
+                (double) deficit.runningStreams() / Math.max(1L, ep.capacity().maxRunningStreamSize() ));
         double kvPressure =
                 (double) deficit.kvTokens()
                         / Math.max(1L, ep.capacity().kvBudget(ep.usage().totalKvTokens()));
@@ -301,7 +302,7 @@ public final class EvictionPlanner {
                         ? selectSlotVictims(
                                 incomingPriority,
                                 ep,
-                                remaining.requests(),
+                                remaining,
                                 victimIds(first.victims()),
                                 ownership)
                         : selectKvVictims(
@@ -334,43 +335,7 @@ public final class EvictionPlanner {
                 release.requiredKvTokens());
     }
 
-    private static DecodeVictimSet selectSlotVictims(
-            int incomingPriority,
-            DecodeEndpointSnapshot ep,
-            long deficit,
-            Set<String> excludedVictimIds,
-            VictimOwnership ownership) {
-        List<DecodeRequestView> candidates =
-                lowerPriorityCandidates(incomingPriority, ep, excludedVictimIds, false, ownership);
-        if (candidates.size() < deficit) {
-            return DecodeVictimSet.fail("insufficient_lower_priority_candidates");
-        }
-        candidates.sort(DECODE_SLOT_ORDER);
-        List<DecodeRequestView> victims = candidates.subList(0, (int) deficit);
-        long cost = 0L;
-        CapacityRelease release = CapacityRelease.NONE;
-        PriorityHarmProfile.Builder harmProfile = PriorityHarmProfile.builder();
-        for (DecodeRequestView victim : victims) {
-            long stageCost = PriorityCostFunction.g(victim.phase());
-            cost =
-                    PriorityCostFunction.saturatedAdd(
-                            cost,
-                            PriorityCostFunction.saturatedMultiply(
-                                    PriorityCostFunction.f(victim.priority()), stageCost));
-            harmProfile.add(
-                    victim.priority(),
-                    BigInteger.valueOf(PriorityCostFunction.H_DECODE_SLOT_FULL)
-                            .multiply(BigInteger.valueOf(stageCost)));
-            release = release.plus(victim.placementRelease());
-        }
-        return new DecodeVictimSet(
-                victims,
-                harmProfile.build(),
-                PriorityCostFunction.saturatedMultiply(
-                        PriorityCostFunction.H_DECODE_SLOT_FULL, cost),
-                release,
-                null);
-    }
+    
 
     /**
      * Only strictly lower-priority entries are candidates. The
@@ -399,7 +364,7 @@ public final class EvictionPlanner {
                     && PriorityNormalizer.hasPriority(entry.priority())
                     && entry.priority() < incomingPriority
                     && !excludedVictimIds.contains(entry.requestId())
-                    && (!releasableKvOnly || entry.placementRelease().kvBudgetTokens() > 0L)) {
+                    && (!releasableKvOnly || entry.kvBudgetTokens() > 0L)) {
                 candidates.add(entry);
             }
         }
@@ -432,7 +397,7 @@ public final class EvictionPlanner {
                     && PriorityNormalizer.hasPriority(entry.priority())
                     && entry.priority() < incomingPriority
                     && !excludedVictimIds.contains(entry.requestId())
-                    && (!releasableKvOnly || entry.placementRelease().kvBudgetTokens() > 0L)) {
+                    && (!releasableKvOnly || entry.kvBudgetTokens() > 0L)) {
                 candidates.add(entry);
             }
         }
@@ -553,5 +518,47 @@ public final class EvictionPlanner {
         boolean ok() {
             return failReason == null;
         }
+    }
+
+private static DecodeVictimSet selectSlotVictims(
+            int incomingPriority, DecodeEndpointSnapshot ep, CapacityDeficit deficit,
+            Set<String> excludedVictimIds, VictimOwnership ownership) {
+        List<DecodeRequestView> candidates = lowerPriorityCandidates(
+                incomingPriority, ep, excludedVictimIds, false, ownership);
+        candidates.sort(DECODE_SLOT_ORDER);
+        // A running victim frees both kinds of slot. Reserve enough places for those victims.
+        long requiredRunning = deficit.runningStreams();
+        long unrestricted = Math.max(0L, deficit.requests() - requiredRunning);
+        List<DecodeRequestView> victims = new ArrayList<>();
+        long cost = 0L;
+        CapacityRelease release = CapacityRelease.NONE;
+        PriorityHarmProfile.Builder harmProfile = PriorityHarmProfile.builder();
+        for (DecodeRequestView victim : candidates) {
+            if (requiredRunning == 0L && unrestricted == 0L) { break; }
+            if (requiredRunning > 0 && victim.reportedRunning()) {
+                requiredRunning--;
+            } else if (unrestricted > 0) {
+                unrestricted--;
+            } else {
+                continue;
+            }
+            victims.add(victim);
+            long stageCost = PriorityCostFunction.g(victim.phase());
+            cost = PriorityCostFunction.saturatedAdd(cost, PriorityCostFunction.saturatedMultiply(
+                    PriorityCostFunction.f(victim.priority()), stageCost));
+            harmProfile.add(victim.priority(), BigInteger.valueOf(PriorityCostFunction.H_DECODE_SLOT_FULL)
+                    .multiply(BigInteger.valueOf(stageCost)));
+            release = release.plus(victim.placementRelease());
+        }
+        if (requiredRunning > 0L || unrestricted > 0L) {
+            return DecodeVictimSet.fail("insufficient_lower_priority_candidates");
+        }
+        return new DecodeVictimSet(victims, harmProfile.build(),
+                PriorityCostFunction.saturatedMultiply(PriorityCostFunction.H_DECODE_SLOT_FULL, cost),
+                release, null);
+    }
+
+private static boolean needsRequestSlots(CapacityDeficit deficit) {
+        return deficit.requests() > 0L || deficit.runningStreams() > 0L;
     }
 }

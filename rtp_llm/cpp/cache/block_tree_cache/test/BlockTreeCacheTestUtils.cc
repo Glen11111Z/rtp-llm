@@ -1,5 +1,6 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
 
+#include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeReclaimer.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/EvictionTaskRunner.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/LinearGroupSet.h"
@@ -70,7 +71,6 @@ ControlledPerRankBlockTransferEngine::ControlledPerRankBlockTransferEngine(const
                                std::any_of(groups.begin(),
                                            groups.end(),
                                            [](const GroupSetPtr& group) { return group->diskPool() != nullptr; }),
-                               128,
                                8,
                                4,
                                10000,
@@ -462,7 +462,10 @@ void prepareGroupSets(std::vector<GroupSetPtr>& group_sets) {
 
     auto topology = block_transfer_engine_test::makeTestTopology(std::move(groups));
     for (size_t group_set_id = 0; group_set_id < group_sets.size(); ++group_set_id) {
-        group_sets[group_set_id]->initialize(group_set_id, topology, {topology->groupTags()[group_set_id]}, {}, 0);
+        group_sets[group_set_id]->initialize(
+            group_set_id,
+            block_transfer_engine_test::makeTestMembers(*topology, {topology->groupTags()[group_set_id]}),
+            {}, std::nullopt);
     }
 }
 
@@ -471,7 +474,7 @@ void prepareGroupSets(std::vector<GroupSetPtr>& group_sets) {
 std::vector<GroupSetPtr> workLoopTestGroups(std::vector<GroupSetPtr> groups) {
     prepareGroupSets(groups);
     for (const auto& group : groups) {
-        if (group->devicePools().empty() || (!group->hostPool() && !group->diskPool()))
+        if (group->crcEnabled() || group->devicePools().empty() || (!group->hostPool() && !group->diskPool()))
             continue;
         bool real_gpu = true;
         for (const auto& pool : group->devicePools()) {
@@ -485,8 +488,7 @@ std::vector<GroupSetPtr> workLoopTestGroups(std::vector<GroupSetPtr> groups) {
         if (real_gpu) {
             auto layout = block_transfer_engine_test::makeTestBackingLayout(
                 group->payloadBytes(), true, group->usesPhysicalPayloadGeometry());
-            group->initialize(
-                group->groupSetId(), group->topologyPtr(), group->groupTags(), layout, group->evictionBlockBytes());
+            group->initialize(group->groupSetId(), group->members(), layout, std::nullopt);
         }
     }
     return groups;
@@ -513,12 +515,27 @@ void prepareGroupSetsForTest(std::vector<GroupSetPtr>& group_sets) {
     prepareGroupSets(group_sets);
 }
 
+bool advanceFrozenTaskToDeadline(BlockTreeReclaimer& owner, const std::string& trace, std::chrono::milliseconds timeout) {
+    std::lock_guard<std::mutex> lock(owner.mutex_);
+    const auto task = owner.frozen_.find(trace);
+    if (task == owner.frozen_.end())
+        return false;
+    task->second.frozen_at -= timeout;
+    return true;
+}
+
+bool workerTaskIsInactive(const BlockTreeReclaimer& worker, const std::string& trace) {
+    const auto state = worker.localState(trace);
+    return state == BlockTreeReclaimer::State::UNKNOWN || state == BlockTreeReclaimer::State::REJECTED;
+}
+
 std::unique_ptr<BlockTreeCache> makeBlockTreeCacheForTest(std::vector<GroupSetPtr>                   group_sets,
                                                           BlockTreeCacheConfig                       config,
                                                           std::shared_ptr<StorageBackend>            storage_backend,
                                                           std::shared_ptr<BroadcastManager>          broadcast_manager,
                                                           std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter,
-                                                          RecoveryTestOptions                        recovery) {
+                                                          RecoveryTestOptions                        recovery,
+                                                          const CacheConfig*                         storage_config) {
     group_sets = workLoopTestGroups(std::move(group_sets));
     // Fixtures bypass the factory; a full-capacity low watermark suppresses automatic eviction.
     for (auto* watermark : {&config.device_watermark, &config.host_watermark, &config.disk_watermark}) {
@@ -529,25 +546,34 @@ std::unique_ptr<BlockTreeCache> makeBlockTreeCacheForTest(std::vector<GroupSetPt
     if (!config.enable_remote_cache) {
         storage_backend = nullptr;
     }
-    std::shared_ptr<const CacheTopology> storage_topology;
-    StorageBackend::PoolsByTag           storage_pools;
-    StorageBackend::BufferResolver       storage_buffer_resolver;
+    CacheConfig                fixture_config;
+    StorageBackend::PoolsByTag storage_pools;
     if (storage_backend != nullptr) {
-        storage_topology = group_sets.front()->topologyPtr();
+        std::vector<GroupBase> groups;
+        std::vector<LayerBase> layers;
         for (const auto& group_set : group_sets) {
-            for (size_t member = 0; member < group_set->groupTags().size(); ++member) {
-                RTP_LLM_CHECK(
-                    storage_pools.emplace(group_set->groupTags()[member], group_set->devicePools()[member]).second);
+            for (size_t member = 0; member < group_set->members().size(); ++member) {
+                const auto& [group, layer_ids] = group_set->members()[member];
+                RTP_LLM_CHECK(storage_pools.emplace(group.tag, group_set->devicePools()[member]).second);
+                if (storage_config) {
+                    continue;
+                }
+                RTP_LLM_CHECK_WITH_INFO(group.model_id == 0, "Pass the original CacheConfig for multi-module fixtures");
+                groups.push_back(group);
+                for (int layer : layer_ids) {
+                    RTP_LLM_CHECK(layer >= 0);
+                    while (layers.size() <= static_cast<size_t>(layer)) {
+                        layers.push_back({static_cast<int>(layers.size()), {}});
+                    }
+                    layers[layer].group_tags.push_back(group.tag);
+                }
             }
         }
-        storage_buffer_resolver = [topology = storage_topology,
-                                   pools    = storage_pools](int layer_id, const std::string& tag, int block_id) {
-            const auto layers = topology->layerIdsForGroup(tag);
-            const auto layer  = std::find(layers.begin(), layers.end(), layer_id);
-            RTP_LLM_CHECK(layer != layers.end());
-            return pools.at(tag)->convertIndexToBuffer(static_cast<int>(std::distance(layers.begin(), layer)),
-                                                       block_id);
-        };
+        if (!storage_config) {
+            fixture_config.layer_num = layers.size();
+            fixture_config.setTopology(std::move(groups), std::move(layers));
+            storage_config = &fixture_config;
+        }
     }
     auto cache_metrics_reporter = std::make_shared<BlockTreeCacheMetricsReporter>(std::move(metrics_reporter));
     auto reclaimer              = std::make_shared<BlockTreeReclaimer>(cache_metrics_reporter);
@@ -558,7 +584,6 @@ std::unique_ptr<BlockTreeCache> makeBlockTreeCacheForTest(std::vector<GroupSetPt
                          broadcast_manager);
     auto per_rank_engine = std::make_shared<PerRankBlockTransferEngine>(group_sets,
                                                                         config.enable_disk_cache,
-                                                                        config.device_disk_staging_block_count,
                                                                         config.max_descriptors_per_transfer_batch,
                                                                         config.transfer_worker_count,
                                                                         config.transfer_queue_max_size,
@@ -583,9 +608,7 @@ std::unique_ptr<BlockTreeCache> makeBlockTreeCacheForTest(std::vector<GroupSetPt
                                                   reclaimer);
     if (cache->storageBackend()) {
         cache->storageBackend()->setReclaimer(reclaimer);
-        RTP_LLM_CHECK_WITH_INFO(cache->storageBackend()->init(std::move(storage_topology),
-                                                              std::move(storage_pools),
-                                                              std::move(storage_buffer_resolver)),
+        RTP_LLM_CHECK_WITH_INFO(cache->storageBackend()->init(*storage_config, std::move(storage_pools)),
                                 "StorageBackend init failed");
     }
     if (!cache->init()) {
@@ -676,10 +699,10 @@ void BlockTreeCacheTestPeer::refreshCandidateForTest(BlockTreeCache& cache, Tree
 }
 
 void BlockTreeCacheTestPeer::markPathMatchedForTest(BlockTreeCache& cache, const std::vector<TreeNode*>& path) {
-    std::lock_guard<std::mutex>                         lock(cache.mutex_);
-    const uint64_t                                      access_seq     = cache.evictor_.nextAccessSeq();
-    const int64_t                                       access_time_us = currentTimeUs();
-    std::vector<BlockTreeCacheReuseTimeMetrics>         metrics_list;
+    std::lock_guard<std::mutex>                 lock(cache.mutex_);
+    const uint64_t                              access_seq     = cache.evictor_.nextAccessSeq();
+    const int64_t                               access_time_us = currentTimeUs();
+    std::vector<BlockTreeCacheReuseTimeMetrics> metrics_list;
     for (const GroupSetPtr& group_set : cache.tree()->groupSets()) {
         const size_t reuse_count = std::min(group_set->computeReuseBlockCount(path.size()), path.size());
         for (size_t i = path.size() - reuse_count; i < path.size(); ++i) {
@@ -703,16 +726,17 @@ void BlockTreeCacheTestPeer::runMaintenanceForTest(BlockTreeCache& cache) {
 }
 
 bool BlockTreeCacheTestPeer::evictOneForGroupSetForTest(BlockTreeCache& cache,
-                                                         size_t          group_set_id,
-                                                         Tier            tier,
-                                                         bool            force_drop) {
+                                                        size_t          group_set_id,
+                                                        Tier            tier,
+                                                        bool            force_drop) {
     std::lock_guard<std::mutex> lock(cache.mutex_);
     if (!cache.config_.isTierEnabled(tier)) {
         return false;
     }
     if (force_drop) {
         BlockTreeEvictor::DropBatchContext context;
-        auto                               task = cache.evictor_.chooseDropTask(group_set_id, tier, context);
+        auto                               task = cache.evictor_.chooseDropTask(
+            group_set_id, tier, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
         if (!task) {
             return false;
         }
@@ -733,7 +757,8 @@ int BlockTreeCacheTestPeer::dropBlocksForTest(BlockTreeCache& cache, size_t num_
         bool evicted = false;
         for (const GroupSetPtr& group_set : cache.tree_->groupSets()) {
             BlockTreeEvictor::DropBatchContext context;
-            if (auto task = cache.evictor_.chooseDropTask(group_set->groupSetId(), tier, context)) {
+            if (auto task = cache.evictor_.chooseDropTask(
+                    group_set->groupSetId(), tier, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr)) {
                 cache.evictor_.runDropTask(std::move(*task));
                 evicted = true;
                 break;
@@ -816,7 +841,7 @@ bool BlockTreeCacheTestPeer::restoreQueueAfterRejectionForTest(BlockTreeCache& c
 ScriptedPerRankBlockTransferEngine::ScriptedPerRankBlockTransferEngine(const std::vector<GroupSetPtr>& groups,
                                                                        bool perform_successful_transfers,
                                                                        bool enable_disk_cache):
-    PerRankBlockTransferEngine(workLoopTestGroups(groups), enable_disk_cache, 128, 8, 4, 10000, nullptr, 0, 4),
+    PerRankBlockTransferEngine(workLoopTestGroups(groups), enable_disk_cache, 8, 4, 10000, nullptr, 0, 4),
     group_set_results_(groups.size()),
     perform_successful_transfers_(perform_successful_transfers) {}
 

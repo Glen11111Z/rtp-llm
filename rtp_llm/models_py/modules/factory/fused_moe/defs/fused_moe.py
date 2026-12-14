@@ -92,6 +92,7 @@ class ExpertForwardPayload:
     router_context: object | None = None
     gate_payload: Optional[ExpertGatePayload] = None
     expert_load: Optional[ExpertLoadContext] = None
+    out: Optional[torch.Tensor] = None
 
 
 @dataclass
@@ -122,6 +123,8 @@ def should_skip_tp_allreduce(
 
 
 class FusedMoeDataRouter(ABC):
+    MAX_SUPPORTED_TOPK: int = 0
+
     def __init__(
         self,
         config: MoEConfigAdapter,
@@ -144,6 +147,12 @@ class FusedMoeDataRouter(ABC):
         """Return the TP size used by this router's Group.TP collective."""
 
         return self.config.tp_size
+
+    @property
+    def max_dispatch_tokens_per_rank(self) -> int:
+        """Return max tokens per rank for low-latency routers, or 0 if unbounded."""
+
+        return 0
 
     @classmethod
     def router_type(cls) -> RouterType:
@@ -266,6 +275,23 @@ class FusedMoeExpertExecutor(ABC):
 
         return False
 
+    @property
+    def supports_mega_gate(self) -> bool:
+        """Whether this executor implements ``forward_mega_gate``."""
+
+        return False
+
+    def forward_mega_gate(
+        self,
+        x: torch.Tensor,
+        gate: Any,
+        input_ids: Optional[torch.Tensor] = None,
+        out: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support bf16_mega_gate fusion"
+        )
+
     @abstractmethod
     def execute(
         self,
@@ -311,9 +337,11 @@ class FusedMoe(torch.nn.Module):
     @property
     def supports_prepacked_input(self) -> bool:
         # Prepacked routing bypasses logical-to-physical expert translation.
-        return self.eplb_layer is None and callable(
-            getattr(self.fused_experts, "prepacked_input_views", None)
-        ) and callable(getattr(self.fused_experts, "forward_prepacked", None))
+        return (
+            self.eplb_layer is None
+            and callable(getattr(self.fused_experts, "prepacked_input_views", None))
+            and callable(getattr(self.fused_experts, "forward_prepacked", None))
+        )
 
     def clone_for_cuda_graph(self, *, share_mega_buf: bool = False) -> "FusedMoe":
         if not self.supports_cuda_graph_clone:
@@ -352,6 +380,37 @@ class FusedMoe(torch.nn.Module):
             and self.fused_experts.supports_gate_pack
         )
 
+    @property
+    def supports_mega_gate(self) -> bool:
+        return bool(self.supports_gate_pack and self.fused_experts.supports_mega_gate)
+
+    def forward_mega_gate(
+        self,
+        hidden_states: torch.Tensor,
+        gate: Any,
+        input_ids: Optional[torch.Tensor] = None,
+        skip_tp_allreduce: bool = False,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        self._validate_skip_tp_allreduce(skip_tp_allreduce)
+        if not self.supports_mega_gate:
+            raise RuntimeError(
+                f"strategy {self.strategy_name!r} does not support bf16_mega_gate fusion"
+            )
+        if (
+            hidden_states.numel() == 0
+            and self.fused_experts.execute_empty_inputs is not True
+        ):
+            return torch.empty_like(hidden_states)
+        output, _, _ = self.fused_experts.forward_mega_gate(
+            hidden_states, gate, input_ids=input_ids, out=out
+        )
+        return (
+            output
+            if output.dtype == hidden_states.dtype
+            else output.to(dtype=hidden_states.dtype)
+        )
+
     def forward_gate_pack(
         self,
         hidden_states: torch.Tensor,
@@ -364,6 +423,7 @@ class FusedMoe(torch.nn.Module):
         extra_finalize_args: Optional[FinalizeArgs] = None,
         skip_tp_allreduce: bool = False,
         expert_load: Optional[ExpertLoadContext] = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         self._validate_skip_tp_allreduce(skip_tp_allreduce)
         if not self.supports_gate_pack:
@@ -371,6 +431,8 @@ class FusedMoe(torch.nn.Module):
                 f"strategy {self.strategy_name!r} does not support fused gate packing"
             )
         expert_payload = self.router.prepare_gate_pack(hidden_states, gate_payload)
+        if out is not None:
+            expert_payload.out = out
         return self._execute_payload(
             hidden_states,
             expert_payload,

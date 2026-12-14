@@ -48,9 +48,12 @@ public class Endpoint {
 
     @JsonProperty(value = "type", access = JsonProperty.Access.WRITE_ONLY)
     public void setLegacyType(String type) {
+        this.legacyType = type;
         if (discovery == null && "VipServer".equalsIgnoreCase(type)) {
             discovery = new DiscoveryConfig();
             discovery.setType(ServiceDiscoveryType.VIPSERVER);
         }
     }
+
+@JsonIgnore private String legacyType;
 }

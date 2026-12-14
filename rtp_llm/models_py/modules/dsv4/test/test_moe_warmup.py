@@ -104,5 +104,127 @@ class MoeWarmupTest(unittest.TestCase):
         synchronize.assert_not_called()
 
 
+class Dsv4Fp8MqaLogitsWarmupTest(unittest.TestCase):
+    def test_fp8_mqa_logits_warmup_respects_runtime_support_predicate(self):
+        from rtp_llm.models_py.modules.dsv4 import (
+            dsv4_kernel_jit_warmup as warmup_module,
+        )
+        from rtp_llm.models_py.modules.dsv4.fp8 import _indexer_score as score_mod
+
+        shapes = {
+            (6, 128): {"name": "unsupported_heads"},
+            (64, 128): {"name": "supported_heads"},
+        }
+        launched = []
+
+        with (
+            mock.patch.object(
+                warmup_module, "model_warm_up_enabled", return_value=True
+            ),
+            mock.patch.object(warmup_module, "_is_cuda_device", return_value=True),
+            mock.patch.object(warmup_module, "_assert_not_capturing"),
+            mock.patch.object(warmup_module, "_dist_rank", return_value=0),
+            mock.patch.object(warmup_module, "_sync_cuda"),
+            mock.patch.object(warmup_module, "_release_cuda_cache"),
+            mock.patch.object(
+                warmup_module,
+                "_run_deepgemm_warmup_launches_serialized",
+                side_effect=lambda _label, fn: fn(),
+            ),
+            mock.patch.object(
+                warmup_module,
+                "_step_warmup",
+                side_effect=lambda kind, k, *_a, **_kw: launched.append((kind, k)),
+            ),
+        ):
+            try:
+                # Non-restored >=2.8.1 wheel on SM100 uses Triton fallback at runtime,
+                # so JIT warmup must not launch DeepGEMM fp8_mqa_logits.
+                non_restored = SimpleNamespace(fp8_mqa_logits=mock.Mock())
+                warmup_module._WARMED_KEYS["fp8_mqa_logits"].clear()
+                with (
+                    mock.patch.object(
+                        torch.cuda, "get_device_capability", return_value=(10, 0)
+                    ),
+                    mock.patch.multiple(
+                        score_mod,
+                        _deep_gemm=non_restored,
+                        _HAS_DEEP_GEMM_MQA=True,
+                        _DEEP_GEMM_SM100_LEGACY_OK=False,
+                    ),
+                ):
+                    warmup_module._run_warmup_entry(
+                        "fp8_mqa_logits", shapes, device=torch.device("cuda")
+                    )
+                self.assertEqual(launched, [])
+
+                # Restored wheel on SM100 and SM103 warms only valid group-128 head counts.
+                restored = SimpleNamespace(
+                    fp8_mqa_logits=mock.Mock(),
+                    get_legacy_paged_mqa_logits_metadata=mock.Mock(),
+                )
+                for cc in ((10, 0), (10, 3)):
+                    launched.clear()
+                    warmup_module._WARMED_KEYS["fp8_mqa_logits"].clear()
+                    with (
+                        self.subTest(cc=cc),
+                        mock.patch.object(
+                            torch.cuda, "get_device_capability", return_value=cc
+                        ),
+                        mock.patch.multiple(
+                            score_mod,
+                            _deep_gemm=restored,
+                            _HAS_DEEP_GEMM_MQA=True,
+                            _DEEP_GEMM_SM100_LEGACY_OK=False,
+                        ),
+                    ):
+                        warmup_module._run_warmup_entry(
+                            "fp8_mqa_logits", shapes, device=torch.device("cuda")
+                        )
+                    self.assertEqual(launched, [("fp8_mqa_logits", (64, 128))])
+
+                # Restored wheel on unsupported GPUs falls back to Triton at runtime and skips warmup.
+                launched.clear()
+                warmup_module._WARMED_KEYS["fp8_mqa_logits"].clear()
+                with (
+                    mock.patch.object(
+                        torch.cuda, "get_device_capability", return_value=(12, 0)
+                    ),
+                    mock.patch.multiple(
+                        score_mod,
+                        _deep_gemm=restored,
+                        _HAS_DEEP_GEMM_MQA=True,
+                        _DEEP_GEMM_SM100_LEGACY_OK=False,
+                    ),
+                ):
+                    warmup_module._run_warmup_entry(
+                        "fp8_mqa_logits", shapes, device=torch.device("cuda")
+                    )
+                self.assertEqual(launched, [])
+
+                # Invalid head counts alone must also skip warmup without launching.
+                launched.clear()
+                warmup_module._WARMED_KEYS["fp8_mqa_logits"].clear()
+                with (
+                    mock.patch.object(
+                        torch.cuda, "get_device_capability", return_value=(10, 0)
+                    ),
+                    mock.patch.multiple(
+                        score_mod,
+                        _deep_gemm=restored,
+                        _HAS_DEEP_GEMM_MQA=True,
+                        _DEEP_GEMM_SM100_LEGACY_OK=False,
+                    ),
+                ):
+                    warmup_module._run_warmup_entry(
+                        "fp8_mqa_logits",
+                        {(6, 128): {"name": "unsupported_heads"}},
+                        device=torch.device("cuda"),
+                    )
+                self.assertEqual(launched, [])
+            finally:
+                warmup_module._WARMED_KEYS["fp8_mqa_logits"].clear()
+
+
 if __name__ == "__main__":
     unittest.main()

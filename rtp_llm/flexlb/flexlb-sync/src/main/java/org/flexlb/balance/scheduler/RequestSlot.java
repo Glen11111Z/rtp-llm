@@ -692,22 +692,21 @@ public final class RequestSlot {
     void onSchedulingDeadline(RequestDeadline exact) {
         TerminalAction action = null;
         synchronized (this) {
-            if (requestDeadline != exact) {
-                return;
-            }
+            if (requestDeadline != exact) { return; }
             requestDeadline = null;
             if (!ownsActiveGenerationLocked() || future.isDone() || !isOpen()) {
                 assertInvariantLocked();
                 return;
             }
             admissionOpen = false;
-            if (admissionHandle != null) {
-                recordCancellationLocked(
-                        CancelReason.DEADLINE_EXCEEDED,
+            // Either worker may claim delivery before the migration handle closes.
+            // In that case normal dispatch has already satisfied the scheduling deadline.
+            if (admissionHandle != null
+                    && (admissionHandle.phase == AdmissionHandle.Phase.STANDARD || !deliveryClaimKind.isClaimed())) {
+                recordCancellationLocked(CancelReason.DEADLINE_EXCEEDED,
                         "request scheduling deadline exceeded during admission");
             } else if (deliveryClaimKind == DeliveryClaimKind.NONE
-                    && recordCancellationLocked(
-                            CancelReason.DEADLINE_EXCEEDED,
+                    && recordCancellationLocked(CancelReason.DEADLINE_EXCEEDED,
                             CancelReason.DEADLINE_EXCEEDED.getMessage())) {
                 action = tryTerminateCancellationLocked();
             }
@@ -931,6 +930,11 @@ public final class RequestSlot {
         if (encoderEndpoint != null) {
             encoderEndpoint.forgetRequest(requestId);
             encoderEndpoint = null;
+        }
+        // A claimed batch can still be assembling this member even after its slot terminates.
+        // Its dispatcher or delivery completion will release the input.
+        if (context != null && deliveryClaimKind != DeliveryClaimKind.BATCH_ENQUEUE) {
+            context.setGenerateInputPb(null);
         }
         item = null;
         context = null;
@@ -1430,8 +1434,8 @@ public final class RequestSlot {
                     return claimTerminalActionLocked(
                             event,
                             TerminalOutcome.complete("decode completed"),
-                            buildSuccessResponse(
-                                    activeItem().routeResponse(),
+                            
+                                    activeItem().deliveryResponse(
                                     deliveryClaimKind == DeliveryClaimKind.BATCH_ENQUEUE),
                             true);
                 } else {
@@ -1556,8 +1560,8 @@ public final class RequestSlot {
         PublicationPermit permit = requirePublicationPermitLocked(PublicationKind.DELIVERY);
         try {
             Response response =
-                    buildSuccessResponse(
-                            item.routeResponse(),
+                    
+                            item.deliveryResponse(
                             deliveryClaimKind == DeliveryClaimKind.BATCH_ENQUEUE);
             transitionLocked(
                     RequestState.Phase.ACKNOWLEDGED,
@@ -1835,14 +1839,10 @@ public final class RequestSlot {
     }
 
     /** Queue publication makes an exact item claimable even while admission still pins its resources. */
-    private boolean ownsPreparedDeliveryLocked(ScheduledRequest exact) {
+    boolean ownsPreparedDeliveryLocked(ScheduledRequest exact) {
         requireSlotLock("delivery eligibility");
-        return ownsActiveItem(exact)
-                && isOpen()
-                && preemption == null
-                && withdrawingRoute == null
-                && state == RequestState.Phase.QUEUED
-                && deliveryClaimKind == DeliveryClaimKind.NONE;
+        return ownsActiveItem(exact) && isOpen() && preemption == null && withdrawingRoute == null
+                && state == RequestState.Phase.QUEUED && deliveryClaimKind == DeliveryClaimKind.NONE;
     }
 
     private void completeDelivery(DeliveryClaim claim, DeliveryResult result) {
@@ -1865,6 +1865,8 @@ public final class RequestSlot {
                 return;
             }
             claim.completeCalled = true;
+            // Also covers submission failures before the dispatcher could build the batch.
+            claim.item.ctx().setGenerateInputPb(null);
             if (failed) {
                 failureResponse =
                         selectDeliveryFailureLocked(
@@ -2236,14 +2238,16 @@ public final class RequestSlot {
         if (reason == CancelReason.DEADLINE_EXCEEDED && queueScheduling) {
             ScheduledRequest item = activeItem();
             Map<String, Object> diagnostics;
-            if (deliveryClaimKind != DeliveryClaimKind.NONE) {
+            RoleType exhaustedRole = null; if (deliveryClaimKind != DeliveryClaimKind.NONE) {
                 diagnostics = Map.of("cause", message);
             } else if (item != null && item.prefillEp() != null) {
                 diagnostics = item.prefillEp().queueWaitDiagnostics();
-            } else if (requestPhase == RequestPhase.ENCODER) {
+            exhaustedRole = item == null ? null : item.capacityWaitRole(); } else if (requestPhase == RequestPhase.ENCODER) {
                 diagnostics = Map.of("cause", "waiting for Encoder placement");
             } else if (globalQueue != null) {
-                diagnostics = globalQueue.waitDiagnostics();
+                globalQueue.recordPlacementTimeout(future); diagnostics = globalQueue.waitDiagnostics();
+                // The queue-wide snapshot can belong to an unrelated request.
+                exhaustedRole = placementBlocker ;
             } else {
                 diagnostics = Map.of("cause", "waiting for placement");
             }
@@ -2251,7 +2255,7 @@ public final class RequestSlot {
                     Response.error(
                             StrategyErrorType.RESOURCE_EXHAUSTED,
                             AdmissionRejectReason.RESOURCE_EXHAUSTED,
-                            String.valueOf(diagnostics.get("cause")));
+                            String.valueOf(diagnostics.get("cause"))).withExhaustedRole(exhaustedRole );
             context.setSchedulingDiagnostics(diagnostics);
         } else {
             cancellationResponse = buildErrorResponse(cancellationErrorTypeLocked(reason), message);
@@ -2494,7 +2498,7 @@ public final class RequestSlot {
         private final RequestSlot owner;
 
         AdmissionHandle(RequestSlot owner) {
-            this.owner = Objects.requireNonNull(owner, "owner");
+            this(owner, Phase.STANDARD);
         }
 
         /** Transfer this exact admission attempt to canonical terminal ownership. */
@@ -2529,7 +2533,32 @@ public final class RequestSlot {
                 }
             }
         }
-    }
+    
+void recordPlacement(RoleType blocker, Map<String, Object> diagnostics) {
+            synchronized (owner) {
+                if (!resolved.get() && owner.admissionHandle == this
+                        && owner.cancellationResponse == null && owner.context != null) {
+                    owner.placementBlocker = blocker;
+                    if (diagnostics != null) { owner.context.setSchedulingDiagnostics(diagnostics); }
+                }
+            }
+        }
+
+boolean needsDispatchPreemptionRetry() {
+            synchronized (owner) { return retryDispatchPreemption; }
+        }
+
+private AdmissionHandle(RequestSlot owner, Phase phase) {
+            this.owner = Objects.requireNonNull(owner, "owner");
+            this.phase = phase;
+        }
+
+private boolean retryDispatchPreemption;
+
+private Phase phase;
+
+private enum Phase { STANDARD, MIGRATING_SOURCE, MIGRATING_DETACHED }
+}
 
     /**
      * Exact asynchronous delivery identity. All consumption is guarded by the owning slot.
@@ -2686,6 +2715,118 @@ public final class RequestSlot {
     }
 
     record DecisionExpiry(ScheduledRequest item, boolean needsConfirmation) {}
+
+private SelectedPublication selectDeliveryFailureLocked(ScheduledRequest exact, DeliveryResult.Status source,
+                                                            String detail, Response rejection) {
+        requireSlotLock("request failure");
+        if (!ownsActiveItem(exact) || cleanupProgress != null) { return null; }
+        CancelReason cancellation = cancellationReason != null ? cancellationReason : pendingAdmissionCancelReason;
+        String message = cancellation == null ? detail : cancellation.getMessage() + "; " + detail;
+        TerminalOutcome outcome = cancellation == null ? TerminalOutcome.fail(message)
+                : TerminalOutcome.cancellation(cancellation, message);
+        Response response = cancellation != null ? Response.copyOf(cancellationResponse)
+                : rejection != null ? rejection : buildErrorResponse(StrategyErrorType.DISPATCH_FAILED, message);
+        PublicationPermit permit = publicationWinner == null && !future.isDone()
+                ? requirePublicationPermitLocked(PublicationKind.TERMINAL) : null;
+        cleanupProgress = new CleanupProgress(exact, source);
+        admissionOpen = false;
+        commitTerminalStateLocked(outcome);
+        decisionExpiresAtMs = OptionalLong.empty();
+        if (permit == null) { return null; }
+        publicationWinner = PublicationKind.TERMINAL;
+        permit.claim();
+        return new SelectedPublication(permit, future, true, ResponseCompletion.RESPONSE, response, null, false);
+    }
+
+void rejectDeliveryPreparation(ScheduledRequest exact, Response rejected) {
+        SelectedPublication response;
+        synchronized (this) {
+            if (!ownsPreparedDeliveryLocked(exact)) { return; }
+            response = selectDeliveryFailureLocked(exact, DeliveryResult.Status.NOT_SENT,
+                    rejected.getErrorMessage(), rejected);
+        }
+        Throwable failure = runStep(null,
+                response == null ? null : () -> completionPublisher.submit(response));
+        failure = runStep(failure,
+                () -> cleanUpRequest(exact, DeliveryResult.Status.NOT_SENT));
+        rethrowCleanup(failure);
+    }
+
+void detachWithdrawnRoute(AdmissionHandle claim, ScheduledRequest exact, String reason) {
+        // Never acquire the Prefill queue lock under the request monitor.
+        if (!exact.prefillEp().removeQueued(exact, reason, PrefillQueueFlow.Event.WITHDRAWN)) {
+            throw new IllegalStateException("withdrawn route is no longer queued: " + requestId);
+        }
+        synchronized (this) {
+            if (admissionHandle != claim || withdrawingRoute != exact || item != exact) {
+                throw new IllegalStateException("route withdrawal lost its owner: " + requestId);
+            }
+            item = null;
+            
+            detail = "requeued: " + reason;
+            updatedAtMs = System.currentTimeMillis();
+        }
+    }
+
+synchronized ScheduledRequest.DecodePreemptionWait beginDispatchPreemption(ScheduledRequest exact) {
+        if (!ownsPreparedDeliveryLocked(exact) || exact.pendingDecodePreemption() != null) { return null; }
+        if (admissionHandle != null && admissionHandle.phase == AdmissionHandle.Phase.MIGRATING_SOURCE) {
+            admissionHandle.retryDispatchPreemption = true;
+            return null;
+        }
+        return exact.beginDecodePreemption();
+    }
+
+synchronized void recordMigrationCommitted() {
+        queuedMigrationCommitted = true;
+    }
+
+synchronized void detachMigrationSource(AdmissionHandle claim, ScheduledRequest exact) {
+        if (admissionHandle != claim || item != exact || deliveryClaimKind != DeliveryClaimKind.NONE) {
+            throw new IllegalStateException("detached migration source lost its slot: " + requestId);
+        }
+        claim.phase = AdmissionHandle.Phase.MIGRATING_DETACHED;
+        queuedMigrationAttempts++;
+        item = null;
+        
+    }
+
+synchronized AdmissionHandle tryBeginMigration(ScheduledRequest exact, int maxAttempts) {
+        if (!canMigrateQueued(exact, maxAttempts)) { return null; }
+        // A source delivery already committed under the queue lock must still be able
+        // to claim this slot. The exact removal competes with that commit in PrefillState.
+        admissionHandle = new AdmissionHandle(this, AdmissionHandle.Phase.MIGRATING_SOURCE);
+        return admissionHandle;
+    }
+
+synchronized boolean canMigrateQueued(ScheduledRequest exact, int maxAttempts) {
+        return exact != null && exact == item && admissionHandle == null
+                && !queuedMigrationCommitted && queuedMigrationAttempts < maxAttempts
+                && ownsPreparedDeliveryLocked(exact) && !exact.requestExpired(System.currentTimeMillis())
+                && exact.pendingDecodePreemption() == null
+                && (exact.decodeBinding().isDeferred() || exact.decodeBinding().isAbsent());
+    }
+
+private synchronized AdmissionHandle tryBeginRouteWithdrawal(ScheduledRequest exact) {
+        if (exact == null || exact != item || !ownsPreparedDeliveryLocked(exact) || admissionHandle != null
+                || exact.pendingDecodePreemption() != null
+                || item.requestExpired(System.currentTimeMillis())) {
+            return null;
+        }
+        admissionHandle = new AdmissionHandle(this);
+        withdrawingRoute = item;
+        return admissionHandle;
+    }
+
+synchronized AdmissionHandle tryBeginCacheReplan(ScheduledRequest exact) {
+        return queuedMigrationCommitted ? null : tryBeginRouteWithdrawal(exact);
+    }
+
+private boolean queuedMigrationCommitted;
+
+private int queuedMigrationAttempts;
+
+private RoleType placementBlocker;
 }
 
 /**

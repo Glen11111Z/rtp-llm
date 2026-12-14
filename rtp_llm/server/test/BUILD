@@ -12,6 +12,7 @@ py_test(
         "//rtp_llm/cpp/model_rpc:model_rpc_client",
         "//rtp_llm/server:server",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -24,6 +25,7 @@ py_test(
         "//rtp_llm:torch",
         "//rtp_llm/server:server",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -33,7 +35,7 @@ py_test(
         "//rtp_llm:testlib",
         "//rtp_llm/server:server",
     ],
-    tags = ["manual"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -67,6 +69,7 @@ py_test(
         "//rtp_llm:testlib",
         "//rtp_llm/server:server",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -87,18 +90,21 @@ py_test(
         "//rtp_llm:testlib",
         "//rtp_llm/server:server",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
     name = "mm_cache_routing_test",
     srcs = ["mm_cache_routing_test.py"],
     deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
     name = "mm_hash_rpc_test",
     srcs = ["mm_hash_rpc_test.py"],
     deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(

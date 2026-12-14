@@ -1,5 +1,6 @@
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_runner.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
+#include <numeric>
 #include <optional>
 
 namespace rtp_llm {
@@ -18,7 +19,9 @@ void CudaGraphRunner::capturePrefill() {
         // we will transfer a `batch size tensor(int)` for `copy kernel`.
         // Prepare common inputs using shared function
         const int capture_batch_size =
-            usesFixedCapacityMtpDraftPrefillCudaGraph() ? seq_len / num_tokens_per_bs_ : static_cast<int>(max_bs_);
+            (usesFixedCapacityMtpDraftPrefillCudaGraph() || (isMtpDraftPrefillCudaGraph() && uses_glm5_buckets_)) ?
+                seq_len / num_tokens_per_bs_ :
+                static_cast<int>(max_bs_);
         prepareCaptureInputs(inputs, capture_batch_size, seq_len);
         // Generation prefill uses Bmax real slots plus one fixed sentinel slot.
         // Capture the conservative layout [0, ..., 0, Tg] so FMHA/RoPE fix
@@ -66,8 +69,9 @@ void CudaGraphRunner::capturePrefill() {
             inputs.attention_inputs.cu_seqlens_device.copy_(inputs.attention_inputs.cu_seqlens, false);
             inputs.attention_inputs.cu_kv_seqlens_device.copy_(inputs.attention_inputs.cu_seqlens, false);
         } else {
-            // Draft model prefill: distribute seq_len tokens across batches (max num_tokens_per_bs_ each).
-            // All max_bs_ batches get the largest legal prefix so
+            // Draft prefill rounds this bucket to complete Q-wide request rows,
+            // including sequence-parallel alignment.
+            // All captured request slots get the largest legal prefix so
             // prefix_len + q_len never exceeds max_seq_len_.
             int active_bs  = (seq_len + num_tokens_per_bs_ - 1) / num_tokens_per_bs_;
             int prefix_len = max_seq_len_ > num_tokens_per_bs_ ? max_seq_len_ - num_tokens_per_bs_ : 0;
@@ -104,6 +108,12 @@ void CudaGraphRunner::capturePrefill() {
         inputs.attention_inputs.context_total_kv_length = seq_len;
         inputs.attention_inputs.prefill_cuda_graph_copy_params =
             capture_mem_hold_.py_model_inputs_.attention_inputs.prefill_cuda_graph_copy_params;
+        if (isMtpDraftPrefillCudaGraph()) {
+            // Match copy bounds to the captured metadata and warm up all captured tokens.
+            auto& params          = *inputs.attention_inputs.prefill_cuda_graph_copy_params;
+            params.max_batch_size = capture_batch_size;
+            params.cuda_graph_prefill_batch_size.fill_(capture_batch_size);
+        }
         if (isGenerationPrefillCudaGraph()) {
             if (inputs.bert_embedding_inputs.combo_position_ids.defined()) {
                 inputs.bert_embedding_inputs.combo_position_ids =
@@ -122,17 +132,17 @@ void CudaGraphRunner::capturePrefill() {
         // Prefill reshapes common metadata after prepareCaptureInputs synchronized the tag map.
         refreshTaggedAttentionInputs(inputs);
         const int output_capacity = isGenerationPrefillCudaGraph() ? seq_len : capture_batch_size * num_tokens_per_bs_;
-        graph_instances_[seq_len].mem_hold_ = createCaptureMemoryHold(inputs, output_capacity);
-        graph_instances_[seq_len].mem_hold_.attn_pyobj_ =
-            prepareFmhaImpl(graph_instances_[seq_len].mem_hold_.py_model_inputs_, true);
-        graph_instances_[seq_len].mem_hold_.skip_host_block_table_mirror_d2h_ =
-            shouldSkipHostBlockTableMirrorD2H(graph_instances_[seq_len].mem_hold_.attn_pyobj_);
+        auto&     mem_hold        = graph_instances_[seq_len].mem_hold_;
+        mem_hold                  = createCaptureMemoryHold(inputs, output_capacity);
+        mem_hold.attn_pyobj_      = prepareFmhaImpl(mem_hold.py_model_inputs_, true);
+        mem_hold.skip_host_block_table_mirror_d2h_ =
+            !isEmbeddingStylePrefillCudaGraph() && !isGenerationPrefillCudaGraph()
+            && shouldSkipHostBlockTableMirrorD2H(mem_hold.attn_pyobj_);
         // Fixed-lane MTP draft prefill keeps its output at fixed graph capacity.
         // Other paths produce the real flattened seq_len and must keep their
         // metadata shapes aligned.
         if (!usesFixedCapacityMtpDraftPrefillCudaGraph()) {
-            graph_instances_[seq_len].mem_hold_.decoder_layer_hidden_states_ =
-                graph_instances_[seq_len].mem_hold_.decoder_layer_hidden_states_.slice(0, 0, seq_len);
+            mem_hold.setHiddenStates(mem_hold.decoder_layer_hidden_states_.slice(0, 0, seq_len));
         }
         capturePrefillOneSeqLen(seq_len);
         cuda_graph::finish_capture_session();
@@ -153,19 +163,35 @@ void CudaGraphRunner::capturePrefill() {
 }
 
 std::vector<int> CudaGraphRunner::getPrefillSequenceLengthsToCapture() {
-    // MTP draft prefill: capture at multiples of num_tokens_per_bs_
     if (isMtpDraftPrefillCudaGraph()) {
-        std::vector<int> result;
-        for (int i = 1; i <= max_bs_; ++i) {
-            result.push_back(i * num_tokens_per_bs_);
+        RTP_LLM_CHECK_WITH_INFO(sequence_parallel_size_ > 0, "MTP draft prefill requires a positive SP size");
+        std::vector<int> buckets;
+        if (decode_capture_batch_sizes_.empty() && !uses_glm5_buckets_) {
+            // Draft prefill historically captures every request count unless a deployment selects buckets.
+            const size_t request_step = padSequenceParallelRequests(1, num_tokens_per_bs_, sequence_parallel_size_);
+            for (size_t requests = request_step; requests <= max_bs_; requests += request_step) {
+                buckets.push_back(static_cast<int>(requests));
+            }
+        } else {
+            buckets = getDecodeBatchSizesToCapture();
+            if (sequence_parallel_size_ > 1) {
+                for (int& batch : buckets) {
+                    batch = static_cast<int>(
+                        padSequenceParallelRequests(batch, num_tokens_per_bs_, sequence_parallel_size_));
+                }
+                buckets.erase(std::unique(buckets.begin(), buckets.end()), buckets.end());
+            }
+        }
+        for (int& batch : buckets) {
+            batch *= num_tokens_per_bs_;
         }
         RTP_LLM_LOG_INFO(
-            "Draft model prefill: capture seq_lens at %d intervals, %zu total (max_bs=%d, num_tokens_per_bs=%d)",
-            num_tokens_per_bs_,
-            result.size(),
+            "Draft model prefill: capture %zu seq_lens (max_bs=%zu, num_tokens_per_bs=%d, sp_size=%d)",
+            buckets.size(),
             max_bs_,
-            num_tokens_per_bs_);
-        return result;
+            num_tokens_per_bs_,
+            sequence_parallel_size_);
+        return buckets;
     }
 
     // Embedding model prefill: use Python-provided capture seq_lens

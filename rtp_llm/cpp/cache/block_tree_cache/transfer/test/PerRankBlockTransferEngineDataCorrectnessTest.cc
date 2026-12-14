@@ -193,7 +193,7 @@ struct TransferFixture {
         disk_pool = makeDiskPool(kPayloadBytes, usable_count, temp_dir.path, nullptr, name + "_disk", true, true);
         group_set = makeTestGroupSet(0, std::move(topology), {"group0"}, {device_pool}, host_pool, disk_pool, true);
         engine    = std::make_shared<PerRankBlockTransferEngine>(
-            std::vector<GroupSetPtr>{group_set}, true, 128, 8, 4, 10000, nullptr, 0, 4);
+            std::vector<GroupSetPtr>{group_set}, true, 8, 4, 10000, nullptr, 0, 4);
         dispatcher = std::make_unique<BlockTransferDispatcher>(engine, std::make_shared<BlockTreeReclaimer>());
     }
 

@@ -1657,13 +1657,20 @@ TEST_F(GenerateStreamTest, PDDecodePublishesHandoffOnceThenHonorsStreamingMode) 
                             .num_new_tokens = 1,
                             .update_remote_generate = !handoff});
         };
+        EXPECT_EQ(stream->getTimeInfo().pd_tokens.decode_first_token_enqueued_us, 0);
         update(42, true);
+        const auto first_timing = stream->getTimeInfo().pd_tokens;
+        ASSERT_GT(first_timing.decode_first_token_enqueued_us, 0);
+        EXPECT_EQ(first_timing.decode_second_token_us, 0);
         ASSERT_TRUE(stream->hasOutput());
         auto first = stream->nextOutput(1);
         ASSERT_TRUE(first.ok());
         ASSERT_EQ(first.value().generate_outputs.size(), 2u);
+        EXPECT_EQ(first.value().decode_first_token_enqueued_us, first_timing.decode_first_token_enqueued_us);
         EXPECT_EQ(first.value().generate_outputs[0].aux_info.step_output_len, 1);
         update(43, false);
+        const auto second_timing = stream->getTimeInfo().pd_tokens;
+        EXPECT_GE(second_timing.decode_second_token_us, first_timing.decode_first_token_enqueued_us);
         EXPECT_EQ(stream->hasOutput(), streaming);
         if (streaming) {
             auto middle = stream->nextOutput(1);
@@ -1671,6 +1678,9 @@ TEST_F(GenerateStreamTest, PDDecodePublishesHandoffOnceThenHonorsStreamingMode) 
             EXPECT_EQ(middle.value().generate_outputs[0].aux_info.step_output_len, 1);
         }
         update(44, false);
+        const auto final_timing = stream->getTimeInfo().pd_tokens;
+        EXPECT_EQ(final_timing.decode_second_token_us, second_timing.decode_second_token_us);
+        EXPECT_EQ(final_timing.decode_first_token_enqueued_us, first_timing.decode_first_token_enqueued_us);
         auto last = stream->nextOutput(1);
         ASSERT_TRUE(last.ok());
         const auto& output = last.value().generate_outputs[0];
@@ -1984,7 +1994,7 @@ TEST_F(GenerateStreamTest, speculativeCommitCrossesNextRoundLimitAndCapsProcesso
         stream->generateConfig()->max_new_tokens = max_new_tokens;
         stream->generate_status_->status.store(StreamState::RUNNING);
         stream->fakeInitKVBlock(8);
-        for (const auto& group : cache_config.topology().groups()) {
+        for (const GroupBase& group : cache_config.groups()) {
             stream->kvCacheMutable().mutableBlockIds(0, group.tag).assign({1, 2, 3, 4, 5, 6, 7, 8});
         }
         auto processor                            = std::make_shared<StreamCommitRecordingProcessor>();
@@ -2014,7 +2024,7 @@ TEST_F(GenerateStreamTest, speculativeCommitCrossesNextRoundLimitAndCapsProcesso
                   max_new_tokens == 2 ? (std::vector<int>{3, 6, 7, 8}) : (std::vector<int>{5, 6, 7, 8}));
         EXPECT_EQ(stream->speculativeAcceptedTokensPerPos(), (std::vector<int32_t>{1, 1, 1}));
         /** Linear KV swaps must follow the committed prefix after request truncation. */
-        for (const auto& group : cache_config.topology().groups()) {
+        for (const GroupBase& group : cache_config.groups()) {
             EXPECT_EQ(stream->kvCache().blocks(0, group.tag),
                       group.policy.group_type == CacheGroupType::LINEAR && max_new_tokens == 32 ?
                           (BlockIndicesType{1, 2, 3, 4, 6, 5, 7, 8}) :
@@ -2230,9 +2240,9 @@ TEST_F(GenerateStreamTest, MtpCacheReservationExtendsFullAndPageRRTablesWithoutJ
         spec->kernel_seq_size_per_block = 2;
         auto config                     = test::makeSingleGroupCacheConfig(spec, CacheGroupType::FULL, 1, 32);
         if (cp_size > 1) {
-            auto groups                      = config.groups();
+            auto groups                      = config.moduleTopology(0).groups();
             groups.front().policy.cp_mapping = CpBlockMappingMode::BLOCK_ROUND_ROBIN;
-            config.setTopology(std::move(groups), config.topology().layers());
+            config.setTopology(std::move(groups), config.moduleTopology(0).layers());
             config.local_kv_cache_sharded = true;
         }
         auto       stream            = createMtpCacheStream(config, 5, 2, cp_size);
@@ -2305,7 +2315,8 @@ TEST_F(GenerateStreamTest, MtpCacheReservationPreservesLegacyLinearDevicePermuta
 
 TEST_F(GenerateStreamTest, MtpCacheReservationExtendsLinearReplayWithoutInvalidatingItsAnchor) {
     auto config          = test::makeSimpleLinearCacheConfig(1, 32, 4, DataType::TYPE_BF16, 1, 2);
-    config.linear_replay = LinearReplayPlan::create({0}, 1, 4, {1, 2}, {1, 2}, false, DataType::TYPE_BF16, 1);
+    config.linear_replay =
+        LinearReplayPlan::create({config.groupTags().front()}, 1, 4, {1, 2}, {1, 2}, false, DataType::TYPE_BF16, 1);
     auto stream          = createMtpCacheStream(config, 4, 4);
     ASSERT_TRUE(stream->stream_cache_resource_->prepareLinearReplayResources().ok());
     const auto round = stream->prepareLinearReplayRound();
@@ -2336,7 +2347,8 @@ TEST_F(GenerateStreamTest, ReplayPdTailPreparationMatchesCapacityCheck) {
     for (const int reserve_step : {0, 4}) {
         SCOPED_TRACE(reserve_step);
         auto config          = test::makeSimpleLinearCacheConfig(1, 32, block_tokens, DataType::TYPE_BF16, 1, 2);
-        config.linear_replay = LinearReplayPlan::create({0}, 1, 4, {1, 2}, {1, 2}, false, DataType::TYPE_BF16, 1);
+        config.linear_replay =
+            LinearReplayPlan::create({config.groupTags().front()}, 1, 4, {1, 2}, {1, 2}, false, DataType::TYPE_BF16, 1);
         auto       stream    = createMtpCacheStream(config, host_length, reserve_step, 1, /*prepare_decode=*/false);
         auto&      resource  = stream->streamCacheResource();
         auto&      blocks    = stream->kvCacheMutable();
@@ -3116,6 +3128,33 @@ TEST_F(GenerateStreamTest, testLastWorkerReleaseCancelsCaptureAfterCallerDropsSt
     EXPECT_EQ(cancellation_count.load(), 1);
 }
 
+TEST_F(GenerateStreamTest, testMultimodalContextPrefillWindows) {
+    GenerateStreamBuilder builder;
+    for (const auto role : {RoleType::PREFILL, RoleType::PDFUSION}) {
+        for (const int input_length : {7, 8, 9}) {
+            SCOPED_TRACE(static_cast<int>(role));
+            SCOPED_TRACE(input_length);
+            auto stream = builder.createChunkedContextStream(
+                makeInputIds(input_length), role, /*chunk_size=*/8, [](GenerateInput& input, GenerateConfig&) {
+                    input.multimodal_features = std::vector<torch::Tensor>{torch::zeros({2, 4})};
+                });
+            EXPECT_TRUE(stream->chunkedPrefillEnabled());
+            ASSERT_FALSE(stream->hasError());
+            markRunning(stream);
+            if (input_length > 8) {
+                expectChunkWindow(stream, /*prefix=*/0, /*length=*/8, /*is_last=*/false);
+                updateOneToken(stream, 101);
+                EXPECT_EQ(stream->seqLength(), input_length);
+                expectChunkWindow(stream, /*prefix=*/8, /*length=*/1, /*is_last=*/true);
+            } else {
+                expectChunkWindow(stream, /*prefix=*/0, /*length=*/input_length, /*is_last=*/true);
+            }
+            updateOneToken(stream, 101);
+            EXPECT_FALSE(stream->isContextStream());
+            EXPECT_EQ(stream->seqLength(), input_length + 1);
+        }
+    }
+}
 TEST_F(GenerateStreamTest, testChunkedPrefillActivationGates) {
     GenerateStreamBuilder builder;
     const auto            input_ids = makeInputIds(9);
@@ -3201,10 +3240,6 @@ TEST_F(GenerateStreamTest, testChunkedPrefillActivationGates) {
         {"return_all_probs",
          [](GenerateInput&, GenerateConfig& config) { config.return_all_probs = ReturnAllProbsMode::DEFAULT; }},
         {"custom_output", [](GenerateInput& input, GenerateConfig&) { input.custom_output_token_position = 3; }},
-        {"multimodal",
-         [](GenerateInput& input, GenerateConfig&) {
-             input.multimodal_features = std::vector<torch::Tensor>{torch::Tensor()};
-         }},
     };
     for (const auto& test_case : rejection_cases) {
         SCOPED_TRACE(test_case.name);

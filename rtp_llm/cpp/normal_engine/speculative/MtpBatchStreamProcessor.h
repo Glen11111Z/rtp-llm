@@ -17,6 +17,11 @@ namespace rtp_llm {
 
 int64_t maxMtpActiveContentTopLogprobs(const StreamGroups& stream_groups);
 
+struct MtpDecodeDispatchSnapshot {
+    torch::Tensor all_probs;
+    torch::Tensor last_hidden;
+};
+
 class MtpBatchStreamProcessor: public NormalBatchStreamProcessor {
 public:
     static torch::Tensor
@@ -69,7 +74,8 @@ public:
     absl::Status dispatchDecode(const StreamGroups&                          stream_groups,
                                 const speculative::SpeculativeSamplerOutput& spec_decode_output,
                                 const MergedOutput&                          draft_prefill_output,
-                                MtpTargetLogprobs                            target_logprobs) const;
+                                MtpTargetLogprobs                            target_logprobs,
+                                const MtpDecodeDispatchSnapshot*             snapshot = nullptr) const;
 
     // Wait for accepted lengths/tokens and reduce only accepted target rows.
     // An already-finalized payload is left unchanged.
@@ -208,7 +214,8 @@ protected:
                                      const speculative::SpeculativeSamplerOutput& spec_decode_output,
                                      const MergedOutput&                          draft_prefill_output,
                                      MtpTargetLogprobs&                           target_logprobs,
-                                     std::vector<StreamSpecUpdateInfo>&           spec_update_infos) const;
+                                     std::vector<StreamSpecUpdateInfo>&           spec_update_infos,
+                                     const MtpDecodeDispatchSnapshot*             snapshot = nullptr) const;
 
     void gatherHiddenStates(const StreamGroups& stream_groups, GptModelInputs& model_input) const;
 
@@ -228,8 +235,7 @@ protected:
     // history uploads on one stream so allocator reuse stays stream-ordered.
 
     // Decode-round constants are grow-only device buffers.  Keeping them on
-    // device is required by RTP_LLM_STREAM_ASYNC: no accept-length D2H is
-    // introduced on the scheduling thread.
+    // device avoids accept-length D2H on the scheduling thread.
     mtp::DSparkProposeInputBuffers dspark_propose_input_buffers_;
 };
 }  // namespace rtp_llm

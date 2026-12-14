@@ -153,6 +153,8 @@ class PaceFixture:
             raise RuntimeError("PACE smoke group must have exactly one payload backend")
 
 class RemoteKVCMServer:
+    _block_tmp_dir = None
+
     def __init__(
         self,
         server_path: str,
@@ -163,6 +165,7 @@ class RemoteKVCMServer:
         self._kvcm_config = kvcm_config
         self._server_path = server_path
         self._block_path = server_path + "/block/"
+        self._block_tmp_dir = None
         self._bin_path = server_path + "/bin/kv_cache_manager_bin"
         self._fault_trigger = False
         self._enable_debug_service = False
@@ -175,11 +178,20 @@ class RemoteKVCMServer:
                     "PACE smoke requires --test_env=KVCM_PACE_FIXTURE=<config.json>"
                 )
             self.pace_fixture = PaceFixture(fixture_path)
+        if self.pace_fixture is None:
+            if (
+                os.path.isdir("/dev/shm")
+                and shutil.disk_usage("/dev/shm").free >= 8 * 1024**3
+            ):
+                self._block_tmp_dir = tempfile.mkdtemp(
+                    prefix="kvcm-block-", dir="/dev/shm"
+                )
+                self._block_path = self._block_tmp_dir + "/"
+            elif os.path.isdir(self._block_path):
+                shutil.rmtree(self._block_path)
         logging.info(
             f"kvcm_server_path:{server_path}\nblock_path:{self._block_path}\nbin_path:{self._bin_path}\nkvcm_src_logs_path:{kvcm_src_logs_path}\nkvcm_dst_logs_path:{kvcm_dst_logs_path}"
         )
-        if self.pace_fixture is None and os.path.isdir(self._block_path):
-            shutil.rmtree(self._block_path)
 
         debug_offsets = (3002,) if str_to_bool(
             self._kvcm_config.get("ENABLE_DEBUG_SERVICE", "false")
@@ -235,7 +247,7 @@ class RemoteKVCMServer:
         self._enable_debug_service = str_to_bool(
             self._kvcm_config.get("ENABLE_DEBUG_SERVICE", "false")
         )
-        kvcm_log_level = self._kvcm_config.get("KVCM_LOG_LEVEL", "DEBUG")
+        kvcm_log_level = self._kvcm_config.get("KVCM_LOG_LEVEL", "INFO")
         cmd = [
             self._bin_path,
             f"--env",
@@ -313,7 +325,7 @@ class RemoteKVCMServer:
 
     def wait_sever_done(self, timeout: int = 120):
         host = "localhost"
-        retry_interval = 1  # 重试间隔
+        retry_interval = 0.2  # 重试间隔
         start_time = time.time()
 
         logging.info(
@@ -390,6 +402,10 @@ class RemoteKVCMServer:
         except Exception:
             logging.exception("failed to stop remote kvcm process group: %d", process.pid)
             return
+        finally:
+            if self._block_tmp_dir is not None:
+                shutil.rmtree(self._block_tmp_dir, ignore_errors=True)
+                self._block_tmp_dir = None
         self._server_process = None
         self._fault_trigger = False
 

@@ -10,7 +10,8 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
     const CacheConfig&                 cache_config,
     bool                               warm_up,
     int                                async_worker_count,
-    kmonitor::MetricsReporterPtr        capture_metrics_reporter) {
+    kmonitor::MetricsReporterPtr       capture_metrics_reporter,
+    bool                               allow_device_input) {
     model_input_gatherer_config_.num_layers              = model_config.num_layers;
     model_input_gatherer_config_.vocab_size              = model_config.vocab_size;
     model_input_gatherer_config_.input_vocab_size        = model_config.input_vocab_size;
@@ -33,20 +34,21 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
         // Multi-group consumers read their tagged specs and block tables.
         model_input_gatherer_config_.kernel_seq_size_per_block = 0;
         if (cache_config.groupNums() == 1) {
-            const auto& group                                      = cache_config.topology().groups().front();
+            const GroupBase& group                                 = cache_config.groups().front();
             model_input_gatherer_config_.block_stride_bytes        = group.kvBlockStrideBytes();
             model_input_gatherer_config_.scale_stride_bytes        = group.kvScaleStrideBytes();
             model_input_gatherer_config_.kernel_seq_size_per_block = group.kernelSeqSizePerBlock();
         }
-        model_input_gatherer_config_.kernel_blocks_per_kv_block = cache_config.topology().maxKernelBlocksPerKvBlock();
-        const auto& topology_groups                             = cache_config.topology().groups();
+        model_input_gatherer_config_.kernel_blocks_per_kv_block = cache_config.maxKernelBlocksPerKvBlock();
+        const auto& topology_groups                             = cache_config.groups();
         model_input_gatherer_config_.kv_cache_group_types.reserve(topology_groups.size());
         model_input_gatherer_config_.kv_cache_group_tags = cache_config.groupTags();
-        for (const auto& group : topology_groups) {
+        for (const GroupBase& group : topology_groups) {
             model_input_gatherer_config_.kv_cache_group_types.push_back(group.policy.group_type);
         }
     }
-    model_input_gatherer_config_.warm_up                 = warm_up;
+    model_input_gatherer_config_.warm_up            = warm_up;
+    model_input_gatherer_config_.allow_device_input = allow_device_input;
     model_input_gatherer_config_.enable_hidden_state_capture =
         !selectHiddenStateCaptureLayerIds(HiddenStateCaptureModelRole::TARGET,
                                           pd_sep_config.role_type,

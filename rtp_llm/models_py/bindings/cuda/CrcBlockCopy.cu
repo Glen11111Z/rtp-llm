@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <cuda_runtime.h>
+#include "rtp_llm/models_py/bindings/cuda/CudaBatchCopy.h"
 #include <nvcomp/crc32.h>
 
 namespace rtp_llm {
@@ -67,9 +68,24 @@ constexpr size_t kCrcTableWords = 8 * 256;
 // Bound the ordinary host cache even when callers submit arbitrary lengths.
 constexpr size_t kFoldTableCacheEntries = 16;
 
+// The encoded host record has 0..15 padding bytes followed by a 4-byte CRC.
+// Right-align each 3D tail in a 20-byte slot so the CRC word is always aligned.
+constexpr size_t kCrcTailSlotBytes = 16 + sizeof(uint32_t);
+
+__host__ __device__ size_t crcPadding(size_t payload) {
+    return (size_t{0} - payload - sizeof(uint32_t)) & size_t{15};
+}
+
+__host__ __device__ unsigned char*
+recordTail(unsigned char* staging, size_t item, size_t stride, size_t payload, bool compact) {
+    if (compact)
+        return staging + item * kCrcTailSlotBytes + (kCrcTailSlotBytes - sizeof(uint32_t) - crcPadding(payload));
+    return staging + item * stride + payload;
+}
+
 struct WorkspaceLayout {
-    size_t stride, staging_bytes, result_bytes, partials_bytes, fold_mats_bytes, final_const_bytes;
-    size_t table_bytes, power_bytes, arrived_offset, tiles_offset, pack_bytes, alias_bytes;
+    size_t stride{0}, staging_bytes{0}, result_bytes, partials_bytes, fold_mats_bytes, final_const_bytes;
+    size_t table_bytes, power_bytes, arrived_offset{0}, tiles_offset{0}, pack_bytes{0}, alias_bytes;
     size_t device_bytes{0}, host_bytes{0};
 
     static size_t add(size_t a, size_t b) {
@@ -78,18 +94,32 @@ struct WorkspaceLayout {
         return a + b;
     }
 
-    WorkspaceLayout(size_t items, size_t payload, size_t tiles) {
+    WorkspaceLayout(size_t items, size_t payload, size_t tiles, DeviceCopyBackend backend, bool checksum) {
         if (!items || !payload || !tiles || items > unsigned(std::numeric_limits<int>::max())
             || tiles > unsigned(std::numeric_limits<int>::max()))
             throw std::invalid_argument("invalid CRC capacity");
-        stride            = CrcCopyWorkspace::encodedBytes(payload);
-        staging_bytes     = checkedProduct(items, stride);
+        if (!checksum) {
+            if (backend != DeviceCopyBackend::Copy3D) {
+                // Gather/scatter needs one payload per item and one descriptor per tile.
+                // Align successive payloads for vectorized copies, without adding a CRC footer.
+                stride        = add(payload, 15) & ~size_t{15};
+                staging_bytes = checkedProduct(items, stride);
+                pack_bytes    = checkedProduct(tiles, sizeof(CopyTile));
+                device_bytes  = add(staging_bytes, pack_bytes);
+                host_bytes    = pack_bytes;
+            }
+            return;  // Direct DMA needs neither staging nor a tile upload.
+        }
+        stride = CrcCopyWorkspace::encodedBytes(payload);
+        // Tile offsets use the full logical stride even when only the tails are stored.
+        const size_t logical_bytes = checkedProduct(items, stride);
+        if (payload > std::numeric_limits<uint32_t>::max())
+            throw std::invalid_argument("CRC payload too large");
+        staging_bytes = backend == DeviceCopyBackend::Copy3D ? checkedProduct(items, kCrcTailSlotBytes) : logical_bytes;
         result_bytes      = checkedProduct(items, sizeof(Result));
         partials_bytes    = checkedProduct(checkedProduct(items, kMaxCrcBlocksPerMessage), 2 * sizeof(uint32_t));
         fold_mats_bytes   = checkedProduct(checkedProduct(items, 33 * kPowerStride), sizeof(uint32_t));
         final_const_bytes = checkedProduct(items, sizeof(uint32_t));
-        if (payload > std::numeric_limits<uint32_t>::max())
-            throw std::invalid_argument("CRC payload too large");
         size_t levels = 0;
         for (size_t value = payload; value != 0; value >>= 1)
             ++levels;
@@ -312,66 +342,8 @@ __device__ __forceinline__ uint32_t applyShift(const uint32_t* __restrict__ powe
     return state;
 }
 
-// Slicing-by-8 CRC32C over count records at batch indices
-// [msg_offset, msg_offset + count), each at staging + batch_index*stride.
-// Messages are msg_offset + blockIdx.x, power-of-two slices within a message
-// are blockIdx.y. Every block participates in the arrival counter; the last one
-// folds all slice partials through per-message fold matrices, then seals the
-// record (evict) or renders the footer verdict (load) in the same thread, so
-// no second kernel launch is needed. arrived must be zero before launch.
-__global__ void crc32cBatchedKernel(unsigned char* __restrict__ staging,
-                                    size_t stride,
-                                    const size_t* __restrict__ lengths,
-                                    size_t       msg_offset,
-                                    Result*      results,
-                                    bool*        failed,
-                                    bool         evict,
-                                    void* const* host_records,
-                                    const uint32_t* __restrict__ crc_tables,
-                                    const uint32_t* __restrict__ shift_powers,
-                                    int power_levels,
-                                    const uint32_t* __restrict__ fold_mats,
-                                    const uint32_t* __restrict__ final_consts,
-                                    uint32_t* partials,
-                                    unsigned int* __restrict__ arrived,
-                                    int blocks) {
-    __shared__ uint32_t     tables[8][256];
-    __shared__ uint32_t     warp_states[kCrcThreads / 32];
-    __shared__ uint32_t     warp_bytes[kCrcThreads / 32];
-    __shared__ unsigned int arrival_ticket;
-    __shared__ uint32_t     s_powers[32 * kPowerStride];
-    __shared__ uint32_t     s_fold_mats[33 * kPowerStride];
-
-    for (int index = threadIdx.x; index < 8 * 256; index += blockDim.x)
-        reinterpret_cast<uint32_t*>(tables)[index] = crc_tables[index];
-    // Byte counts are 32-bit, so bit_length(max shift) <= 32: s_powers always
-    // covers every level. A runtime ternary on the powers pointer would force
-    // the matvec loads through global memory instead of these LDS reads.
-    for (int index = threadIdx.x; index < power_levels * kPowerStride; index += blockDim.x)
-        s_powers[index] = shift_powers[index];
-    __syncthreads();
-
-    const size_t msg     = msg_offset + blockIdx.x;
-    const size_t len     = lengths[msg];
-    const int    slice_i = blockIdx.y;
-    // Round the slice up to a power of two so reduction lengths stay single-bit.
-    size_t       slice   = 1;
-    const size_t minimum = (len + blocks - 1) / blocks;
-    while (slice < minimum)
-        slice <<= 1;
-    const size_t begin       = static_cast<size_t>(slice_i) * slice;
-    const size_t end         = begin < len ? (begin + slice < len ? begin + slice : len) : begin;
-    const size_t block_bytes = begin < end ? end - begin : 0;
-
-    size_t run = 1;
-    while (run * blockDim.x < block_bytes)
-        run <<= 1;
-    const size_t tbegin = begin + static_cast<size_t>(threadIdx.x) * run;
-    const size_t tend   = tbegin < end ? (tbegin + run < end ? tbegin + run : end) : tbegin;
-
-    uint32_t             crc = 0;
-    const unsigned char* p   = staging + msg * stride + tbegin;
-    size_t               n   = tend > tbegin ? tend - tbegin : 0;
+__device__ __forceinline__ uint32_t updateCrcSpan(uint32_t crc, const unsigned char* p,
+                                                  size_t n, const uint32_t (&tables)[8][256]) {
     // Peel to 16-byte alignment, then uint4 loads in an unrolled counted loop
     // let the compiler hoist the loads ahead of the serial CRC chain. The
     // per-byte fallback cannot prove alignment, so it compiles to 1-byte loads.
@@ -411,6 +383,88 @@ __global__ void crc32cBatchedKernel(unsigned char* __restrict__ staging,
     while (n != 0) {
         crc = (crc >> 8) ^ tables[0][(crc ^ *p++) & 0xFFu];
         --n;
+    }
+
+    return crc;
+}
+
+// Slicing-by-8 CRC32C over count records at batch indices
+// [msg_offset, msg_offset + count), each at staging + batch_index*stride.
+// Messages are msg_offset + blockIdx.x, power-of-two slices within a message
+// are blockIdx.y. Every block participates in the arrival counter; the last one
+// folds all slice partials through per-message fold matrices, then seals the
+// record (evict) or renders the footer verdict (load) in the same thread, so
+// no second kernel launch is needed. arrived must be zero before launch.
+__global__ void crc32cBatchedKernel(unsigned char* __restrict__ staging,
+                                    size_t stride,
+                                    const size_t* __restrict__ lengths,
+                                    size_t       msg_offset,
+                                    Result*      results,
+                                    bool*        failed,
+                                    bool         evict,
+                                    void* const* host_records,
+                                    const uint32_t* __restrict__ crc_tables,
+                                    const uint32_t* __restrict__ shift_powers,
+                                    int power_levels,
+                                    const uint32_t* __restrict__ fold_mats,
+                                    const uint32_t* __restrict__ final_consts,
+                                    uint32_t* partials,
+                                    unsigned int* __restrict__ arrived,
+                                    int blocks, const CopyTile* source_tiles, int source_tile_count) {
+    __shared__ uint32_t     tables[8][256];
+    __shared__ uint32_t     warp_states[kCrcThreads / 32];
+    __shared__ uint32_t     warp_bytes[kCrcThreads / 32];
+    __shared__ unsigned int arrival_ticket;
+    __shared__ uint32_t     s_powers[32 * kPowerStride];
+    __shared__ uint32_t     s_fold_mats[33 * kPowerStride];
+
+    for (int index = threadIdx.x; index < 8 * 256; index += blockDim.x)
+        reinterpret_cast<uint32_t*>(tables)[index] = crc_tables[index];
+    // Byte counts are 32-bit, so bit_length(max shift) <= 32: s_powers always
+    // covers every level. A runtime ternary on the powers pointer would force
+    // the matvec loads through global memory instead of these LDS reads.
+    for (int index = threadIdx.x; index < power_levels * kPowerStride; index += blockDim.x)
+        s_powers[index] = shift_powers[index];
+    __syncthreads();
+
+    const size_t msg     = msg_offset + blockIdx.x;
+    const size_t len     = lengths[msg];
+    const int    slice_i = blockIdx.y;
+    // Round the slice up to a power of two so reduction lengths stay single-bit.
+    size_t       slice   = 1;
+    const size_t minimum = (len + blocks - 1) / blocks;
+    while (slice < minimum)
+        slice <<= 1;
+    const size_t begin       = static_cast<size_t>(slice_i) * slice;
+    const size_t end         = begin < len ? (begin + slice < len ? begin + slice : len) : begin;
+    const size_t block_bytes = begin < end ? end - begin : 0;
+
+    size_t run = 1;
+    while (run * blockDim.x < block_bytes)
+        run <<= 1;
+    const size_t tbegin = begin + static_cast<size_t>(threadIdx.x) * run;
+    const size_t tend   = tbegin < end ? (tbegin + run < end ? tbegin + run : end) : tbegin;
+
+    uint32_t             crc = 0;
+    size_t               n   = tend > tbegin ? tend - tbegin : 0;
+    if (source_tiles && n) {
+        size_t offset = msg * stride + tbegin;
+        int lo = 0, hi = source_tile_count;
+        while (lo + 1 < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (source_tiles[mid].staging_offset <= offset) lo = mid;
+            else hi = mid;
+        }
+        while (n) {
+            const CopyTile tile = source_tiles[lo++];
+            const size_t within = offset - tile.staging_offset;
+            const size_t take = n < tile.bytes - within ? n : tile.bytes - within;
+            crc = updateCrcSpan(crc, static_cast<const unsigned char*>(tile.device) + within, take, tables);
+            offset += take;
+            n -= take;
+        }
+    } else if (n) {
+        crc = updateCrcSpan(crc, staging + msg * stride + tbegin, n, tables);
     }
 
     const int lane  = threadIdx.x & 31;
@@ -487,28 +541,24 @@ __global__ void crc32cBatchedKernel(unsigned char* __restrict__ staging,
                 // The message's bytes are final exactly when the fold completes,
                 // so the seal (evict) or footer verdict (load) happens here
                 // instead of in a second kernel launch.
-                const size_t   footer_offset = ((len + 19) & ~size_t(15)) - 4;
-                unsigned char* base          = staging + msg * stride;
+                const size_t padding     = crcPadding(len);
+                auto*        tail        = recordTail(staging, msg, stride, len, source_tiles != nullptr);
+                auto*        footer_word = reinterpret_cast<uint32_t*>(tail + padding);
                 if (evict) {
-                    // Padding is outside the CRC domain. Clear it while sealing
-                    // instead of submitting one tiny memset per backing.
-                    for (size_t offset = len; offset < footer_offset; ++offset)
-                        base[offset] = 0;
-                    reinterpret_cast<uint32_t*>(base + footer_offset)[0] = checksum;
+                    for (size_t i = 0; i < padding; ++i)
+                        tail[i] = 0;
+                    *footer_word = checksum;
                     if (host_records != nullptr) {
-                        // Mirror the sealed tail into the host record through its
-                        // device alias so the D2H DMA can stay payload-only and
-                        // overlap this kernel. Byte stores keep unaligned host
-                        // records exact.
-                        unsigned char* tail = static_cast<unsigned char*>(host_records[msg]) + len;
-                        for (size_t offset = len; offset < footer_offset; ++offset)
-                            tail[offset - len] = 0;
-                        for (size_t byte = 0; byte < 4; ++byte)
-                            tail[footer_offset - len + byte] = reinterpret_cast<const unsigned char*>(&checksum)[byte];
+                        // The host record can be unaligned even though the device CRC word is aligned.
+                        auto* host_tail = static_cast<unsigned char*>(host_records[msg]) + len;
+                        for (size_t i = 0; i < padding; ++i)
+                            host_tail[i] = 0;
+                        for (size_t i = 0; i < sizeof(checksum); ++i)
+                            host_tail[padding + i] = reinterpret_cast<const unsigned char*>(&checksum)[i];
                     }
                     failed[msg] = false;
                 } else {
-                    const uint32_t footer  = reinterpret_cast<const uint32_t*>(base + footer_offset)[0];
+                    const uint32_t footer  = *footer_word;
                     const bool     failure = footer != checksum;
                     failed[msg]            = failure;
                     if (failure)
@@ -539,7 +589,7 @@ cudaError_t launchCrc32cBatched(unsigned char*  staging,
                                 uint32_t*       partials,
                                 unsigned int*   arrived,
                                 int             blocks,
-                                cudaStream_t    stream) {
+                                cudaStream_t    stream, const CopyTile* source_tiles = nullptr, int source_tile_count = 0) {
     const dim3 grid(static_cast<unsigned int>(count), static_cast<unsigned int>(blocks));
     crc32cBatchedKernel<<<grid, kCrcThreads, 0, stream>>>(staging,
                                                           stride,
@@ -556,12 +606,20 @@ cudaError_t launchCrc32cBatched(unsigned char*  staging,
                                                           final_consts,
                                                           partials,
                                                           arrived,
-                                                          blocks);
+                                                          blocks, source_tiles, source_tile_count);
     return cudaGetLastError();
 }
 }  // namespace crc_block_copy_internal
 
 struct CrcCopyWorkspace::Impl {
+    const DeviceCopyBackend backend;
+    const bool checksum;
+    size_t max_pitch{0};
+
+    size_t recordBytes(size_t payload) const {
+        return checksum ? CrcCopyWorkspace::encodedBytes(payload) : payload;
+    }
+
     int          device;
     size_t       max_items, max_payload, max_tiles, stride;
     size_t       device_bytes{0};
@@ -609,59 +667,90 @@ struct CrcCopyWorkspace::Impl {
             checkCuda(static_cast<cudaError_t>(test_hook(point, stream, copy_stream)));
     }
 
-    Impl(int device_index, size_t items, size_t payload, size_t tile_count, std::shared_ptr<CrcDumpWriter> writer):
+    Impl(int                            device_index,
+         size_t                         items,
+         size_t                         payload,
+         size_t                         tile_count,
+         std::shared_ptr<CrcDumpWriter> writer,
+         DeviceCopyBackend              copy_backend,
+         bool                           verify_crc):
+        backend(copy_backend),
+        checksum(verify_crc),
         device(device_index),
         max_items(items),
         max_payload(payload),
         max_tiles(tile_count),
-        stride(CrcCopyWorkspace::encodedBytes(payload)),
         dump_writer(std::move(writer)) {
         if (device < 0)
             throw std::invalid_argument("invalid CRC capacity");
-        const WorkspaceLayout layout(items, payload, tile_count);
-        const auto            tables = buildCrc32cTables();
-        const auto            powers = buildShiftPowers(payload);
-        power_levels                 = static_cast<int>(powers.size() / kPowerStride);
-        powers_host                  = powers;
-        fold_lengths.reserve(items);
+        if (backend == DeviceCopyBackend::Copy3D) {
+            int driver = 0, runtime = 0, pitch = 0;
+            checkCuda(cudaDriverGetVersion(&driver));
+            checkCuda(cudaRuntimeGetVersion(&runtime));
+            if (driver < 13000 || runtime < 13000 || runtime >= 14000)
+                throw std::invalid_argument("BTC 3D batch copy requires CUDA 13");
+            checkCuda(cudaDeviceGetAttribute(&pitch, cudaDevAttrMaxPitch, device));
+            max_pitch = static_cast<size_t>(pitch);
+        }
+        const WorkspaceLayout layout(items, payload, tile_count, backend, checksum);
+        stride = layout.stride;
+        checkCuda(cudaSetDevice(device));
+        // Count successful allocations independently of the planning totals.
+        const auto device_alloc = [&](Allocation& buffer, size_t bytes) {
+            buffer.allocate(bytes);
+            device_bytes += bytes;
+        };
+        const auto host_alloc = [&](Allocation& buffer, size_t bytes, unsigned flags = cudaHostAllocDefault) {
+            buffer.allocate(bytes, true, flags);
+            host_bytes += bytes;
+        };
         lengths_offset = 0;
         arrived_offset = layout.arrived_offset;
         tiles_offset   = layout.tiles_offset;
-        checkCuda(cudaSetDevice(device));
-        staging.allocate(layout.staging_bytes);
-        results.allocate(layout.result_bytes);
-        partials.allocate(layout.partials_bytes);
-        fold_mats.allocate(layout.fold_mats_bytes);
-        final_consts.allocate(layout.final_const_bytes);
-        fold_mats_host.allocate(layout.fold_mats_bytes, true);
-        final_consts_host.allocate(layout.final_const_bytes, true);
-        crc_tables.allocate(layout.table_bytes);
-        shift_powers.allocate(layout.power_bytes);
-        pack_device.allocate(layout.pack_bytes);
-        aliases.allocate(layout.alias_bytes);
-        pack_host.allocate(layout.pack_bytes, true);
-        host_aliases.allocate(layout.alias_bytes, true);
-        host_results.allocate(layout.result_bytes, true);
-        std::memset(pack_host.pointer, 0, layout.pack_bytes);
-        checkCuda(
-            cudaMemcpy(crc_tables.pointer, tables.data(), tables.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
-        checkCuda(cudaMemcpy(shift_powers.pointer, powers_host.data(), layout.power_bytes, cudaMemcpyHostToDevice));
-        host_failed.allocate(items * sizeof(bool), true, cudaHostAllocMapped);
-        checkCuda(cudaHostGetDevicePointer(reinterpret_cast<void**>(&device_failed), host_failed.pointer, 0));
+        if (layout.staging_bytes)
+            device_alloc(staging, layout.staging_bytes);
+        if (layout.pack_bytes) {
+            device_alloc(pack_device, layout.pack_bytes);
+            host_alloc(pack_host, layout.pack_bytes);
+        }
+        if (checksum) {
+            const auto tables = buildCrc32cTables();
+            powers_host       = buildShiftPowers(payload);
+            power_levels      = static_cast<int>(powers_host.size() / kPowerStride);
+            fold_lengths.reserve(items);
+            device_alloc(results, layout.result_bytes);
+            device_alloc(partials, layout.partials_bytes);
+            device_alloc(fold_mats, layout.fold_mats_bytes);
+            device_alloc(final_consts, layout.final_const_bytes);
+            host_alloc(fold_mats_host, layout.fold_mats_bytes);
+            host_alloc(final_consts_host, layout.final_const_bytes);
+            device_alloc(crc_tables, layout.table_bytes);
+            device_alloc(shift_powers, layout.power_bytes);
+            device_alloc(aliases, layout.alias_bytes);
+            host_alloc(host_aliases, layout.alias_bytes);
+            host_alloc(host_results, layout.result_bytes);
+            std::memset(pack_host.pointer, 0, layout.pack_bytes);
+            checkCuda(cudaMemcpy(crc_tables.pointer, tables.data(), layout.table_bytes, cudaMemcpyHostToDevice));
+            checkCuda(cudaMemcpy(shift_powers.pointer, powers_host.data(), layout.power_bytes, cudaMemcpyHostToDevice));
+            host_alloc(host_failed, items * sizeof(bool), cudaHostAllocMapped);
+            checkCuda(cudaHostGetDevicePointer(reinterpret_cast<void**>(&device_failed), host_failed.pointer, 0));
+        }
         // Create streams and events last: no constructor-failure path can strand work.
         try {
             checkCuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-            checkCuda(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
-            checkCuda(cudaEventCreateWithFlags(&gather_done, cudaEventDisableTiming));
-            checkCuda(cudaEventCreateWithFlags(&copy_done, cudaEventDisableTiming));
-            for (auto& event : wave_done)
-                checkCuda(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+            if (checksum) {
+                checkCuda(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
+                checkCuda(cudaEventCreateWithFlags(&copy_done, cudaEventDisableTiming));
+                if (backend != DeviceCopyBackend::Copy3D) {
+                    checkCuda(cudaEventCreateWithFlags(&gather_done, cudaEventDisableTiming));
+                    for (auto& event : wave_done)
+                        checkCuda(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+                }
+            }
         } catch (...) {
             destroyHandles();
             throw;
         }
-        device_bytes = layout.device_bytes;
-        host_bytes   = layout.host_bytes;
     }
 
     void drainOrAbort() noexcept {
@@ -671,7 +760,7 @@ struct CrcCopyWorkspace::Impl {
             error = static_cast<cudaError_t>(test_hook("drain", stream, copy_stream));
         if (error == cudaSuccess)
             error = cudaStreamSynchronize(stream);
-        if (error == cudaSuccess)
+        if (error == cudaSuccess && copy_stream)
             error = cudaStreamSynchronize(copy_stream);
         if (error != cudaSuccess) {
             std::fprintf(stderr,
@@ -689,7 +778,7 @@ struct CrcCopyWorkspace::Impl {
         cudaError_t error  = select;
         if (error == cudaSuccess)
             error = cudaStreamSynchronize(stream);
-        if (error == cudaSuccess)
+        if (error == cudaSuccess && copy_stream)
             error = cudaStreamSynchronize(copy_stream);
         if (error != cudaSuccess) {
             std::fprintf(stderr, "CRC teardown could not establish CUDA completion: %s\n", cudaGetErrorString(error));
@@ -728,6 +817,19 @@ struct CrcCopyWorkspace::Impl {
             snapshot.cpu_snapshot.assign(host, host + encoded);
             snapshot.staging_snapshot.resize(encoded);
             checkpoint("snapshot");
+            // Direct H2D verified the destination tiles. Reconstruct the diagnostic
+            // snapshot only while a failed workspace is still owned by its caller.
+            if (backend == DeviceCopyBackend::Copy3D) {
+                for (const auto& tile : item.tiles)
+                    checkCuda(cudaMemcpy(snapshot.staging_snapshot.data() + tile.offset, tile.device, tile.bytes,
+                                         cudaMemcpyDeviceToHost));
+                checkCuda(cudaMemcpy(
+                    snapshot.staging_snapshot.data() + item.payload_bytes,
+                    recordTail(staging.as<unsigned char>(), failure.item_index, stride, item.payload_bytes, true),
+                    encoded - item.payload_bytes,
+                    cudaMemcpyDeviceToHost));
+                return snapshot;
+            }
             checkCuda(cudaMemcpy(snapshot.staging_snapshot.data(),
                                  staging.as<unsigned char>() + failure.item_index * stride,
                                  encoded,
@@ -830,27 +932,28 @@ struct CrcCopyWorkspace::Impl {
             return std::nullopt;
         PreparedBatch prepared;
         prepared.count        = batch.size();
-        size_t*   lengths     = packHostAt<size_t>(lengths_offset);
-        CopyTile* tiles       = packHostAt<CopyTile>(tiles_offset);
+        size_t*   lengths     = checksum ? packHostAt<size_t>(lengths_offset) : nullptr;
+        CopyTile* tiles       = pack_host.pointer ? packHostAt<CopyTile>(tiles_offset) : nullptr;
         size_t    total_tiles = 0;
         for (size_t index = 0; index < prepared.count; ++index) {
             const auto& item = batch[index];
             if (!item.host || !item.payload_bytes || item.payload_bytes > max_payload)
                 return std::nullopt;
-            const size_t    encoded = CrcCopyWorkspace::encodedBytes(item.payload_bytes);
+            const size_t    encoded = recordBytes(item.payload_bytes);
             const uintptr_t address = reinterpret_cast<uintptr_t>(item.host);
             if (item.capacity_bytes < encoded || address > std::numeric_limits<uintptr_t>::max() - encoded)
                 return std::nullopt;
             // Overlapping destinations can invalidate an earlier item's footer.
             for (size_t previous = 0; previous < index; ++previous) {
                 const uintptr_t other       = reinterpret_cast<uintptr_t>(batch[previous].host);
-                const size_t    other_bytes = CrcCopyWorkspace::encodedBytes(batch[previous].payload_bytes);
+                const size_t    other_bytes = recordBytes(batch[previous].payload_bytes);
                 if (address < other + other_bytes && other < address + encoded)
                     return std::nullopt;
             }
             if (item.tiles.empty() || item.tiles.size() > max_tiles - total_tiles)
                 return std::nullopt;
-            lengths[index]           = item.payload_bytes;
+            if (lengths)
+                lengths[index] = item.payload_bytes;
             prepared.largest_payload = std::max(prepared.largest_payload, item.payload_bytes);
             size_t end               = 0;
             size_t write             = total_tiles;
@@ -858,7 +961,8 @@ struct CrcCopyWorkspace::Impl {
                 if (!tile.device || !tile.bytes || tile.offset != end || tile.bytes > item.payload_bytes - end
                     || reinterpret_cast<uintptr_t>(tile.device) > std::numeric_limits<uintptr_t>::max() - tile.bytes)
                     return std::nullopt;
-                tiles[write++] = {tile.device, index * stride + tile.offset, tile.bytes};
+                if (tiles)
+                    tiles[write++] = {tile.device, index * stride + tile.offset, tile.bytes};
                 end += tile.bytes;
             }
             if (end != item.payload_bytes)
@@ -867,8 +971,10 @@ struct CrcCopyWorkspace::Impl {
         }
         prepared.tile_count = total_tiles;
         // largest_payload is nonzero, so ceil is at least 1; the min clamps at 32.
-        prepared.crc_blocks = static_cast<int>(std::min<size_t>(
-            kMaxCrcBlocksPerMessage, (prepared.largest_payload + kCrcBytesPerBlockHint - 1) / kCrcBytesPerBlockHint));
+        if (checksum)
+            prepared.crc_blocks = static_cast<int>(
+                std::min<size_t>(kMaxCrcBlocksPerMessage,
+                                 (prepared.largest_payload + kCrcBytesPerBlockHint - 1) / kCrcBytesPerBlockHint));
         return prepared;
     }
 
@@ -876,7 +982,7 @@ struct CrcCopyWorkspace::Impl {
     // direction, and optional host alias array vary between the evict, serial
     // load, and wave load sites.
     void
-    launchCrc(const PreparedBatch& prepared, size_t count, size_t msg_offset, bool evict, void* const* host_records) {
+    launchCrc(const PreparedBatch& prepared, size_t count, size_t msg_offset, bool evict, void* const* host_records, bool direct = false) {
         checkCuda(crc_block_copy_internal::launchCrc32cBatched(staging.as<unsigned char>(),
                                                                stride,
                                                                packDeviceAt<size_t>(lengths_offset),
@@ -894,7 +1000,8 @@ struct CrcCopyWorkspace::Impl {
                                                                partials.as<uint32_t>(),
                                                                packDeviceAt<unsigned int>(arrived_offset),
                                                                prepared.crc_blocks,
-                                                               stream));
+                                                               stream, direct ? packDeviceAt<CopyTile>(tiles_offset) : nullptr,
+                                                               direct ? int(prepared.tile_count) : 0));
     }
 
     // Called only after the complete pipeline has converged. Results and
@@ -940,9 +1047,90 @@ struct CrcCopyWorkspace::Impl {
             const bool pinned = attributes.type == cudaMemoryTypeHost;
             if (require_pinned && !pinned)
                 return false;
-            host_aliases.as<void*>()[index] = pinned ? attributes.devicePointer : nullptr;
+            if (host_aliases.pointer)
+                host_aliases.as<void*>()[index] = pinned ? attributes.devicePointer : nullptr;
         }
         return true;
+    }
+
+    // Only group adjacent logical rows from one known GPU allocation. Irregular
+    // or untagged tiles remain independent operations in the same CUDA batch.
+    void copy3DPayload(bool evict, cudaStream_t target_stream) {
+        std::vector<cudaMemcpy3DBatchOp> ops;
+        for (const auto& item : batch) {
+            for (size_t first = 0; first < item.tiles.size();) {
+                const auto& tile = item.tiles[first];
+                size_t pitch = tile.bytes, end = first + 1;
+                for (; tile.allocation && end < item.tiles.size(); ++end) {
+                    const auto& next = item.tiles[end];
+                    const auto curr = reinterpret_cast<uintptr_t>(next.device);
+                    const auto prev = reinterpret_cast<uintptr_t>(item.tiles[end - 1].device);
+                    if (next.allocation != tile.allocation || next.bytes != tile.bytes || curr <= prev)
+                        break;
+                    const size_t delta = curr - prev;
+                    if (delta < tile.bytes || delta > max_pitch || (end != first + 1 && delta != pitch))
+                        break;
+                    pitch = delta;
+                }
+                ops.push_back(makeDeviceHost3DOp(static_cast<unsigned char*>(item.host) + tile.offset,
+                                                tile.device, tile.bytes, pitch, end - first, evict));
+                first = end;
+            }
+        }
+        checkCuda(cudaMemcpy3DBatchAsync(ops.size(), ops.data(), 0, target_stream));
+    }
+
+    void copyTails(bool evict) {
+        for (size_t i = 0; i < batch.size(); ++i) {
+            const auto& item = batch[i];
+            auto* host = static_cast<unsigned char*>(item.host) + item.payload_bytes;
+            auto*       gpu  = recordTail(staging.as<unsigned char>(), i, stride, item.payload_bytes, true);
+            checkCuda(cudaMemcpyAsync(evict ? host : gpu, evict ? gpu : host,
+                                      recordBytes(item.payload_bytes) - item.payload_bytes,
+                                      evict ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, stream));
+        }
+    }
+
+    void enqueue3D(const PreparedBatch& prepared, bool evict) {
+        if (!checksum) {
+            copy3DPayload(evict, stream);
+            return;
+        }
+        copy3DPayload(evict, copy_stream);
+        checkCuda(cudaEventRecord(copy_done, copy_stream));
+        uploadFoldTables(prepared);
+        if (!evict) {
+            copyTails(false);
+            // The CRC must observe the actual device destinations of the H2D DMA.
+            checkCuda(cudaStreamWaitEvent(stream, copy_done));
+        }
+        void* const* records = nullptr;
+        if (evict && std::all_of(host_aliases.as<void*>(), host_aliases.as<void*>() + prepared.count,
+                                 [](void* alias) { return alias != nullptr; })) {
+            checkCuda(cudaMemcpyAsync(aliases.pointer, host_aliases.pointer, prepared.count * sizeof(void*),
+                                      cudaMemcpyHostToDevice, stream));
+            records = aliases.as<void*>();
+        }
+        launchCrc(prepared, prepared.count, 0, evict, records, true);
+        if (evict) {
+            if (!records) copyTails(true);
+            checkCuda(cudaStreamWaitEvent(stream, copy_done));
+        }
+    }
+
+    void enqueueStagedPayload(const PreparedBatch& prepared, bool evict) {
+        auto move_tiles = [&] {
+            checkCuda(launchCopyTiles(packDeviceAt<CopyTile>(tiles_offset), prepared.tile_count,
+                                      staging.pointer, !evict, stream));
+        };
+        if (evict) move_tiles();
+        for (size_t i = 0; i < batch.size(); ++i) {
+            const auto& item = batch[i];
+            auto* gpu = staging.as<unsigned char>() + i * stride;
+            checkCuda(cudaMemcpyAsync(evict ? item.host : gpu, evict ? gpu : item.host, item.payload_bytes,
+                                      evict ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, stream));
+        }
+        if (!evict) move_tiles();
     }
 
     void enqueueEvict(const PreparedBatch& prepared) {
@@ -1034,12 +1222,13 @@ struct CrcCopyWorkspace::Impl {
             checkCuda(cudaSetDevice(device));
             if (!prepareHostAliases(items, require_pinned))
                 return CrcCopyState::INVALID_ARGS;
-            prepareFoldTables(*prepared);
+            if (checksum) prepareFoldTables(*prepared);
             // All potentially allocating operation metadata is stable before
             // the first enqueue, including lazy dump captures and failures.
             batch = items;
             failures.clear();
-            failures.reserve(items.size());
+            if (checksum)
+                failures.reserve(items.size());
         } catch (...) {
             batch.clear();
             fold_blocks = -1;
@@ -1052,13 +1241,18 @@ struct CrcCopyWorkspace::Impl {
         // from here drains both streams before releasing workspace ownership.
         state = CrcCopyState::PENDING;
         try {
-            checkCuda(cudaMemcpyAsync(pack_device.pointer,
+            if (pack_device.pointer)
+                checkCuda(cudaMemcpyAsync(pack_device.pointer,
                                       pack_host.pointer,
                                       tiles_offset + prepared->tile_count * sizeof(CopyTile),
                                       cudaMemcpyHostToDevice,
                                       stream));
             checkpoint("metadata");
-            if (direction == CrcCopyDirection::EVICT)
+            if (backend == DeviceCopyBackend::Copy3D)
+                enqueue3D(*prepared, direction == CrcCopyDirection::EVICT);
+            else if (!checksum)
+                enqueueStagedPayload(*prepared, direction == CrcCopyDirection::EVICT);
+            else if (direction == CrcCopyDirection::EVICT)
                 enqueueEvict(*prepared);
             else
                 enqueueLoad(*prepared);
@@ -1088,6 +1282,7 @@ struct CrcCopyWorkspace::Impl {
                     return CrcCopyState::PENDING;
                 checkCuda(ready);
                 state = CrcCopyState::OK;
+                if (!checksum) return state;
                 for (size_t index = 0; index < batch.size(); ++index)
                     if (host_failed.as<bool>()[index]) {
                         return diagnose();
@@ -1154,8 +1349,9 @@ struct CrcCopyWorkspace::Impl {
     }
 };
 
-CrcCopyMemoryUsage CrcCopyWorkspace::memoryUsage(size_t items, size_t payload, size_t tiles) {
-    const WorkspaceLayout layout(items, payload, tiles);
+CrcCopyMemoryUsage
+CrcCopyWorkspace::memoryUsage(size_t items, size_t payload, size_t tiles, DeviceCopyBackend backend, bool checksum) {
+    const WorkspaceLayout layout(items, payload, tiles, backend, checksum);
     return {layout.device_bytes, layout.host_bytes};
 }
 
@@ -1172,8 +1368,8 @@ size_t CrcCopyWorkspace::hostMemoryBytes() const {
 }
 
 CrcCopyWorkspace::CrcCopyWorkspace(
-    int device, size_t items, size_t payload, size_t tiles, std::shared_ptr<CrcDumpWriter> dump_writer):
-    impl_(std::make_unique<Impl>(device, items, payload, tiles, std::move(dump_writer))) {}
+    int device, size_t items, size_t payload, size_t tiles, std::shared_ptr<CrcDumpWriter> dump_writer, DeviceCopyBackend backend, bool checksum):
+    impl_(std::make_unique<Impl>(device, items, payload, tiles, std::move(dump_writer), backend, checksum)) {}
 
 CrcCopyWorkspace::~CrcCopyWorkspace() = default;
 

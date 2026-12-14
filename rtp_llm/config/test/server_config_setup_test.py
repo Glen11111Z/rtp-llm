@@ -20,11 +20,18 @@ from rtp_llm.config.quant_config import (
     init_quant_config,
 )
 from rtp_llm.config.server_config_setup import (
+    _configure_nccl_p2p_disable,
     configure_kv_cache_event_host_ip_port,
     set_parallelism_config,
     setup_and_configure_server,
 )
-from rtp_llm.ops import CPAllGatherImpl, CPRotateMethod, KvCacheDataType, NcclCommConfig, RoleType
+from rtp_llm.ops import (
+    CPAllGatherImpl,
+    CPRotateMethod,
+    KvCacheDataType,
+    NcclCommConfig,
+    RoleType,
+)
 from rtp_llm.server.server_args.server_args import setup_args
 from rtp_llm.start_backend_server import start_backend_server
 
@@ -341,7 +348,8 @@ class SingleGpuBackendRankTest(TestCase):
             selected_world_rank,
             pipe_writer,
             service_draining=None,
-            *, scr_manifest,
+            *,
+            scr_manifest,
         ):
             self.assertIsNone(scr_manifest)
             set_parallelism_config(
@@ -420,20 +428,17 @@ class GenerateConfigTest(TestCase):
             "DISK_CACHE_BUFFERED_IO": "0",
             "DISK_TO_DEVICE_TIMEOUT_MS": "12345",
             "HOST_TO_DISK_TIMEOUT_MS": "45000",
-            "DISK_CACHE_STAGING_BLOCK_COUNT": "8",
-            "DISK_CACHE_LINEAR_STAGING_BLOCK_COUNT": "11",
-            "DISK_CACHE_SWA_STAGING_BLOCK_COUNT": "7",
-            "DISK_CACHE_FULL_STAGING_BLOCK_COUNT": "3",
             "ENABLE_MEMORY_CACHE": "1",
             "MEMORY_CACHE_SIZE_MB": "2048",
             "DEVICE_HOST_TIMEOUT_MS": "6789",
             "BLOCK_TREE_FULL_PREFIX_SCAN_INTERVAL_MS": "5000",
             "BLOCK_TREE_TASK_POOL_SIZE": "6",
             "BLOCK_TREE_TRANSFER_WORKER_COUNT": "7",
+            "BTC_DEVICE_COPY_BACKEND": "3d",
             "BLOCK_TREE_BUSINESS_QUEUE_MAX_SIZE": "211",
             "BLOCK_TREE_TRANSFER_QUEUE_MAX_SIZE": "307",
-            "HOST_CACHE_EVICT_MAX_PENDING_BYTES": "83886080",
-            "DEVICE_CACHE_EVICT_MAX_PENDING_BYTES": "456",
+            "HOST_CACHE_EVICT_MIB_PER_SEC": "80",
+            "DEVICE_CACHE_EVICT_MIB_PER_SEC": "456",
             "MEMORY_CACHE_MAX_DESCRIPTORS_PER_TRANSFER_BATCH": "3",
             "BLOCK_TREE_LAST_TIER_EVICT_STRATEGY": "watermark",
             "BLOCK_TREE_DEVICE_EVICT_LOW_WATERMARK_RATIO": "0.71",
@@ -449,16 +454,13 @@ class GenerateConfigTest(TestCase):
         py_env_configs: PyEnvConfigs = setup_args()
         config = py_env_configs.kv_cache_config
 
+        self.assertEqual(config.btc_device_copy_backend, "3d")
         self.assertTrue(config.enable_disk_cache)
         self.assertEqual(config.disk_cache_paths, "/tmp/cache-a,/tmp/cache-b")
         self.assertEqual(config.disk_cache_size_mb, 4096)
         self.assertFalse(config.disk_cache_buffered_io)
         self.assertEqual(config.disk_to_device_timeout_ms, 12345)
         self.assertEqual(config.host_to_disk_timeout_ms, 45000)
-        self.assertEqual(config.disk_cache_staging_block_count, 8)
-        self.assertEqual(config.disk_cache_linear_staging_block_count, 11)
-        self.assertEqual(config.disk_cache_swa_staging_block_count, 7)
-        self.assertEqual(config.disk_cache_full_staging_block_count, 3)
         self.assertTrue(config.enable_memory_cache)
         self.assertEqual(config.memory_cache_size_mb, 2048)
         self.assertEqual(config.device_host_timeout_ms, 6789)
@@ -467,8 +469,8 @@ class GenerateConfigTest(TestCase):
         self.assertEqual(config.block_tree_transfer_worker_count, 7)
         self.assertEqual(config.block_tree_business_queue_max_size, 211)
         self.assertEqual(config.block_tree_transfer_queue_max_size, 307)
-        self.assertEqual(config.host_cache_evict_max_pending_bytes, 80 * 1024 * 1024)
-        self.assertEqual(config.device_cache_evict_max_pending_bytes, 456)
+        self.assertEqual(config.host_cache_evict_mib_per_sec, 80)
+        self.assertEqual(config.device_cache_evict_mib_per_sec, 456)
         self.assertEqual(config.memory_cache_max_descriptors_per_transfer_batch, 3)
         cli_config = setup_args(
             ["--memory_cache_max_descriptors_per_transfer_batch", "7"]
@@ -482,18 +484,148 @@ class GenerateConfigTest(TestCase):
         self.assertEqual(config.block_tree_disk_evict_low_watermark_ratio, 0.73)
         self.assertEqual(config.block_tree_disk_evict_high_watermark_ratio, 0.83)
 
+    def test_sparse_offload_hot_rows_default_env_and_cli(self):
+        with patch.dict("os.environ", _jit_env(), clear=True):
+            self.assertEqual(
+                setup_args([]).kv_cache_config.sparse_kv_offload_hot_rows, 2048
+            )
+        with patch.dict(
+            "os.environ", _jit_env(SPARSE_KV_OFFLOAD_HOT_ROWS="4096"), clear=True
+        ):
+            self.assertEqual(
+                setup_args([]).kv_cache_config.sparse_kv_offload_hot_rows, 4096
+            )
+            self.assertEqual(
+                setup_args(
+                    ["--sparse_kv_offload_hot_rows", "8192"]
+                ).kv_cache_config.sparse_kv_offload_hot_rows,
+                8192,
+            )
+
+    def test_sparse_offload_host_mb_per_rank_default_env_and_cli(self):
+        with patch.dict("os.environ", _jit_env(), clear=True):
+            self.assertEqual(
+                setup_args([]).kv_cache_config.sparse_kv_offload_host_mb_per_rank, 0
+            )
+        with patch.dict(
+            "os.environ",
+            _jit_env(SPARSE_KV_OFFLOAD_HOST_MB_PER_RANK="2048"),
+            clear=True,
+        ):
+            self.assertEqual(
+                setup_args([]).kv_cache_config.sparse_kv_offload_host_mb_per_rank, 2048
+            )
+            self.assertEqual(
+                setup_args(
+                    ["--sparse_kv_offload_host_mb_per_rank", "4096"]
+                ).kv_cache_config.sparse_kv_offload_host_mb_per_rank,
+                4096,
+            )
+
+    def test_sparse_offload_policy_default_env_and_cli(self):
+        with patch.dict("os.environ", _jit_env(), clear=True):
+            self.assertEqual(
+                setup_args([]).kv_cache_config.sparse_kv_offload_policy, "shared_rr"
+            )
+        with patch.dict(
+            "os.environ", _jit_env(SPARSE_KV_OFFLOAD_POLICY="lru"), clear=True
+        ):
+            self.assertEqual(
+                setup_args([]).kv_cache_config.sparse_kv_offload_policy, "lru"
+            )
+            self.assertEqual(
+                setup_args(
+                    ["--sparse_kv_offload_policy", "rr"]
+                ).kv_cache_config.sparse_kv_offload_policy,
+                "rr",
+            )
+            with self.assertRaises(SystemExit):
+                setup_args(["--sparse_kv_offload_policy", "invalid"])
+        with patch.dict(
+            "os.environ", _jit_env(SPARSE_KV_OFFLOAD_POLICY="invalid"), clear=True
+        ):
+            with self.assertRaises((SystemExit, ValueError)):
+                setup_args([])
+
+    def test_sparse_offload_early_validation(self):
+        import pickle
+
+        with patch.dict("os.environ", _jit_env(), clear=True):
+            with self.assertRaises(SystemExit):
+                setup_args(
+                    [
+                        "--enable_sparse_kv_offload",
+                        "true",
+                        "--sparse_kv_offload_host_mb_per_rank",
+                        "-1",
+                    ]
+                )
+            with self.assertRaises(SystemExit):
+                setup_args(
+                    [
+                        "--enable_sparse_kv_offload",
+                        "true",
+                        "--sparse_kv_offload_hot_rows",
+                        "-4",
+                    ]
+                )
+            cfg = setup_args(
+                [
+                    "--enable_sparse_kv_offload",
+                    "true",
+                    "--sparse_kv_offload_hot_rows",
+                    "0",
+                ]
+            ).kv_cache_config
+            self.assertEqual(cfg.sparse_kv_offload_hot_rows, 0)
+            self.assertEqual(
+                pickle.loads(pickle.dumps(cfg)).sparse_kv_offload_hot_rows, 0
+            )
+            self.assertEqual(cfg.sparse_kv_offload_hbm_share_denominator, 3)
+            for bad_denom in ("-1", "1"):
+                with self.assertRaises(SystemExit):
+                    setup_args(
+                        [
+                            "--enable_sparse_kv_offload",
+                            "true",
+                            "--sparse_kv_offload_hbm_share_denominator",
+                            bad_denom,
+                        ]
+                    )
+            disabled_share = setup_args(
+                [
+                    "--enable_sparse_kv_offload",
+                    "true",
+                    "--sparse_kv_offload_hbm_share_denominator",
+                    "0",
+                ]
+            ).kv_cache_config
+            self.assertEqual(disabled_share.sparse_kv_offload_hbm_share_denominator, 0)
+        with patch.dict(
+            "os.environ",
+            _jit_env(SPARSE_KV_OFFLOAD_HBM_SHARE_DENOMINATOR="4"),
+            clear=True,
+        ):
+            self.assertEqual(
+                setup_args([]).kv_cache_config.sparse_kv_offload_hbm_share_denominator,
+                4,
+            )
+            self.assertEqual(
+                setup_args(
+                    ["--sparse_kv_offload_hbm_share_denominator", "0"]
+                ).kv_cache_config.sparse_kv_offload_hbm_share_denominator,
+                0,
+            )
+
     def test_kv_cache_strategy_defaults_are_rollback_safe(self):
         config = PyEnvConfigs().kv_cache_config
 
+        self.assertEqual(config.btc_device_copy_backend, "auto")
         self.assertTrue(config.enable_crc)
         self.assertEqual(config.block_tree_task_pool_size, 4)
         self.assertEqual(config.block_tree_transfer_worker_count, 2)
         self.assertFalse(config.enable_memory_cache)
-        self.assertEqual(config.memory_cache_max_descriptors_per_transfer_batch, 32)
-        self.assertEqual(config.disk_cache_staging_block_count, 128)
-        self.assertIsNone(config.disk_cache_linear_staging_block_count)
-        self.assertIsNone(config.disk_cache_swa_staging_block_count)
-        self.assertIsNone(config.disk_cache_full_staging_block_count)
+        self.assertEqual(config.memory_cache_max_descriptors_per_transfer_batch, 64)
         self.assertEqual(config.device_eviction_policy, "lru")
         self.assertEqual(config.memory_eviction_policy, "lru")
         self.assertEqual(config.disk_eviction_policy, "lru")
@@ -521,13 +653,36 @@ class GenerateConfigTest(TestCase):
                 0,
             )
 
+    def test_legacy_staging_counts_are_accepted_and_ignored(self):
+        names = [
+            f"disk_cache_{prefix}staging_block_count"
+            for prefix in ("", "full_", "swa_", "linear_")
+        ]
+        for use_env in (False, True):
+            with self.subTest(use_env=use_env):
+                env = _jit_env()
+                args = ["--memory_cache_max_descriptors_per_transfer_batch", "17"]
+                for name in names:
+                    if use_env:
+                        env[name.upper()] = "1"
+                    else:
+                        args.extend([f"--{name}", "1"])
+                with patch.dict("os.environ", env, clear=True):
+                    with self.assertLogs(level="WARNING") as warnings:
+                        config = setup_args(args).kv_cache_config
+                self.assertEqual(config.memory_cache_max_descriptors_per_transfer_batch, 17)
+                for name in names:
+                    self.assertTrue(
+                        any(f"{name} is deprecated and ignored" in msg for msg in warnings.output)
+                    )
+
     def test_disk_evict_budget_alias_is_removed(self):
         with patch.dict(
             "os.environ", _jit_env(DISK_CACHE_EVICT_MAX_PENDING_BYTES="123"), clear=True
         ):
             config = setup_args([]).kv_cache_config
             self.assertEqual(
-                config.host_cache_evict_max_pending_bytes, 100 * 1024 * 1024
+                config.host_cache_evict_mib_per_sec, 0
             )
             self.assertFalse(hasattr(config, "disk_cache_evict_max_pending_bytes"))
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(
@@ -541,7 +696,7 @@ class GenerateConfigTest(TestCase):
             self.assertEqual(config.block_tree_task_pool_size, 4)
             self.assertEqual(config.block_tree_transfer_worker_count, 2)
             self.assertEqual(
-                config.host_cache_evict_max_pending_bytes, 100 * 1024 * 1024
+                config.host_cache_evict_mib_per_sec, 0
             )
         with patch.dict(
             "os.environ",
@@ -592,6 +747,13 @@ class GenerateConfigTest(TestCase):
         self.assertIs(engine_config.kv_cache_config, configs.kv_cache_config)
         self.assertFalse(engine_config.kv_cache_config.enable_crc)
         self.assertIn("enable_crc: 0\n", engine_config.kv_cache_config.to_string())
+
+    @patch.dict(os.environ, _jit_env(MEMORY_CACHE_POOL_BLOCK_WEIGHTS='{"full":2}', DISK_CACHE_POOL_BLOCK_WEIGHTS='{"full":1}'), clear=True)
+    def test_tier_pool_weights_cli_overrides_environment(self):
+        raw = '{"kv":{"group_tags":["full","linear"],"weight":1}}'
+        config = setup_args(["--memory_cache_pool_block_weights", raw]).kv_cache_config
+        self.assertEqual(config.memory_cache_pool_block_weights, raw)
+        self.assertEqual(config.disk_cache_pool_block_weights, '{"full":1}')
 
     @patch.dict("os.environ", _jit_env(), clear=True)
     def test_kv_cache_scheduler_reserve_defaults_and_override(self):
@@ -655,7 +817,7 @@ class GenerateConfigTest(TestCase):
     def test_canonical_kv_cache_cli_names(self):
         config = setup_args(
             [
-                "--host_cache_evict_max_pending_bytes",
+                "--host_cache_evict_mib_per_sec",
                 "456",
                 "--enable_memory_cache",
                 "1",
@@ -676,7 +838,7 @@ class GenerateConfigTest(TestCase):
             ]
         ).kv_cache_config
 
-        self.assertEqual(config.host_cache_evict_max_pending_bytes, 456)
+        self.assertEqual(config.host_cache_evict_mib_per_sec, 456)
         self.assertTrue(config.enable_memory_cache)
         self.assertEqual(config.memory_cache_size_mb, 2048)
         self.assertEqual(config.device_host_timeout_ms, 6789)
@@ -733,7 +895,6 @@ class GenerateConfigTest(TestCase):
         from rtp_llm.ops import KVCacheConfig
 
         config = KVCacheConfig()
-        config.disk_cache_staging_block_count = 8
         config.enable_disk_cache = False
         config.device_eviction_policy = "fifo"
         config.memory_eviction_policy = "lfu"
@@ -755,11 +916,10 @@ class GenerateConfigTest(TestCase):
         config.block_tree_disk_evict_high_watermark_ratio = 0.83
 
         state = config.__getstate__()
-        self.assertEqual(len(state), 86)
-        self.assertEqual(state[:2], ("KVCacheConfig", 29))
+        self.assertEqual(len(state), 91)
+        self.assertEqual(state[:2], ("KVCacheConfig", 36))
 
         restored = pickle.loads(pickle.dumps(config))
-        self.assertEqual(restored.disk_cache_staging_block_count, 8)
         self.assertFalse(restored.enable_disk_cache)
         self.assertEqual(restored.device_eviction_policy, "fifo")
         self.assertEqual(restored.memory_eviction_policy, "lfu")
@@ -792,9 +952,12 @@ class GenerateConfigTest(TestCase):
 
         # The v25 tail flags (linear reclaim, pool weights) also fall back to
         # their defaults after a legacy v6 state round-trips.
-        event_state = (*state[:63], *KVCacheConfig().__getstate__()[63:])
-        # Version 6 carried the retired host-placement flag at index 53.
-        state = (state[0], 6, *state[2:53], True, *state[53:63])
+        event_state = (*state[:60], *KVCacheConfig().__getstate__()[60:])
+        # Rebuild v6 with its historical block options, staging count and host-placement flag.
+        state = (
+            state[0], 6, *state[2:7], 16, *state[7:16], -1, *state[16:24],
+            128, *state[24:50], True, *state[50:60],
+        )
         self.assertEqual(restore(state).__getstate__(), event_state)
         version_five_state = (state[0], 5, *state[2:], True)
         self.assertEqual(restore(version_five_state).__getstate__(), event_state)
@@ -824,7 +987,9 @@ class GenerateConfigTest(TestCase):
         restored_source = restore(source_state)
         self.assertEqual(restored_source.dsv4_fixed_pool_blocks, 512)
         self.assertEqual(restored_source.dsv4_hca_state_pool_blocks, 256)
-        self.assertEqual(restored_source.memory_cache_max_descriptors_per_transfer_batch, 17)
+        self.assertEqual(
+            restored_source.memory_cache_max_descriptors_per_transfer_batch, 17
+        )
         self.assertFalse(hasattr(restored_source, "write_cache_sync"))
 
         write_sync_state = (state[0], 2, *legacy_state[2:57], True)
@@ -844,8 +1009,8 @@ class GenerateConfigTest(TestCase):
         ):
             self.assertTrue(legacy_config.enable_crc)
             self.assertEqual(
-                legacy_config.host_cache_evict_max_pending_bytes,
-                default_config.host_cache_evict_max_pending_bytes,
+                legacy_config.host_cache_evict_mib_per_sec,
+                default_config.host_cache_evict_mib_per_sec,
             )
 
     def test_kv_cache_config_pickle_rejects_incompatible_states(self):
@@ -872,6 +1037,8 @@ class GenerateConfigTest(TestCase):
         expected_fields = {
             "enable_crc": "bool",
             "kv_cache_pool_block_weights": "str",
+            "memory_cache_pool_block_weights": "str",
+            "disk_cache_pool_block_weights": "str",
             "enable_linear_cache_reclaim": "bool",
             "block_tree_task_pool_size": "int",
             "block_tree_transfer_worker_count": "int",
@@ -1281,6 +1448,121 @@ class GenerateConfigTest(TestCase):
         self.assertEqual(pc.ep_size, 8)
         self.assertEqual(pc.ep_rank, 5)
         self.assertEqual(pc.ffn_tp_rank, 1)
+
+
+class NcclP2pSetupTest(TestCase):
+    @staticmethod
+    def _config(local_world_size: int = 2, local_rank: int = 0) -> PyEnvConfigs:
+        config = PyEnvConfigs()
+        config.role_config.role_type = RoleType.DECODE
+        config.parallelism_config.local_world_size = local_world_size
+        config.parallelism_config.local_rank = local_rank
+        return config
+
+    def _run_probe(
+        self,
+        *,
+        device_count: int,
+        device_name,
+        peer_access_effect,
+        local_world_size: int = 2,
+        local_rank: int = 0,
+    ):
+        name_kwargs = (
+            {"side_effect": device_name}
+            if callable(device_name)
+            else {"return_value": device_name}
+        )
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch(
+                "rtp_llm.config.server_config_setup.os.path.exists",
+                return_value=False,
+            ),
+            patch(
+                "rtp_llm.config.server_config_setup.torch.cuda.is_available",
+                return_value=True,
+            ),
+            patch(
+                "rtp_llm.config.server_config_setup.torch.cuda.device_count",
+                return_value=device_count,
+            ),
+            patch(
+                "rtp_llm.config.server_config_setup.torch.cuda.get_device_name",
+                **name_kwargs,
+            ),
+            patch(
+                "rtp_llm.config.server_config_setup.torch.cuda.can_device_access_peer",
+                side_effect=peer_access_effect,
+            ) as can_access_peer,
+        ):
+            _configure_nccl_p2p_disable(self._config(local_world_size, local_rank))
+            p2p_val = os.environ["NCCL_P2P_DISABLE"] if "NCCL_P2P_DISABLE" in os.environ else None
+            return p2p_val, can_access_peer.call_args_list
+
+    def test_all_connected_devices_keep_p2p_enabled(self):
+        value, _ = self._run_probe(
+            device_count=2,
+            device_name="NVIDIA H20",
+            peer_access_effect=lambda _src, _dst: True,
+        )
+        self.assertIsNone(value)
+
+    @patch.dict(os.environ, {"NCCL_P2P_DISABLE": "0"}, clear=True)
+    def test_explicit_override_is_preserved(self):
+        with patch(
+            "rtp_llm.config.server_config_setup.torch.cuda.is_available"
+        ) as is_available:
+            _configure_nccl_p2p_disable(self._config())
+        self.assertEqual(os.environ["NCCL_P2P_DISABLE"], "0")
+        is_available.assert_not_called()
+
+    def test_consumer_geforce_rtx_sets_nccl_p2p_disable_even_with_peer_access(self):
+        value, calls = self._run_probe(
+            device_count=2,
+            device_name="NVIDIA GeForce RTX 4090",
+            peer_access_effect=lambda _src, _dst: True,
+        )
+        self.assertEqual(value, "1")
+        self.assertEqual(calls, [])
+
+    def test_workstation_rtx_uses_per_pair_probe_and_keeps_p2p_enabled(self):
+        for name in ("NVIDIA RTX PRO 5000 Blackwell", "NVIDIA RTX A6000"):
+            with self.subTest(name=name):
+                value, calls = self._run_probe(
+                    device_count=2,
+                    device_name=name,
+                    peer_access_effect=lambda _src, _dst: True,
+                )
+                self.assertIsNone(value)
+                self.assertTrue(calls)
+
+    def test_local_rank_offset_probes_actual_gang_devices(self):
+        names = [
+            "NVIDIA H20",
+            "NVIDIA H20",
+            "NVIDIA GeForce RTX 4090",
+            "NVIDIA GeForce RTX 4090",
+        ]
+        value, calls = self._run_probe(
+            device_count=4,
+            device_name=lambda idx: names[idx],
+            peer_access_effect=lambda _src, _dst: True,
+            local_world_size=2,
+            local_rank=2,
+        )
+        self.assertEqual(value, "1")
+        self.assertEqual(calls, [])
+
+        value_p2p, calls_p2p = self._run_probe(
+            device_count=4,
+            device_name="NVIDIA H20",
+            peer_access_effect=lambda _src, _dst: True,
+            local_world_size=2,
+            local_rank=3,
+        )
+        self.assertIsNone(value_p2p)
+        self.assertEqual([(c.args[0], c.args[1]) for c in calls_p2p], [(2, 3), (3, 2)])
 
 
 if __name__ == "__main__":

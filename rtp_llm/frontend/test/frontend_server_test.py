@@ -96,23 +96,21 @@ class FakeRawRequest(object):
 
 
 class FrontendServerTest(TestCase):
-    def __init__(self, *args: Any, **kwargs: Any):
-        super().__init__(*args, **kwargs)
+    def setUp(self):
+        super().setUp()
         # Create PyEnvConfigs with default values for testing
         py_env_configs = PyEnvConfigs()
         set_global_controller(init_controller(py_env_configs.concurrency_config))
         py_env_configs.server_config.start_port = 0
         py_env_configs.server_config.rank_id = 0
         py_env_configs.server_config.frontend_metrics_enable = True
+        py_env_configs.misc_config.disable_access_log = True
         self.frontend_server = FrontendServer(
             rank_id=0,
             server_id=0,
             py_env_configs=py_env_configs,
         )
         self.frontend_server._frontend_worker = FakeFrontendWorker()
-
-    def setUp(self):
-        super().setUp()
         from rtp_llm.telemetry import tracing
 
         self.addCleanup(tracing.reset_telemetry_for_test)
@@ -454,6 +452,7 @@ class FrontendServerTest(TestCase):
             metric_reporter=sink, clock=lambda: clock[0], enabled=True
         )
         visitor = BackendRPCServerVisitor.__new__(BackendRPCServerVisitor)
+        visitor.pd_sep_config = SimpleNamespace(role_type=RoleType.FRONTEND)
         visitor.max_seq_len = 1024
         visitor.host_service = SimpleNamespace(service_available=False)
         visitor.fill_request_info = MagicMock()

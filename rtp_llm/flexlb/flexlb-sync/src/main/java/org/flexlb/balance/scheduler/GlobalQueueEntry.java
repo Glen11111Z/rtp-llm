@@ -34,4 +34,12 @@ final class GlobalQueueEntry {
         this.priority = priority;
         this.routingGroup = routingGroup;
     }
+
+volatile PlacementKey lastBlocker;
+
+volatile boolean knownColdRequest;
+
+volatile PrefillQueueShedding.Estimate sheddingEstimate;
+
+final long queuedAtNanos = System.nanoTime();
 }

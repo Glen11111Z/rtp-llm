@@ -66,7 +66,7 @@ public final class ConfigDocumentParserResolver {
     private static int environmentVersion() {
         String configuredVersion = StringUtils.trimToNull(System.getenv(CONFIG_SCHEMA_VERSION_ENV));
         if (configuredVersion == null) {
-            return ConfigSchemaVersion.V0_COMPATIBILITY;
+            return ConfigSchemaVersion.STANDARD;
         }
         try {
             return Integer.parseInt(configuredVersion);

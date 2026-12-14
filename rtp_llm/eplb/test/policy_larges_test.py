@@ -56,10 +56,25 @@ def observed_streaming():
         yield module, entry, trace
 
 
-def checked_plan(source, physical, local, exact=False):
+def _batched_reference(sources, physical, local):
+    """Run policy_reference once across independent same-shape cases via dim=1."""
+    if len(sources) == 1:
+        return [policy_reference.rebalance_experts_global(sources[0], physical, local)]
+    widths = [source.size(1) for source in sources]
+    batched = policy_reference.rebalance_experts_global(
+        torch.cat(sources, dim=1), physical, local
+    )
+    splits = [tensor.split(widths, dim=0) for tensor in batched]
+    return [tuple(parts[idx] for parts in splits) for idx in range(len(sources))]
+
+
+def checked_plan(
+    source, physical, local, exact=False, expected=None, need_reference=True
+):
     original = source.clone()
     identity = (source.data_ptr(), source.stride(), source.storage_offset())
-    expected = policy_reference.rebalance_experts_global(source, physical, local)
+    if expected is None and (exact or need_reference):
+        expected = policy_reference.rebalance_experts_global(source, physical, local)
     with observed_streaming() as (module, entry, trace):
         actual = policy.rebalance_experts_global(source, physical, local)
         assert entry.call_count == 1, "production did not enter streaming policy"
@@ -78,6 +93,8 @@ def checked_plan(source, physical, local, exact=False):
     assert identity == (source.data_ptr(), source.stride(), source.storage_offset())
     if exact:
         assert_same_outputs(actual, expected)
+    if expected is None:
+        return actual, False
     return actual, all(torch.equal(a, b) for a, b in zip(actual, expected))
 
 
@@ -206,16 +223,24 @@ class PolicyLargeGpuTest(unittest.TestCase):
         exact_count = 0
         for steps in (100, 1000):
             for name, layers, experts, physical, local in GROUPS:
-                for kind in ("zipf", "sparse", "bimodal"):
-                    for seed in (0, 1):
-                        with self.subTest(
-                            steps=steps, group=name, kind=kind, seed=seed
-                        ):
-                            source = history(kind, steps, layers, experts, seed).cuda()
-                            _, exact = checked_plan(
-                                source, physical, local, exact=kind == "bimodal"
-                            )
-                            exact_count += exact
+                case_specs = [
+                    (kind, seed, history(kind, steps, layers, experts, seed).cuda())
+                    for kind in ("zipf", "sparse", "bimodal")
+                    for seed in (0, 1)
+                ]
+                expected_list = _batched_reference(
+                    [src for _, _, src in case_specs], physical, local
+                )
+                for (kind, seed, source), expected in zip(case_specs, expected_list):
+                    with self.subTest(steps=steps, group=name, kind=kind, seed=seed):
+                        _, exact = checked_plan(
+                            source,
+                            physical,
+                            local,
+                            exact=kind == "bimodal",
+                            expected=expected,
+                        )
+                        exact_count += exact
         print(json.dumps({"production_cases": 24, "exact_matches": exact_count}))
 
     def test_chunk_tails_and_layout_boundaries(self):
@@ -240,18 +265,31 @@ class PolicyLargeGpuTest(unittest.TestCase):
             1025,
         )
         for steps in steps_values:
-            for kind in ("zeros", "tail", "sparse"):
+            exact_kinds = ("zeros", "tail")
+            exact_sources = [
+                history(kind, steps, 2, 7, 735).cuda() for kind in exact_kinds
+            ]
+            expected_list = _batched_reference(exact_sources, 12, 4)
+            for kind, source, expected in zip(
+                exact_kinds, exact_sources, expected_list
+            ):
                 with self.subTest(steps=steps, kind=kind):
-                    checked_plan(
-                        history(kind, steps, 2, 7, 735).cuda(),
-                        12,
-                        4,
-                        exact=kind in ("zeros", "tail"),
-                    )
+                    checked_plan(source, 12, 4, exact=True, expected=expected)
+            with self.subTest(steps=steps, kind="sparse"):
+                checked_plan(
+                    history("sparse", steps, 2, 7, 735).cuda(),
+                    12,
+                    4,
+                    exact=False,
+                    need_reference=False,
+                )
         for experts, physical, local in ((1, 4, 2), (7, 7, 7), (7, 12, 1), (7, 12, 12)):
             with self.subTest(experts=experts, physical=physical, local=local):
                 checked_plan(
-                    history("sparse", 1000, 2, experts, 1).cuda(), physical, local
+                    history("sparse", 1000, 2, experts, 1).cuda(),
+                    physical,
+                    local,
+                    need_reference=False,
                 )
 
     def test_replica_multiple_chunks_and_layer_count_above_cta_target(self):
@@ -269,6 +307,7 @@ class PolicyLargeGpuTest(unittest.TestCase):
                         physical,
                         local,
                         exact=kind == "tail",
+                        need_reference=kind == "tail",
                     )
 
     def test_large_window_dtype_layout_default_dtype_and_backend_fallbacks(self):
@@ -322,7 +361,7 @@ class PolicyLargeGpuTest(unittest.TestCase):
             for _, layers, experts, physical, local in GROUPS
         ]
         expected = [
-            checked_plan(source, physical, local)[0]
+            checked_plan(source, physical, local, need_reference=False)[0]
             for source, physical, local in cases
         ]
         originals = [source.clone() for source, _, _ in cases]

@@ -742,6 +742,8 @@ class GenerateConfig(BaseModel):
     def finalize_response_format(
         self,
         reasoning_format: Optional["ReasoningFormat"] = None,
+        *,
+        skip_reasoning_envelope: bool = False,
     ) -> Optional["GrammarConstraint"]:
         """Validate and install the one grammar constraint used by the engine.
 
@@ -752,7 +754,11 @@ class GenerateConfig(BaseModel):
         from rtp_llm.config.response_format_compiler import prepare_response_format
 
         self.validate()
-        return prepare_response_format(self, reasoning_format=reasoning_format)
+        return prepare_response_format(
+            self,
+            reasoning_format=reasoning_format,
+            skip_reasoning_envelope=skip_reasoning_envelope,
+        )
 
     def add_thinking_params(
         self,
@@ -831,16 +837,18 @@ class GenerateConfig(BaseModel):
                 )
 
         # Preserve the pre-adaptive fixed-mode behavior. In particular, fixed
-        # ENABLED does not require the model to emit a begin tag.
+        # ENABLED does not require the model to emit a begin tag. Preserve any
+        # renderer-supplied end_think_token_ids (e.g. Kimi K3 XTML transition).
         end_think_token_id = generate_env_config.think_end_token_id
-        self.end_think_token_ids = (
-            [end_think_token_id] if end_think_token_id != -1 else []
-        )
-        if enable_thinking and tokenizer is not None and end_think_token_id == -1:
-            think_end_tag = normalize_think_tag(generate_env_config.think_end_tag)
-            self.end_think_token_ids = tokenizer.encode(
-                think_end_tag, add_special_tokens=False
+        if not self.end_think_token_ids:
+            self.end_think_token_ids = (
+                [end_think_token_id] if end_think_token_id != -1 else []
             )
+            if enable_thinking and tokenizer is not None and end_think_token_id == -1:
+                think_end_tag = normalize_think_tag(generate_env_config.think_end_tag)
+                self.end_think_token_ids = tokenizer.encode(
+                    think_end_tag, add_special_tokens=False
+                )
         self.in_think_mode = bool(enable_thinking)
         self.thinking_mode = (
             ThinkingMode.ENABLED if self.in_think_mode else ThinkingMode.DISABLED
@@ -890,11 +898,13 @@ class GenerateConfig(BaseModel):
             )
         if self.return_prompt_logits:
             raise FtRuntimeException(
-                ExceptionType.INVALID_PARAMS, "PD separation does not support prompt scoring"
+                ExceptionType.INVALID_PARAMS,
+                "PD separation does not support prompt scoring",
             )
         if self.max_new_tokens <= 1:
             raise FtRuntimeException(
-                ExceptionType.INVALID_PARAMS, "PD separation requires max_new_tokens > 1"
+                ExceptionType.INVALID_PARAMS,
+                "PD separation requires max_new_tokens > 1",
             )
         if not self.can_use_pd_separation:
             raise FtRuntimeException(

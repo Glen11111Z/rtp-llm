@@ -29,6 +29,7 @@ struct P2PConnectorResourceEntry {
     int64_t            deadline_ms;        // Prefill 资源持有截止时间
     int64_t            request_deadline_ms;  // 原始请求截止时间
     int64_t            add_time_us;        // 添加时间
+    FirstError         publication_failure;
 };
 
 // Prefill rank 0 holds request KV resources until StartLoad takes ownership.
@@ -72,7 +73,8 @@ public:
     // Seal a request and retire any remaining resource. The explicit reason
     // distinguishes cancellation and timeout metrics from other terminal paths.
     // Late side-channel notifications and duplicate StartLoad calls are rejected.
-    void markTerminal(const std::string& unique_key, int64_t request_deadline_ms, TerminalReason reason);
+    void markTerminal(const std::string& unique_key, int64_t request_deadline_ms, TerminalReason reason,
+                      const ErrorInfo& publication_error = {});
 
     std::shared_ptr<P2PConnectorResourceEntry> waitAndStealResource(const std::string&    unique_key,
                                                                     int64_t               deadline_ms,
@@ -109,6 +111,7 @@ private:
         bool request_registered = false;
         bool consumed = false;
         bool terminal = false;
+        std::weak_ptr<P2PConnectorResourceEntry> active_read{};
 
         int64_t deadlineMs() const {
             return load_deadline_ms > 0 ? load_deadline_ms : request_deadline_ms;

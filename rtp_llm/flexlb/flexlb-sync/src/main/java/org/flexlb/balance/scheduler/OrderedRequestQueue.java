@@ -88,10 +88,10 @@ final class OrderedRequestQueue {
         }
         List<GlobalQueueEntry> result = new ArrayList<>(Math.min(candidateLimit, size));
         for (int checked = 0; checked < scanBudget && result.size() < candidateLimit; checked++) {
-            int priority =
-                    priorityOrdering ? pendingPriorities.previousSetBit(PRIORITY_LEVELS - 1) : -1;
-            Bucket bucket =
-                    priorityOrdering ? (priority < 0 ? null : priorityBuckets[priority]) : fifo;
+            int priority = priorityOrdering
+                    ? pendingPriorities.previousSetBit(PRIORITY_LEVELS - 1) : -1;
+            Bucket bucket = priorityOrdering
+                    ? (priority < 0 ? null : priorityBuckets[priority]) : fifo;
             if (bucket == null) {
                 break;
             }
@@ -106,7 +106,7 @@ final class OrderedRequestQueue {
                 result.add(entry);
             }
         }
-        result.sort(priorityOrdering ? PRIORITY_ORDER : SEQUENCE_ORDER);
+        result.sort(entryOrder(priorityOrdering));
         return result;
     }
 
@@ -295,5 +295,9 @@ final class OrderedRequestQueue {
         boolean isEmpty() {
             return head == null;
         }
+    }
+
+static Comparator<GlobalQueueEntry> entryOrder(boolean priorityOrdering) {
+        return priorityOrdering ? PRIORITY_ORDER : SEQUENCE_ORDER;
     }
 }

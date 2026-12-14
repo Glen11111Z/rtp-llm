@@ -1,0 +1,192 @@
+{
+    "model_type": "qwen_3",
+    "model_path": "/mnt/nas1/hf/Qwen3-8B",
+    "query_result": [
+        {
+            "query": {
+                "prompt_batch": [
+                    "$prompt:s2",
+                    "$prompt:s4",
+                    "$prompt:s6"
+                ],
+                "generate_config": {
+                    "max_new_tokens": 20,
+                    "temperature": 0.0,
+                    "top_p": 0.1,
+                    "top_k": 1
+                }
+            },
+            "result": {
+                "response_batch": [
+                    {
+                        "response": "，要求问题具有开放性，能引发深入思考，适合用于课堂讨论，每个问题后面",
+                        "finished": true
+                    },
+                    {
+                        "response": "請幫我生成一個prompt，用於Midjourney的圖像生成。 並說明",
+                        "finished": true
+                    },
+                    {
+                        "response": "  优化这句话，使其更专业、更简洁\n为高中生提供新高考三年规划及",
+                        "finished": true
+                    }
+                ]
+            }
+        },
+        {
+            "endpoint": "/v1/chat/completions",
+            "query": {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "$prompt:s5"
+                    }
+                ],
+                "extra_configs": {
+                    "max_new_tokens": 100,
+                    "temperature": 0.0,
+                    "top_p": 0.1,
+                    "top_k": 1
+                }
+            },
+            "result": {
+                "id": "chat-",
+                "object": "chat.completion",
+                "created": 1776610196,
+                "model": "",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "<think>\nOkay, the user is asking which Flask alternative is most similar to Django North in syntax. Let me start by recalling what Django North is. Wait, I think Django North is a Django app that provides a Northwind database for testing and learning. But maybe the user is referring to something else? Or perhaps they meant Django's ORM or a specific feature?\n\nWait, maybe there's confusion here. Django North might not be a standard term. Let me check. Oh, right! There's",
+                            "reasoning_content": null,
+                            "function_call": null,
+                            "tool_calls": null,
+                            "partial": false,
+                            "tool_call_id": null
+                        },
+                        "finish_reason": "length",
+                        "logprobs": null
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 21,
+                    "total_tokens": 121,
+                    "completion_tokens": 100,
+                    "completion_tokens_details": null,
+                    "prompt_tokens_details": null
+                },
+                "debug_info": null,
+                "aux_info": {
+                    "cost_time": 2989.088,
+                    "iter_count": 100,
+                    "prefix_len": 0,
+                    "input_len": 21,
+                    "output_len": 100,
+                    "step_output_len": 100,
+                    "first_token_cost_time": 52.489,
+                    "wait_time": 0.22,
+                    "pd_sep": false,
+                    "cum_log_probs": [],
+                    "beam_responses": [],
+                    "softmax_probs": [],
+                    "reuse_len": 0,
+                    "local_reuse_len": 0,
+                    "remote_reuse_len": 0,
+                    "memory_reuse_len": 0,
+                    "prefill_total_reuse_len": 0,
+                    "prefill_local_reuse_len": 0,
+                    "prefill_remote_reuse_len": 0,
+                    "prefill_memory_reuse_len": 0,
+                    "decode_total_reuse_len": 0,
+                    "decode_local_reuse_len": 0,
+                    "decode_remote_reuse_len": 0,
+                    "decode_memory_reuse_len": 0,
+                    "role_addrs": [],
+                    "aux_string": ""
+                },
+                "extra_outputs": null
+            }
+        },
+        {
+            "endpoint": "/v1/chat/completions",
+            "query": {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "$prompt:s5"
+                    }
+                ],
+                "extra_configs": {
+                    "max_new_tokens": 100,
+                    "temperature": 0.0,
+                    "top_p": 0.1,
+                    "top_k": 1
+                }
+            },
+            "result": {
+                "id": "chat-",
+                "object": "chat.completion",
+                "created": 1776610220,
+                "model": "",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "<think>\nOkay, the user is asking which Flask alternative is most similar to Django North in syntax. Let me start by recalling what Django North is. Wait, I think Django North is a Django app that provides a Northwind database for testing and learning. But maybe the user is referring to something else? Or perhaps they meant Django's ORM or a specific library?\n\nWait, maybe there's confusion here. Django North might not be a standard term. Let me check. Oh, right! There's",
+                            "reasoning_content": null,
+                            "function_call": null,
+                            "tool_calls": null,
+                            "partial": false,
+                            "tool_call_id": null
+                        },
+                        "finish_reason": "length",
+                        "logprobs": null
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 21,
+                    "total_tokens": 121,
+                    "completion_tokens": 100,
+                    "completion_tokens_details": null,
+                    "prompt_tokens_details": {
+                        "audio_tokens": null,
+                        "cached_tokens": 16
+                    }
+                },
+                "debug_info": null,
+                "aux_info": {
+                    "cost_time": 23835.21,
+                    "iter_count": 100,
+                    "prefix_len": 0,
+                    "input_len": 21,
+                    "output_len": 100,
+                    "step_output_len": 100,
+                    "first_token_cost_time": 20898.399,
+                    "wait_time": 0.151,
+                    "pd_sep": false,
+                    "cum_log_probs": [],
+                    "beam_responses": [],
+                    "softmax_probs": [],
+                    "reuse_len": 16,
+                    "local_reuse_len": 16,
+                    "remote_reuse_len": 0,
+                    "memory_reuse_len": 0,
+                    "prefill_total_reuse_len": 0,
+                    "prefill_local_reuse_len": 0,
+                    "prefill_remote_reuse_len": 0,
+                    "prefill_memory_reuse_len": 0,
+                    "decode_total_reuse_len": 0,
+                    "decode_local_reuse_len": 0,
+                    "decode_remote_reuse_len": 0,
+                    "decode_memory_reuse_len": 0,
+                    "role_addrs": [],
+                    "aux_string": ""
+                },
+                "extra_outputs": null
+            }
+        }
+    ]
+}

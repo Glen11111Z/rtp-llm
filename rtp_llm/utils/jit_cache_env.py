@@ -12,6 +12,10 @@ from urllib.parse import urlparse
 _AUTOMATIC_CACHE_ENVS = "_RTP_LLM_AUTOMATIC_JIT_CACHE_ENVS"
 
 
+class LocalJitDirectoryError(ValueError):
+    """The explicitly configured local JIT storage cannot be used."""
+
+
 def _automatic_cache_envs(environ: Mapping[str, str]) -> dict[str, str]:
     try:
         values = json.loads(environ.get(_AUTOMATIC_CACHE_ENVS, "{}"))
@@ -81,6 +85,9 @@ def safe_local_path(path: str | Path) -> Path | None:
     except OSError:
         return None
     remote = os.environ.get("REMOTE_JIT_DIR", "").strip()
+    if remote == "auto":
+        workdir = os.environ.get("HIPPO_APP_WORKDIR", "").strip()
+        remote = str(Path(workdir) / "main" / "jit_cache") if workdir else ""
     if remote and not urlparse(remote).scheme:
         # 与 --remote_jit_dir 的 $VAR 展开保持一致：守卫用展开后的真实路径做包含判断，
         # 否则 REMOTE_JIT_DIR=$VAR 时守卫永远匹配不上，本地缓存可能落进远端目录。

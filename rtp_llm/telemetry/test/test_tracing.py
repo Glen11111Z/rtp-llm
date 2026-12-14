@@ -1180,7 +1180,9 @@ class TestFrontendTokenLatency(TracingTestCase):
         state.record_frontend_output_tokens(0, 1_005_000_000)
         assert attrs.GEN_AI_TIME_TO_FIRST_TOKEN not in span.attributes
 
+        before_visible_ns = time.time_ns()
         state.record_frontend_output_tokens(1, 1_012_500_000)
+        after_visible_ns = time.time_ns()
         assert span.attributes[attrs.GEN_AI_TIME_TO_FIRST_TOKEN] == 12.5
         assert attrs.RTP_LLM_FRONTEND_TIME_PER_OUTPUT_TOKEN_MS not in span.attributes
 
@@ -1190,6 +1192,12 @@ class TestFrontendTokenLatency(TracingTestCase):
         tracing.shutdown_telemetry()
 
         finished = exporter.get_finished_spans()[0]
+        events = [
+            event for event in finished.events
+            if event.name == attrs.EVENT_FRONTEND_FIRST_VISIBLE_TOKEN
+        ]
+        assert len(events) == 1
+        assert before_visible_ns <= events[0].timestamp <= after_visible_ns
         assert finished.attributes[attrs.GEN_AI_TIME_TO_FIRST_TOKEN] == 12.5
         assert (
             finished.attributes[attrs.RTP_LLM_FRONTEND_TIME_PER_OUTPUT_TOKEN_MS] == 10.0

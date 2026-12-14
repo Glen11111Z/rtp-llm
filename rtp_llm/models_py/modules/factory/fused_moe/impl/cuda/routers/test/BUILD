@@ -29,6 +29,29 @@ py_test(
 )
 
 py_test(
+    name = "deepep_normal_router_sm100_test",
+    srcs = ["deepep_normal_router_test.py"],
+    main = "deepep_normal_router_test.py",
+    deps = py_test_deps + [
+        "//rtp_llm/models_py/distributed:collective_torch",
+    ],
+    timeout = "moderate",
+    env = {"GPU_COUNT": "2"},
+    tags = [
+        "SM100_ARM_CU13",
+        "open_skip",
+    ],
+    exec_properties = {
+        "gpu": "SM100_ARM_CU13",
+        "gpu_count": "2",
+    },
+    target_compatible_with = select({
+        "@//:using_cuda13_arm": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
     name = "deepep_normal_router_pp_test",
     srcs = ["deepep_normal_router_test.py"],
     main = "deepep_normal_router_test.py",
@@ -55,6 +78,29 @@ py_test (
         "gpu": "H20_CU13",
         "gpu_count": "2",
     },
+)
+
+py_test(
+    name = "deepep_low_latency_router_sm100_test",
+    srcs = ["deepep_low_latency_router_test.py"],
+    main = "deepep_low_latency_router_test.py",
+    deps = py_test_deps + [
+        "//rtp_llm/models_py/distributed:collective_torch",
+    ],
+    timeout = "moderate",
+    env = {"GPU_COUNT": "2"},
+    tags = [
+        "SM100_ARM_CU13",
+        "open_skip",
+    ],
+    exec_properties = {
+        "gpu": "SM100_ARM_CU13",
+        "gpu_count": "2",
+    },
+    target_compatible_with = select({
+        "@//:using_cuda13_arm": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 py_test(

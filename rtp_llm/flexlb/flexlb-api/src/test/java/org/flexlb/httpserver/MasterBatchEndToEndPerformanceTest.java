@@ -29,7 +29,6 @@ import org.flexlb.cache.domain.CacheMatchSource;
 import org.flexlb.cache.match.CacheAwareService;
 import org.flexlb.cache.telemetry.CacheMetricsReporter;
 import org.flexlb.config.DecisionPolicyConfig;
-import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.ModelMetaConfig;
 import org.flexlb.consistency.MasterElectService;
@@ -54,6 +53,7 @@ import org.flexlb.service.monitor.BatchSchedulerReporter;
 import org.flexlb.service.monitor.EngineHealthReporter;
 import org.flexlb.service.monitor.RequestSchedulerReporter;
 import org.flexlb.sync.status.WorkerDirectory;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -100,6 +100,7 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Stream;
 
+import static org.flexlb.constant.CommonConstants.LOGICAL_WORKER_ENGINE_INDEX_SEPARATOR;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -249,24 +250,23 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
     @Override
     protected FlexlbConfig createConfig() {
         FlexlbConfig cfg = super.createConfig();
-        cfg.getGrpcServer()
-                .setExecutorCoreSize(
-                        Integer.getInteger("flexlb.perf.master-grpc-executor-core-threads", 16));
-        cfg.getGrpcServer()
-                .setExecutorMaxSize(
-                        Integer.getInteger("flexlb.perf.master-grpc-executor-max-threads", 32));
+        cfg.getGrpcServer().setExecutorCoreSize(
+                Integer.getInteger("flexlb.perf.master-grpc-executor-core-threads", 16));
+        cfg.getGrpcServer().setExecutorMaxSize(
+                Integer.getInteger("flexlb.perf.master-grpc-executor-max-threads", 32));
         cfg.getGrpcServer().setExecutorQueueSize(Math.max(4096, REQUEST_COUNT));
-        DecisionPolicyConfig decision =
-                DECISION_MODE == DecisionPolicyConfig.Type.SINGLE
-                        ? DecisionPolicyConfig.single()
-                        : new DecisionPolicyConfig();
+        DecisionPolicyConfig decision = DECISION_MODE == DecisionPolicyConfig.Type.SINGLE
+                ? DecisionPolicyConfig.single() : DecisionPolicyConfig.fixedWindow();
         if (DECISION_MODE == DecisionPolicyConfig.Type.FIXED_WINDOW) {
             decision.setMaxCollectionWaitMs(10L);
             decision.setMaxRequests(16);
         }
         cfg.queueScheduler().setDecision(decision);
+        // The fixture provisions abundant Decode KV capacity so this benchmark measures Master
+        // gRPC and batch-delivery throughput rather than the 64-request Decode admission cap.
+        cfg.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(-1L);
         if (DELIVERY_MODE == DeliveryMode.NON_BATCH) {
-            cfg.setDispatcher(DispatcherConfig.nonBatch());
+            cfg.setDispatcher(PriorityQueueFixture.smoothCostOrderedNonBatch());
             cfg.getDispatcher().setMaxInflightPerPrefillWorker(64);
         }
         return cfg;
@@ -296,16 +296,40 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
 
     @Override
     protected DefaultRouter createRouter() {
-        CacheAwareService cache = mock(CacheAwareService.class, withSettings().stubOnly());
-        when(cache.findMatchingEngines(any()))
-                .thenReturn(CacheMatchResult.empty(CacheMatchSource.KVCM));
+        CacheAwareService cache =
+                new CacheAwareService(null, null, null, null) {
+                    private final CacheMatchResult empty =
+                            CacheMatchResult.empty(CacheMatchSource.KVCM);
+
+                    @Override
+                    public CacheMatchResult findMatchingEngines(
+                            org.flexlb.cache.domain.CacheMatchQuery query) {
+                        return empty;
+                    }
+
+                    @Override
+                    public void trackRoutingPrediction(
+                            String requestId,
+                            RoleType role,
+                            String group,
+                            WorkerStatus workerStatus,
+                            long seqLen,
+                            long predictedHitTokens,
+                            CacheMatchResult matchResult) {}
+                };
         CostBasedPrefillStrategy prefillSelector =
                 new CostBasedPrefillStrategy(
-                        engineWorkerStatus,
-                        cache,
-                        mock(EngineHealthReporter.class, withSettings().stubOnly()));
-        ModelMetaConfig modelMeta = mock(ModelMetaConfig.class, withSettings().stubOnly());
-        when(modelMeta.requiredRoles()).thenReturn(List.of(RoleType.DECODE, RoleType.PREFILL));
+                        engineWorkerStatus, cache, createNoOpEngineHealthReporter());
+        ModelMetaConfig modelMeta =
+                new ModelMetaConfig() {
+                    private final List<RoleType> roles =
+                            List.of(RoleType.DECODE, RoleType.PREFILL);
+
+                    @Override
+                    public List<RoleType> requiredRoles() {
+                        return roles;
+                    }
+                };
         return new DefaultRouter(
                 prefillSelector,
                 new DecodeSelector(engineWorkerStatus),
@@ -377,7 +401,11 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
 
         RouteService routeService =
                 new RouteService(
-                        scheduler, mock(TheoryCacheHitReporter.class, withSettings().stubOnly()));
+                        scheduler,
+                        new TheoryCacheHitReporter() {
+                            @Override
+                            public void report(BalanceContext balanceContext) {}
+                        });
 
         latencyRecorder = new CompletionCoverageRecorder();
         EngineHealthReporter engineHealthReporter = createNoOpEngineHealthReporter();
@@ -591,11 +619,17 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
                 "engine-scale perf must exercise the configured decision mode");
         boolean fixedWindowDecision = decisionMode == DecisionPolicyConfig.Type.FIXED_WINDOW;
         provisionPrefillEndpoints(prefillEngineCount);
-        while (endpointRegistry.getEndpointCount(RoleType.DECODE) < decodeEngineCount) {
-            addLogicalDecodeEndpoint(endpointRegistry.getEndpointCount(RoleType.DECODE));
+        while (endpointRegistry.endpointAddressSnapshot(RoleType.DECODE).size()
+                < decodeEngineCount) {
+            addLogicalDecodeEndpoint(
+                    endpointRegistry.endpointAddressSnapshot(RoleType.DECODE).size());
         }
-        assertEquals(prefillEngineCount, endpointRegistry.getEndpointCount(RoleType.PREFILL));
-        assertEquals(decodeEngineCount, endpointRegistry.getEndpointCount(RoleType.DECODE));
+        assertEquals(
+                prefillEngineCount,
+                endpointRegistry.endpointAddressSnapshot(RoleType.PREFILL).size());
+        assertEquals(
+                decodeEngineCount,
+                endpointRegistry.endpointAddressSnapshot(RoleType.DECODE).size());
 
         int warmupRequests =
                 Math.max(
@@ -893,12 +927,14 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
     }
 
     private EngineHealthReporter createNoOpEngineHealthReporter() {
-        CacheMetricsReporter constructorOnlyCacheMetricsReporter =
-                mock(CacheMetricsReporter.class, withSettings().stubOnly());
+        NoOpFlexMonitor noOpMonitor = new NoOpFlexMonitor();
+        CacheMetricsReporter cacheMetricsReporter = new CacheMetricsReporter();
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                cacheMetricsReporter, "monitor", noOpMonitor);
         LoopResources constructorOnlyLoopResources = useNative -> grpcClientEventLoopGroup();
         return new EngineHealthReporter(
-                new NoOpFlexMonitor(),
-                constructorOnlyCacheMetricsReporter,
+                noOpMonitor,
+                cacheMetricsReporter,
                 grpcClient,
                 constructorOnlyLoopResources,
                 engineWorkerStatus);
@@ -1281,8 +1317,9 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
     }
 
     private void provisionPrefillEndpoints(int required) throws IOException {
-        while (endpointRegistry.getEndpointCount(RoleType.PREFILL) < required) {
-            int additionalIndex = endpointRegistry.getEndpointCount(RoleType.PREFILL) - 1;
+        while (endpointRegistry.endpointAddressSnapshot(RoleType.PREFILL).size() < required) {
+            int additionalIndex =
+                    endpointRegistry.endpointAddressSnapshot(RoleType.PREFILL).size() - 1;
             if (DELIVERY_MODE == DeliveryMode.BATCH) {
                 int grpcPort =
                         ENGINE_MATRIX_FIRST_PREFILL_GRPC_PORT == 0
@@ -1361,11 +1398,13 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
                     for (var target : route.accepted().addresses().entrySet()) {
                         RoleType role = target.getKey();
                         String address = target.getValue();
-                        WorkerEndpoint endpoint = endpointRegistry.get(role, address);
+                        // Each mock frontend has one engine. Its registry key includes index 0.
+                        String logicalAddress = address + LOGICAL_WORKER_ENGINE_INDEX_SEPARATOR + 0;
+                        WorkerEndpoint endpoint = endpointRegistry.get(role, logicalAddress);
                         assertTrue(
                                 endpoint != null,
                                 "completed route must retain its actual worker endpoint: "
-                                        + address);
+                                        + logicalAddress);
                         TaskInfo task = new TaskInfo();
                         task.setRequestId(Long.toString(route.requestId()));
                         task.setInputLength(route.accepted().inputLength());

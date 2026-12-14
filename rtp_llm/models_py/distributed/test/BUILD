@@ -8,6 +8,7 @@ py_test(
         "//rtp_llm/models_py/distributed:deepep_wrapper",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test (
@@ -83,6 +84,7 @@ py_test(
         "//rtp_llm/models_py/distributed:rank_layout",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 # PP-aware process group topology: CPU-only gloo, no GPU.
@@ -94,6 +96,7 @@ py_test(
         "//rtp_llm/models_py/distributed:collective_torch",
     ],
     timeout = 'moderate',
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -104,6 +107,7 @@ py_test(
         "//rtp_llm/models_py/distributed:collective_torch",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -112,8 +116,10 @@ py_test(
     deps = [
         "//rtp_llm:testlib",
         "//rtp_llm/models_py/distributed:collective_torch",
+        "//rtp_llm/models_py/distributed:custom_tp_collectives",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 # Kept on H20: this one needs 4 devices that can address each other, not just 4
@@ -137,6 +143,7 @@ py_test(
         "//rtp_llm/models_py/distributed:collective_torch",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -147,6 +154,7 @@ py_test(
         "//rtp_llm/models_py/distributed:collective_torch",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -157,6 +165,7 @@ py_test(
         "//rtp_llm/models_py/distributed:collective_torch",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -254,12 +263,14 @@ py_test(
         "//rtp_llm/models_py/distributed:collective_torch",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
     name = "pynccl_cp_unit_test",
     srcs = ["pynccl_cp_unit_test.py"],
     deps = ["//rtp_llm:testlib", "//rtp_llm/models_py/distributed:collective_torch"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -287,5 +298,27 @@ py_test(
     env = {"GPU_COUNT": "2"},
     exec_properties = {"gpu": "L20_CU13", "gpu_count": "2"},
     tags = ["L20_CU13"],
+    timeout = "moderate",
+)
+
+# Marked manual: gpu_count=8 matches the other 4 manual 8-GPU SM103_CU13 targets
+# and avoids starving the small SM103_CU13 pool alongside smoke-sm10x and ut-sm10x.
+py_test(
+    name = "nvlink_comm_test",
+    srcs = ["nvlink_comm_test.py"],
+    deps = [
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py/distributed:collective_torch",
+    ],
+    env = {"GPU_COUNT": "8"},
+    tags = [
+        "SM103_CU13",
+        "open_skip",
+        "manual",
+    ],
+    exec_properties = {
+        "gpu": "SM103_CU13",
+        "gpu_count": "8",
+    },
     timeout = "moderate",
 )

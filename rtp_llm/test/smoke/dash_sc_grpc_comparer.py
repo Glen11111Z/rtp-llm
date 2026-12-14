@@ -7,18 +7,43 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import struct
 import sys
 import time
 import inspect
 from hashlib import sha1
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, List, Mapping, Optional, Tuple, Union
 
 import grpc
 from pydantic import BaseModel
 from smoke.common_def import QueryStatus, SmokeException
 from smoke.base_comparer import _asserts_cold_cache
 from smoke.normal_comparer import AuxInfo, NormalComparer
+
+_NOW_MS_PATTERN = re.compile(r"^\$NOW_MS(?:([+-])(\d+))?$")
+
+
+def _resolve_dynamic_ds_headers(
+    headers: Mapping[str, Any], *, now_ms: Optional[int] = None
+) -> dict[str, Any]:
+    base_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    resolved: dict[str, Any] = {}
+    for key, value in headers.items():
+        if type(value) is str:
+            match = _NOW_MS_PATTERN.match(value.strip())
+            if match is not None:
+                sign, offset_text = match.groups()
+                if sign is None or offset_text is None:
+                    resolved[key] = str(base_ms)
+                else:
+                    offset = int(offset_text)
+                    resolved[key] = str(
+                        base_ms + offset if sign == "+" else base_ms - offset
+                    )
+                continue
+        resolved[key] = value
+    return resolved
 from smoke.dash_error_policy import (
     DASH_MAX_ATTEMPTS,
     DASH_RETRY_BUDGET_S,
@@ -258,6 +283,8 @@ class DashScGrpcExpected(BaseModel):
     min_content_chars: Optional[int] = None
     expected_error_message_contains: Optional[str] = None
     expected_status_code: Optional[int] = None
+    expected_status_name: Optional[str] = None
+    max_elapsed_seconds: Optional[float] = None
     json_content: bool = False
     json_object: bool = False
     required_json_keys: Optional[List[str]] = None
@@ -794,6 +821,7 @@ class DashScGrpcComparer(NormalComparer):
         expects_error = (
             expected.expected_error_message_contains is not None
             or expected.expected_status_code is not None
+            or expected.expected_status_name is not None
         )
         retryable = not expects_error and not _asserts_cold_cache(self.qr_info)
         if not retryable and not expects_error:
@@ -967,8 +995,11 @@ class DashScGrpcComparer(NormalComparer):
                 value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
             request.parameters[name].string_param = value
         if query_info.ds_header_attributes is not None:
-            request.parameters["ds_header_attributes"].string_param = json.dumps(
+            resolved_headers = _resolve_dynamic_ds_headers(
                 query_info.ds_header_attributes
+            )
+            request.parameters["ds_header_attributes"].string_param = json.dumps(
+                resolved_headers
             )
 
         grpc_port = _resolve_dash_sc_grpc_port(self.server_manager)
@@ -976,9 +1007,11 @@ class DashScGrpcComparer(NormalComparer):
         logging.info("DashScGrpcComparer grpc_addr=%s", grpc_addr)
 
         expected = self.format_result(self.qr_info["result"])
+        started_at = time.monotonic()
         outcome, attempts = self._infer_with_transient_retry(
             query_info, request, expected, grpc_addr
         )
+        elapsed_s = time.monotonic() - started_at
         status_code = _response_status_code(outcome["parameters"])
         accumulated: List[int] = outcome["accumulated"]
         response_parameters: dict[str, Any] = outcome["parameters"]
@@ -987,10 +1020,25 @@ class DashScGrpcComparer(NormalComparer):
         last_prompt_cached: Optional[int] = outcome["prompt_cached"]
         last_finish_reason: Optional[int] = outcome["finish_reason"]
 
+        expects_error = (
+            expected.expected_error_message_contains is not None
+            or (
+                expected.expected_status_code is not None
+                and expected.expected_status_code >= 400
+            )
+            or expected.expected_status_name is not None
+        )
         if error_message:
-            if expected.expected_error_message_contains is not None:
+            if (
+                expected.expected_error_message_contains is not None
+                or expected.expected_status_code is not None
+                or expected.expected_status_name is not None
+            ):
                 diffs = []
-                if expected.expected_error_message_contains not in error_message:
+                if (
+                    expected.expected_error_message_contains is not None
+                    and expected.expected_error_message_contains not in error_message
+                ):
                     diffs.append(
                         f"error_message: expect contains {expected.expected_error_message_contains!r}, "
                         f"actual {error_message!r}"
@@ -1002,6 +1050,21 @@ class DashScGrpcComparer(NormalComparer):
                             f"status_code: expect {expected.expected_status_code}, "
                             f"actual {actual_status_code}; parameters: {response_parameters}"
                         )
+                if expected.expected_status_name is not None:
+                    actual_status_name = response_parameters.get("status_name")
+                    if actual_status_name != expected.expected_status_name:
+                        diffs.append(
+                            f"status_name: expect {expected.expected_status_name!r}, "
+                            f"actual {actual_status_name!r}; parameters: {response_parameters}"
+                        )
+                if (
+                    expected.max_elapsed_seconds is not None
+                    and elapsed_s > expected.max_elapsed_seconds
+                ):
+                    diffs.append(
+                        f"elapsed {elapsed_s:.2f}s > max_elapsed_seconds "
+                        f"{expected.max_elapsed_seconds:.2f}s"
+                    )
                 if not diffs:
                     return
                 raise SmokeException(QueryStatus.COMPARE_FAILED, "\n".join(diffs))
@@ -1020,10 +1083,23 @@ class DashScGrpcComparer(NormalComparer):
                 f"dash_sc_grpc error after {attempts} attempt(s) "
                 f"({detail}): {error_message}",
             )
-        if expected.expected_error_message_contains is not None:
+        if expects_error:
             raise SmokeException(
                 QueryStatus.COMPARE_FAILED,
-                f"expected error containing {expected.expected_error_message_contains!r} but request succeeded",
+                "expected error "
+                f"(status_code={expected.expected_status_code!r}, "
+                f"status_name={expected.expected_status_name!r}, "
+                f"contains={expected.expected_error_message_contains!r}) "
+                "but request succeeded",
+            )
+        if (
+            expected.max_elapsed_seconds is not None
+            and elapsed_s > expected.max_elapsed_seconds
+        ):
+            raise SmokeException(
+                QueryStatus.COMPARE_FAILED,
+                f"elapsed {elapsed_s:.2f}s > max_elapsed_seconds "
+                f"{expected.max_elapsed_seconds:.2f}s",
             )
 
         aux = None

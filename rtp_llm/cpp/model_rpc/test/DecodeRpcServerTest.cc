@@ -58,6 +58,51 @@ GenerateOutputsPB makeOutputsWithDecodeReuse(int total, int local, int remote, i
 
 }  // namespace
 
+TEST(DecodeRpcServerTest, BatchHandoffUsesOnePrefillAndPreservesOtherRoles) {
+    BatchGenerateInputPB batch;
+    for (int port : {8001, 0, 8002}) {
+        auto* config = batch.add_inputs()->mutable_generate_config();
+        auto* decode = config->add_role_addrs();
+        decode->set_role(RoleAddrPB::DECODE);
+        decode->set_ip("decode");
+        if (port) {
+            auto* prefill = config->add_role_addrs();
+            prefill->set_role(RoleAddrPB::PREFILL);
+            prefill->set_ip("prefill");
+            prefill->set_grpc_port(port);
+        }
+    }
+    std::string address;
+    ASSERT_TRUE(DecodeRpcServer::selectBatchPrefill(batch, address).ok());
+    EXPECT_EQ(address, "prefill:8001");
+    for (const auto& item : batch.inputs()) {
+        const auto& routes = item.generate_config().role_addrs();
+        ASSERT_EQ(routes.size(), 2);
+        EXPECT_EQ(routes[0].ip(), "decode");
+        EXPECT_EQ(routes[1].grpc_port(), 8001);
+    }
+}
+
+TEST(DecodeRpcServerTest, BatchHandoffHonorsPrefillReservationsBeforeDispatch) {
+    BatchGenerateInputPB batch;
+    for (int port : {8001, 8001, 8003}) {
+        auto* item = batch.add_inputs();
+        item->set_enqueued_by_master(batch.inputs_size() > 1);
+        auto* prefill = item->mutable_generate_config()->add_role_addrs();
+        prefill->set_role(RoleAddrPB::PREFILL);
+        prefill->set_ip("::1");
+        prefill->set_grpc_port(port);
+    }
+    std::string address;
+    EXPECT_EQ(DecodeRpcServer::selectBatchPrefill(batch, address).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(batch.inputs(0).generate_config().role_addrs(0).grpc_port(), 8001);
+    batch.mutable_inputs()->RemoveLast();
+    ASSERT_TRUE(DecodeRpcServer::selectBatchPrefill(batch, address).ok());
+    EXPECT_EQ(address, "[::1]:8001");
+    batch.mutable_inputs(0)->mutable_generate_config()->clear_role_addrs();
+    EXPECT_EQ(DecodeRpcServer::selectBatchPrefill(batch, address).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+}
+
 TEST(DecodeRpcServerTest, TimeoutLearnedAfterConstructionKeepsAbsoluteDeadline) {
     kmonitor::MetricsReporterPtr metrics_reporter;
     GenerateContext              context(/*request_id=*/1, /*timeout_ms=*/0, nullptr, metrics_reporter, nullptr);

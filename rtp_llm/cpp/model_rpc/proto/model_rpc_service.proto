@@ -425,6 +425,8 @@ message GenerateOutputsPB {
     google.protobuf.Int64Value frontend_speculative_accepted_token_num = 21;
     google.protobuf.Int64Value frontend_speculative_proposed_draft_tokens = 22;
     repeated FrontendSpTpotSamplePB frontend_sp_tpot_samples = 23;
+    // Epoch microseconds on the first PD Decode business output, zero when absent.
+    int64 decode_first_token_enqueued_us = 24;
 }
 
 message FrontendSpTpotSamplePB {
@@ -524,9 +526,16 @@ message RpcErrorPB {
 
 message EmptyPB {}
 
+// Local startup work on a Prefill worker; the server owns the fixed token content.
+message StartupPrefillWarmupRequestPB {
+    int64 request_id = 1;
+    int32 input_tokens = 2;
+}
+
 message StatusVersionPB {
     int64 latest_cache_version = 1;
     int64 latest_finished_version = 2;
+    bool include_warmup_input_limit = 3;
 }
 
 message CacheVersionPB {
@@ -541,6 +550,8 @@ message CacheStatusPB {
     int64 version = 4;
     map<int64, bool> cache_keys = 5;
     MultimodalCacheStatusPB multimodal_cache = 6;
+    // Prefer this list when nonempty; otherwise fall back to legacy cache_keys.
+    repeated sfixed64 cache_key_list = 7 [packed = true];
 }
 
 message MultimodalCacheStatusPB {
@@ -553,6 +564,17 @@ message MultimodalCacheStatusPB {
 
 message UpdateSchedulerInfoRequestPB {
     string scheduler_info = 1;
+}
+
+message InsertKVCacheRequestPB {
+    repeated int32 token_ids = 1;
+    string auth_token = 2;
+}
+
+message InsertKVCacheResponsePB {
+    int64 inserted_tokens = 1;
+    int64 inserted_blocks = 2;
+    int64 already_cached_tokens = 3;
 }
 
 message SetLogLevelRequestPB {
@@ -728,6 +750,11 @@ message WorkerStatusPB {
     // Number of matched cache blocks that must be recomputed by the engine.
     int32 cache_match_rollback_blocks = 26;
     WorkerStepMetricsPB last_step_metrics = 27;
+    // Prompt tokens for a cold, single-request startup warmup generating one token.
+    // Only populated when include_warmup_input_limit is requested.
+    int32 max_warmup_input_tokens = 28;
+    // ViT only. Absent when media load is unknown; a present zero means idle.
+    google.protobuf.Int64Value mm_inflight_inputs = 29;
 }
 
 message EmbeddingInputPB {
@@ -1407,6 +1434,7 @@ message CancelResponsePB {
 }
 
 service RpcService {
+    rpc RunStartupPrefillWarmup(StartupPrefillWarmupRequestPB) returns (EmptyPB);
     rpc GetWorkerStatus(StatusVersionPB) returns (WorkerStatusPB);
     rpc GetCacheStatus(CacheVersionPB) returns (CacheStatusPB);
     rpc GenerateStreamCall(GenerateInputPB) returns (stream GenerateOutputsPB);
@@ -1421,6 +1449,7 @@ service RpcService {
     rpc DumpTorchAllocator(TorchAllocatorDumpRequestPB) returns (TorchAllocatorDumpResponsePB);
     rpc DumpTorchAllocatorInternal(TorchAllocatorDumpRequestPB) returns (TorchAllocatorDumpResultPB);
     rpc UpdateSchedulerInfo(UpdateSchedulerInfoRequestPB) returns (EmptyPB);
+    rpc InsertKVCache(InsertKVCacheRequestPB) returns (InsertKVCacheResponsePB);
 
     rpc UpdateWeights(UpdateWeightsRequestPB) returns (EmptyPB);
 

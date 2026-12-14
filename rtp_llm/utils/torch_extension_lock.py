@@ -1,10 +1,32 @@
 """Serialize cooperating extension builders with an exit-released lock."""
 
 import fcntl
+import importlib.util
+import logging
+import os
 import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+
+
+def load_cached_extension(name, build_directory):
+    """Load a pre-built Python extension .so directly without invoking ninja."""
+    so_path = Path(build_directory) / f"{name}.so"
+    if not so_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(name, str(so_path))
+    if spec is None or spec.loader is None:
+        return None
+    try:
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except (ImportError, OSError):
+        logging.warning(
+            "Cached torch extension %s unusable; rebuilding", so_path, exc_info=True
+        )
+        return None
+    return module
 
 
 @contextmanager
@@ -30,14 +52,15 @@ def locked_build_directory(torch_build_directory, timeout_seconds=300):
             current = root / "current"
             try:
                 name = current.read_text().strip()
-            except FileNotFoundError:
+            except (OSError, UnicodeDecodeError):
                 name = ""
             directory = root / name
             if not (
                 name.startswith("build-")
                 and Path(name).name == name
+                and not directory.is_symlink()
                 and directory.is_dir()
-                and not (directory / "lock").exists()
+                and not os.path.lexists(directory / "lock")
             ):
                 directory = Path(tempfile.mkdtemp(prefix="build-", dir=root))
             # Publish only completed builds. If the owner dies, its compiler

@@ -208,4 +208,32 @@ class FlexlbScheduleProtocolTest {
                         .findFieldByName("encoder_cache_hit_len")
                         .getNumber());
     }
+
+    @Test
+    void expectedMaxTtlAndRequestReadyTimeHaveStableWireFields() throws Exception {
+        var descriptor = FlexlbScheduleProtocol.FlexlbScheduleRequestPB.getDescriptor();
+        Descriptors.FieldDescriptor expectedMaxTtlField = descriptor.findFieldByNumber(22);
+        Descriptors.FieldDescriptor requestReadyTimeField = descriptor.findFieldByNumber(23);
+        assertNotNull(expectedMaxTtlField);
+        assertNotNull(requestReadyTimeField);
+        assertEquals("expected_max_ttl_ms", expectedMaxTtlField.getName());
+        assertEquals("request_ready_time_ms", requestReadyTimeField.getName());
+        assertEquals(Descriptors.FieldDescriptor.Type.INT64, expectedMaxTtlField.getType());
+        assertEquals(Descriptors.FieldDescriptor.Type.INT64, requestReadyTimeField.getType());
+
+        var defaults = FlexlbScheduleProtocol.FlexlbScheduleRequestPB.getDefaultInstance();
+        assertEquals(0L, defaults.getExpectedMaxTtlMs());
+        assertEquals(0L, defaults.getRequestReadyTimeMs());
+
+        var request =
+                FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder()
+                        .setRequestIdStr("1001")
+                        .setExpectedMaxTtlMs(15_000L)
+                        .setRequestReadyTimeMs(1_700_000_000_000L)
+                        .build();
+        var parsed =
+                FlexlbScheduleProtocol.FlexlbScheduleRequestPB.parseFrom(request.toByteArray());
+        assertEquals(15_000L, parsed.getExpectedMaxTtlMs());
+        assertEquals(1_700_000_000_000L, parsed.getRequestReadyTimeMs());
+    }
 }

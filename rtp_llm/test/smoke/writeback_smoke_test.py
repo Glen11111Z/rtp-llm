@@ -1,6 +1,7 @@
 import copy
 import json
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -248,6 +249,60 @@ class WritebackSmokeTest(unittest.TestCase):
         comparer = NormalComparer(self.decode, "/", {}, Tracer(), False)
         with self.assertRaisesRegex(SmokeException, r"(?s)aux_info:.*missing"):
             comparer.compare_result(SmokeResponse(**expected), SmokeResponse(**actual))
+
+
+class DecodeGraphCheckTest(unittest.TestCase):
+    def _run_case(self, runtime_lines, expected_batches):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            log_path = Path(tmp) / "process.log"
+            log_path.write_text("startup line\n")
+            task_info = TaskInfo(
+                model_type="qwen_2",
+                model_path="/unused",
+                query_result=[],
+                expected_decode_graph_batches=expected_batches,
+            )
+            runner = CaseRunner(task_info, [], "")
+            server = SimpleNamespace(port=12345, log_file_path=str(log_path))
+
+            def fake_queries(_server, _task_info):
+                with log_path.open("a") as f:
+                    f.write("".join(runtime_lines))
+                return TaskStates()
+
+            post_resp = Mock(status_code=200, text='{"status": "ok"}')
+            post_resp.json.return_value = {"status": "ok"}
+            with patch("smoke.case_runner.requests.Session") as session_cls, \
+                 patch.object(runner, "_curl_server_impl", side_effect=fake_queries), \
+                 patch.dict(os.environ, {"TEST_UNDECLARED_OUTPUTS_DIR": str(out_dir)}):
+                session_cls.return_value.__enter__.return_value.post.return_value = post_resp
+                states = runner.curl_server(server)
+                coverage = json.loads((out_dir / "decode_graph_coverage.json").read_text())
+                return states, coverage
+
+    def test_decode_graph_batches_pass_and_write_coverage(self):
+        states, coverage = self._run_case(
+            [
+                "[PyWrappedModel] using CUDA graph forward, is_target_verify=0, is_prefill=0, graph_bs=1\n",
+                "[PyWrappedModel] using CUDA graph forward, is_target_verify=0, is_prefill=0, graph_bs=2\n",
+            ],
+            [1, 2],
+        )
+        self.assertTrue(states.ret, states.err_msg)
+        self.assertEqual(coverage["runtime_decode_graph_batches"], ["1", "2"])
+
+    def test_missing_decode_graph_batch_fails(self):
+        states, coverage = self._run_case(
+            [
+                "[PyWrappedModel] using CUDA graph forward, is_target_verify=0, is_prefill=0, graph_bs=1\n",
+            ],
+            [1, 2],
+        )
+        self.assertFalse(states.ret)
+        self.assertIn("Missing runtime decode graph replay", states.err_msg)
+        self.assertEqual(coverage["runtime_decode_graph_batches"], ["1"])
 
 
 if __name__ == "__main__":

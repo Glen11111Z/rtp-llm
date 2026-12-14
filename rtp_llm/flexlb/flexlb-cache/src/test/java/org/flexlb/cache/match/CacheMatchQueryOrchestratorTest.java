@@ -359,7 +359,7 @@ class CacheMatchQueryOrchestratorTest {
                 failoverManager,
                 comparisonService,
                 cacheMetricsReporter,
-                configuration);
+                configuration, mock(org.flexlb.cache.match.theory.TheoryCacheKeyHistory.class), mock(org.flexlb.dao.master.WorkerStatusProvider.class));
     }
 
     private CacheMatchQuery standbyQuery() {

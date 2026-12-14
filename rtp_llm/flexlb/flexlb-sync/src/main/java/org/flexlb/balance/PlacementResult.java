@@ -74,7 +74,12 @@ public record PlacementResult<V, B>(
     public enum Status {
         SUCCESS,
         REJECTED,
+        REPLAN,
         BLOCKED,
         CLOSED
+    }
+
+public static <V, B> PlacementResult<V, B> replan() {
+        return new PlacementResult<>(Status.REPLAN, null, null, null, null);
     }
 }

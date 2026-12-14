@@ -312,7 +312,6 @@ TransferBenchmarkRunner::buildTransferSetup(const GroupSetInfo&            gs_in
                                                 options_.transfer_descriptor_batch_size;
     setup.engine                          = std::make_shared<PerRankBlockTransferEngine>(std::move(engine_group_sets),
                                                                 disk_pool != nullptr,
-                                                                options_.device_disk_staging_block_count,
                                                                 max_descriptors_per_task,
                                                                 options_.transfer_worker_count,
                                                                 options_.transfer_queue_max_size,
@@ -328,7 +327,6 @@ TransferBenchmarkRunner::buildTransferSetup(const GroupSetInfo&            gs_in
     writer_.addResolvedConfigInt("transfer_worker_count_per_direction", setup.engine->transferWorkerCount());
     writer_.addResolvedConfigInt("engine_max_descriptors_per_task", max_descriptors_per_task);
     writer_.addResolvedConfigInt("engine_group_set_count", engine_group_set_count);
-    writer_.addResolvedConfigInt("device_disk_staging_block_count", options_.device_disk_staging_block_count);
     writer_.addResolvedConfigInt(
         "crc_slots_per_device",
         need_device ? crcTransferWorkspaceCount(setup.engine->transferWorkerCount(), options_.btc_crc_slot_count) : 0);
@@ -340,21 +338,19 @@ TransferBenchmarkRunner::buildTransferSetup(const GroupSetInfo&            gs_in
         writer_.addResolvedConfigInt("disk_write_queue_size", io.write_queue_size);
     }
     {
-        const auto type = is_swa ? rtp_llm::CacheGroupType::SWA : rtp_llm::CacheGroupType::FULL;
-        const auto& pools = setup.engine->load_loops_.front()->staging_.pools;
-        if (auto it = pools.find(type); it != pools.end()) {
-            std::map<rtp_llm::CacheGroupType, size_t> blocks;
+        const auto& staging_pools = setup.engine->load_loops_.front()->staging_.pools;
+        if (auto it = staging_pools.find(disk_pool.get()); it != staging_pools.end()) {
+            size_t blocks        = 0;
             size_t staging_bytes = 0;
             for (const auto& loop : setup.engine->load_loops_) {
-                for (const auto& [group_type, pool] : loop->staging_.pools) {
-                    blocks[group_type] += pool->capacity();
-                    staging_bytes += pool->capacity() * pool->strideBytes();
-                }
+                const auto& staging_pool = loop->staging_.pools.at(disk_pool.get());
+                blocks += staging_pool->capacity();
+                staging_bytes += staging_pool->backingBytes();
             }
-            writer_.addResolvedConfigInt("staging_load_blocks", blocks[type]);
+            writer_.addResolvedConfigInt("staging_load_blocks", blocks);
             writer_.addResolvedConfigInt("staging_evict_blocks", 0);
-            writer_.addResolvedConfigInt("staging_full_blocks", blocks[rtp_llm::CacheGroupType::FULL]);
-            writer_.addResolvedConfigInt("staging_swa_blocks", blocks[rtp_llm::CacheGroupType::SWA]);
+            writer_.addResolvedConfigInt("staging_full_blocks", is_swa ? 0 : blocks);
+            writer_.addResolvedConfigInt("staging_swa_blocks", is_swa ? blocks : 0);
             writer_.addResolvedConfigInt("staging_stride_bytes", it->second->strideBytes());
             writer_.addResolvedConfigInt("staging_data_bytes", staging_bytes);
             writer_.addResolvedConfigInt("disk_to_device_batch_capacity", max_descriptors_per_task);

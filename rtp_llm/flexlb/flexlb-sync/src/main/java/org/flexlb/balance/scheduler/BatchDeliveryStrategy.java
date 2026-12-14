@@ -1,5 +1,6 @@
 package org.flexlb.balance.scheduler;
 
+import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.flexlb.balance.delivery.CapacityBoundary;
 import org.flexlb.balance.delivery.DeliveryMetrics;
@@ -16,7 +17,6 @@ import org.flexlb.balance.projection.WorkSnapshot;
 import org.flexlb.balance.scheduler.RequestSlot.DeliveryClaim;
 import org.flexlb.constant.GrpcConstants;
 import org.flexlb.dao.BalanceContext;
-import org.flexlb.engine.grpc.EngineRpcService;
 
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
@@ -148,9 +148,11 @@ public final class BatchDeliveryStrategy implements DeliveryStrategy {
     }
 
     static boolean requiresClientRoute(BalanceContext context) {
-        if (context == null
-                || context.getGenerateInputPb() == null
-                || context.getGenerateInputPb().isEmpty()) {
+        if (context == null) {
+            return false;
+        }
+        ByteString generateInput = context.getGenerateInputPb();
+        if (generateInput == null || generateInput.isEmpty()) {
             return false;
         }
         // These requests retain queue admission but are delivered as client routes.
@@ -159,7 +161,7 @@ public final class BatchDeliveryStrategy implements DeliveryStrategy {
             return true;
         }
         try {
-            var input = EngineRpcService.GenerateInputPB.parseFrom(context.getGenerateInputPb());
+            var input = GenerateInputPayload.parseMetadata(generateInput);
             var generation = input.getGenerateConfig();
             return input.getMultimodalInputsCount() > 0
                     || input.hasV41Inputs()
@@ -196,7 +198,7 @@ public final class BatchDeliveryStrategy implements DeliveryStrategy {
         try {
             for (int index = 0; index < candidates.size(); index++) {
                 ScheduledRequest item = candidates.get(index);
-                if (requiresClientRoute(item.ctx())) {
+                if (index > 0 && requiresClientRoute(item.ctx())) {
                     break;
                 }
                 long itemBytes = item.batchPayloadSizeUpperBound();
@@ -545,18 +547,24 @@ public final class BatchDeliveryStrategy implements DeliveryStrategy {
             }
         }
 
-        synchronized CapacityBoundary.Attempt<ScheduledRequest> append(ScheduledRequest exact) {
+        synchronized CapacityBoundary.Attempt<ScheduledRequest> append(
+                ScheduledRequest exact) {
             requirePrepared("append");
             requireAdmissionPrepared("append");
             try {
-                CapacityBoundary.Attempt<ScheduledRequest> acceptedItem = accepted(exact);
+                CapacityBoundary.Attempt<ScheduledRequest> acceptedItem =
+                        accepted(exact);
                 members.ensureCapacity(Math.addExact(members.size(), 1));
                 boolean first = members.isEmpty();
                 if (first) {
-                    PrefillState.ReservationResult<PrefillState.BatchReservation> result =
+                    PrefillState.ReservationResult<
+                            PrefillState.BatchReservation> result =
                             prefill.reserveBatch(
-                                    exact, batchId, exact.maxInflightBatchesPerPrefillWorker());
-                    if (result.status() != PrefillState.CapacityStatus.ACQUIRED) {
+                                    exact,
+                                    batchId,
+                                    exact.maxInflightBatchesPerPrefillWorker());
+                    if (result.status()
+                            != PrefillState.CapacityStatus.ACQUIRED) {
                         return rejectedPrefill(
                                 exact,
                                 result.status(),
@@ -566,10 +574,16 @@ public final class BatchDeliveryStrategy implements DeliveryStrategy {
                     }
                     reservation = result.reservation();
                 }
-                CapacityBoundary.Attempt<PrefillAdmissionResources.Member> memberAttempt =
-                        prepareMember(exact);
+                CapacityBoundary.Attempt<PrefillAdmissionResources.Member>
+                        memberAttempt = prepareMember(exact);
                 CapacityBoundary.Attempt<ScheduledRequest> result;
                 if (memberAttempt.accepted()) {
+                    if (!first && !reservation.tryReserveAdditionalWaitingSlot()) {
+                        Throwable cleanup = PrefillAdmissionResources.rollbackMember(memberAttempt.value(), null);
+                        if (cleanup != null) { return failed(cleanup); }
+                        return rejected(CapacityBoundary.deliveryUnavailable(
+                                prefill.batchAdmissionAvailability(exact.maxInflightBatchesPerPrefillWorker())));
+                    }
                     members.add(memberAttempt.value());
                     result = acceptedItem;
                 } else {

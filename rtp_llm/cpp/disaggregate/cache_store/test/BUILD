@@ -62,8 +62,8 @@ cc_test(
     },
     copts = ["-fno-access-control"] + copts(),
     exec_properties = {
-        "gpu": "H20_CU13",
+        "gpu": "L20_CU13",
         "gpu_count": "2",
     },
-    tags = ["H20_CU13"],
+    tags = ["L20_CU13"],
 )

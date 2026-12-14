@@ -8,7 +8,6 @@ import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.KvcmCacheMatchingConfig;
 import org.flexlb.config.LocalSyncCacheMatchingConfig;
 import org.flexlb.config.QueueOrderingConfig;
-import org.flexlb.config.VictimStage;
 import org.flexlb.enums.LogLevel;
 import org.flexlb.service.config.ConfigSource;
 import org.flexlb.service.config.merger.FlexlbConfigMerger;
@@ -104,13 +103,56 @@ class ConfigServiceTest {
     }
 
     @Test
-    void treatsEmptyV2ObjectAsCompatibilityDefaults() {
+    void usesStandardDefaultsForAnEmptyDocument() {
         FakeConfigSource source = new FakeConfigSource("Nacos", 200, "{}");
 
         ConfigService service = createService(List.of(environmentSource(Map.of()), source));
 
-        assertThat(service.loadBalanceConfig().isDirect()).isTrue();
+        assertThat(service.loadBalanceConfig().isQueue()).isTrue();
         assertThat(service.loadBalanceConfig().isBatchDispatch()).isFalse();
+    }
+
+    @Test
+    void loadsRouterOverridesWithoutRepeatingSchedulingDefaults() {
+        String expression = "64.866258 + 0.0031204401 * sum(computeTokens) + 0.0000628035 * sum(hitCacheTokens)";
+        String router = """
+                {"router":{"roles":{
+                  "prefill":{"executionTimeEstimator":{"expression":"%s"}},
+                  "decode":{"availability":{"maxRunningStreamSize":128}}
+                }}}
+                """.formatted(expression);
+        var service = createService(List.of(environmentSource(Map.of("FLEXLB_CONFIG", router))));
+        var config = service.loadBalanceConfig();
+        assertThat(config.getSchemaVersion()).isEqualTo(3);
+        assertThat(config.queueScheduler().getQueueTimeoutMs()).isEqualTo(60_000L);
+        assertThat(config.getDispatcher().getMaxInflightPerPrefillWorker()).isEqualTo(128);
+        assertThat(config.getRequestLifecycle().getRequest().getTimeoutMs()).isEqualTo(60_000L);
+        var roles = config.getRouter().getRoles();
+        assertThat(roles.getPrefill().getExecutionTimeEstimator().getExpression()).isEqualTo(expression);
+        assertThat(roles.getPrefill().getCacheAffinity().resolveMaxExtraTtftMs(config.getScheduler().getQueueTimeoutMs())).isEqualTo(30_000);
+        assertThat(roles.getPrefill().getCacheAffinity().getMinPrefixHitPercent()).isEqualTo(30);
+        assertThat(roles.getDecode().getAvailability().getMaxRunningStreamSize()).isEqualTo(128);
+    }
+
+    @Test
+    void queueTimeoutUpdatesDriveOnlyAnInheritedCacheAffinityLimit() {
+        FakeConfigSource source = new FakeConfigSource("Nacos", 200, "{}");
+        ConfigService service = createService(List.of(source));
+        source.emit("""
+                {"scheduler":{"queueTimeoutMs":9001}}
+                """);
+        var config = service.loadBalanceConfig();
+        assertThat(config.getRouter().getRoles().getPrefill().getCacheAffinity()
+                .resolveMaxExtraTtftMs(config.getScheduler().getQueueTimeoutMs())).isEqualTo(4500);
+        source.emit("""
+                {"router":{"roles":{"prefill":{"cacheAffinity":{"maxExtraTtftMs":0}}}}}
+                """);
+        source.emit("""
+                {"scheduler":{"queueTimeoutMs":12000}}
+                """);
+        config = service.loadBalanceConfig();
+        assertThat(config.getRouter().getRoles().getPrefill().getCacheAffinity()
+                .resolveMaxExtraTtftMs(config.getScheduler().getQueueTimeoutMs())).isZero();
     }
 
     @Test
@@ -386,6 +428,26 @@ class ConfigServiceTest {
     }
 
     @Test
+    void sheddingSwitchTakesEffectAtStartupAndSurvivesUnrelatedUpdates() {
+        FakeConfigSource source = new FakeConfigSource("Nacos", 200, """
+                {"schemaVersion":3,"scheduler":{"prefillQueueShedding":{"enable":false}}}
+                """);
+        EnvironmentConfigSource queue = environmentSource(Map.of("FLEXLB_CONFIG", """
+                {"schemaVersion":3,"scheduler":{"type":"QUEUE","decision":{"type":"SINGLE"}},
+                 "dispatcher":{"type":"NON_BATCH"}}
+                """));
+        ConfigService service = createService(List.of(queue, source));
+        assertThat(service.loadBalanceConfig().queueScheduler().activePrefillQueueShedding()).isNull();
+
+        source.emit("""
+                {"schemaVersion":3,"scheduler":{"prefillQueueShedding":{"enable":true},"queueTimeoutMs":90000}}
+                """);
+        var scheduler = service.loadBalanceConfig().queueScheduler();
+        assertThat(scheduler.activePrefillQueueShedding()).isNull();
+        assertThat(scheduler.resolveExpiresAtMs(0)).isEqualTo(90000);
+    }
+
+    @Test
     void arraysReplaceAsAWholeAndJsonNullIsRejected() {
         FakeConfigSource source =
                 new FakeConfigSource(
@@ -429,7 +491,7 @@ class ConfigServiceTest {
                                 .priorityOrdering()
                                 .getPreemption()
                                 .getAllowedVictimStages())
-                .containsExactly(VictimStage.PREFILL_QUEUED);
+                .isEmpty();
 
         FlexlbConfig lastKnownGood = service.loadBalanceConfig();
         source.emit("{\"schemaVersion\":3,\"router\":null}");

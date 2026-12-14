@@ -34,6 +34,7 @@ public:
                                    BatchGenerateOutputsPB*     response) override;
 
 private:
+    static grpc::Status selectBatchPrefill(BatchGenerateInputPB& batch, std::string& address);
     class CancelClient;
     std::shared_ptr<PDCancelRegistry> cancel_registry_;
     std::shared_ptr<CancelClient>     cancel_client_;

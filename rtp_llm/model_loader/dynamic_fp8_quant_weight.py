@@ -1,6 +1,5 @@
 import copy
-import logging
-from typing import Dict, Optional, Union
+from typing import Any, Dict, Optional
 
 import torch
 
@@ -8,7 +7,6 @@ from rtp_llm.config.quant_config import (
     Fp8DynamicPerTensorQuantConfig,
     QuantizationConfig,
 )
-from rtp_llm.model_loader.ffn_weight import FfnAtomicWeight, MoeAtomicWeight
 from rtp_llm.model_loader.load_config import LoadConfig
 from rtp_llm.model_loader.tensor_source import TensorSource
 from rtp_llm.model_loader.w8a8_weight import W8A8Fp8AtomicWeight, create_w8a8_fp8_weight
@@ -18,7 +16,36 @@ from rtp_llm.model_loader.weight_module import (
     QuantWeight,
     WeightModule,
 )
-from rtp_llm.utils.model_weight import W, WeightStyle
+from rtp_llm.utils.model_weight import (
+    W,
+    WeightStyle,
+    sp_0,
+    sp_id,
+    sp_neg1_part_by_head,
+)
+
+
+def _sp_neg1_part_by_head_t(t: torch.Tensor, **kwargs) -> torch.Tensor:
+    return sp_neg1_part_by_head(t.T, **kwargs).T
+
+
+_DYNAMIC_FP8_TP_STRATEGY: Dict[str, Any] = {
+    **W8A8Fp8AtomicWeight.gpt_style_tp_strategy,
+    W.mla_fusedqkrope_w: sp_id,
+    W.mla_fusedqkrope_s: sp_id,
+    W.mla_fusedqkrope_no_lora_w: _sp_neg1_part_by_head_t,
+    W.mla_fusedqkrope_no_lora_s: sp_id,
+    W.mla_q_b_w: sp_0,
+    W.mla_q_b_s: sp_id,
+    W.mla_kv_b_w: sp_0,
+    W.mla_kv_b_s: sp_id,
+    W.mla_indexer_qb_w: sp_id,
+    W.mla_indexer_qb_s: sp_id,
+    W.mla_indexer_k_w: sp_id,
+    W.mla_indexer_k_s: sp_id,
+    W.moe_s1: sp_id,
+    W.moe_s2: sp_id,
+}
 
 
 def to_float32_tensor(x, device) -> torch.Tensor:
@@ -72,6 +99,8 @@ class LoadQuantDynamicPerTensorFp8Weight(CompositeWeight, QuantWeight):
         W.mla_fusedqkrope_no_lora_w: (W.mla_fusedqkrope_no_lora_s, None, None),
         W.mla_q_b_w: (W.mla_q_b_s, None, None),
         W.mla_kv_b_w: (W.mla_kv_b_s, None, None),
+        W.mla_indexer_qb_w: (W.mla_indexer_qb_s, None, None),
+        W.mla_indexer_k_w: (W.mla_indexer_k_s, None, None),
     }
 
     fp8_ffn_weights_maps = {
@@ -102,6 +131,12 @@ class LoadQuantDynamicPerTensorFp8Weight(CompositeWeight, QuantWeight):
     w8a8_weight_list = [
         W.attn_qkv_w,
         W.attn_o_w,
+        W.mla_fusedqkrope_w,
+        W.mla_fusedqkrope_no_lora_w,
+        W.mla_q_b_w,
+        W.mla_kv_b_w,
+        W.mla_indexer_qb_w,
+        W.mla_indexer_k_w,
         W.ffn_w1,
         W.ffn_w3,
         W.ffn_w2,
@@ -109,6 +144,27 @@ class LoadQuantDynamicPerTensorFp8Weight(CompositeWeight, QuantWeight):
         W.moe_w1,
         W.moe_w2,
     ]
+
+    @classmethod
+    def register_weight_alias(
+        cls,
+        alias_w: str,
+        canonical_w: str,
+        alias_s: str,
+        tp_strategy_w: Optional[Any] = None,
+        tp_strategy_s: Optional[Any] = None,
+    ) -> None:
+        """Register a model-private weight name as an alias of a dynamic-FP8 weight."""
+        if alias_w not in cls.w8a8_weight_list:
+            cls.w8a8_weight_list.append(alias_w)
+        cls.weight_scale_map[alias_w] = (alias_s, None, None)
+        if tp_strategy_w is not None:
+            _DYNAMIC_FP8_TP_STRATEGY[alias_w] = tp_strategy_w
+        elif canonical_w in _DYNAMIC_FP8_TP_STRATEGY:
+            _DYNAMIC_FP8_TP_STRATEGY[alias_w] = _DYNAMIC_FP8_TP_STRATEGY[canonical_w]
+        _DYNAMIC_FP8_TP_STRATEGY[alias_s] = (
+            tp_strategy_s if tp_strategy_s is not None else sp_id
+        )
 
     @classmethod
     def support(
@@ -136,12 +192,14 @@ class LoadQuantDynamicPerTensorFp8Weight(CompositeWeight, QuantWeight):
             src_weight_info.__class__, src_weight_info, quant_config
         )
         kernel: AtomicWeight = create_w8a8_fp8_weight(src_weight_info, **params)
+        kernel.gpt_style_tp_strategy = _DYNAMIC_FP8_TP_STRATEGY
         sub_weights = {kernel.name: kernel}
 
         scale_name, _, _ = self.weight_scale_map.get(src_weight_info.name)
         scale_params = copy.deepcopy(params)
         scale_params["name"] = scale_name
         scale: AtomicWeight = create_w8a8_fp8_weight(src_weight_info, **scale_params)
+        scale.gpt_style_tp_strategy = _DYNAMIC_FP8_TP_STRATEGY
         sub_weights.update({scale.name: scale})
         super().__init__(sub_weights, quant_config=quant_config, *args, **kwargs)
         self.kernel = kernel

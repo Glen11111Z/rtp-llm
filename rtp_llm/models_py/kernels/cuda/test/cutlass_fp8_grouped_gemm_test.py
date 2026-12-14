@@ -76,6 +76,9 @@ class Fp8GroupedGemmOpTest(TestCase):
         torch.set_default_device("cuda")
         self.device = "cuda"
 
+    def tearDown(self) -> None:
+        torch.set_default_device("cpu")
+
     def _run_fp8_groupedgemm_op_test(
         self,
         num_expert: int,
@@ -92,14 +95,6 @@ class Fp8GroupedGemmOpTest(TestCase):
         b_scales_tensors = []
         baseline_tensors = []
 
-        expert_offsets = torch.zeros(
-            (num_expert + 1), device=self.device, dtype=torch.int32
-        )
-
-        problem_sizes = torch.zeros(
-            (num_expert, 3), device=self.device, dtype=torch.int32
-        )
-
         if not per_act_token:
             one_scale_a = torch.randn((1, 1), device=self.device, dtype=torch.float32)
 
@@ -108,19 +103,16 @@ class Fp8GroupedGemmOpTest(TestCase):
         n_g = alignment * random.randint(1, 64)
         k_g = alignment * random.randint(1, 64)
 
+        expert_offsets_cpu = [0]
+        problem_sizes_cpu = []
+
         for g in range(num_expert):
             m_g = alignment * random.randint(1, 64)
-
-            expert_offsets[g + 1] = expert_offsets[g] + m_g
-
+            expert_offsets_cpu.append(expert_offsets_cpu[-1] + m_g)
             if swap_ab:
-                problem_sizes[g][0] = n_g
-                problem_sizes[g][1] = m_g
-                problem_sizes[g][2] = k_g
+                problem_sizes_cpu.append([n_g, m_g, k_g])
             else:
-                problem_sizes[g][0] = m_g
-                problem_sizes[g][1] = n_g
-                problem_sizes[g][2] = k_g
+                problem_sizes_cpu.append([m_g, n_g, k_g])
 
             m_a_scales = m_g if per_act_token else 1
             n_b_scales = n_g if per_out_ch else 1
@@ -149,40 +141,28 @@ class Fp8GroupedGemmOpTest(TestCase):
             baseline_g = baseline_scaled_mm(a_g, b_g, scale_a, scale_b, out_dtype, None)
             baseline_tensors.append(baseline_g)
 
-        a_tensors_stacked = torch.empty(
-            (expert_offsets[num_expert], k_g),
-            device=self.device,
-            dtype=torch.float8_e4m3fn,
+        expert_offsets = torch.tensor(
+            expert_offsets_cpu, device=self.device, dtype=torch.int32
         )
-        b_tensors_stacked = torch.empty(
-            (num_expert, n_g, k_g), device=self.device, dtype=torch.float8_e4m3fn
+        problem_sizes = torch.tensor(
+            problem_sizes_cpu, device=self.device, dtype=torch.int32
         )
+        total_m = expert_offsets_cpu[-1]
 
-        for g in range(num_expert):
-            a_tensors_stacked[expert_offsets[g] : expert_offsets[g + 1]] = a_tensors[g]
-            b_tensors_stacked[g] = b_tensors[g].t()
-
-        b_tensors_stacked = b_tensors_stacked.transpose(1, 2)
+        a_tensors_stacked = torch.cat(a_tensors, dim=0)
+        b_tensors_stacked = torch.stack([b.t() for b in b_tensors], dim=0).transpose(
+            1, 2
+        )
 
         if per_act_token:
-            a_scales_tensors_stacked = torch.empty(
-                (expert_offsets[num_expert], 1), device=self.device, dtype=torch.float32
-            )
-            for g in range(num_expert):
-                a_scales_tensors_stacked[expert_offsets[g] : expert_offsets[g + 1]] = (
-                    a_scales_tensors[g]
-                )
+            a_scales_tensors_stacked = torch.cat(a_scales_tensors, dim=0)
         else:
             a_scales_tensors_stacked = one_scale_a
 
-        b_scales_tensors_stacked = torch.empty(
-            (num_expert, n_b_scales), device=self.device, dtype=torch.float32
-        )
-        for g in range(num_expert):
-            b_scales_tensors_stacked[g] = b_scales_tensors[g]
+        b_scales_tensors_stacked = torch.cat(b_scales_tensors, dim=0)
 
         out_tensors_stacked = torch.zeros(
-            (expert_offsets[num_expert], n_g), device=self.device, dtype=out_dtype
+            (total_m, n_g), device=self.device, dtype=out_dtype
         )
 
         ab_strides = torch.full(
@@ -217,7 +197,7 @@ class Fp8GroupedGemmOpTest(TestCase):
         # Validate each group's result against the baseline
         for g in range(num_expert):
             baseline = baseline_tensors[g]
-            c = out_tensors_stacked[expert_offsets[g] : expert_offsets[g + 1]]
+            c = out_tensors_stacked[expert_offsets_cpu[g] : expert_offsets_cpu[g + 1]]
             torch.testing.assert_close(c, baseline, rtol=1e-2, atol=5e-4)
 
     def test_fp8_groupedgemm(self):

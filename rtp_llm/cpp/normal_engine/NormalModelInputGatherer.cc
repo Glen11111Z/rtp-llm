@@ -14,6 +14,7 @@
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/multimodal_processor/MultimodalInputUtils.h"
 #include "rtp_llm/cpp/normal_engine/NormalModelInputGatherer.h"
+#include "rtp_llm/cpp/normal_engine/AsyncEnv.h"
 #include "rtp_llm/cpp/normal_engine/EngramTokenHistory.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/StatusUtil.h"
@@ -24,6 +25,19 @@ namespace {
 
 bool ordinaryStreamHasBlockTable(const GenerateStreamPtr& stream) {
     return stream->curBlocksNum() > 0;
+}
+
+bool allDecodeStreamsUseMtpCacheSnapshot(const StreamGroups& stream_groups) {
+    const auto& decode_streams = stream_groups.decodeStreams();
+    if (stream_groups.totalContextBatchSize() > 0 || decode_streams.empty()) {
+        return false;
+    }
+    for (const auto& stream : decode_streams) {
+        if (!stream->hasMtpCacheSnapshot()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 size_t blockTableWidth(const StreamGroups& stream_groups, const std::vector<std::string>& tags, bool kernel) {
@@ -64,16 +78,6 @@ size_t blockTableWidth(const StreamGroups& stream_groups, const std::vector<std:
     RTP_LLM_CHECK_WITH_INFO(width <= static_cast<size_t>(std::numeric_limits<int64_t>::max()),
                             "block table width exceeds tensor dimension range");
     return width;
-}
-
-bool asyncDebugEnabled() {
-    const char* env = std::getenv("RTP_LLM_ASYNC_DEBUG");
-    return env != nullptr && std::string(env) == "1";
-}
-
-bool deviceInputEnabled() {
-    const char* env = std::getenv("RTP_LLM_DEVICE_INPUT");
-    return env != nullptr && std::string(env) == "1";
 }
 
 struct GatherModelInputContext {
@@ -220,6 +224,7 @@ void copyKvCacheBlocksToModelInput(GptModelInputs&             model_input,
 }
 
 void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
+                                           const std::vector<int>&      text_token_mask,
                                            GatherModelInputContext&    ctx,
                                            std::vector<torch::Tensor>& gathered_mm_features,
                                            std::vector<torch::Tensor>& gathered_mm_extra_input,
@@ -245,7 +250,8 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
                             stream->streamId());
 
     auto*     mm_locs_data = mm_locs.data_ptr<int32_t>();
-    const int reuse_length = stream->reuseLength();
+    const int64_t window_start = stream->reuseLength();
+    const int64_t window_end   = window_start + stream->contextLength();
     if (mm_locs.numel() > 1) {
         RTP_LLM_CHECK_WITH_INFO(std::is_sorted(mm_locs_data, mm_locs_data + mm_locs.numel()),
                                 "mm_locs must be sorted in ascending order for reuse handling");
@@ -255,16 +261,16 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
         const int64_t feature_len = mm_feature.size(0);
         const int64_t feature_loc = mm_locs_data[i];
         const int64_t feature_end = feature_loc + feature_len;
-        if (reuse_length >= feature_end) {
+        if (feature_end <= window_start || feature_loc >= window_end) {
             continue;
         }
 
-        // ViT still runs on and caches the complete image. Only the rows already
-        // represented by the reused KV prefix are omitted from this model input.
-        // This gatherer owns prefix slicing; downstream injectors receive sliced
-        // features with non-negative local locations only.
-        const int64_t token_offset    = std::max<int64_t>(reuse_length - feature_loc, 0);
-        auto          current_feature = mm_feature.slice(0, token_offset, feature_len).contiguous();
+        // ViT retains the complete image. Publish only the intersection with
+        // this execution window, including when a scheduler grant ends inside
+        // an image. Future image rows belong to a later prefill chunk.
+        const int64_t token_offset    = std::max<int64_t>(window_start - feature_loc, 0);
+        const int64_t token_end       = std::min<int64_t>(window_end - feature_loc, feature_len);
+        auto          current_feature = mm_feature.slice(0, token_offset, token_end).contiguous();
         if (!current_feature.is_cuda()) {
             host_holder.hold_host(current_feature);
             gathered_mm_features.emplace_back(current_feature.to(torch::kCUDA, /*non_blocking=*/true));
@@ -273,15 +279,15 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
         }
 
         ctx.mm_features_locs[ctx.mm_feature_index] =
-            ctx.token_idx + static_cast<int>(std::max<int64_t>(feature_loc - reuse_length, 0));
+            ctx.token_idx + static_cast<int>(std::max<int64_t>(feature_loc - window_start, 0));
         ctx.mm_features_spans[ctx.mm_feature_index * 3]     = ctx.batch_idx - ctx.total_decode_batch_size;
-        ctx.mm_features_spans[ctx.mm_feature_index * 3 + 1] = feature_loc;
-        ctx.mm_features_spans[ctx.mm_feature_index * 3 + 2] = feature_end;
+        ctx.mm_features_spans[ctx.mm_feature_index * 3 + 1] = feature_loc + token_offset;
+        ctx.mm_features_spans[ctx.mm_feature_index * 3 + 2] = feature_loc + token_end;
         ctx.mm_feature_index++;
 
         if (!mm_extra_input.empty()) {
             auto current_extra_input =
-                sliceMultimodalExtraInput(mm_extra_input[i], mm_feature, token_offset, feature_len);
+                sliceMultimodalExtraInput(mm_extra_input[i], mm_feature, token_offset, token_end);
             if (!current_extra_input.is_cuda()) {
                 host_holder.hold_host(current_extra_input);
                 gathered_mm_extra_input.emplace_back(current_extra_input.to(torch::kCUDA, /*non_blocking=*/true));
@@ -290,7 +296,9 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
             }
         }
     }
-    auto text_token_mask = stream->textTokensMask();
+    RTP_LLM_CHECK_WITH_INFO(text_token_mask.size() == static_cast<size_t>(stream->contextLength()),
+                            "text mask must match the context window for stream %ld",
+                            stream->streamId());
     memcpy(ctx.merged_text_mask + ctx.token_idx, text_token_mask.data(), text_token_mask.size() * sizeof(int));
 }
 
@@ -446,7 +454,7 @@ NormalModelInputGatherer::NormalModelInputGatherer(const NormalModelInputGathere
 
 StreamGroups::NormalDeviceStates
 NormalModelInputGatherer::prepareDeviceStateInputs(const std::list<GenerateStreamPtr>& streams) const {
-    if (!deviceInputEnabled() || streams.empty()) {
+    if (!config_.allow_device_input || !isDeviceInputSupported() || streams.empty()) {
         return {};
     }
     const bool needs_positions = needsGatherPositions(config_);
@@ -508,7 +516,8 @@ NormalModelInputGatherer::prepareDeviceStateInputs(const std::list<GenerateStrea
     return states;
 }
 
-GptModelInputs NormalModelInputGatherer::allocateModelInputBuffers(const StreamGroups& stream_groups) const {
+GptModelInputs NormalModelInputGatherer::allocateModelInputBuffers(const StreamGroups& stream_groups,
+                                                                   bool skip_host_page_tables) const {
     const size_t current_tokens_size      = stream_groups.modelExecuteTokenSize();
     const size_t total_batch_size         = stream_groups.totalModelBatchSize();
     const size_t total_decode_batch_size  = stream_groups.totalDecodeBatchSize();
@@ -553,7 +562,7 @@ GptModelInputs NormalModelInputGatherer::allocateModelInputBuffers(const StreamG
     // P2P workers reject that value because layer publication requires a finite deadline.
     model_input.request_deadline_ms = torch::empty({(int64_t)total_context_batch_size}, pinned_i64);
 
-    if (max_blocks_num || kernel_width) {
+    if (!skip_host_page_tables && (max_blocks_num || kernel_width)) {
         model_input.kv_cache_kernel_block_id = torch::zeros(
             {(int64_t)config_.kv_cache_group_nums, (int64_t)total_batch_size, (int64_t)kernel_width}, pinned_i32);
         model_input.kv_cache_block_id = torch::zeros(
@@ -630,7 +639,8 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
     const bool has_normal_snapshot = stream_groups.hasNormalDeviceStates();
     bool       use_normal_device_state = has_normal_snapshot;
     if (!has_normal_snapshot) {
-        use_normal_device_state = deviceInputEnabled() && stream_groups.totalContextBatchSize() == 0
+        use_normal_device_state = config_.allow_device_input && isDeviceInputSupported()
+                                  && stream_groups.totalContextBatchSize() == 0
                                   && stream_groups.totalDecodeBatchSize() > 0 && !ctx.need_cal_position_id;
         if (use_normal_device_state) {
             for (const auto& stream : stream_groups.decodeStreams()) {
@@ -702,17 +712,7 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
                 // fallback decode-only without position ids).
                 const StreamGroups::NormalDeviceInput* snapshot =
                     has_normal_snapshot ? &stream_groups.normalDeviceInput(stream) : nullptr;
-                const auto&             state = snapshot != nullptr ? snapshot->state : stream->getNormalAsyncDeviceState();
-                static std::atomic<int> debug_log_budget{200};
-                if (asyncDebugEnabled() && stream->hasPendingAsyncBookkeeping()
-                    && debug_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
-                    RTP_LLM_LOG_WARNING("[async-debug] gather decode snapshot: stream=%ld epoch=%lu "
-                                        "state_next_real=%d batch_idx=%d",
-                                        stream->streamId(),
-                                        state.epoch,
-                                        state.next_real_seq_len,
-                                        ctx.batch_idx);
-                }
+                const auto& state = snapshot != nullptr ? snapshot->state : stream->getNormalAsyncDeviceState();
                 normal_combo_tokens_gpu.push_back(state.last_sample_token_gpu.reshape({1}));
                 if (config_.has_engram) {
                     normal_engram_windows_gpu.push_back(state.engram_token_window_gpu);
@@ -887,7 +887,7 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
                 model_input.p2p_final_prefill.data_ptr<bool>()[prefill_batch_idx] = !stream->isMiddleChunk();
             }
             gatherMultimodalInputsForContextBatch(
-                stream, ctx, gathered_mm_features, gathered_mm_extra_input, host_holder);
+                stream, input_masks, ctx, gathered_mm_features, gathered_mm_extra_input, host_holder);
             if (model_input.record_lengths) {
                 model_input.record_lengths->q_tokens[ctx.batch_idx] = ctx.input_lengths[ctx.batch_idx];
                 model_input.record_lengths->kv_tokens_before[ctx.batch_idx] =
@@ -977,53 +977,61 @@ absl::StatusOr<torch::Tensor> NormalModelInputGatherer::gatherKvCacheKernelBlock
         return torch::Tensor{};
     }
 
-    static const auto pinned_i32  = torch::TensorOptions(torch::kInt32).pinned_memory(true);
-    auto              host_tensor = torch::zeros(
-        {(int64_t)config_.kv_cache_group_nums, (int64_t)total_batch_size, (int64_t)kernel_width}, pinned_i32);
+    torch::Tensor device_tensor;
+    if (allDecodeStreamsUseMtpCacheSnapshot(stream_groups)) {
+        const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+        device_tensor       = torch::zeros(
+            {(int64_t)config_.kv_cache_group_nums, (int64_t)total_batch_size, (int64_t)kernel_width}, cuda_i32);
+    } else {
+        static const auto pinned_i32  = torch::TensorOptions(torch::kInt32).pinned_memory(true);
+        auto              host_tensor = torch::zeros(
+            {(int64_t)config_.kv_cache_group_nums, (int64_t)total_batch_size, (int64_t)kernel_width}, pinned_i32);
 
-    const size_t per_batch_stride = kernel_width;
-    int32_t*     dst_base         = host_tensor.data_ptr<int32_t>();
+        const size_t per_batch_stride = kernel_width;
+        int32_t*     dst_base         = host_tensor.data_ptr<int32_t>();
 
-    auto fill_one_stream = [&](const GenerateStreamPtr& stream, int& batch_idx, bool decode) {
-        if (decode && stream->hasMtpCacheSnapshot()) {
-            ++batch_idx;
-            return;
-        }
-        auto current_batch_size = stream->currentBatchSize();
-        if (!ordinaryStreamHasBlockTable(stream)) {
-            batch_idx += current_batch_size;
-            return;
-        }
-        auto& kv_cache = *stream->kvCachePtr();
-        RTP_LLM_CHECK_WITH_INFO(kv_cache.groupNums() == host_tensor.size(0) && batch_idx >= 0
-                                    && static_cast<size_t>(batch_idx + current_batch_size) <= total_batch_size,
-                                "kernel block table group or batch exceeds destination");
-        for (int i = 0; i < current_batch_size; ++i) {
-            for (size_t row = 0; row < group_tags.size(); ++row) {
-                const auto& block_ids = kv_cache.cacheResource(i).blockIds(group_tags[row]);
-                RTP_LLM_CHECK_WITH_INFO(block_ids.blocksNum() * block_ids.kernelBlocksPerKvBlock() <= per_batch_stride,
-                                        "kernel block ids exceed destination row for tag=%s",
-                                        group_tags[row].c_str());
-                int32_t* dst = dst_base + (row * total_batch_size + static_cast<size_t>(batch_idx)) * per_batch_stride;
-                if (!stream->streamCacheResource().copyChunkKernelBlocks(i, group_tags[row], dst)) {
-                    const auto& kernel_blocks = block_ids.kernelBlocks();
-                    std::memcpy(dst, kernel_blocks.data(), kernel_blocks.size() * sizeof(int32_t));
-                }
+        auto fill_one_stream = [&](const GenerateStreamPtr& stream, int& batch_idx, bool decode) {
+            if (decode && stream->hasMtpCacheSnapshot()) {
+                ++batch_idx;
+                return;
             }
-            batch_idx += 1;
+            auto current_batch_size = stream->currentBatchSize();
+            if (!ordinaryStreamHasBlockTable(stream)) {
+                batch_idx += current_batch_size;
+                return;
+            }
+            auto& kv_cache = *stream->kvCachePtr();
+            RTP_LLM_CHECK_WITH_INFO(kv_cache.groupNums() == host_tensor.size(0) && batch_idx >= 0
+                                        && static_cast<size_t>(batch_idx + current_batch_size) <= total_batch_size,
+                                    "kernel block table group or batch exceeds destination");
+            for (int i = 0; i < current_batch_size; ++i) {
+                for (size_t row = 0; row < group_tags.size(); ++row) {
+                    const auto& block_ids = kv_cache.cacheResource(i).blockIds(group_tags[row]);
+                    RTP_LLM_CHECK_WITH_INFO(block_ids.blocksNum() * block_ids.kernelBlocksPerKvBlock() <= per_batch_stride,
+                                            "kernel block ids exceed destination row for tag=%s",
+                                            group_tags[row].c_str());
+                    int32_t* dst = dst_base + (row * total_batch_size + static_cast<size_t>(batch_idx)) * per_batch_stride;
+                    if (!stream->streamCacheResource().copyChunkKernelBlocks(i, group_tags[row], dst)) {
+                        const auto& kernel_blocks = block_ids.kernelBlocks();
+                        std::memcpy(dst, kernel_blocks.data(), kernel_blocks.size() * sizeof(int32_t));
+                    }
+                }
+                batch_idx += 1;
+            }
+        };
+
+        int batch_idx = 0;
+        for (const auto& stream : stream_groups.decodeStreams()) {
+            fill_one_stream(stream, batch_idx, true);
         }
-    };
+        for (const auto& stream : stream_groups.contextStreams()) {
+            fill_one_stream(stream, batch_idx, false);
+        }
+
+        device_tensor = publishInt32ToCuda(host_tensor, host_holder);
+    }
 
     int batch_idx = 0;
-    for (const auto& stream : stream_groups.decodeStreams()) {
-        fill_one_stream(stream, batch_idx, true);
-    }
-    for (const auto& stream : stream_groups.contextStreams()) {
-        fill_one_stream(stream, batch_idx, false);
-    }
-
-    auto device_tensor = publishInt32ToCuda(host_tensor, host_holder);
-    batch_idx          = 0;
     for (const auto& stream : stream_groups.decodeStreams()) {
         const auto state = stream->getMtpAsyncDeviceState();
         if (GenerateStream::hasMtpCacheSnapshot(state)) {
@@ -1100,7 +1108,8 @@ absl::StatusOr<GptModelInputs> NormalModelInputGatherer::gather(const StreamGrou
         report_mixed_mode_error(context_streams);
     }
 
-    auto model_input                  = allocateModelInputBuffers(stream_groups);
+    const bool skip_host_page_tables  = defer_page_tables && allDecodeStreamsUseMtpCacheSnapshot(stream_groups);
+    auto       model_input            = allocateModelInputBuffers(stream_groups, skip_host_page_tables);
     model_input.skip_lm_head          = prefill_only;
     const bool pure_context  = stream_groups.totalDecodeBatchSize() == 0 && stream_groups.totalContextBatchSize() > 0;
 
@@ -1149,12 +1158,13 @@ absl::StatusOr<GptModelInputs> NormalModelInputGatherer::gather(const StreamGrou
     // that representation for CP planning and cache-store metadata; the model
     // publishes the device views asynchronously immediately before use. Decode
     // keeps its device-state contract, including mixed-batch compatibility.
-    if (deviceInputEnabled() && stream_groups.totalDecodeBatchSize() > 0 && defer_token_metadata
+    const bool device_input_enabled = config_.allow_device_input && isDeviceInputSupported();
+    if (device_input_enabled && stream_groups.totalDecodeBatchSize() > 0 && defer_token_metadata
         && !defer_page_tables) {
         model_input.kv_cache_block_id        = publishInt32ToCuda(model_input.kv_cache_block_id, host_holder);
         model_input.kv_cache_kernel_block_id = publishInt32ToCuda(model_input.kv_cache_kernel_block_id, host_holder);
     }
-    if (deviceInputEnabled() && stream_groups.totalDecodeBatchSize() > 0 && !defer_token_metadata) {
+    if (device_input_enabled && stream_groups.totalDecodeBatchSize() > 0 && !defer_token_metadata) {
         publishModelInputCoreTensorsToCuda(model_input, host_holder, !defer_page_tables);
         if (stream_groups.hasNormalDeviceStates()) {
             model_input.combo_position_ids = publishInt32ToCuda(model_input.combo_position_ids, host_holder);

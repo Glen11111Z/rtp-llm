@@ -81,8 +81,8 @@ py_test(
 py_test(
     name = "full_fp8_test",
     srcs = ["full_fp8_test.py"],
-    exec_properties = {"gpu": "RTX_5000_PRO_CU13"},
-    tags = ["RTX_5000_PRO_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
     deps = ["//rtp_llm:testlib"],
 )
 

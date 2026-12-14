@@ -155,6 +155,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SEQ_SIZE_PER_BLOCK: tl.constexpr,
+    RESERVED_CACHE_BLOCK_ID: tl.constexpr = -1,
 ):
     conv_states_ptr = initial_states_ptr
     stride_conv_state_seq = stride_istate_seq
@@ -214,7 +215,9 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             )  # [BLOCK_N,]
             # load from conv_states
             prior_tokens = conv_states_base + (state_len - 1) * stride_conv_state_tok
-            mask_w = idx_feats < dim
+            mask_w = (idx_feats < dim) & (
+                init_state_block_idx != RESERVED_CACHE_BLOCK_ID
+            )
             if KERNEL_WIDTH == 2:
                 conv_states_ptrs = prior_tokens  # [BLOCK_N]
                 col0 = tl.load(conv_states_ptrs, mask_w, 0.0)
@@ -379,7 +382,11 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                 + dest_idx // SEQ_SIZE_PER_BLOCK
             ).to(tl.int64)
 
-        if write_to_block and write_page_idx >= 0:
+        if (
+            write_to_block
+            and write_page_idx >= 0
+            and write_page_idx != RESERVED_CACHE_BLOCK_ID
+        ):
             # tl.device_print("idx_seq:", idx_seq)
             # tl.device_print("stride_block_map:", stride_block_map)
             # tl.device_print("dest_idx:", dest_idx)
@@ -480,6 +487,7 @@ def causal_conv1d_fn(
     pad_slot_id: int = PAD_SLOT_ID,
     metadata: Optional[CausalConv1dMetadata] = None,
     validate_data=False,
+    reserved_cache_block_id: int = -1,
 ):
     """support varlen + continuous batching when x is 2D tensor
 
@@ -647,6 +655,7 @@ def causal_conv1d_fn(
         KERNEL_WIDTH=width,
         SILU_ACTIVATION=activation in ["silu", "swish"],
         HAS_CACHE=block_map is not None and conv_states is not None,
+        RESERVED_CACHE_BLOCK_ID=reserved_cache_block_id,
         SEQ_SIZE_PER_BLOCK=seq_size_per_block,
         IS_CONTINUOUS_BATCHING=True,
         USE_PAD_SLOT=pad_slot_id is not None,
@@ -697,6 +706,7 @@ def _causal_conv1d_update_kernel(
     NP2_STATELEN_TOTAL: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SEQ_SIZE_PER_BLOCK: tl.constexpr,
+    RESERVED_CACHE_BLOCK_ID: tl.constexpr = -1,
 ):
     # ruff: noqa: E501
     idx_seq = tl.program_id(0)
@@ -734,13 +744,15 @@ def _causal_conv1d_update_kernel(
     read_block_id = tl.load(
         block_map_ptr + idx_seq * stride_block_map + read_block_offset
     ).to(tl.int64)
+    read_valid = (read_block_id >= 0) & (read_block_id != RESERVED_CACHE_BLOCK_ID)
+    safe_read_block_id = tl.where(read_valid, read_block_id, 0)
     # STEP 1: READ init_state data
     conv_states_base = (
         conv_state_ptr
-        + (read_block_id * stride_conv_state_seq)
+        + (safe_read_block_id * stride_conv_state_seq)
         + (idx_feats * stride_conv_state_dim)
     )
-    mask_w = idx_feats < dim
+    mask_w = (idx_feats < dim) & read_valid
 
     prior_tokens = conv_states_base
     if KERNEL_WIDTH >= 2:
@@ -767,12 +779,12 @@ def _causal_conv1d_update_kernel(
     # load since idx_tokens + 1.
     conv_state_ptrs_source = (
         conv_state_ptr
-        + (read_block_id * stride_conv_state_seq)
+        + (safe_read_block_id * stride_conv_state_seq)
         + (idx_feats * stride_conv_state_dim)[None, :]
         + ((idx_tokens + 1) * stride_conv_state_tok)[:, None]
     )  # [BLOCK_M, BLOCK_N]
     mask = ((idx_tokens + 1) < state_len)[:, None] & (idx_feats < dim)[None, :]
-    conv_state = tl.load(conv_state_ptrs_source, mask, other=0.0)
+    conv_state = tl.load(conv_state_ptrs_source, mask & read_valid, other=0.0)
     # without debug barrier, the final conv_state and o is not correct
 
     VAL = state_len - 1
@@ -799,7 +811,7 @@ def _causal_conv1d_update_kernel(
             block_map_ptr + idx_seq * stride_block_map + write_block_offset
         ).to(tl.int64)
 
-        if write_block_id != -1:
+        if write_block_id >= 0 and write_block_id != RESERVED_CACHE_BLOCK_ID:
             conv_state_base = (
                 conv_state_ptr
                 + (write_block_id * stride_conv_state_seq)
@@ -968,6 +980,7 @@ def causal_conv1d_update(
     pad_slot_id: int = PAD_SLOT_ID,
     metadata=None,
     validate_data=False,
+    reserved_cache_block_id: int = -1,
 ):
     """
     x: Input tensor which can take the following shapes:
@@ -1114,6 +1127,7 @@ def causal_conv1d_update(
         NP2_STATELEN_TOTAL=np2_statelen_total,
         BLOCK_N=256,
         SEQ_SIZE_PER_BLOCK=seq_size_per_block,
+        RESERVED_CACHE_BLOCK_ID=reserved_cache_block_id,
     )
     if unsqueeze:
         out = out.squeeze(-1)

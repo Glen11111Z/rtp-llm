@@ -30,6 +30,8 @@
 #include "rtp_llm/models_py/bindings/cuda/kernels/dsv4_top_k_per_row_prefill.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/deepselect_bf16.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/deepselect_fp32.h"
+#include "rtp_llm/models_py/bindings/cuda/RegisterCommunityModelBindings.hpp"
+#include "rtp_llm/models_py/bindings/cuda/RegisterNvlinkCommBindings.hpp"
 
 using namespace rtp_llm;
 
@@ -327,53 +329,6 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
                   py::arg("k"),
                   py::arg("max_seq_len"));
 
-    // DeepGEMM remains the score producer. Consume each group before
-    // allocating the next score tile and write K512 directly into its rows.
-    rtp_ops_m.def("dsv41_submit_grouped_k512",
-                  [](py::function      score,
-                     const at::Tensor& q,
-                     const at::Tensor& q_scale,
-                     const at::Tensor& weights,
-                     at::Tensor        output,
-                     at::Tensor        workspace,
-                     const py::list&   groups,
-                     bool              deepselect) {
-                      int64_t covered = 0;
-                      for (const auto item : groups) {
-                          const auto group = py::cast<py::tuple>(item);
-                          TORCH_CHECK(group.size() == 8, "invalid grouped K512 descriptor");
-                          const auto stop = group[6].cast<int64_t>();
-                          TORCH_CHECK(stop > covered && stop <= output.size(0), "invalid grouped K512 rows");
-                          covered = stop;
-                      }
-                      TORCH_CHECK(covered == output.size(0), "grouped K512 does not cover the output");
-                      int64_t start = 0;
-                      for (const auto item : groups) {
-                          const auto group = py::cast<py::tuple>(item);
-                          const auto stop  = group[6].cast<int64_t>();
-                          const auto width = group[7].cast<int64_t>();
-                          const auto rows  = stop - start;
-                          auto logits = score(py::make_tuple(q.narrow(0, start, rows), q_scale.narrow(0, start, rows)),
-                                              py::make_tuple(group[0], group[1]),
-                                              weights.narrow(0, start, rows),
-                                              group[2],
-                                              group[3],
-                                              py::arg("max_seqlen_k")  = width,
-                                              py::arg("schedule_meta") = group[5])
-                                            .cast<at::Tensor>();
-                          const auto visible = group[4].cast<at::Tensor>();
-                          auto       target  = output.narrow(0, start, rows);
-                          if (deepselect && width % 512 == 0 && width < (1 << 23) && logits.size(1) == width
-                              && logits.stride(1) == 1 && logits.stride(0) >= width && logits.stride(0) % 512 == 0
-                              && reinterpret_cast<uintptr_t>(logits.data_ptr()) % 16 == 0
-                              && reinterpret_cast<uintptr_t>(target.data_ptr()) % 32 == 0) {
-                              deepselect_bf16_dense(logits, visible, target, true);
-                          } else {
-                              dsv41_topk_v3_finite(logits, visible, target, workspace, 512, width);
-                          }
-                          start = stop;
-                      }
-                  });
     rtp_ops_m.def("dsv41_topk_v3_finite",
                   &dsv41_topk_v3_finite,
                   "DeepSeek V4.1 FP32/BF16 TopK with selected nonfinite entries filtered",
@@ -395,6 +350,28 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
                   py::arg("reference_rows"),
                   py::arg("reference_width"),
                   py::arg("filter_finite"));
+    rtp_ops_m.def("dsa_select_topk_candidates",
+                  &dsa_select_topk_candidates,
+                  "Bounded deterministic score/global-position radix selection",
+                  py::arg("scores"),
+                  py::arg("positions"),
+                  py::arg("starts"),
+                  py::arg("ends"),
+                  py::arg("output_scores"),
+                  py::arg("output_positions"),
+                  py::arg("topk"));
+    rtp_ops_m.def("dsa_select_page_rr_candidates",
+                  &dsa_select_page_rr_candidates,
+                  "Select exact K3.1 Decode candidates from rank-major PageRR scores",
+                  py::arg("received"),
+                  py::arg("query_positions"),
+                  py::arg("output_scores"),
+                  py::arg("output_positions"),
+                  py::arg("topk"),
+                  py::arg("shards"),
+                  py::arg("shard_rank"),
+                  py::arg("page"),
+                  py::arg("start"));
 #endif  // !USE_PPU
 
     // Vendored from vLLM (csrc/sampler.cu::top_k_per_row_prefill).
@@ -439,7 +416,8 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
                   py::arg("stride0"),
                   py::arg("stride1"),
                   py::arg("top_k"),
-                  py::arg("force_radix_sort") = false);
+                  py::arg("force_radix_sort") = false,
+                  py::arg("row_indices")      = py::none());
 
     rtp_ops_m.def("indexer_k_quant_and_cache",
                   &rtp_llm::indexer_k_quant_and_cache,
@@ -470,6 +448,15 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
                   py::arg("workspace_starts"),
                   py::arg("batch_size"));
 
+    rtp_ops_m.def("cp_gather_and_upconvert_fp8_kv_cache_padded",
+                  &rtp_llm::cp_gather_and_upconvert_fp8_kv_cache_padded,
+                  "Read FP8 KV into padded BF16 rows, fusing conversion, scatter and zero fill",
+                  py::arg("src_cache"),
+                  py::arg("dst_fused"),
+                  py::arg("block_table"),
+                  py::arg("actual_lens"),
+                  py::arg("padded_lens"),
+                  py::arg("padded_starts"));
     rtp_ops_m.def("cp_gather_and_upconvert_fp8_kv_cache_v2",
                   &rtp_llm::cp_gather_and_upconvert_fp8_kv_cache_v2,
                   "Gather and upconvert FP8 KV cache to fused BF16 [total_tokens, 576] (vectorized v3)",
@@ -489,11 +476,25 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
                   py::arg("kv_cache"),
                   py::arg("slot_mapping"),
                   py::arg("kv_cache_dtype"),
-                  py::arg("scale"));
+                  py::arg("scale"),
+                  py::arg("use_ue8m0") = false);
+
+    rtp_ops_m.def("mla_decode_q_concat_cache_insert",
+                  &rtp_llm::mla_decode_q_concat_cache_insert,
+                  "BF16 MLA query concat and paged cache insertion without RoPE",
+                  py::arg("q_latent"),
+                  py::arg("q_position"),
+                  py::arg("kv_latent"),
+                  py::arg("k_position"),
+                  py::arg("q_out"),
+                  py::arg("cache"),
+                  py::arg("slot_mapping"));
 }
 
 void registerBaseCudaBindings(py::module& rtp_ops_m) {
     registerBasicCudaOps(rtp_ops_m);
+    registerCommunityModelBindings(rtp_ops_m);
+    registerNvlinkCommBindings(rtp_ops_m);
     registerSelectTopkOp(rtp_ops_m);
     registerGroupTopKOp(rtp_ops_m);
     // RtpProcessGroup is deprecated, use rtp_llm.distribute.collective_torch instead

@@ -8,12 +8,6 @@ import torch
 from rtp_llm.models_py.utils.typed_storage_view import LinearCacheConverter
 
 
-def decode_scalar_from_bytes(data: bytes, dtype: torch.dtype):
-    raw = torch.tensor(list(data), dtype=torch.uint8)
-    scalar = raw.view(dtype)[0]
-    return scalar.item()
-
-
 class LinearCacheConverterTest(TestCase):
     def setUp(self) -> None:
         if not torch.cuda.is_available():
@@ -42,18 +36,17 @@ class LinearCacheConverterTest(TestCase):
             * LinearCacheConverter.dtype_size_bytes(base_tensor.dtype)
         )
         target_item_size = LinearCacheConverter.dtype_size_bytes(view_tensor.dtype)
-        for index in torch.cartesian_prod(
-            *[torch.arange(dim, dtype=torch.int64) for dim in view_tensor.shape]
-        ):
-            logical_index = tuple(int(x) for x in index.tolist())
-            byte_offset = base_offset_bytes + storage_offset_bytes
-            for dim, idx in enumerate(logical_index):
-                byte_offset += idx * stride_bytes[dim]
-            expected = decode_scalar_from_bytes(
-                bytes(raw[byte_offset : byte_offset + target_item_size].tolist()),
-                view_tensor.dtype,
+        expected_bytes = (
+            raw.as_strided(
+                size=(*view_tensor.shape, target_item_size),
+                stride=(*stride_bytes, 1),
+                storage_offset=base_offset_bytes + storage_offset_bytes,
             )
-            self.assertEqual(view_tensor[logical_index].item(), expected)
+            .contiguous()
+            .reshape(-1)
+        )
+        actual_bytes = view_tensor.cpu().contiguous().reshape(-1).view(torch.uint8)
+        self.assertTrue(torch.equal(actual_bytes, expected_bytes))
 
     def test_gpu_linear_cache_converter(self) -> None:
         block_num = 4

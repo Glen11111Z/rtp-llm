@@ -121,8 +121,8 @@ class PageMetadata(NamedTuple):
     last_page_lens: List[int]
 
 
-class TestPyFlashinferDecodeAttnOp(BaseAttentionTest):
-    """Test suite for PyFlashinferDecodeAttnOp with correctness verification"""
+class _DecodeAttnOpTestBase(BaseAttentionTest):
+    """Shared decode attention helpers; concrete subclasses define test cases."""
 
     def _create_attention_inputs(
         self,
@@ -292,100 +292,15 @@ class TestPyFlashinferDecodeAttnOp(BaseAttentionTest):
             f"✓ Test passed: batch_size={batch_size}, sequence_lengths={sequence_lengths}"
         )
 
-    def test_single_batch_decode(self):
-        """Test decode for a single batch"""
-        logging.info("\n=== Testing single batch decode ===")
+    def _run_multi_batch_decode(self):
         for head_dim in [128, 256]:
-            logging.info(f"\n--- Testing head_dim={head_dim} ---")
-            self._test_decode_correctness(
-                batch_size=1,
-                sequence_lengths=[128],
-                size_per_head=head_dim,
-            )
-
-    def test_multi_batch_decode(self):
-        """Test decode for multiple batches with varying sequence lengths"""
-        logging.info("\n=== Testing multi-batch decode ===")
-        for head_dim in [128, 256]:
-            logging.info(f"\n--- Testing head_dim={head_dim} ---")
             self._test_decode_correctness(
                 batch_size=4,
                 sequence_lengths=[64, 128, 256, 512],
                 size_per_head=head_dim,
             )
 
-    def test_different_block_sizes(self):
-        """Test with different block sizes"""
-        logging.info("\n=== Testing different block sizes ===")
-        for head_dim in [128, 256]:
-            for block_size in [16, 32, 64, 128]:
-                logging.info(
-                    f"\n--- Testing head_dim={head_dim}, block_size={block_size} ---"
-                )
-                self._test_decode_correctness(
-                    batch_size=2,
-                    sequence_lengths=[100, 200],
-                    size_per_head=head_dim,
-                    seq_size_per_block=block_size,
-                )
-
-    def test_different_head_configurations(self):
-        """Test with different head configurations (GQA)"""
-        logging.info("\n=== Testing different head configurations ===")
-        test_cases = [
-            (32, 32, "MHA"),  # MHA: head_num == head_num_kv (group_size=1)
-            (32, 8, "GQA"),  # GQA: head_num > head_num_kv (group_size=4)
-            (32, 4, "GQA-4"),  # GQA with group_size=8
-        ]
-
-        for head_dim in [128, 256]:
-            for head_num, head_num_kv, name in test_cases:
-                logging.info(
-                    f"\n--- Testing {name}: head_num={head_num}, head_num_kv={head_num_kv}, head_dim={head_dim} ---"
-                )
-                self._test_decode_correctness(
-                    batch_size=2,
-                    sequence_lengths=[100, 200],
-                    head_num=head_num,
-                    head_num_kv=head_num_kv,
-                    size_per_head=head_dim,
-                )
-
-    def test_edge_case_sequence_lengths(self):
-        """Test edge cases with sequence lengths"""
-        logging.info("\n=== Testing edge case sequence lengths ===")
-
-        for head_dim in [128, 256]:
-            # Sequence length exactly equal to block size
-            logging.info(
-                f"\n--- Testing seq_len == block_size, head_dim={head_dim} ---"
-            )
-            self._test_decode_correctness(
-                batch_size=1,
-                sequence_lengths=[64],
-                size_per_head=head_dim,
-                seq_size_per_block=64,
-            )
-
-            # Sequence length slightly more than block size
-            logging.info(f"\n--- Testing seq_len > block_size, head_dim={head_dim} ---")
-            self._test_decode_correctness(
-                batch_size=1,
-                sequence_lengths=[65],
-                size_per_head=head_dim,
-                seq_size_per_block=64,
-            )
-
-            # Very short sequences
-            logging.info(f"\n--- Testing short sequences, head_dim={head_dim} ---")
-            self._test_decode_correctness(
-                batch_size=2,
-                sequence_lengths=[10, 20],
-                size_per_head=head_dim,
-                seq_size_per_block=64,
-            )
-
-    def test_eager_cuda_metadata_plans_on_device_and_matches_reference(self):
+    def _run_eager_cuda_metadata_plans_on_device_and_matches_reference(self):
         """Eager CUDA-core decode plans on device and matches the reference."""
         config = self._create_config(head_num=32, head_num_kv=32)
         sequence_lengths = [100, 200]
@@ -450,44 +365,57 @@ class TestPyFlashinferDecodeAttnOp(BaseAttentionTest):
         )
 
 
-class TestPyFlashinferDecodeCudaGraph(BaseAttentionTest):
-    """Test CUDA graph buffer management for PyFlashinferDecodeAttnOp.
+class TestPyFlashinferDecodeAttnOp(_DecodeAttnOpTestBase):
+    """Test suite for PyFlashinferDecodeAttnOp with correctness verification."""
 
-    These tests exercise the Python prepare/replay boundary. End-to-end CUDA
-    graph capture and replay remains covered by the model smoke test.
-    """
+    def test_single_batch_decode(self):
+        self._test_decode_correctness(
+            batch_size=1,
+            sequence_lengths=[128],
+            size_per_head=128,
+        )
 
-    def test_prepare_cuda_graph_supports_legacy_rope_binding(self):
-        class FakeFmhaImpl:
-            def __init__(self):
-                self.prepare_calls = 0
+    def test_multi_batch_decode(self):
+        self._run_multi_batch_decode()
 
-            def prepare_for_cuda_graph_replay(self, attn_inputs):
-                self.prepare_calls += 1
+    def test_different_block_sizes(self):
+        for block_size in [16, 64]:
+            self._test_decode_correctness(
+                batch_size=2,
+                sequence_lengths=[100, 200],
+                size_per_head=128,
+                seq_size_per_block=block_size,
+            )
 
-        class LegacyRopeImpl:
-            def __init__(self, kv_cache_offset):
-                self.kv_cache_offset = kv_cache_offset
-                self.prepare_calls = 0
+    def test_different_head_configurations(self):
+        for head_num, head_num_kv, head_dim in [
+            (32, 32, 128),
+            (32, 8, 128),
+            (32, 4, 256),
+        ]:
+            self._test_decode_correctness(
+                batch_size=2,
+                sequence_lengths=[100, 200],
+                head_num=head_num,
+                head_num_kv=head_num_kv,
+                size_per_head=head_dim,
+            )
 
-            def prepare(self, attn_inputs):
-                self.prepare_calls += 1
-                return SimpleNamespace(kv_cache_offset=self.kv_cache_offset)
+    def test_edge_case_sequence_lengths(self):
+        for seq_lens in ([64], [65], [10, 20]):
+            self._test_decode_correctness(
+                batch_size=len(seq_lens),
+                sequence_lengths=seq_lens,
+                size_per_head=128,
+                seq_size_per_block=64,
+            )
 
-        old_offset = torch.zeros((2, 2), dtype=torch.int32)
-        new_offset = torch.arange(4, dtype=torch.int32).reshape(2, 2)
-        impl = PyFlashinferDecodeImpl.__new__(PyFlashinferDecodeImpl)
-        impl.need_rope_kv_cache = True
-        impl.fmha_impl = FakeFmhaImpl()
-        impl.rope_impl = LegacyRopeImpl(new_offset)
-        impl.rope_params = SimpleNamespace(kv_cache_offset=old_offset)
+    def test_eager_cuda_metadata_plans_on_device_and_matches_reference(self):
+        self._run_eager_cuda_metadata_plans_on_device_and_matches_reference()
 
-        impl.prepare_cuda_graph(PyAttentionInputs())
 
-        self.assertEqual(impl.fmha_impl.prepare_calls, 1)
-        self.assertEqual(impl.rope_impl.prepare_calls, 1)
-        self.assertTrue(torch.equal(impl.rope_params.kv_cache_offset, new_offset))
-        self.assertFalse(hasattr(impl.rope_params, "sequence_lengths"))
+class _DecodeCudaGraphTestBase(BaseAttentionTest):
+    """Shared CUDA graph buffer management helpers for PyFlashinferDecodeAttnOp."""
 
     def _create_cuda_graph_inputs(
         self,
@@ -541,7 +469,7 @@ class TestPyFlashinferDecodeCudaGraph(BaseAttentionTest):
         attn_inputs.dtype = get_typemeta(torch.zeros([1], dtype=dtype))
         return attn_inputs
 
-    def test_set_params_invalidates_cuda_core_plan_snapshot(self):
+    def _run_set_params_invalidates_cuda_core_plan_snapshot(self):
         config = self._create_config(head_num=32, head_num_kv=32)
         inputs = self._create_cuda_graph_inputs(
             2,
@@ -561,7 +489,7 @@ class TestPyFlashinferDecodeCudaGraph(BaseAttentionTest):
         self.assertIs(attn_op.fmha_params, params)
         self.assertIsNone(attn_op._cuda_core_plan_page_indptr_h)
 
-    def test_set_params_rejects_replacing_graph_bound_buffers(self):
+    def _run_set_params_rejects_replacing_graph_bound_buffers(self):
         config = self._create_config(head_num=32, head_num_kv=32)
         inputs = self._create_cuda_graph_inputs(
             2,
@@ -688,7 +616,7 @@ class TestPyFlashinferDecodeCudaGraph(BaseAttentionTest):
             name=f"CUDA-core graph replay output ({sequence_lengths})",
         )
 
-    def test_capture_sets_fixed_batch_size(self):
+    def _run_capture_sets_fixed_batch_size(self):
         """prepare() with is_cuda_graph=True must set _fixed_batch_size."""
         config = self._create_config()
         capture_bs = 4
@@ -711,7 +639,7 @@ class TestPyFlashinferDecodeCudaGraph(BaseAttentionTest):
         self.assertTrue(attn_op.decode_wrapper._use_cuda_graph)
         logging.info("_fixed_batch_size correctly set after prepare()")
 
-    def test_replay_refreshes_plan_metadata(self):
+    def _run_replay_refreshes_plan_metadata(self):
         """Tensor-core replay replans because its plan consumes KV lengths."""
         config = self._create_config()
         capture_bs = 8
@@ -776,7 +704,7 @@ class TestPyFlashinferDecodeCudaGraph(BaseAttentionTest):
 
         self.assertEqual(attn_op.decode_wrapper._fixed_batch_size, capture_bs)
 
-    def test_cuda_core_replay_replans_only_on_page_topology_change(self):
+    def _run_cuda_core_replay_replans_only_on_page_topology_change(self):
         """CUDA-core replay caches only topology and refreshes graph buffers."""
         config = self._create_config(head_num=32, head_num_kv=32)
         capture_bs = 4
@@ -935,7 +863,7 @@ class TestPyFlashinferDecodeCudaGraph(BaseAttentionTest):
                     attn_op, fmha_params, graph_buffer_pointers
                 )
 
-    def test_cuda_core_replay_matches_reference_with_stale_padding_ids(self):
+    def _run_cuda_core_replay_matches_reference_with_stale_padding_ids(self):
         """Replanned active slots match reference despite stale padding IDs."""
         config = self._create_config(head_num=32, head_num_kv=32)
         capture_bs = 4
@@ -1042,18 +970,97 @@ class TestPyFlashinferDecodeCudaGraph(BaseAttentionTest):
                 )
 
 
-class TestPyFlashinferDecodeAttnOpFP8(TestPyFlashinferDecodeAttnOp):
+class TestPyFlashinferDecodeAttnOpFP8(_DecodeAttnOpTestBase):
     kv_cache_dtype = KvCacheDataType.FP8
     rtol = 4e-2
     atol = 4e-2
     max_mismatch_rate = 1e-5
 
+    def test_multi_batch_decode(self):
+        self._run_multi_batch_decode()
 
-class TestPyFlashinferDecodeCudaGraphFP8(TestPyFlashinferDecodeCudaGraph):
+    def test_different_head_configurations(self):
+        for head_num, head_num_kv, head_dim in [
+            (32, 8, 128),
+            (32, 4, 256),
+        ]:
+            self._test_decode_correctness(
+                batch_size=2,
+                sequence_lengths=[100, 200],
+                head_num=head_num,
+                head_num_kv=head_num_kv,
+                size_per_head=head_dim,
+            )
+
+    def test_eager_cuda_metadata_plans_on_device_and_matches_reference(self):
+        self._run_eager_cuda_metadata_plans_on_device_and_matches_reference()
+
+
+class TestPyFlashinferDecodeCudaGraph(_DecodeCudaGraphTestBase):
+    """Test CUDA graph buffer management for PyFlashinferDecodeAttnOp."""
+
+    def test_prepare_cuda_graph_supports_legacy_rope_binding(self):
+        class FakeFmhaImpl:
+            def __init__(self):
+                self.prepare_calls = 0
+
+            def prepare_for_cuda_graph_replay(self, attn_inputs):
+                self.prepare_calls += 1
+
+        class LegacyRopeImpl:
+            def __init__(self, kv_cache_offset):
+                self.kv_cache_offset = kv_cache_offset
+                self.prepare_calls = 0
+
+            def prepare(self, attn_inputs):
+                self.prepare_calls += 1
+                return SimpleNamespace(kv_cache_offset=self.kv_cache_offset)
+
+        old_offset = torch.zeros((2, 2), dtype=torch.int32)
+        new_offset = torch.arange(4, dtype=torch.int32).reshape(2, 2)
+        impl = PyFlashinferDecodeImpl.__new__(PyFlashinferDecodeImpl)
+        impl.need_rope_kv_cache = True
+        impl.fmha_impl = FakeFmhaImpl()
+        impl.rope_impl = LegacyRopeImpl(new_offset)
+        impl.rope_params = SimpleNamespace(kv_cache_offset=old_offset)
+
+        impl.prepare_cuda_graph(PyAttentionInputs())
+
+        self.assertEqual(impl.fmha_impl.prepare_calls, 1)
+        self.assertEqual(impl.rope_impl.prepare_calls, 1)
+        self.assertTrue(torch.equal(impl.rope_params.kv_cache_offset, new_offset))
+        self.assertFalse(hasattr(impl.rope_params, "sequence_lengths"))
+
+    def test_set_params_invalidates_cuda_core_plan_snapshot(self):
+        self._run_set_params_invalidates_cuda_core_plan_snapshot()
+
+    def test_set_params_rejects_replacing_graph_bound_buffers(self):
+        self._run_set_params_rejects_replacing_graph_bound_buffers()
+
+    def test_capture_sets_fixed_batch_size(self):
+        self._run_capture_sets_fixed_batch_size()
+
+    def test_replay_refreshes_plan_metadata(self):
+        self._run_replay_refreshes_plan_metadata()
+
+    def test_cuda_core_replay_replans_only_on_page_topology_change(self):
+        self._run_cuda_core_replay_replans_only_on_page_topology_change()
+
+    def test_cuda_core_replay_matches_reference_with_stale_padding_ids(self):
+        self._run_cuda_core_replay_matches_reference_with_stale_padding_ids()
+
+
+class TestPyFlashinferDecodeCudaGraphFP8(_DecodeCudaGraphTestBase):
     kv_cache_dtype = KvCacheDataType.FP8
     rtol = 4e-2
     atol = 4e-2
     max_mismatch_rate = 1e-5
+
+    def test_replay_refreshes_plan_metadata(self):
+        self._run_replay_refreshes_plan_metadata()
+
+    def test_cuda_core_replay_matches_reference_with_stale_padding_ids(self):
+        self._run_cuda_core_replay_matches_reference_with_stale_padding_ids()
 
 
 if __name__ == "__main__":

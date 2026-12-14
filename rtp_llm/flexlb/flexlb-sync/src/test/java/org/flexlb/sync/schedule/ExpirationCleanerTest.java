@@ -39,7 +39,7 @@ class ExpirationCleanerTest {
                 ConfigService.parse(
                         """
                 {"requestLifecycle":{"request":{"timeoutMs":60000}},
-                 "workerRegistry":{"health":{"cleanupIntervalMs":1250}}}
+                 "workerRegistry":{"health":{"cleanupIntervalMs":1250,"statusStaleAfterMs":10000}}}
                 """);
         ConfigService configService = mock(ConfigService.class);
         when(configService.loadBalanceConfig()).thenReturn(config);
@@ -68,7 +68,7 @@ class ExpirationCleanerTest {
         CacheAwareService cache = mock(CacheAwareService.class);
         WorkerStatus first = status("127.0.0.1", 8080);
         WorkerStatus second = status("127.0.0.2", 8080);
-        WorkerDirectory directory = new WorkerDirectory(registry);
+        WorkerDirectory directory = new WorkerDirectory(registry, Runnable::run);
         directory.currentOrDiscover(RoleType.PREFILL, first.getLogicalIpPort(), () -> first);
         directory.currentOrDiscover(RoleType.PREFILL, second.getLogicalIpPort(), () -> second);
 

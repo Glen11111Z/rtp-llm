@@ -66,7 +66,6 @@ class BenchmarkSmokeTest(unittest.TestCase):
                 "--transfer-concurrency=4",
                 "--transfer-descriptor-batch-size=4",
                 "--working-set-blocks=4",
-                "--device-disk-staging-block-count=4",
                 "--btc-crc-slot-count=1",
                 "--min-measured-seconds=1",
                 f"--disk-path={tmp}",

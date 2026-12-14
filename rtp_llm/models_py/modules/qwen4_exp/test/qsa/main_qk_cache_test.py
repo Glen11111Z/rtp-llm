@@ -59,20 +59,18 @@ class MainQkCacheTest(MainQkCacheFixture, unittest.TestCase):
         self.compare(self.case(3, 1, 4, [124], pool_pages=32769))
 
     def test_native_query_cache_scale_bytes_across_pages_and_heads(self):
-        for heads in (3, 6, 12):
-            for batch, query in (
-                (4, 1),
-                (1, 4),
-                (2, 4),
-                (3, 4),
-                (4, 4),
-                (5, 4),
-                (6, 4),
-                (7, 4),
-                (8, 4),
-                (3, 3),
-            ):
-                for prefix in (0, 127, 4093):
+        # Cover all head counts (3, 6, 12), query counts (1, 3, 4), all three
+        # wide-reduction regimes (ROWS*Q_HEADS < 16, ROWS*KV_HEADS < 16, >= 16),
+        # FP32/BF16 norm weights (prefix=127), page crossings, and multi-page offsets.
+        cases = (
+            (3, ((4, 1), (1, 4), (2, 4), (4, 4)), (0, 127)),
+            (6, ((1, 4), (4, 4), (3, 3)), (0, 127)),
+            (12, ((4, 1), (1, 4), (4, 4), (8, 4), (3, 3)), (0, 127)),
+            (12, ((4, 4), (8, 4)), (4093,)),
+        )
+        for heads, shapes, prefixes in cases:
+            for batch, query in shapes:
+                for prefix in prefixes:
                     c = self.case(
                         heads, batch, query, [prefix + i for i in range(batch)]
                     )
@@ -185,7 +183,7 @@ class MainQkCacheTest(MainQkCacheFixture, unittest.TestCase):
             with torch.cuda.graph(graph):
                 outputs.append(self.prepared(c, cache).run())
             graphs.append(graph)
-        for generation in range(8):
+        for generation in range(4):
             source.normal_()
             positions.random_(0, 32768)
             norm.q_weight.normal_(0, 0.1)

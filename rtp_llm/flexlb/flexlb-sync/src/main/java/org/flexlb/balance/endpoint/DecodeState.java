@@ -36,6 +36,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
+import org.flexlb.balance.AdmissionVersion;
+
 
 /**
  * Resource ledger for one Decode generation. All mutations share admissionLock.
@@ -110,7 +112,7 @@ final class DecodeState {
     private final ReentrantLock admissionLock = new ReentrantLock();
 
     /** Monotonic diagnostic generation for the layered admission projection. */
-    private final AtomicLong admissionVersion = new AtomicLong();
+    private final AdmissionVersion admissionVersion = new AdmissionVersion();
 
     /**
      * Generation-local, non-authoritative cache for bulk routing traversal.
@@ -238,14 +240,16 @@ final class DecodeState {
 
     // Dispatch: queue membership, permit acquisition, handoff and rollback.
 
-    boolean markQueued(ReservationHandle reservation) {
+    boolean markQueued(
+            ReservationHandle reservation) {
         if (reservation == null) {
             throw new IllegalArgumentException(
                     "Decode reservation is required for queued transition");
         }
         admissionLock.lock();
         try {
-            if (reservation.endpointGenerationId() != status.getGenerationId()) {
+            if (reservation.endpointGenerationId()
+                    != status.getGenerationId()) {
                 return false;
             }
             String requestId = reservation.requestId();
@@ -260,7 +264,7 @@ final class DecodeState {
             // Re-queueing begins a new dispatch round. Invalidate any
             // pre-delivery lease before publishing that transition.
             removeEngineDispatchPermitLocked(requestId);
-            admissionVersion.incrementAndGet();
+            admissionVersion.advance();
         } finally {
             admissionLock.unlock();
         }
@@ -319,7 +323,7 @@ final class DecodeState {
                 return new DispatchResult(EngineDispatchPermitTransferStatus.OWNERSHIP_LOST, false);
             }
             removeEngineDispatchPermitLocked(permit.requestId);
-            admissionVersion.incrementAndGet();
+            admissionVersion.advance();
             return new DispatchResult(EngineDispatchPermitTransferStatus.TRANSFERRED, true);
         } finally {
             admissionLock.unlock();
@@ -348,7 +352,8 @@ final class DecodeState {
         try {
             if (victims == null
                     || victims.isEmpty()
-                    || !requestIdAvailableForReservationLocked(incomingRequestId)) {
+                    || !requestIdAvailableForReservationLocked(incomingRequestId)
+                    || queuedPlacementIsFullLocked(kvTokens, kvBudgetTokens, capacity )) {
                 return false;
             }
             Set<String> uniqueVictims = new HashSet<>(victims.size());
@@ -370,7 +375,7 @@ final class DecodeState {
                         || permit != null) {
                     return false;
                 }
-                released = released.plus(held.capacityRelease());
+                released = released.plus(held.capacityRelease(false ));
             }
             if (projectedEvictionCapacityFitsLocked(
                     capacity, kvTokens, kvBudgetTokens, CapacityRelease.NONE)) {
@@ -485,14 +490,15 @@ final class DecodeState {
                 } else {
                     return PreemptionBeginResult.VICTIM_GONE;
                 }
-                released = released.plus(request.capacityRelease());
+                released = released.plus(request.capacityRelease(request.confirmed()
+                        && reportsRunning(status.committedWorkerStatus().fields(), victimId) ));
             }
-            if (projectedEvictionCapacityFitsLocked(
-                    capacity, incomingKvTokens, incomingKvBudgetTokens, CapacityRelease.NONE)) {
+            CapacityUsage usage = dispatchCapacityUsage(status.committedWorkerStatus().fields()); if (capacity.evaluate(
+                    usage, incomingKvTokens, incomingKvBudgetTokens).fits()) {
                 return PreemptionBeginResult.INFEASIBLE;
             }
-            if (!projectedEvictionCapacityFitsLocked(
-                    capacity, incomingKvTokens, incomingKvBudgetTokens, released)) {
+            if (!capacity.evaluate(
+                    usage, incomingKvTokens, incomingKvBudgetTokens, released).fits( )) {
                 return PreemptionBeginResult.INFEASIBLE;
             }
 
@@ -551,7 +557,7 @@ final class DecodeState {
                 }
                 throw installationFailure;
             }
-            admissionVersion.incrementAndGet();
+            admissionVersion.advance();
             return PreemptionBeginResult.SUCCESS;
         } finally {
             admissionLock.unlock();
@@ -573,7 +579,7 @@ final class DecodeState {
                     return false;
                 }
                 claim.phase = update.phase();
-                admissionVersion.incrementAndGet();
+                admissionVersion.advance();
                 return true;
             }
             ReservationHandle victim = update.reservation();
@@ -609,12 +615,14 @@ final class DecodeState {
             if (attempt == null) {
                 return false;
             }
-            if (decision == PreemptionDecision.COMMIT) {
+            if (decision != PreemptionDecision.ABORT) {
                 DecodeRequestState incoming = shadowReservation(attempt.incomingRequestId);
                 if (incoming == null
                         || incoming.reservationToken() != attempt.incomingReservationToken
                         || !attempt.remainingVictims.isEmpty()) {
-                    return false;
+                    return false; }
+                if (decision == PreemptionDecision.RELEASE_CAPACITY) {
+                    releaseLocked(attempt.incomingRequestId) ;
                 }
             } else {
                 releaseLocked(attempt.incomingRequestId);
@@ -627,7 +635,7 @@ final class DecodeState {
                 }
             }
             preemptionAttempts.remove(attemptToken);
-            admissionVersion.incrementAndGet();
+            admissionVersion.advance();
             return true;
         } finally {
             admissionLock.unlock();
@@ -693,12 +701,10 @@ final class DecodeState {
         try {
             for (DecodeRequestState reservation : decodeRequests.values()) {
                 DispatchLease permit = reservation.dispatchPermit();
-                if (permit != null) {
-                    permit.retiredByEndpoint = true;
-                }
+                if (permit != null) { permit.retiredByEndpoint = true; }
             }
             List<ReservationHandle> retired = retireGenerationOwnershipLocked();
-            admissionVersion.incrementAndGet();
+            admissionVersion.advance();
             return retired;
         } finally {
             admissionLock.unlock();
@@ -752,7 +758,7 @@ final class DecodeState {
                     || trackedPurged > 0
                     || expiredWaitingRequestsRemoved
                     || settledTerminalRecordsPurged) {
-                admissionVersion.incrementAndGet();
+                admissionVersion.advance();
             }
             capacityChanged = evicted > 0 || trackedPurged > 0 || settledTerminalRecordsPurged;
         } finally {
@@ -776,12 +782,14 @@ final class DecodeState {
             }
             DecodeRoutingView routing = routingViewLocked();
             long[] requests = new long[PriorityNormalizer.MAX_PRIORITY + 1];
+            long[] running = new long[requests.length];
             long[] requiredKv = new long[PriorityNormalizer.MAX_PRIORITY + 1];
             long[] kvBudget = new long[PriorityNormalizer.MAX_PRIORITY + 1];
             long[] engineRequests = new long[PriorityNormalizer.MAX_PRIORITY + 1];
             long[] engineRequiredKv = new long[PriorityNormalizer.MAX_PRIORITY + 1];
             long[] engineKvBudget = new long[PriorityNormalizer.MAX_PRIORITY + 1];
-            for (DecodeRequestState task : decodeRequests.values()) {
+            for (var entry : decodeRequests.entrySet()) {
+                DecodeRequestState task = entry.getValue();
                 if (!task.countsTowardCapacity()) {
                     continue;
                 }
@@ -790,6 +798,7 @@ final class DecodeState {
                                 ? task.priority()
                                 : 0;
                 requests[priority]++;
+                if (task.confirmed() && reportsRunning(routing.workerStatus().fields(), entry.getKey())) { running[priority]++; }
                 long requiredTokens =
                         task.confirmed() ? task.kvTokens() : task.releasableKvTokens();
                 long budgetTokens = task.confirmed() ? task.kvTokens() : task.kvBudgetTokens();
@@ -813,14 +822,14 @@ final class DecodeState {
                         requests[priority] == 0
                                 ? CapacityRelease.NONE
                                 : new CapacityRelease(
-                                        requests[priority],
+                                        requests[priority], running[priority],
                                         requiredKv[priority],
                                         kvBudget[priority]);
                 engineOccupancy[priority] =
                         engineRequests[priority] == 0
                                 ? CapacityRelease.NONE
                                 : new CapacityRelease(
-                                        engineRequests[priority],
+                                        engineRequests[priority], running[priority],
                                         engineRequiredKv[priority],
                                         engineKvBudget[priority]);
             }
@@ -843,7 +852,7 @@ final class DecodeState {
     LayeredAdmissionView resourceSnapshot() {
         admissionLock.lock();
         try {
-            Map<String, DecodeRequestView> reserved = new HashMap<>(reservedRequestCount.get());
+            DecodeRoutingView routing = routingViewLocked(); Map<String, DecodeRequestView> reserved = new HashMap<>(reservedRequestCount.get());
             List<DecodeRequestView> confirmed =
                     new java.util.ArrayList<>(Math.max(0, confirmedEngineOwnedCount));
             decodeRequests.forEach(
@@ -863,7 +872,8 @@ final class DecodeState {
                                             task.priorityKnown(),
                                             task.reservationToken(),
                                             false,
-                                            protectedRequest));
+                                            protectedRequest,
+                            reportsRunning(routing.workerStatus().fields(), requestId) ));
                         } else {
                             reserved.put(
                                     requestId,
@@ -882,7 +892,7 @@ final class DecodeState {
                         }
                     });
             return new LayeredAdmissionView(
-                    routingViewLocked(),
+                    routing,
                     Map.copyOf(reserved),
                     List.copyOf(confirmed),
                     queuedPhaseCount.get(),
@@ -902,7 +912,7 @@ final class DecodeState {
     }
 
     DecodeRoutingView routingViewSnapshot(String address) {
-        long version = admissionVersion.get();
+        long version = admissionVersion.current();
         WorkerStatus status = this.status;
         WorkerStatus.TopologySnapshot topology = status.topologySnapshot();
         DecodeRoutingView cached = routingViewCache;
@@ -911,14 +921,16 @@ final class DecodeState {
         }
         admissionLock.lock();
         try {
-            WorkerStatus.CommittedWorkerStatus committed = status.committedWorkerStatus();
+            WorkerStatus.CommittedWorkerStatus committed =
+                    status.committedWorkerStatus();
             topology = status.topologySnapshot();
-            version = admissionVersion.get();
+            version = admissionVersion.current();
             cached = routingViewCache;
             if (routingViewMatches(cached, address, version, topology)) {
                 return cached;
             }
-            DecodeRoutingView routing = routingViewLocked(address, topology, committed, version);
+            DecodeRoutingView routing = routingViewLocked(
+                    address, topology, committed, version);
             routingViewCache = routing;
             return routing;
         } finally {
@@ -927,7 +939,7 @@ final class DecodeState {
     }
 
     long placementVersion() {
-        return admissionVersion.get();
+        return admissionVersion.current();
     }
 
     long realKvAvailable() {
@@ -1008,7 +1020,7 @@ final class DecodeState {
         reservedRequestCount.incrementAndGet();
         inputKvReservedTotal.addAndGet(kvTokens);
         inputAndMaxOutputKvReservedTotal.addAndGet(kvBudgetTokens);
-        admissionVersion.incrementAndGet();
+        admissionVersion.advance();
         return handle;
     }
 
@@ -1034,7 +1046,7 @@ final class DecodeState {
     private boolean queuedPlacementIsFullLocked(
             long requiredKvTokens, long kvBudgetTokens, AdmissionCapacity capacity) {
         return !capacity.evaluate(
-                        routingViewLocked().placementUsage(), requiredKvTokens, kvBudgetTokens)
+                        dispatchCapacityUsage(status.committedWorkerStatus().fields() ), requiredKvTokens, kvBudgetTokens)
                 .fits();
     }
 
@@ -1044,7 +1056,7 @@ final class DecodeState {
                 status.getIpPort(),
                 status.topologySnapshot(),
                 status.committedWorkerStatus(),
-                admissionVersion.get());
+                admissionVersion.current());
     }
 
     private DecodeRoutingView routingViewLocked(
@@ -1073,7 +1085,7 @@ final class DecodeState {
         CapacityUsage placementUsage =
                 new CapacityUsage(
                         totalLoad,
-                        Math.max(0L, fields.totalKvCacheTokens()),
+                        reportedRunningStreams(fields), Math.max(0L, fields.totalKvCacheTokens()),
                         Math.max(0L, fields.availableKvCacheTokens()),
                         placementInputKv,
                         used);
@@ -1105,7 +1117,7 @@ final class DecodeState {
                         heldRequiredKv);
         return new CapacityUsage(
                 getEngineLoad() + Math.max(0, activeEngineDispatchPermitCount),
-                Math.max(0L, fields.totalKvCacheTokens()),
+                reportedRunningStreams(fields), Math.max(0L, fields.totalKvCacheTokens()),
                 Math.max(0L, fields.availableKvCacheTokens()),
                 dispatchInputKv,
                 engineFacingKvUsed(fields));
@@ -1179,7 +1191,7 @@ final class DecodeState {
                 && !decodeRequests.containsKey(requestId)) {
             rememberSettledLocked(requestId, System.currentTimeMillis());
         }
-        admissionVersion.incrementAndGet();
+        admissionVersion.advance();
         return true;
     }
 
@@ -1233,7 +1245,7 @@ final class DecodeState {
             releaseHeldKv(claim);
             removePreemptionClaimLocked(victim.requestId(), claim);
         }
-        admissionVersion.incrementAndGet();
+        admissionVersion.advance();
     }
 
     private PreemptionClaim exactPreemptionClaimLocked(
@@ -1412,7 +1424,7 @@ final class DecodeState {
             return ReservationReleaseResult.STALE;
         }
         if (settleAuthoritativeTerminalLocked(reservation, true, System.currentTimeMillis())) {
-            admissionVersion.incrementAndGet();
+            admissionVersion.advance();
         }
         return ReservationReleaseResult.RELEASED;
     }
@@ -1457,7 +1469,7 @@ final class DecodeState {
             attempt.remainingVictims.remove(requestId, reservation);
         }
         rememberSettledLocked(requestId, System.currentTimeMillis());
-        admissionVersion.incrementAndGet();
+        admissionVersion.advance();
         return true;
     }
 
@@ -1592,7 +1604,7 @@ final class DecodeState {
         // Use a history-only entry, so no old exact token remains live.
         decodeRequests.remove(requestId, state);
         rememberSettledLocked(requestId, System.currentTimeMillis());
-        admissionVersion.incrementAndGet();
+        admissionVersion.advance();
         return true;
     }
 
@@ -1613,7 +1625,7 @@ final class DecodeState {
         activeEngineDispatchPermitCount++;
         engineDispatchPermitRequiredKvReservedTotal.addAndGet(reservation.kvTokens());
         engineDispatchPermitKvBudgetReservedTotal.addAndGet(reservation.kvBudgetTokens());
-        admissionVersion.incrementAndGet();
+        admissionVersion.advance();
         return permit;
     }
 
@@ -1638,7 +1650,7 @@ final class DecodeState {
                     || !permit.reservation.queued()
                     || permit.reservation.preemptionClaim != null) {
                 removeEngineDispatchPermitLocked(permit.requestId);
-                admissionVersion.incrementAndGet();
+                admissionVersion.advance();
                 transferStatus = EngineDispatchPermitTransferStatus.OWNERSHIP_LOST;
             } else {
                 removeEngineDispatchPermitLocked(permit.requestId);
@@ -1647,7 +1659,7 @@ final class DecodeState {
                 removeQueuedPhaseLocked(permit.requestId, permit.reservation);
                 permit.reservation.engineLifecycleOwned = true;
                 clearReturnedPreemptionAttemptLocked(permit.reservation);
-                admissionVersion.incrementAndGet();
+                admissionVersion.advance();
                 transferStatus = EngineDispatchPermitTransferStatus.TRANSFERRED;
             }
             capacityIncreased = engineDispatchHardGateUsageLocked() < usageBefore;
@@ -1706,18 +1718,23 @@ final class DecodeState {
         if (attempt == null) {
             return false;
         }
-        for (ReservationHandle victim : attempt.remainingVictims.values()) {
+        for (ReservationHandle victim
+                : attempt.remainingVictims.values()) {
             String victimId = victim.requestId();
-            PreemptionClaim claim = exactPreemptionClaimLocked(attemptToken, victim);
+            PreemptionClaim claim = exactPreemptionClaimLocked(
+                    attemptToken, victim);
             if (claim == null
-                    || !claim.phase.canTransitionTo(PreemptionCancelPhase.CANCEL_IN_FLIGHT)) {
+                    || !claim.phase.canTransitionTo(
+                            PreemptionCancelPhase.CANCEL_IN_FLIGHT)) {
                 return false;
             }
         }
-        for (ReservationHandle victim : attempt.remainingVictims.values()) {
-            preemptionClaim(victim.requestId()).phase = PreemptionCancelPhase.CANCEL_IN_FLIGHT;
+        for (ReservationHandle victim
+                : attempt.remainingVictims.values()) {
+            preemptionClaim(victim.requestId()).phase =
+                    PreemptionCancelPhase.CANCEL_IN_FLIGHT;
         }
-        admissionVersion.incrementAndGet();
+        admissionVersion.advance();
         return true;
     }
 
@@ -1726,20 +1743,17 @@ final class DecodeState {
         return state == null ? null : state.preemptionClaim;
     }
 
-    private boolean observeVictimLocked(
-            ReservationHandle victim, PreemptionClaim claim, PreemptionUpdate.Kind evidence) {
+    private boolean observeVictimLocked(ReservationHandle victim, PreemptionClaim claim,
+                                        PreemptionUpdate.Kind evidence) {
         boolean finished = evidence == PreemptionUpdate.Kind.FINISHED;
-        if (finished
-                ? !claim.phase.requiresOrdinaryReconciliation()
-                : claim.phase != PreemptionCancelPhase.NOT_FOUND_STALE) {
-            return false;
-        }
+        if (finished ? !claim.phase.requiresOrdinaryReconciliation()
+                : claim.phase != PreemptionCancelPhase.NOT_FOUND_STALE) { return false; }
         releaseHeldKv(claim);
         removePreemptionClaimLocked(victim.requestId(), claim);
         if (finished) {
             settleAuthoritativeTerminalLocked(victim, false, System.currentTimeMillis());
         }
-        admissionVersion.incrementAndGet();
+        admissionVersion.advance();
         return true;
     }
 
@@ -1747,7 +1761,7 @@ final class DecodeState {
         DecodeRequestState removed = shadowReservation(requestId);
         boolean changed = removeShadowExactLocked(requestId, removed);
         if (changed) {
-            admissionVersion.incrementAndGet();
+            admissionVersion.advance();
         }
         return changed;
     }
@@ -1755,7 +1769,7 @@ final class DecodeState {
     private List<WorkerStatusFact> doCalibrate(
             WorkerStatus.EngineObservation engine,
             Map<String, WorkerStatus.TaskObservation> finishedTasks) {
-        admissionVersion.incrementAndGet();
+        admissionVersion.advance();
         List<WorkerStatusFact> facts = new ArrayList<>();
 
         // Build one authoritative Decode view. Claimed victims that merely
@@ -1769,13 +1783,15 @@ final class DecodeState {
             terminalNow.add(task.requestId());
         }
         int actualConfirmed = 0;
+        int runningTasks = 0;
         int retainedConfirmed = 0;
         long now = System.currentTimeMillis();
         for (WorkerStatus.TaskObservation task : engine.runningTaskList().values()) {
             TaskPhase phase = task.phase();
             String requestId = task.requestId();
-            DecodeRequestState current = requestState(requestId);
-            if (terminalNow.contains(requestId) || current != null && current.settledAtMs != 0L) {
+            if (terminalNow.contains(requestId)) { continue; }
+            if (phase == TaskPhase.RUNNING) { runningTasks++; } DecodeRequestState current = requestState(requestId);
+            if ( current != null && current.settledAtMs != 0L) {
                 continue;
             }
             // Membership, allocation/running evidence and terminal evidence are distinct.
@@ -1901,7 +1917,8 @@ final class DecodeState {
                 rememberSettledLocked(requestId, now);
             }
         }
-        this.confirmedEngineOwnedCount =
+        this.reportedRunningTasks = runningTasks;
+        this. confirmedEngineOwnedCount =
                 actualConfirmed + retainedConfirmed + syntheticallyHeldSlots;
 
         return facts;
@@ -1980,10 +1997,15 @@ final class DecodeState {
     }
 
     private static boolean placementCapacityImproved(
-            DecodeRoutingView before, DecodeRoutingView after) {
-        return after.engineLoad() < before.engineLoad()
-                || after.realKvAvailable() > before.realKvAvailable()
-                || after.realKvUsed() < before.realKvUsed();
+            DecodeRoutingView before,
+            DecodeRoutingView after) {
+        CapacityUsage previous = before.dispatchUsage();
+        CapacityUsage current = after.dispatchUsage();
+        return current.occupiedRequests() < previous.occupiedRequests()
+                || current.runningStreams() < previous.runningStreams()
+                || current.availableKvAfterReservations() > previous.availableKvAfterReservations()
+                || current.kvBudgetUsedTokens() < previous.kvBudgetUsedTokens()
+                || current.totalKvTokens() > previous.totalKvTokens();
     }
 
     private List<ReservationHandle> retireGenerationOwnershipLocked() {
@@ -2031,7 +2053,7 @@ final class DecodeState {
         inputAndMaxOutputKvReservedTotal.set(0L);
         confirmedEngineOwnedCount = 0;
 
-        queuedPhaseCount.set(0);
+        reportedRunningTasks = 0; queuedPhaseCount.set(0);
         queuedInputKvReservedTotal.set(0L);
         queuedInputAndMaxOutputKvReservedTotal.set(0L);
 
@@ -2074,7 +2096,7 @@ final class DecodeState {
 
     private boolean isCurrentAdmissionSummary(DecodeEndpoint.AdmissionSummary summary) {
         return summary != null
-                && summary.routing().admissionVersion() == admissionVersion.get()
+                && summary.routing().admissionVersion() == admissionVersion.current()
                 && summary.routing().workerStatus() == status.committedWorkerStatus()
                 && summary.routing().topology() == status.topologySnapshot();
     }
@@ -2126,7 +2148,11 @@ final class DecodeState {
             this.requestId = requestId;
             this.reservation = reservation;
         }
-    }
+    
+ReservationHandle handle(long generationId) {
+            return new ReservationHandle(generationId, requestId, reservation.reservationToken());
+        }
+}
 
     private enum ClaimOwner {
         SHADOW_IN_FLIGHT,
@@ -2383,5 +2409,52 @@ final class DecodeState {
         void stopCountingTowardCapacity() {
             phase = null;
         }
+    
+CapacityRelease capacityRelease(boolean reportedRunning) {
+            return new CapacityRelease(1L, reportedRunning ? 1L : 0L, kvTokens, kvBudgetTokens);
+        }
+}
+
+private static boolean reportsRunning(WorkerStatus.EngineObservation fields, String requestId) {
+        var task = fields.runningTaskList().get(requestId);
+        return task != null && task.phase() == TaskPhase.RUNNING;
     }
+
+private long reportedRunningStreams(WorkerStatus.EngineObservation fields) {
+        return Math.max(reportedRunningTasks, fields.runningQueryLen());
+    }
+
+DispatchLease reserveForDispatch(String requestId, long hardKv, long expectedKv, int priority,
+                                     AdmissionCapacity capacity, long expectedVersion) {
+        admissionLock.lock();
+        try {
+            if (!admissionVersion.accepts(expectedVersion) || !requestIdAvailableForReservationLocked(requestId)
+                    || queuedPlacementIsFullLocked(hardKv, expectedKv, capacity)) {
+                return null;
+            }
+            reserveLocked(requestId, hardKv, expectedKv, priority);
+            DecodeRequestState reservation = shadowReservation(requestId);
+            addQueuedPhaseLocked(requestId, reservation);
+            return installEngineDispatchPermitLocked(requestId, reservation);
+        } finally {
+            admissionLock.unlock();
+        }
+    }
+
+ReservationHandle reserve(String requestId, long hardKv, long expectedKv, int priority,
+                              boolean queued, AdmissionCapacity capacity, long expectedVersion) {
+        admissionLock.lock();
+        try {
+            if (!admissionVersion.accepts(expectedVersion)) { return null; }
+            if (!requestIdAvailableForReservationLocked(requestId)) { return null; }
+            if (capacity != null && queuedPlacementIsFullLocked(hardKv, expectedKv, capacity)) { return null; }
+            ReservationHandle reservation = reserveLocked(requestId, hardKv, expectedKv, priority);
+            if (queued) { addQueuedPhaseLocked(requestId, shadowReservation(requestId)); }
+            return reservation;
+        } finally {
+            admissionLock.unlock();
+        }
+    }
+
+private volatile int reportedRunningTasks;
 }

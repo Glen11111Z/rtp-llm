@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 from unittest import TestCase, main
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -98,6 +99,75 @@ class DeepepNormalRouterHookTest(TestCase):
 
         with self.assertRaisesRegex(ValueError, "must return"):
             router.prepare(a1, None, None, topk_weights, topk_ids)
+
+    def test_first_dispatch_syncs_process_group_once_before_dispatch(self):
+        router, buffer = self._new_router(_TupleDispatchRouter, torch.int8)
+        group = object()
+        router.deepep_buffer_wrapper = SimpleNamespace(buffer=buffer, group=group)
+
+        events = []
+        orig_layout = buffer.get_dispatch_layout
+        orig_dispatch = buffer.dispatch
+
+        def record_layout(topk_ids, expert_num):
+            events.append(("layout",))
+            return orig_layout(topk_ids, expert_num)
+
+        def record_dispatch(*args, **kwargs):
+            events.append(("dispatch",))
+            return orig_dispatch(*args, **kwargs)
+
+        def record_barrier(group=None, **kwargs):
+            del kwargs
+            events.append(("barrier", group))
+
+        buffer.get_dispatch_layout = record_layout
+        buffer.dispatch = record_dispatch
+
+        a1 = torch.randn((3, 4), dtype=torch.bfloat16)
+        topk_ids = torch.zeros((3, 1), dtype=torch.int64)
+        topk_weights = torch.ones((3, 1), dtype=torch.float32)
+
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(torch.distributed, "barrier", side_effect=record_barrier),
+        ):
+            router.prepare(a1, None, None, topk_weights, topk_ids)
+            router.prepare(a1, None, None, topk_weights, topk_ids)
+
+        self.assertTrue(router._first_dispatch_synced)
+        self.assertEqual(
+            events,
+            [
+                ("barrier", group),
+                ("layout",),
+                ("dispatch",),
+                ("layout",),
+                ("dispatch",),
+            ],
+        )
+
+    def test_first_dispatch_skips_barrier_during_stream_capture(self):
+        router, buffer = self._new_router(_TupleDispatchRouter, torch.int8)
+        group = object()
+        router.deepep_buffer_wrapper = SimpleNamespace(buffer=buffer, group=group)
+
+        a1 = torch.randn((3, 4), dtype=torch.bfloat16)
+        topk_ids = torch.zeros((3, 1), dtype=torch.int64)
+        topk_weights = torch.ones((3, 1), dtype=torch.float32)
+
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(torch.distributed, "barrier", Mock()) as barrier,
+        ):
+            router.prepare(a1, None, None, topk_weights, topk_ids)
+
+        barrier.assert_not_called()
+        self.assertFalse(router._first_dispatch_synced)
 
 
 if __name__ == "__main__":

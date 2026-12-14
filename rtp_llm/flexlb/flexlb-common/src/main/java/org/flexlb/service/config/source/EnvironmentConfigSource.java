@@ -42,7 +42,7 @@ final class EnvironmentConfigSource implements ConfigSource {
         String rawFlexlbConfig = load();
         return rawFlexlbConfig == null
                 ? new NormalizedConfig(
-                        null, modelServiceConfigContent, ConfigSchemaVersion.V0_COMPATIBILITY)
+                        null, modelServiceConfigContent, ConfigSchemaVersion.STANDARD)
                 : normalize(rawFlexlbConfig);
     }
 

@@ -175,6 +175,7 @@ class EngineRemoteCacheTest(unittest.TestCase):
     def make_engine(self):
         config = VitConfig()
         config.use_local_preprocess = True
+        config.disable_access_log = True
         config.mm_cache_gpu_max_bytes = 0
         config.mm_cache_cpu_max_bytes = 1024
         config.mm_hash_key_cache_max_bytes = 4096
@@ -283,6 +284,7 @@ class EngineRemoteCacheTest(unittest.TestCase):
     def test_disabled_never_constructs_optional_client(self):
         config = VitConfig()
         config.use_local_preprocess = True
+        config.disable_access_log = True
         config.mm_cache_gpu_max_bytes = 0
         config.mm_cache_cpu_max_bytes = 0
         config.mm_hash_key_cache_max_bytes = 0

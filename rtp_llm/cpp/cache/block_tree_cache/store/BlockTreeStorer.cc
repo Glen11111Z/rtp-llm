@@ -103,9 +103,12 @@ std::vector<StorageBlockHandle> BlockTreeStorer::deviceHandles(const std::vector
         if (!resource.hasCompleteDeviceValue()) {
             continue;
         }
-        const auto& tags = tree_->groupSets()[gid]->groupTags();
-        for (size_t i = 0; i < tags.size(); ++i) {
-            handles.push_back({tags[i], resource.device_blocks[i]});
+        const auto& members = tree_->groupSets()[gid]->members();
+        for (size_t i = 0; i < members.size(); ++i) {
+            if (members[i].second.empty()) {
+                continue;
+            }
+            handles.push_back({members[i].first.tag, resource.device_blocks[i]});
         }
     }
     return handles;

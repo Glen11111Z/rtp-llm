@@ -204,8 +204,8 @@ cc_test(
         "//rtp_llm/cpp/cache/test:block_pool_test_helper",
     ],
     env = {},
-    exec_properties = {"gpu": "H20_CU13"},
-    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
 )
 
 cc_test(
@@ -219,8 +219,8 @@ cc_test(
         "//rtp_llm/cpp/cache/test:block_pool_test_helper",
     ],
     env = {},
-    exec_properties = {"gpu": "H20_CU13"},
-    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
 )
 
 cc_test(
@@ -234,8 +234,8 @@ cc_test(
         "//rtp_llm/cpp/cache/test:block_pool_test_helper",
     ],
     env = {},
-    exec_properties = {"gpu": "H20_CU13"},
-    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
 )
 
 cc_test(

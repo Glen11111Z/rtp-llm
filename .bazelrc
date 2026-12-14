@@ -10,6 +10,10 @@ build --cxxopt="-std=c++17" --copt="-DGTEST_USE_OWN_TR1_TUPLE=0" --copt="-DEIGEN
 build -c opt
 build --copt -O2
 build --copt -g --strip=never
+# Compress linked DWARF debug sections with zlib (CI binutils 2.40 lacks zstd).
+# Link-time only: crosstool_wrapper_driver_{is_not_gcc,rocm}.tpl parse `-g` via
+# ArgumentParser prefix match, so `-gz=zlib` in copts/cxxopts drops `-g` on -x cuda/-x rocm.
+build --linkopt=-Wl,--compress-debug-sections=zlib
 build --copt -Wall
 build --copt -Werror
 build --copt -Wno-unknown-pragmas # omp
@@ -433,8 +437,6 @@ test:ppu --test_env PPU_HOME="/usr/local/PPU_SDK/"
 test:ppu --test_env PATH="/opt/conda312/bin:/usr/local/PPU_SDK/ppu-smi/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 test:ppu --test_env LD_LIBRARY_PATH="/opt/conda310/lib/:/opt/conda312/lib:/usr/local/PPU_SDK/pccl/nccl_wrapper/lib:/usr/local/PPU_SDK/pccl/lib:/usr/local/PPU_SDK/lib/:/usr/local/cuda/lib64:/usr/local/PPU_SDK/sailSHMEM/lib"
 test:ppu --test_env SKIP_DISTRIBUTED_TEST=1
-# fastsafetensors pread on PPU NAS is 2-4x slower than scratch; use scratch globally
-test:ppu --test_env LOAD_METHOD=scratch
 
 try-import %workspace%/internal_source/.cicd_bazelrc
 try-import %workspace%/internal_source/.internal_bazelrc

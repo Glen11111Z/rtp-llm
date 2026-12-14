@@ -64,6 +64,7 @@ py_test(
         "//rtp_llm:models",
         "//rtp_llm/models_py/standalone:py_standalone_testlib",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -74,6 +75,7 @@ py_test(
         "//rtp_llm:models",
         "//rtp_llm/models_py/standalone:py_standalone_testlib",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -84,6 +86,7 @@ py_test(
         "//rtp_llm:models",
         "//rtp_llm/models_py/standalone:py_standalone_testlib",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(

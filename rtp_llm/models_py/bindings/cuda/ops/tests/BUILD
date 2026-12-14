@@ -44,8 +44,8 @@ cc_test(
     data = [],
     copts = copts(),
     deps = test_deps,
-    exec_properties = {"gpu": "H20_CU13"},
-    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
 )
 
 cc_test(

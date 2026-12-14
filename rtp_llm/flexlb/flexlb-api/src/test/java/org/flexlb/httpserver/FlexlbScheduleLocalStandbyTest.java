@@ -9,7 +9,6 @@ import org.flexlb.cache.match.localstandby.LocalStandbyCacheMatchProvider;
 import org.flexlb.cache.telemetry.CacheMetricsReporter;
 import org.flexlb.config.CacheMatchConfiguration;
 import org.flexlb.config.ConfigService;
-import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.LocalStandbyConfig;
 import org.flexlb.consistency.LBStatusConsistencyService;
@@ -23,6 +22,7 @@ import org.flexlb.service.RouteService;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
 import org.flexlb.service.monitor.EngineHealthReporter;
 import org.flexlb.service.monitor.RequestSchedulerReporter;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -152,7 +152,7 @@ class FlexlbScheduleLocalStandbyTest {
     private FlexlbServiceImpl service(RouteService router, CacheAwareService cache) {
         ConfigService config = mock(ConfigService.class);
         FlexlbConfig routingConfig = new FlexlbConfig();
-        routingConfig.setDispatcher(DispatcherConfig.nonBatch());
+        routingConfig.setDispatcher(PriorityQueueFixture.smoothCostOrderedNonBatch());
         when(config.loadBalanceConfig()).thenReturn(routingConfig);
         return new FlexlbServiceImpl(
                 router,

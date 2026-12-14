@@ -114,6 +114,8 @@ class EvictionManagerTryAdmitTest {
         when(routing.placementUsage())
                 .thenReturn(new DecodeEndpoint.CapacityUsage(1L, 20_000L, 10_000L, 0L, 10_000L));
 
+        var usage = routing.placementUsage();
+        when(routing.dispatchUsage()).thenReturn(usage);
         when(cancelChannel.isSupported(endpoint)).thenReturn(true);
         when(preemptionCoordinator.preempt(any())).thenReturn(new CompletableFuture<>());
         when(preemptionCoordinator.prepareReturnedPreemption(any()))

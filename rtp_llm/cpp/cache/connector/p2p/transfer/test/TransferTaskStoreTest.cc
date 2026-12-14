@@ -1,10 +1,12 @@
 #include <gtest/gtest.h>
 #include <atomic>
+#include <future>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/TransferTask.h"
+#include "rtp_llm/cpp/cache/connector/p2p/transfer/TransferMatcher.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 
 namespace rtp_llm {
@@ -27,6 +29,59 @@ protected:
 };
 
 // ==================== 基础 CRUD ====================
+
+namespace {
+struct MatcherContext {
+    std::string key;
+    uint64_t deadline;
+    mutable std::atomic<int> key_reads{0};
+    std::promise<transfer::TransferErrorCode> result;
+
+    const std::string& getUniqueKey() const {
+        ++key_reads;
+        return key;
+    }
+    uint64_t getDeadlineMs() const { return deadline; }
+    bool isTimeout() const { return static_cast<uint64_t>(currentTimeMs()) >= deadline; }
+    void run(bool, transfer::TransferErrorCode ec, const std::string&) { result.set_value(ec); }
+};
+}  // namespace
+
+TEST(TransferMatcherTest, RegistrationOnlyRevisitsMatchingKeyAndDeadlinesExpireIndependently) {
+    using Code = transfer::TransferErrorCode;
+    auto store = std::make_shared<TransferTaskStore>();
+    transfer::TransferMatcher<MatcherContext> matcher;
+    ASSERT_TRUE(matcher.start(store, [](const auto& ctx, const auto& task) {
+        ctx->result.set_value(task ? Code::OK : Code::TIMEOUT);
+    }));
+    auto submit = [&](const std::string& key, int64_t timeout_ms) {
+        auto ctx = std::make_shared<MatcherContext>();
+        ctx->key = key;
+        ctx->deadline = currentTimeMs() + timeout_ms;
+        matcher.submit(ctx);
+        return ctx;
+    };
+    auto expect = [](const auto& ctx, Code code) {
+        auto result = ctx->result.get_future();
+        ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_EQ(result.get(), code);
+    };
+
+    auto pending = submit("unrelated", 60000);
+    auto first = submit("same", 60000);
+    auto second = submit("same", 60000);
+    // FIFO barrier: these three contexts have missed before "same" is registered.
+    store->addTask("barrier", {}, currentTimeMs() + 60000);
+    expect(submit("barrier", 60000), Code::OK);
+    const auto reads = pending->key_reads.load();
+    store->addTask("same", {}, currentTimeMs() + 60000);
+    expect(first, Code::OK);
+    expect(second, Code::OK);
+    expect(submit("expires", 25), Code::TIMEOUT);
+    EXPECT_EQ(pending->key_reads.load(), reads);
+    matcher.stop();
+    expect(pending, Code::CANCELLED);
+}
 
 TEST_F(TransferTaskStoreTest, AddAndGet_ReturnsSameTask) {
     auto task = addTask("key1");

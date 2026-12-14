@@ -13,6 +13,9 @@ import org.flexlb.cache.match.localstandby.LocalStandbyComparisonService;
 import org.flexlb.cache.match.localsync.LocalSyncCacheMatchProvider;
 import org.flexlb.cache.telemetry.CacheMetricsReporter;
 import org.flexlb.config.CacheMatchConfiguration;
+import org.flexlb.config.CacheMatchMode;
+import org.flexlb.cache.match.theory.TheoryCacheKeyHistory;
+import org.flexlb.dao.master.WorkerStatusProvider;
 import org.flexlb.dao.cache.HostCacheMatch;
 import org.flexlb.dao.kvcm.KvcmHealthSnapshot;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -48,6 +51,8 @@ public class CacheMatchQueryOrchestrator {
     private final CacheMatchConfiguration configuration;
     private final AtomicLong nextKvcmWarningNanos = new AtomicLong(Long.MIN_VALUE);
 
+    private final TheoryCacheKeyHistory history;
+    private final WorkerStatusProvider workers;
     @Autowired
     public CacheMatchQueryOrchestrator(
             LocalSyncCacheMatchProvider localSyncProvider,
@@ -57,7 +62,11 @@ public class CacheMatchQueryOrchestrator {
             CacheMatchFailoverManager failoverManager,
             LocalStandbyComparisonService comparisonService,
             CacheMetricsReporter cacheMetricsReporter,
-            CacheMatchConfiguration configuration) {
+            CacheMatchConfiguration configuration,
+            TheoryCacheKeyHistory history,
+            WorkerStatusProvider workers) {
+        this.history = history;
+        this.workers = workers;
         this.localSyncProvider = localSyncProvider;
         this.kvcmProvider = kvcmProvider;
         this.localStandbyProvider = localStandbyProvider;
@@ -149,14 +158,15 @@ public class CacheMatchQueryOrchestrator {
 
     public CacheMatchSource effectiveSource() {
         if (!configuration.isKvcmEnabled()) {
-            return CacheMatchSource.LOCAL_SYNC;
+            return configuration.getConfiguredMode() == CacheMatchMode.LOCAL_GLOBAL_CACHE
+                    ? CacheMatchSource.LOCAL_GLOBAL_CACHE : CacheMatchSource.LOCAL_SYNC;
         }
         return failoverManager.activeSource();
     }
 
     private CacheMatchResult queryLocalSync(CacheMatchQuery query, long startTimeNs) {
         if (query.blockCacheKeys() == null || query.blockCacheKeys().isEmpty()) {
-            return emptyResult(CacheMatchSource.LOCAL_SYNC, startTimeNs, query.blockSize());
+            return emptyResult(effectiveSource(), startTimeNs, query.blockSize());
         }
         Map<String, HostCacheMatch> matches =
                 localSyncProvider.findMatchingEngines(
@@ -165,8 +175,22 @@ public class CacheMatchQueryOrchestrator {
                         query.blockSize(),
                         query.roleType(),
                         query.group());
-        return new CacheMatchResult(
-                matches, CacheMatchSource.LOCAL_SYNC, elapsedUs(startTimeNs), query.blockSize());
+        CacheMatchSource source = effectiveSource();
+        if (source == CacheMatchSource.LOCAL_GLOBAL_CACHE
+                && (query.remoteKvsEnabled() == null ? configuration.isRemoteKvsEnabled() : query.remoteKvsEnabled())) {
+            int remoteBlocks = history.prefixMatchBlocks(query.blockCacheKeys(), query.leadershipEpoch());
+            if (remoteBlocks > 0) {
+                var combined = new java.util.HashMap<>(matches);
+                for (var worker : workers.getWorkerStatuses(query.roleType(), query.group())) {
+                    String address = worker.getLogicalIpPort();
+                    HostCacheMatch match = matches.get(address);
+                    long local = match == null ? 0L : match.localMatchBlocks();
+                    combined.put(address, new HostCacheMatch(local, Math.max(local, remoteBlocks)));
+                }
+                matches = combined;
+            }
+        }
+        return new CacheMatchResult(matches, source, elapsedUs(startTimeNs), query.blockSize());
     }
 
     private CacheMatchResult emptyResult(

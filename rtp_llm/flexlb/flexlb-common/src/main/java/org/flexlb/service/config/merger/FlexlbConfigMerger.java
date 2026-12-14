@@ -31,9 +31,26 @@ public final class FlexlbConfigMerger {
         if (overrides.isEmpty()) {
             return baseConfig;
         }
+        org.flexlb.config.ConfigService.normalizePolicyOverrides(overrides);
         ObjectNode merged = JsonUtils.strictValueToTree(baseConfig);
         deepMerge(merged, overrides, "");
+        boolean queuedNonBatch = "QUEUE".equals(merged.path("scheduler").path("type").asText())
+                && "NON_BATCH".equals(merged.path("dispatcher").path("type").asText());
+        boolean wasQueuedNonBatch = baseConfig.isQueue() && !baseConfig.isBatchDispatch();
+        boolean single = queuedNonBatch && "SINGLE".equals(merged.path("scheduler").path("decision").path("type").asText());
+        JsonNode dispatchOverrides = overrides.path("dispatcher");
+        ObjectNode dispatcher = merged.with("dispatcher");
+        if (!dispatchOverrides.has("smoothPrefillDispatch") && queuedNonBatch != wasQueuedNonBatch) {
+            dispatcher.put("smoothPrefillDispatch", queuedNonBatch);
+        }
+        if (!dispatchOverrides.has("prefillCostOrder") && single != (wasQueuedNonBatch && baseConfig.isSingleDecision())) {
+            dispatcher.put("prefillCostOrder", single);
+        }
         FlexlbConfigValidator.validateDocumentShape(overrides, merged);
+        // A mode change must drop an inherited queue policy. Keep explicit overrides for validation.
+        if (!queuedNonBatch && !overrides.path("scheduler").has("prefillQueueShedding")) {
+            merged.with("scheduler").putNull("prefillQueueShedding");
+        }
         return parseMergedConfig(merged, sourceName);
     }
 

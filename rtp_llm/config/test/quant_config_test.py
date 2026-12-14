@@ -3,10 +3,47 @@ import os
 import tempfile
 import unittest
 
-from rtp_llm.config.quant_config import ModelOptFp4Config, QuantizationConfig
+from rtp_llm.config.quant_config import (
+    KIMI_K31_NVFP4_RECIPE,
+    ModelOptFp4Config,
+    QuantizationConfig,
+    init_quant_config,
+)
 
 
 class QuantConfigTest(unittest.TestCase):
+    def test_k31_nvfp4_preset_is_dynamic_and_model_scoped(self):
+        for name in ("KIMI_K31_NVFP4", "kimi_k31_nvfp4"):
+            with self.subTest(name=name):
+                config = init_quant_config(name)
+                self.assertIsInstance(config, ModelOptFp4Config)
+                self.assertEqual(config.model_recipe, KIMI_K31_NVFP4_RECIPE)
+                self.assertEqual(config.supported_model_types, ("kimi_k31",))
+                self.assertEqual(config.activation_scheme, "dynamic")
+                self.assertEqual(config.bits, 4)
+                self.assertEqual(config.group_size(), 16)
+                self.assertFalse(config.is_quanted())
+
+    def test_k31_preset_does_not_change_common_or_qwen4_presets(self):
+        init_quant_config("KIMI_K31_NVFP4")
+        common = init_quant_config("MODELOPT_FP4")
+        self.assertIsNone(common.model_recipe)
+        self.assertIsNone(common.supported_model_types)
+        self.assertEqual(common.activation_scheme, "static")
+        qwen4 = init_quant_config("QWEN4_FP8_NVFP4")
+        self.assertEqual(qwen4.supported_model_types, ("qwen4_exp", "qwen4_exp_mtp"))
+        self.assertEqual(qwen4.activation_scheme, "static")
+
+    def test_k31_recipe_rejects_static_activation_scales(self):
+        with self.assertRaisesRegex(ValueError, "require dynamic activation scales"):
+            ModelOptFp4Config(
+                bits=4,
+                group_size=16,
+                is_quanted=False,
+                model_recipe=KIMI_K31_NVFP4_RECIPE,
+                activation_scheme="static",
+            )
+
     def _load_config(self, config_json):
         with tempfile.TemporaryDirectory() as checkpoint_path:
             with open(
@@ -148,6 +185,39 @@ class QuantConfigTest(unittest.TestCase):
                 del quantization_config[missing_key]
                 with self.assertRaisesRegex(ValueError, missing_key):
                     self._load_config({"quantization_config": quantization_config})
+
+    def test_modelopt_nvfp4_with_8bit_lm_head_does_not_enable_hybrid_fp8(self):
+        for group_name, w_cfg in (
+            (
+                "lm_head_fp8_tensor",
+                {"type": "float", "num_bits": 8, "strategy": "tensor"},
+            ),
+            (
+                "lm_head_int8_block",
+                {"type": "int", "num_bits": 8, "strategy": "block"},
+            ),
+        ):
+            with self.subTest(group_name=group_name):
+                q_cfg = self._grouped_modelopt_config()
+                q_cfg["config_groups"][group_name] = {
+                    "targets": ["lm_head"],
+                    "weights": w_cfg,
+                    "input_activations": {"num_bits": 8, "type": "float"},
+                }
+                parsed = self._load_config(
+                    {"full_attention_interval": 4, "quantization_config": q_cfg}
+                )
+                self.assertIsNone(parsed.hybrid_attn_quant_method)
+                self.assertTrue(parsed.mixed_attention)
+
+        q_cfg_attn = self._grouped_modelopt_config()
+        q_cfg_attn["config_groups"]["group_1"] = {
+            "targets": ["model.layers.*.self_attn.*"],
+            "weights": {"type": "float", "num_bits": 8, "strategy": "block"},
+            "input_activations": {"num_bits": 8, "type": "float"},
+        }
+        parsed_attn = self._load_config({"quantization_config": q_cfg_attn})
+        self.assertEqual(parsed_attn.hybrid_attn_quant_method, "FP8_PER_BLOCK")
 
 
 if __name__ == "__main__":

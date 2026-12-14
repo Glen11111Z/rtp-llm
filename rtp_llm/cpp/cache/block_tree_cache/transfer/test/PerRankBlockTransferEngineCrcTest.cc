@@ -160,7 +160,6 @@ protected:
         // Keep every corruption case in one executor batch.
         engine_ = std::make_shared<PerRankBlockTransferEngine>(std::vector<GroupSetPtr>{group_},
                                                                true,
-                                                               std::max<size_t>(8, 4 * item_count),
                                                                std::max<size_t>(8, item_count),
                                                                1,
                                                                10000,
@@ -1007,7 +1006,7 @@ TEST_F(PerRankBlockTransferEngineCrcTest, Dsv4Cp16ShardedSwaRoundtripPreservesOp
     ASSERT_TRUE(group_->usesPhysicalPayloadGeometry());
     ASSERT_EQ(group_->storageBytes(), encoded_);
     engine_ = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group_}, false, 128, 8, 4, 10000, nullptr, 0, 4);
+        std::vector<GroupSetPtr>{group_}, false, 8, 4, 10000, nullptr, 0, 4);
     sources_ = {{allocate(devices_[0])}};
     targets_ = {{allocate(devices_[0])}};
     hosts_   = {allocate(host_)};
@@ -1051,8 +1050,8 @@ TEST_F(PerRankBlockTransferEngineCrcTest, PhysicalLayersWithReorderedTagsAndScal
     ASSERT_NO_FATAL_FAILURE(initialize(false, false, 3, 1, true));
     ASSERT_TRUE(group_->usesPhysicalPayloadGeometry());
     ASSERT_EQ(group_->groupTags(), (std::vector<std::string>{"group1", "group0"}));
-    ASSERT_EQ(group_->topologyPtr()->layerIdsForGroup("group0"), (std::vector<int>{0, 2, 4}));
-    ASSERT_EQ(group_->topologyPtr()->layerIdsForGroup("group1"), (std::vector<int>{1, 3, 5}));
+    ASSERT_EQ(group_->members()[1].second, (std::vector<int>{0, 2, 4}));
+    ASSERT_EQ(group_->members()[0].second, (std::vector<int>{1, 3, 5}));
     // 10 physical tiles rather than 9 logical tiles, with larger MTP layers.
     ASSERT_EQ(payload_, 312u);
     ASSERT_TRUE(execute(Tier::DEVICE, Tier::HOST)->success());
@@ -1085,7 +1084,7 @@ TEST_F(PerRankBlockTransferEngineCrcTest, LastPhysicalLayerCorruptionRejectsScat
 TEST_F(PerRankBlockTransferEngineCrcTest, LocalRequestPreservesIndependentBatchResultsOnFailure) {
     ASSERT_NO_FATAL_FAILURE(initialize());
     engine_ = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group_}, false, 8, 1, 1, 10000, nullptr, 0, 4);
+        std::vector<GroupSetPtr>{group_}, false, 1, 1, 10000, nullptr, 0, 4);
     BlockTransferDispatcher dispatcher(engine_, std::make_shared<BlockTreeReclaimer>());
     const auto              execute_request = [&](Tier from, Tier to) {
         std::vector<TransferDescriptor> descriptors;

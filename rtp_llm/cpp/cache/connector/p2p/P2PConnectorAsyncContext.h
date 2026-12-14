@@ -42,11 +42,16 @@ public:
                                  int64_t                                              lease_query_timeout_ms,
                                  bool                                                 no_transfer          = false,
                                  int64_t                                              request_deadline_ms  = 0,
-                                 int64_t                                              transfer_deadline_ms = 0):
+                                 int64_t                                              transfer_deadline_ms = 0,
+                                 int64_t kv_force_release_timeout_ms = CacheStoreConfig::kDefaultP2PKvForceReleaseTimeoutMs,
+                                 int64_t request_id = 0,
+                                 int64_t rdma_disconnect_grace_ms = 0):
         resource_(resource),
         unique_key_(std::move(unique_key)),
         collector_(collector),
         lease_query_timeout_ms_(std::max<int64_t>(1, lease_query_timeout_ms)),
+        kv_force_release_timeout_ms_(std::max(kv_force_release_timeout_ms, rdma_disconnect_grace_ms)),
+        request_id_(request_id),
         no_transfer_(no_transfer),
         request_deadline_ms_(request_deadline_ms),
         transfer_deadline_ms_(transfer_deadline_ms),
@@ -82,7 +87,7 @@ public:
 public:
     void waitDone() override;
     void onDone(DoneCallback callback) override;
-    // Fires once the read is terminal and no transport can still write the target.
+    // Fires once the read is terminal and its target hold has ended, including forced expiry.
     void onTargetSafeToRelease(std::function<void()> callback);
     bool done() const override;
     bool success() const override;
@@ -90,6 +95,7 @@ public:
     void checkDone();
     void checkCancelDone();
     bool expireTransferDeadlineIfNeeded();
+    bool expireLeaseHoldIfNeeded(int64_t now_us);
     bool needCancel() const;
     void cancel(const std::shared_ptr<P2PBroadcastClient>& tp_broadcast_client);
 
@@ -103,7 +109,7 @@ public:
     bool setCallResults(const std::shared_ptr<P2PBroadcastClient::Result>& tp_sync_result,
                         const std::shared_ptr<DecodeLoadHelper::Result>&  server_call_result);
     void markStartFailed(const ErrorInfo& error_info);
-    // An exception may follow a partial RPC dispatch: retain KV until workers confirm stop.
+    // An exception may follow a partial RPC dispatch: retain KV until stop confirmation or forced expiry.
     void markKickoffUnconfirmed(const ErrorInfo& error_info);
     void    setWakeupCallback(std::function<void()> callback);
     // Next due event on the local steady clock.
@@ -117,7 +123,7 @@ public:
     // Called periodically while Decode target resources are retained after the
     // request has already completed with timeout/cancellation.
     // Broadcasts QUERY_LEASE_STATUS to all TP workers. The hold ends when all
-    // ranks stop. An unconfirmed lease remains held without a time limit.
+    // ranks stop or the quarantine grace period expires.
     void pollLeaseIfNeeded(const std::shared_ptr<P2PBroadcastClient>& tp_broadcast_client);
 
     bool needLeasePoll() const {
@@ -152,9 +158,15 @@ public:
         return &server_call_result_->side_channel_payload;
     }
 
-    int64_t handoffReadyTimeUs() const {
+    struct HandoffTiming {
+        int64_t prefill_first_token_us = 0;
+        int64_t decode_kv_complete_us  = 0;
+        int64_t ready_us               = 0;
+    };
+
+    HandoffTiming handoffTiming() const {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        return handoff_ready_time_us_;
+        return handoff_timing_;
     }
 
     ErrorInfo errorInfo() const override;
@@ -194,7 +206,8 @@ private:
 
     MergedReadOutcome mergeReadResultsWhenBothDone() const;
     void              applyMergedReadOutcome(const MergedReadOutcome& outcome);
-    void              beginLeaseHold();
+    void              retainTargetForCancellation();
+    void              startQuarantineAfterCancelBroadcastLocked();
     void              releaseLeaseHoldLocked(bool all_ranks_stopped, int64_t now_us);
     std::function<void()> completionCallback() const;
     void                  registerReadCompletionCallbacksLocked();
@@ -207,6 +220,8 @@ private:
     const std::shared_ptr<P2PConnectorMetricsCollector>    collector_;
 
     const int64_t lease_query_timeout_ms_;
+    const int64_t kv_force_release_timeout_ms_ = CacheStoreConfig::kDefaultP2PKvForceReleaseTimeoutMs;
+    const int64_t request_id_ = 0;
     const bool    no_transfer_;
     const int64_t request_deadline_ms_;
     const int64_t transfer_deadline_ms_;  // original wire deadline/identity
@@ -226,10 +241,12 @@ private:
     std::condition_variable done_cv_;
     bool                    done_{false};
     bool                    success_{false};
-    int64_t                 handoff_ready_time_us_{0};
+    HandoffTiming           handoff_timing_;
     ErrorCode               error_code_;
     std::string             error_message_;
     std::atomic<int64_t>                         lease_hold_start_us_{0};  // steady clock
+    // Zero until CANCEL_READ has been submitted. Keep the target owned while submission is pending.
+    std::atomic<int64_t>                         quarantine_deadline_ms_{0};
     bool                                         lease_released_{false};  // guarded by state_mutex_
     std::atomic<bool>       lease_hold_pending_{false};
     std::atomic<bool>                            tp_cancel_broadcast_triggered_{false};

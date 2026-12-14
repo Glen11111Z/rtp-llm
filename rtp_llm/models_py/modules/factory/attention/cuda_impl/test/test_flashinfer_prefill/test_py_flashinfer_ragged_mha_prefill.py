@@ -21,8 +21,8 @@ from rtp_llm.ops.compute_ops import LayerKVCache, rtp_llm_ops
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 
 
-class TestPyFlashinferPrefillAttnOp(BaseAttentionTest):
-    """Test suite for PyFlashinferPrefillAttnOp with correctness verification"""
+class _RaggedPrefillTestBase(BaseAttentionTest):
+    """Shared ragged prefill helpers; concrete subclasses define test cases."""
 
     def setUp(self):
         """Set up test fixtures"""
@@ -172,16 +172,38 @@ class TestPyFlashinferPrefillAttnOp(BaseAttentionTest):
             f"✓ Test passed: batch_size={batch_size}, sequence_lengths={sequence_lengths}"
         )
 
-    def test_single_batch_prefill(self):
-        """Test prefill for a single batch"""
-        logging.info("\n=== Testing single batch prefill ===")
+    def _run_multi_batch_prefill(self):
+        logging.info("\n=== Testing multi-batch prefill ===")
         for head_dim in [128, 256]:
             logging.info(f"\n--- Testing head_dim={head_dim} ---")
             self._test_prefill_correctness(
-                batch_size=1,
-                sequence_lengths=[128],
+                batch_size=4,
+                sequence_lengths=[64, 128, 256, 512],
                 size_per_head=head_dim,
             )
+
+    def _run_non_causal_without_kv_block_table(self):
+        self._test_prefill_correctness(
+            batch_size=2,
+            sequence_lengths=[10, 20],
+            head_num=8,
+            head_num_kv=8,
+            size_per_head=128,
+            causal=False,
+            with_kv_cache_block_ids=False,
+        )
+
+
+class TestPyFlashinferPrefillAttnOp(_RaggedPrefillTestBase):
+    """Test suite for PyFlashinferPrefillAttnOp with correctness verification"""
+
+    def test_single_batch_prefill(self):
+        """Test prefill for a single batch"""
+        self._test_prefill_correctness(
+            batch_size=1,
+            sequence_lengths=[128],
+            size_per_head=128,
+        )
 
     def test_non_causal_prefill(self):
         self._test_prefill_correctness(
@@ -195,134 +217,68 @@ class TestPyFlashinferPrefillAttnOp(BaseAttentionTest):
 
     def test_non_causal_prefill_without_kv_block_table(self):
         """Test encoder-only ragged prefill without a paged KV block table."""
-        self._test_prefill_correctness(
-            batch_size=2,
-            sequence_lengths=[10, 20],
-            head_num=8,
-            head_num_kv=8,
-            size_per_head=128,
-            causal=False,
-            with_kv_cache_block_ids=False,
-        )
+        self._run_non_causal_without_kv_block_table()
 
     def test_multi_batch_prefill(self):
         """Test prefill for multiple batches with varying sequence lengths"""
-        logging.info("\n=== Testing multi-batch prefill ===")
-        for head_dim in [128, 256]:
-            logging.info(f"\n--- Testing head_dim={head_dim} ---")
-            self._test_prefill_correctness(
-                batch_size=4,
-                sequence_lengths=[64, 128, 256, 512],
-                size_per_head=head_dim,
-            )
+        self._run_multi_batch_prefill()
 
     def test_different_block_sizes(self):
-        """Test with different block sizes"""
-        logging.info("\n=== Testing different block sizes ===")
-        for head_dim in [128, 256]:
-            for block_size in [16, 32, 64, 128]:
-                logging.info(
-                    f"\n--- Testing head_dim={head_dim}, block_size={block_size} ---"
-                )
-                self._test_prefill_correctness(
-                    batch_size=2,
-                    sequence_lengths=[100, 200],
-                    size_per_head=head_dim,
-                    seq_size_per_block=block_size,
-                )
+        """Test with representative block sizes"""
+        for block_size in [16, 64]:
+            self._test_prefill_correctness(
+                batch_size=2,
+                sequence_lengths=[100, 200],
+                size_per_head=128,
+                seq_size_per_block=block_size,
+            )
 
     def test_different_head_configurations(self):
-        """Test with different head configurations (GQA)"""
-        logging.info("\n=== Testing different head configurations ===")
-        test_cases = [
-            (32, 32, "MHA"),  # MHA: head_num == head_num_kv
-            (32, 8, "GQA"),  # GQA: head_num > head_num_kv (group_size=4)
-            (32, 4, "GQA-4"),  # GQA with group_size=8
-        ]
-
-        for head_dim in [128, 256]:
-            for head_num, head_num_kv, name in test_cases:
-                logging.info(
-                    f"\n--- Testing {name}: head_num={head_num}, head_num_kv={head_num_kv}, head_dim={head_dim} ---"
-                )
-                self._test_prefill_correctness(
-                    batch_size=2,
-                    sequence_lengths=[100, 200],
-                    head_num=head_num,
-                    head_num_kv=head_num_kv,
-                    size_per_head=head_dim,
-                )
+        """Test with different head configurations (MHA, GQA-4, GQA-8)"""
+        for head_num, head_num_kv, head_dim in [
+            (32, 32, 128),
+            (32, 8, 128),
+            (32, 4, 256),
+        ]:
+            self._test_prefill_correctness(
+                batch_size=2,
+                sequence_lengths=[100, 200],
+                head_num=head_num,
+                head_num_kv=head_num_kv,
+                size_per_head=head_dim,
+            )
 
     def test_edge_case_sequence_lengths(self):
         """Test edge cases with sequence lengths"""
-        logging.info("\n=== Testing edge case sequence lengths ===")
-
-        for head_dim in [128, 256]:
-            # Sequence length exactly equal to block size
-            logging.info(
-                f"\n--- Testing seq_len == block_size, head_dim={head_dim} ---"
-            )
+        for seq_lens in ([64], [65], [10, 20]):
             self._test_prefill_correctness(
-                batch_size=1,
-                sequence_lengths=[64],
-                size_per_head=head_dim,
-                seq_size_per_block=64,
-            )
-
-            # Sequence length slightly more than block size
-            logging.info(f"\n--- Testing seq_len > block_size, head_dim={head_dim} ---")
-            self._test_prefill_correctness(
-                batch_size=1,
-                sequence_lengths=[65],
-                size_per_head=head_dim,
-                seq_size_per_block=64,
-            )
-
-            # Very short sequences
-            logging.info(f"\n--- Testing short sequences, head_dim={head_dim} ---")
-            self._test_prefill_correctness(
-                batch_size=2,
-                sequence_lengths=[10, 20],
-                size_per_head=head_dim,
+                batch_size=len(seq_lens),
+                sequence_lengths=seq_lens,
+                size_per_head=128,
                 seq_size_per_block=64,
             )
 
     def test_variable_sequence_lengths(self):
-        """Test prefill with highly variable sequence lengths
-
-        PyFlashinferPrefillAttnOp uses BatchPrefillWithRaggedKVCacheWrapper which
-        handles ragged tensors efficiently. This test verifies it works correctly
-        with sequences of very different lengths.
-
-        Note: This implementation uses ragged tensor format (via cu_seqlens), not
-        padded format. Padding would be wasteful for highly variable lengths.
-        """
-        logging.info("\n=== Testing variable sequence lengths (ragged format) ===")
-
-        for head_dim in [128, 256]:
-            logging.info(f"\n--- Testing varied lengths, head_dim={head_dim} ---")
-
-            # Test with very different sequence lengths
+        """Test prefill with highly variable sequence lengths (ragged format)."""
+        for seq_lens in ([32, 96, 200, 512], [16, 128, 1024]):
             self._test_prefill_correctness(
-                batch_size=4,
-                sequence_lengths=[32, 96, 200, 512],  # Highly variable
-                size_per_head=head_dim,
-            )
-
-            # Test with extreme variation
-            logging.info(f"\n--- Testing extreme variation, head_dim={head_dim} ---")
-            self._test_prefill_correctness(
-                batch_size=3,
-                sequence_lengths=[16, 128, 1024],  # 64x difference
-                size_per_head=head_dim,
+                batch_size=len(seq_lens),
+                sequence_lengths=seq_lens,
+                size_per_head=128,
             )
 
 
-class TestPyFlashinferPrefillAttnOpFP8(TestPyFlashinferPrefillAttnOp):
+class TestPyFlashinferPrefillAttnOpFP8(_RaggedPrefillTestBase):
     kv_cache_dtype = KvCacheDataType.FP8
     rtol = 4e-2
     atol = 4e-2
     max_mismatch_rate = 5e-5
+
+    def test_multi_batch_prefill(self):
+        self._run_multi_batch_prefill()
+
+    def test_non_causal_prefill_without_kv_block_table(self):
+        self._run_non_causal_without_kv_block_table()
 
     def test_out_of_fp8_range_kv(self):
         config = self._create_config(

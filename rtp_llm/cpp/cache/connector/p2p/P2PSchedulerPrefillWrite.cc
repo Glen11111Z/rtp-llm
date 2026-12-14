@@ -93,7 +93,7 @@ void P2PSchedulerPrefillWrite::stop(int64_t steady_deadline_ms) {
 }
 
 bool P2PSchedulerPrefillWrite::init() {
-    if (initialized_ || !coordinator_manager_ || !client_ || !config_.topology
+    if (initialized_ || !coordinator_manager_ || !client_ || !config_.cache_config
         || config_.p2p_cancel_broadcast_timeout_ms <= 0
         || config_.load_cache_timeout_ms <= 0 || config_.p2p_lease_query_timeout_ms <= 0
         || !validWritebackMaxKvRatio(config_.p2p_writeback_max_kv_ratio)
@@ -630,14 +630,11 @@ void P2PSchedulerPrefillWrite::handleWrite(const P2PConnectorStartWriteBackReque
     }
 
     // step 1: validate canonical key alignment and token hash against declared complete KV range
-    const size_t block_size = config_.cache_key_tokens_per_block;
+    const size_t block_size = config_.cache_config->seq_size_per_block;
     const size_t blocks     = request.cache_keys_size();
-    const auto&  pc        = config_.parallelism_config;
-    const auto&  cp_config = pc.prefill_cp_config;
-    const size_t cp_size   = cp_config.is_enabled() && cp_config.kv_cache_sharded ? pc.tp_size : 1;
-    const auto&  cp_mapper = coordinator_manager_->cpSlotMapper();
-    if (cp_size == 0 || block_size == 0 || blocks % cp_size != 0 || block_size != coordinator_manager_->seqSizePerBlock()
-        || cp_size != static_cast<size_t>(cp_mapper ? cp_mapper->cpSize() : 1)) {
+    const auto   cp_mapper  = coordinator_manager_->cpSlotMapper();
+    const size_t cp_size    = cp_mapper ? cp_mapper->cpSize() : 1;
+    if (block_size == 0 || blocks % cp_size != 0 || block_size != coordinator_manager_->seqSizePerBlock()) {
         return invalid("writeback allocator layout or canonical key alignment mismatch");
     }
     const size_t prompt_blocks = request.input_length() / block_size / cp_size * cp_size;

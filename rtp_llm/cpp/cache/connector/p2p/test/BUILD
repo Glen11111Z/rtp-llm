@@ -129,7 +129,6 @@ cc_test(
 
 cc_test(
     name = "p2p_connector_worker_test",
-    linkstatic = True,
     srcs = [
         "P2PConnectorWorkerTest.cc",
         "P2PConnectorWriteWorkerTest.cc",
@@ -154,7 +153,6 @@ cc_test(
 cc_test(
     name = "decode_writeback_integration_test",
     srcs = ["DecodeWritebackIntegrationTest.cc", "main.cc"],
-    linkstatic = True,
     deps = [
         "//rtp_llm/cpp/cache/connector/p2p:connector",
         "//rtp_llm/cpp/cache/connector/p2p/transfer/tcp:tcp_backend",

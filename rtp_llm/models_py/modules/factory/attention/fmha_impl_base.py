@@ -1,15 +1,37 @@
 from abc import ABC, abstractmethod
+from functools import singledispatch
 from typing import Any, Dict, List, Optional
 
 import torch
 
 from rtp_llm.models_py.modules.base.common.kvcache_store import WriteCacheStoreOp
-from rtp_llm.ops import AttentionConfigs, FMHAConfig, FMHAType, ParallelismConfig
-from rtp_llm.ops.compute_ops import LayerKVCache, ParamsBase, PyAttentionInputs
+from rtp_llm.ops import AttentionConfigs, FMHAConfig, ParallelismConfig
+from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs
 
 
-class MlaImplBase(object):
+class MtpAttentionCapabilities:
+    """Optional per-row MTP positions and target-verify graph constraints."""
+
+    mtp_positions: Optional[torch.Tensor] = None
+    requires_uniform_verify_lengths: bool = False
+
+
+@singledispatch
+def get_mtp_attention_capabilities(impl: object) -> Optional[MtpAttentionCapabilities]:
+    """An attention backend may opt in or delegate to its wrapped backend."""
+    return None
+
+
+@get_mtp_attention_capabilities.register
+def _(impl: MtpAttentionCapabilities) -> MtpAttentionCapabilities:
+    return impl
+
+
+class MlaImplBase(MtpAttentionCapabilities):
     """Base class for MLA attention implementations."""
+
+    attn_inputs: Optional[PyAttentionInputs] = None
+    cp_params: Optional[Any] = None
 
     def __init__(
         self,
@@ -48,6 +70,7 @@ class MlaImplBase(object):
         self.is_cuda_graph = is_cuda_graph
         self.fmha_params: Any = None
         self.cp_params: Optional[Any] = None
+        self.write_cache_store_impl: Optional[WriteCacheStoreOp] = None
         self.parallelism_config = parallelism_config
 
     @staticmethod
@@ -65,6 +88,10 @@ class MlaImplBase(object):
 
     def supports_generation_prefill_cuda_graph(self) -> bool:
         """Whether this backend can be captured by generation-prefill CUDA Graph."""
+        return False
+
+    def supports_sparse_kv_offload(self) -> bool:
+        """Whether this backend supports sparse KV offload decode execution."""
         return False
 
     def prepare(self, attn_inputs: PyAttentionInputs):
@@ -107,6 +134,8 @@ class FMHAImplBase(ABC):
     """
 
     accepts_fmha_config = False
+    attn_inputs: Optional[PyAttentionInputs] = None
+    cp_params: Optional[Any] = None
 
     @abstractmethod
     def forward(
@@ -176,6 +205,10 @@ class FMHAImplBase(ABC):
 
     def supports_generation_prefill_cuda_graph(self) -> bool:
         """Whether this backend can be captured by generation-prefill CUDA Graph."""
+        return False
+
+    def supports_sparse_kv_offload(self) -> bool:
+        """Whether this backend supports sparse KV offload decode execution."""
         return False
 
     @classmethod

@@ -13,6 +13,7 @@ _CLASS_TO_MODULE: Dict[str, str] = {
     "DeepseekV32Renderer": "rtp_llm.openai.renderers.deepseekv32_renderer",
     "KimiK25Renderer": "rtp_llm.openai.renderers.kimi_k25_renderer",
     "KimiK2Renderer": "rtp_llm.openai.renderers.kimik2_renderer",
+    "KimiK3Renderer": "rtp_llm.openai.renderers.kimi_k3_renderer",
     "LlavaRenderer": "rtp_llm.openai.renderers.llava_renderer",
     "Qwen3CoderRenderer": "rtp_llm.openai.renderers.qwen3_code_renderer",
     "Qwen35Renderer": "rtp_llm.openai.renderers.qwen35_renderer",

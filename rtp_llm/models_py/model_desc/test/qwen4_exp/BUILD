@@ -1,4 +1,4 @@
-load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test", "models_py_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -27,110 +27,112 @@ py_library(
     ],
 )
 
-models_py_test(
-    name = "mtp_test",
-    src = "mtp_test.py",
+models_py_merged_test(
+    name = "qwen4_runtime_ple_l20_test",
+    srcs = [
+        "mtp_test.py",
+        "ple_cache_test.py",
+        "ple_graph_test.py",
+        "ple_host_test.py",
+        "ple_prefetch_test.py",
+        "pp_test.py",
+    ],
     gpu = "L20_CU13",
     deps = _FIXTURE_DEPS,
 )
 
-models_py_test(
-    name = "ple_cache_test",
-    src = "ple_cache_test.py",
-    gpu = "L20_CU13",
-    deps = _FIXTURE_DEPS,
-)
-
-models_py_test(
-    name = "ple_graph_test",
-    src = "ple_graph_test.py",
-    gpu = "L20_CU13",
-    deps = _FIXTURE_DEPS,
-)
-
-models_py_test(
-    name = "ple_graph_test_sm120",
-    src = "ple_graph_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _FIXTURE_DEPS,
-)
-
-models_py_test(
-    name = "ple_host_test",
-    src = "ple_host_test.py",
-    gpu = "L20_CU13",
-    deps = _FIXTURE_DEPS,
-)
-
-models_py_test(
-    name = "ple_prefetch_test",
-    src = "ple_prefetch_test.py",
-    gpu = "L20_CU13",
-    deps = _FIXTURE_DEPS,
-)
-
-models_py_test(
-    name = "pp_test",
-    src = "pp_test.py",
-    gpu = "L20_CU13",
-    deps = _FIXTURE_DEPS,
-)
-
-models_py_test(
-    name = "qsa_cache_test",
-    src = "qsa_cache_test.py",
-    gpu = "L20_CU13",
-    deps = _FIXTURE_DEPS,
-)
-
-models_py_test(
-    name = "qsa_graph_test",
-    src = "qsa_graph_test.py",
-    gpu = "L20_CU13",
-    deps = _FIXTURE_DEPS,
-)
-
-models_py_test(
-    name = "qsa_mtp_test",
-    src = "qsa_mtp_test.py",
-    gpu = "L20_CU13",
-    deps = _FIXTURE_DEPS,
-)
-
-models_py_test(
-    name = "qsa_mtp_sm120_test",
-    src = "qsa_mtp_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _FIXTURE_DEPS,
-)
-
-models_py_test(
-    name = "qsa_wiring_test",
-    src = "qsa_wiring_test.py",
-    gpu = "L20_CU13",
-    deps = _FIXTURE_DEPS,
-)
-
-models_py_test(
-    name = "wiring_test",
-    src = "wiring_test.py",
+models_py_merged_test(
+    name = "qwen4_runtime_qsa_l20_test",
+    srcs = [
+        "qsa_cache_test.py",
+        "qsa_graph_test.py",
+        "qsa_mtp_test.py",
+        "qsa_wiring_test.py",
+        "wiring_test.py",
+    ],
     gpu = "L20_CU13",
     deps = _FIXTURE_DEPS,
 )
 
 test_suite(
+    name = "mtp_test",
+    tests = [":qwen4_runtime_ple_l20_test"],
+)
+
+test_suite(
+    name = "ple_cache_test",
+    tests = [":qwen4_runtime_ple_l20_test"],
+)
+
+test_suite(
+    name = "ple_graph_test",
+    tests = [":qwen4_runtime_ple_l20_test"],
+)
+
+models_py_merged_test(
+    name = "qwen4_runtime_sm120_test",
+    srcs = [
+        "ple_graph_test.py",
+        "qsa_mtp_test.py",
+    ],
+    gpu = "RTX_5000_PRO_CU13",
+    deps = _FIXTURE_DEPS,
+)
+
+test_suite(
+    name = "ple_graph_test_sm120",
+    tests = [":qwen4_runtime_sm120_test"],
+)
+
+test_suite(
+    name = "ple_host_test",
+    tests = [":qwen4_runtime_ple_l20_test"],
+)
+
+test_suite(
+    name = "ple_prefetch_test",
+    tests = [":qwen4_runtime_ple_l20_test"],
+)
+
+test_suite(
+    name = "pp_test",
+    tests = [":qwen4_runtime_ple_l20_test"],
+)
+
+test_suite(
+    name = "qsa_cache_test",
+    tests = [":qwen4_runtime_qsa_l20_test"],
+)
+
+test_suite(
+    name = "qsa_graph_test",
+    tests = [":qwen4_runtime_qsa_l20_test"],
+)
+
+test_suite(
+    name = "qsa_mtp_test",
+    tests = [":qwen4_runtime_qsa_l20_test"],
+)
+
+test_suite(
+    name = "qsa_mtp_sm120_test",
+    tests = [":qwen4_runtime_sm120_test"],
+)
+
+test_suite(
+    name = "qsa_wiring_test",
+    tests = [":qwen4_runtime_qsa_l20_test"],
+)
+
+test_suite(
+    name = "wiring_test",
+    tests = [":qwen4_runtime_qsa_l20_test"],
+)
+
+test_suite(
     name = "qwen4_runtime",
     tests = [
-        ":mtp_test",
-        ":ple_cache_test",
-        ":ple_graph_test",
-        ":ple_host_test",
-        ":ple_prefetch_test",
-        ":pp_test",
-        ":qsa_cache_test",
-        ":qsa_graph_test",
-        ":qsa_mtp_test",
-        ":qsa_wiring_test",
-        ":wiring_test",
+        ":qwen4_runtime_ple_l20_test",
+        ":qwen4_runtime_qsa_l20_test",
     ],
 )

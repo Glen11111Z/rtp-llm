@@ -474,6 +474,8 @@ class FrontendRequestMetricState:
         self._finished = False
         self._parse_error_logged = False
         self._last_sp_tpot_sequence: Dict[Any, int] = {}
+        self._pd_enqueue_times: Dict[int, Tuple[Any, int]] = {}
+        self._pd_delivered_units: set[int] = set()
 
     @property
     def enabled(self) -> bool:
@@ -489,22 +491,46 @@ class FrontendRequestMetricState:
         self._parse_error_logged = True
         logging.exception(message)
 
-    def observe(self, response: Any, now_ms: Optional[float] = None) -> None:
+    def observe(
+        self,
+        response: Any,
+        now_ms: Optional[float] = None,
+        *,
+        visible_payload: Callable[[Any], int] = _response_has_output_payload,
+    ) -> None:
         if not self.enabled:
             return
         try:
-            self._observe(response, now_ms)
+            self._observe(response, now_ms, visible_payload)
         except Exception:
             # Metrics are best-effort. Malformed or partially-upgraded AuxInfo
             # must not break an otherwise valid inference response.
             self._log_parse_error_once("failed to observe frontend request metrics")
 
-    def _observe(self, response: Any, now_ms: Optional[float]) -> None:
+    def _observe(
+        self,
+        response: Any,
+        now_ms: Optional[float],
+        visible_payload: Callable[[Any], int],
+    ) -> None:
         if self._finished:
             return
         first_frame_delta = 0
         changed_snapshots = {}
         for unit_id, unit_response in _request_units(response):
+            if (
+                self._streaming
+                and unit_id not in self._pd_delivered_units
+                and visible_payload(unit_response)
+            ):
+                self._pd_delivered_units.add(unit_id)
+                pending = self._pd_enqueue_times.pop(unit_id, None)
+                if pending is not None:
+                    self._owner.report(
+                        GaugeMetrics.PD_DECODE_ENQUEUE_TO_FRONTEND_FIRST_VISIBLE_US,
+                        time.time_ns() // 1000 - pending[1],
+                        self._tags,
+                    )
             snapshot = _request_snapshot(unit_response)
             if snapshot is None:
                 continue
@@ -565,11 +591,34 @@ class FrontendRequestMetricState:
                 self._container_tags,
             )
 
+    def _observe_pd_enqueue(self, backend_unit: Any, response: Any) -> None:
+        if not self._streaming:
+            return
+        # Dash's two backend phases feed one outward stream. HTTP batch items
+        # keep their prompt index when the frontend renders them.
+        if self._tags["source"] == "dash_sc":
+            unit = 0
+        else:
+            unit = (
+                _as_nonnegative_int(_field(response, "_frontend_metric_unit_id")) or 0
+            )
+        if unit in self._pd_delivered_units:
+            return
+        pending = self._pd_enqueue_times.get(unit)
+        if pending is not None and pending[0] != backend_unit:
+            del self._pd_enqueue_times[unit]
+        enqueue_us = _as_nonnegative_int(
+            _field(response, "decode_first_token_enqueued_us")
+        )
+        if enqueue_us:
+            self._pd_enqueue_times[unit] = (backend_unit, enqueue_us)
+
     def _observe_tps(self, response: Any) -> None:
         if self._finished:
             return
         changed_snapshots = {}
         for unit_id, unit_response in _request_units(response):
+            self._observe_pd_enqueue(unit_id, unit_response)
             self._report_sp_tpot_samples(unit_id, unit_response)
             snapshot = _request_snapshot(unit_response)
             if snapshot is not None:

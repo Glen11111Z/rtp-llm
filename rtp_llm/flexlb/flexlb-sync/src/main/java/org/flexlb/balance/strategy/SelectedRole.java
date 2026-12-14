@@ -24,42 +24,7 @@ public final class SelectedRole implements AutoCloseable {
     private final long prefillWorkMs;
     private final long placementVersion;
 
-    private SelectedRole(
-            WorkerEndpoint.GenerationPin generationPin,
-            ServerStatus serverStatus,
-            long prefillWorkMs,
-            long placementVersion) {
-        this.generationPin = generationPin;
-        this.serverStatus = serverStatus;
-        if (!serverStatus.isSuccess()) {
-            throw new IllegalArgumentException(
-                    "SelectedRole requires successful response metadata");
-        }
-        WorkerEndpoint endpoint = generationPin.endpoint();
-        if (endpoint.getStatus().getGenerationId() != generationPin.generationId()) {
-            throw new IllegalArgumentException("selection pin does not match endpoint generation");
-        }
-        if (!Objects.equals(serverStatus.getServerIp(), endpoint.getIp())
-                || serverStatus.getHttpPort() != endpoint.getHttpPort()) {
-            throw new IllegalArgumentException(
-                    "selection metadata does not match pinned endpoint address");
-        }
-        if (prefillWorkMs >= 0L
-                && (!(endpoint instanceof PrefillEndpoint)
-                        || serverStatus.getRole() != RoleType.PREFILL
-                                && serverStatus.getRole() != RoleType.PDFUSION)) {
-            throw new IllegalArgumentException(
-                    "Prefill selection requires a Prefill endpoint role");
-        }
-        if (serverStatus.getRole() == RoleType.DECODE && !(endpoint instanceof DecodeEndpoint)) {
-            throw new IllegalArgumentException("Decode selection requires a Decode endpoint role");
-        }
-        this.prefillWorkMs = prefillWorkMs;
-        if (placementVersion < 0L) {
-            throw new IllegalArgumentException("placementVersion must be non-negative");
-        }
-        this.placementVersion = placementVersion;
-    }
+    
 
     public static SelectedRole prefill(
             WorkerEndpoint.GenerationPin generationPin,
@@ -77,13 +42,9 @@ public final class SelectedRole implements AutoCloseable {
             ServerStatus serverStatus,
             long prefillWorkMs,
             long placementVersion) {
-        if (prefillWorkMs < 0L) {
-            if (generationPin != null) {
-                generationPin.close();
-            }
-            throw new IllegalArgumentException("Prefill work must be non-negative");
-        }
-        return createOwned(generationPin, serverStatus, prefillWorkMs, placementVersion);
+        return prefill(
+                generationPin, serverStatus, prefillWorkMs,
+                placementVersion, null);
     }
 
     public static SelectedRole decode(
@@ -101,12 +62,14 @@ public final class SelectedRole implements AutoCloseable {
             }
             throw new IllegalArgumentException("Decode selection requires Decode metadata");
         }
-        return createOwned(generationPin, serverStatus, -1L, placementVersion);
+        return createOwned(generationPin, serverStatus, -1L, placementVersion, null, null);
     }
 
     public static SelectedRole stateless(
-            WorkerEndpoint.GenerationPin generationPin, ServerStatus serverStatus) {
-        return createOwned(generationPin, serverStatus, -1L, 0L);
+            WorkerEndpoint.GenerationPin generationPin,
+            ServerStatus serverStatus) {
+        return createOwned(
+                generationPin, serverStatus, -1L, 0L, null, null);
     }
 
     public ServerStatus serverStatus() {
@@ -135,26 +98,11 @@ public final class SelectedRole implements AutoCloseable {
     public void close() {
         WorkerEndpoint.GenerationPin owned = generationPin;
         generationPin = null;
-        if (owned != null) {
-            owned.close();
-        }
+        try (owned; var tokens = takeTokenReservation(); var redirect = takeHotspotRedirect()) { }
     }
 
     /** Calling a factory consumes the pin, including every validation failure. */
-    private static SelectedRole createOwned(
-            WorkerEndpoint.GenerationPin generationPin,
-            ServerStatus serverStatus,
-            long prefillWorkMs,
-            long placementVersion) {
-        try {
-            return new SelectedRole(generationPin, serverStatus, prefillWorkMs, placementVersion);
-        } catch (RuntimeException | Error failure) {
-            if (generationPin != null) {
-                generationPin.close();
-            }
-            throw failure;
-        }
-    }
+    
 
     private static long endpointPlacementVersion(WorkerEndpoint.GenerationPin pin) {
         if (pin == null) {
@@ -176,4 +124,103 @@ public final class SelectedRole implements AutoCloseable {
         }
         return generationPin;
     }
+
+public HotspotRedirect takeHotspotRedirect() {
+        var owned = hotspotRedirect;
+        hotspotRedirect = null;
+        return owned;
+    }
+
+public PrefillTokenWorkload.Reservation takeTokenReservation() {
+        PrefillTokenWorkload.Reservation owned = tokenReservation;
+        tokenReservation = null;
+        return owned;
+    }
+
+private static SelectedRole createOwned(
+            WorkerEndpoint.GenerationPin generationPin,
+            ServerStatus serverStatus,
+            long prefillWorkMs,
+            long placementVersion,
+            PrefillTokenWorkload.Reservation tokenReservation, HotspotRedirect hotspotRedirect) {
+        try {
+            return new SelectedRole(
+                    generationPin, serverStatus, prefillWorkMs,
+                    placementVersion, tokenReservation, hotspotRedirect);
+        } catch (RuntimeException | Error failure) {
+            try (generationPin; tokenReservation; hotspotRedirect) {
+                throw failure;
+            }
+        }
+    }
+
+static SelectedRole prefill(WorkerEndpoint.GenerationPin generationPin, ServerStatus serverStatus,
+            long prefillWorkMs, long placementVersion,
+            PrefillTokenWorkload.Reservation tokenReservation, HotspotRedirect hotspotRedirect) {
+        if (prefillWorkMs < 0L) {
+            try (generationPin; tokenReservation; hotspotRedirect) {
+                throw new IllegalArgumentException("Prefill work must be non-negative");
+            }
+        }
+        return createOwned(generationPin, serverStatus, prefillWorkMs,
+                placementVersion, tokenReservation, hotspotRedirect);
+    }
+
+public static SelectedRole prefill(
+            WorkerEndpoint.GenerationPin generationPin,
+            ServerStatus serverStatus,
+            long prefillWorkMs,
+            long placementVersion,
+            PrefillTokenWorkload.Reservation tokenReservation) {
+        return prefill(generationPin, serverStatus, prefillWorkMs, placementVersion, tokenReservation, null);
+    }
+
+private SelectedRole(
+            WorkerEndpoint.GenerationPin generationPin,
+            ServerStatus serverStatus,
+            long prefillWorkMs,
+            long placementVersion,
+            PrefillTokenWorkload.Reservation tokenReservation, HotspotRedirect hotspotRedirect) {
+        this.generationPin = generationPin;
+        this.serverStatus = serverStatus;
+        if (!serverStatus.isSuccess()) {
+            throw new IllegalArgumentException(
+                    "SelectedRole requires successful response metadata");
+        }
+        WorkerEndpoint endpoint = generationPin.endpoint();
+        if (endpoint.getStatus().getGenerationId()
+                != generationPin.generationId()) {
+            throw new IllegalArgumentException(
+                    "selection pin does not match endpoint generation");
+        }
+        if (!Objects.equals(serverStatus.getServerIp(), endpoint.getIp())
+                || serverStatus.getHttpPort() != endpoint.getHttpPort()) {
+            throw new IllegalArgumentException(
+                    "selection metadata does not match pinned endpoint address");
+        }
+        if (prefillWorkMs >= 0L
+                && (!(endpoint instanceof PrefillEndpoint)
+                        || serverStatus.getRole() != RoleType.PREFILL
+                                && serverStatus.getRole() != RoleType.PDFUSION)) {
+            throw new IllegalArgumentException(
+                    "Prefill selection requires a Prefill endpoint role");
+        }
+        if (serverStatus.getRole() == RoleType.DECODE
+                && !(endpoint instanceof DecodeEndpoint)) {
+            throw new IllegalArgumentException(
+                    "Decode selection requires a Decode endpoint role");
+        }
+        this.prefillWorkMs = prefillWorkMs;
+        if (placementVersion < 0L) {
+            throw new IllegalArgumentException(
+                    "placementVersion must be non-negative");
+        }
+        this.placementVersion = placementVersion;
+        this.tokenReservation = tokenReservation;
+        this.hotspotRedirect = hotspotRedirect;
+    }
+
+private HotspotRedirect hotspotRedirect;
+
+private PrefillTokenWorkload.Reservation tokenReservation;
 }

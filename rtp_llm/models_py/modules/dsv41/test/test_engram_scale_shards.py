@@ -7,9 +7,12 @@ not claims of hardware support or graph lifetime integration in a full model.
 """
 
 import copy
+import gc
 import importlib
 import math
+import queue
 import tempfile
+import traceback
 import unittest
 from contextlib import ExitStack, contextmanager
 from datetime import timedelta
@@ -760,21 +763,121 @@ def _distributed_worker(rank, world_size, store_path, node_selection=False):
         torch.distributed.destroy_process_group()
 
 
+def _persistent_scale_shard_worker(rank, task_queue, result_queue):
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(device)
+    while True:
+        task = task_queue.get()
+        if task is None:
+            break
+        world_size, store_path, node_selection = task
+        try:
+            _distributed_worker(
+                rank, world_size, store_path, node_selection=node_selection
+            )
+        except BaseException:
+            result_queue.put(("err", traceback.format_exc()))
+            break
+        else:
+            provider = _provider()
+            provider._NODE_GROUPS.clear()
+            provider._EPOCHS.clear()
+            torch.cuda.synchronize(device)
+            gc.collect()
+            torch.cuda.empty_cache()
+            result_queue.put(("ok", None))
+
+
 class ScaleShardDistributedCUDA(unittest.TestCase):
+    _pool_procs = []
+    _pool_task_queues = []
+    _pool_result_queues = []
+
+    @classmethod
+    def _ensure_pool(cls):
+        if cls._pool_procs:
+            return
+        import torch.multiprocessing as mp
+
+        ctx = mp.get_context("spawn")
+        cls._pool_task_queues = [ctx.Queue() for _ in range(3)]
+        cls._pool_result_queues = [ctx.Queue() for _ in range(3)]
+        cls._pool_procs = []
+        for rank in range(3):
+            proc = ctx.Process(
+                target=_persistent_scale_shard_worker,
+                args=(
+                    rank,
+                    cls._pool_task_queues[rank],
+                    cls._pool_result_queues[rank],
+                ),
+            )
+            proc.start()
+            cls._pool_procs.append(proc)
+
+    @classmethod
+    def _teardown_pool(cls, terminate=False):
+        if not terminate:
+            for q in cls._pool_task_queues:
+                try:
+                    q.put(None)
+                except Exception:
+                    pass
+        for proc in cls._pool_procs:
+            if terminate and proc.is_alive():
+                proc.terminate()
+            proc.join(timeout=30)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=10)
+        for q in cls._pool_task_queues + cls._pool_result_queues:
+            try:
+                q.close()
+                q.join_thread()
+            except Exception:
+                pass
+        cls._pool_procs = []
+        cls._pool_task_queues = []
+        cls._pool_result_queues = []
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._teardown_pool()
+
+    def _run_on_pool(self, world_size, store_path, node_selection=False):
+        self._ensure_pool()
+        for rank in range(world_size):
+            self._pool_task_queues[rank].put((world_size, store_path, node_selection))
+        errors = []
+        for rank in range(world_size):
+            proc = self._pool_procs[rank]
+            rq = self._pool_result_queues[rank]
+            result = None
+            for _ in range(60):
+                try:
+                    result = rq.get(timeout=5)
+                    break
+                except queue.Empty:
+                    if not proc.is_alive():
+                        errors.append(
+                            f"rank {rank} exited unexpectedly (code={proc.exitcode})"
+                        )
+                        break
+            if result is None and not errors:
+                errors.append(f"rank {rank} timed out waiting for scale-shard worker")
+            elif result is not None and result[0] != "ok":
+                errors.append(f"rank {rank} failed:\n{result[1]}")
+        if errors:
+            self._teardown_pool(terminate=True)
+            raise AssertionError("\n".join(errors))
+
     @unittest.skipUnless(
         torch.cuda.is_available() and torch.cuda.device_count() >= 3,
         "requires three peer-accessible GPUs",
     )
     def test_node_groups_with_asymmetric_existing_process_groups(self):
-        import torch.multiprocessing as mp
-
         with tempfile.TemporaryDirectory(prefix="engram-scale-nodes-") as directory:
-            mp.spawn(
-                _distributed_worker,
-                args=(3, str(Path(directory) / "store"), True),
-                nprocs=3,
-                join=True,
-            )
+            self._run_on_pool(3, str(Path(directory) / "store"), node_selection=True)
 
     @unittest.skipUnless(
         torch.cuda.is_available() and torch.cuda.device_count() >= 3,
@@ -784,14 +887,25 @@ class ScaleShardDistributedCUDA(unittest.TestCase):
         import torch.multiprocessing as mp
 
         with tempfile.TemporaryDirectory(prefix="engram-scale-shards-") as directory:
-            for world_size in (1, 2, 3):
+            # Share the persistent pool across world_size=1 (no symm_mem),
+            # world_size=2 (ranks [0,1] symm_mem), and node_selection (ranks [0,1]
+            # symm_mem), so symmetric-memory rendezvous sequences stay aligned on
+            # [0,1]. Shut down the pool before world_size=3, which requires all
+            # three ranks to start with identical rendezvous sequences and then
+            # exercises a non-contiguous [0,2] subgroup.
+            for world_size in (1, 2):
                 with self.subTest(world_size=world_size):
-                    mp.spawn(
-                        _distributed_worker,
-                        args=(world_size, str(Path(directory) / f"store{world_size}")),
-                        nprocs=world_size,
-                        join=True,
+                    self._run_on_pool(
+                        world_size, str(Path(directory) / f"store{world_size}")
                     )
+            self._teardown_pool()
+            with self.subTest(world_size=3):
+                mp.spawn(
+                    _distributed_worker,
+                    args=(3, str(Path(directory) / "store3")),
+                    nprocs=3,
+                    join=True,
+                )
 
 
 if __name__ == "__main__":

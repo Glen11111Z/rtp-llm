@@ -57,6 +57,11 @@ class DeepEPGroupTest(TestCase):
             init_deepep_wrapper(self.engine, self.model)
             init_buffer.assert_called_once_with(world)
             lookup.assert_not_called()
+            assert DeepEPWrapper._instance is not None
+            self.assertIs(
+                DeepEPWrapper.get_instance(DeepEPWrapper._instance.config).group,
+                world,
+            )
 
     def test_pp_init_uses_stage_group(self):
         self.parallel.pp_size = 2
@@ -75,6 +80,11 @@ class DeepEPGroupTest(TestCase):
             init_deepep_wrapper(self.engine, self.model)
             lookup.assert_called_once_with(ct.Group.STAGE)
             init_buffer.assert_called_once_with(stage)
+            assert DeepEPWrapper._instance is not None
+            self.assertIs(
+                DeepEPWrapper.get_instance(DeepEPWrapper._instance.config).group,
+                stage,
+            )
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ from rtp_llm.model_loader.linear_attn_weight import (
     W8A8Fp8PerBlockLinearAttnAtomicWeight,
 )
 from rtp_llm.model_loader.load_config import LoadConfig
-from rtp_llm.model_loader.tensor_source import TensorSource
+from rtp_llm.model_loader.tensor_source import StackSplitTensorSource, TensorSource
 from rtp_llm.model_loader.weight_module import (
     AtomicWeight,
     CompositeWeight,
@@ -185,6 +185,52 @@ def per_block_cast_to_fp8(
     return x_quantized.contiguous(), scales.contiguous()
 
 
+def per_block_cast_to_fp8_expert(
+    x: torch.Tensor,
+    group_size: int = 128,
+    use_ue8m0: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 2D expert tensor into per-block FP8 weights and float32 scales."""
+    check_with_info(
+        x.dim() == 2,
+        f"per_block_cast_to_fp8_expert expects 2D tensor, got {tuple(x.shape)}",
+    )
+    if use_ue8m0 and group_size != 128:
+        raise ValueError(
+            f"UE8M0 per-block expert quantization requires group_size=128, got {group_size}"
+        )
+
+    if use_ue8m0:
+        from rtp_llm.models_py.kernels.cuda.fp8_kernel.fp8_kernel import (
+            per_block_cast_to_fp8 as kernel_per_block_cast_to_fp8,
+        )
+
+    m, k = x.shape
+    out_w = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
+    out_s = torch.empty(
+        (ceil_div(m, group_size), ceil_div(k, group_size)),
+        dtype=torch.float32,
+        device=x.device,
+    )
+    target_rows = (
+        (16 * 1024 * 1024) // max(1, int(x.shape[1])) // group_size
+    ) * group_size
+    base_rows = max(group_size, (1024 // group_size) * group_size)
+    row_chunk = max(base_rows, target_rows)
+    for r0 in range(0, m, row_chunk):
+        r1 = min(r0 + row_chunk, m)
+        chunk = x[r0:r1]
+        if use_ue8m0:
+            q_c, s_c = kernel_per_block_cast_to_fp8(chunk, use_ue8m0=True)
+        else:
+            q_c, s_c = per_block_cast_to_fp8(chunk, group_size)
+        out_w[r0:r1].copy_(q_c)
+        sr0 = r0 // group_size
+        out_s[sr0 : sr0 + s_c.shape[0]].copy_(s_c)
+        del q_c, s_c
+    return out_w, out_s
+
+
 def gemm_block_fp8_gpt_style_tp_strategy():
     gemm_block_fp8_weight_tp_strategy: Dict[str, Any] = {
         W.attn_o_w: sp_neg1,
@@ -251,7 +297,9 @@ class W8A8Fp8PerBlockAtomicWeight(AtomicWeight):
         super().__init__(*args, **kwargs)
 
     def _get_split_func(self):
-        return self.gpt_style_tp_strategy[self.name]
+        if self.name in self.gpt_style_tp_strategy:
+            return self.gpt_style_tp_strategy[self.name]
+        return W.gpt_style_tp_strategy[self.name]
 
 
 class W8A8Fp8PerBlockAttnAtomicWeight(AttnAtomicWeight, W8A8Fp8PerBlockAtomicWeight):
@@ -315,6 +363,41 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
         W.mla_indexer_qb_w: W.mla_indexer_qb_s,
         W.mla_indexer_k_w: W.mla_indexer_k_s,
     }
+    _weight_aliases: Dict[str, str] = {}
+
+    @classmethod
+    def _canonical_name(cls, name: str) -> str:
+        if name in cls._weight_aliases:
+            return cls._weight_aliases[name]
+        return name
+
+    @classmethod
+    def register_weight_alias(
+        cls,
+        alias_w: str,
+        canonical_w: str,
+        alias_s: Optional[str] = None,
+        tp_strategy_w: Optional[Any] = None,
+        tp_strategy_s: Optional[Any] = None,
+    ) -> None:
+        """Register a model-private weight name as an alias of a canonical FP8 weight."""
+        cls._weight_aliases[alias_w] = canonical_w
+        cls.w8a8_weight_list[alias_w] = alias_s
+        base_s = (
+            cls.w8a8_weight_list[canonical_w]
+            if canonical_w in cls.w8a8_weight_list
+            else None
+        )
+        tp = W8A8Fp8PerBlockAtomicWeight.gpt_style_tp_strategy
+        if tp_strategy_w is not None:
+            tp[alias_w] = tp_strategy_w
+        elif canonical_w in tp:
+            tp[alias_w] = tp[canonical_w]
+        if alias_s is not None:
+            if tp_strategy_s is not None:
+                tp[alias_s] = tp_strategy_s
+            elif base_s is not None and base_s in tp:
+                tp[alias_s] = tp[base_s]
 
     @classmethod
     def support(
@@ -366,34 +449,37 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
         self.qs_suffix = self._get_scale_suffix(
             getattr(quant_config, "scale_fmt", None)
         )
-        if src_weight_info.name == W.attn_qkv_w:
+        canonical_name = self._canonical_name(src_weight_info.name)
+        if canonical_name == W.attn_qkv_w:
             kernel, scale = self._get_qkv_quant_weight(src_weight_info, self.group_size)
-        elif src_weight_info.name == W.attn_o_w:
+        elif canonical_name == W.attn_o_w:
             if isinstance(src_weight_info, MlaAttnAtomicWeight):
                 kernel, scale = self._get_mla_attn_out_quant_weight(
                     src_weight_info, self.group_size
                 )
             else:
                 kernel, scale = self._get_quant_weight_default(
-                    src_weight_info, W.attn_o_w, W.attn_o_s
+                    src_weight_info,
+                    src_weight_info.name,
+                    PerBlockFp8Weight.w8a8_weight_list[src_weight_info.name],
                 )
-        elif src_weight_info.name == W.mla_kv_b_w:
+        elif canonical_name == W.mla_kv_b_w:
             kernel, scale = self._get_mla_kv_b_quant_weight(
                 src_weight_info, self.group_size
             )
-        elif src_weight_info.name in [W.mla_kc, W.mla_vc]:
+        elif canonical_name in [W.mla_kc, W.mla_vc]:
             kernel, scale = self._get_mla_kv_c(src_weight_info)
-        elif src_weight_info.name == W.mla_q_b_w:
+        elif canonical_name == W.mla_q_b_w:
             kernel, scale = self._get_mla_q_quant_weight(src_weight_info)
-        elif src_weight_info.name == W.mla_fusedqkrope_w:
+        elif canonical_name == W.mla_fusedqkrope_w:
             kernel, scale = self._get_fusedqkrope_quant_weight(src_weight_info)
-        elif src_weight_info.name in [W.ffn_w1, W.ffn_w2, W.ffn_w3, W.ffn_w13]:
+        elif canonical_name in [W.ffn_w1, W.ffn_w2, W.ffn_w3, W.ffn_w13]:
             kernel, scale = self._get_ffn_quant_weight(src_weight_info, self.group_size)
-        elif src_weight_info.name == W.moe_w1:
+        elif canonical_name == W.moe_w1:
             kernel, scale = self._get_moe_w1_quant_weight(src_weight_info)
-        elif src_weight_info.name == W.moe_w2:
+        elif canonical_name == W.moe_w2:
             kernel, scale = self._get_moe_w2_quant_weight(src_weight_info)
-        elif src_weight_info.name == W.linear_attn_qkvz_w:
+        elif canonical_name == W.linear_attn_qkvz_w:
             if len(src_weight_info.weights) == 1:
                 kernel, scale = self._get_quant_weight_linear(
                     src_weight_info,
@@ -404,13 +490,13 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
                 kernel, scale = self._get_quant_weight_linear_qkvz_qwen35(
                     src_weight_info
                 )
-        elif src_weight_info.name == W.linear_attn_out_w:
+        elif canonical_name == W.linear_attn_out_w:
             kernel, scale = self._get_quant_weight_linear(
                 src_weight_info,
                 W.linear_attn_out_w,
                 W.linear_attn_out_s,
             )
-        elif src_weight_info.name in [
+        elif canonical_name in [
             W.attn_gate_w,
             W.mla_indexer_qb_w,
             W.mla_indexer_k_w,
@@ -558,8 +644,8 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
         self, src_weight_info: MlaAttnAtomicWeight, group_size: int
     ):
         check_with_info(
-            src_weight_info.name == W.attn_o_w,
-            "src_weight_info.name != W.attn_o_w, actual: {}".format(
+            self._canonical_name(src_weight_info.name) == W.attn_o_w,
+            "canonical weight name != W.attn_o_w, actual: {}".format(
                 src_weight_info.name
             ),
         )
@@ -569,10 +655,12 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
                 src_weight_info
             ),
         )
+        w_key = src_weight_info.name
+        s_key = PerBlockFp8Weight.w8a8_weight_list[w_key]
         w_name = src_weight_info.weights[0].name[: -len(W_SUFFIX)]
         kernel = create_w8a8_fp8_per_block_weight(
             src_weight_info,
-            W.attn_o_w,
+            w_key,
             [CkptWeightInfo(w_name + QW_SUFFIX, identity)],
             functools.partial(
                 mla_pad,
@@ -585,7 +673,7 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
         )
         scale = create_w8a8_fp8_per_block_weight(
             src_weight_info,
-            W.attn_o_s,
+            s_key,
             [CkptWeightInfo(w_name + self.qs_suffix, identity)],
             functools.partial(
                 mla_pad_scale,
@@ -603,12 +691,14 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
     def _get_mla_kv_b_quant_weight(
         self, src_weight_info: MlaAttnAtomicWeight, group_size: int
     ):
-        assert src_weight_info.name == W.mla_kv_b_w
+        assert self._canonical_name(src_weight_info.name) == W.mla_kv_b_w
+        w_key = src_weight_info.name
+        s_key = PerBlockFp8Weight.w8a8_weight_list[w_key]
         w_name = src_weight_info.weights[0].name[: -len(W_SUFFIX)]
 
         kernel = create_w8a8_fp8_per_block_weight(
             src_weight_info,
-            W.mla_kv_b_w,
+            w_key,
             [CkptWeightInfo(w_name + QW_SUFFIX, identity)],
             identity,
             data_type=torch.float8_e4m3fn,
@@ -616,7 +706,7 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
         )
         scale = create_w8a8_fp8_per_block_weight(
             src_weight_info,
-            W.mla_kv_b_s,
+            s_key,
             [CkptWeightInfo(w_name + self.qs_suffix, identity)],
             identity,
             data_type=self.scale_dtype,
@@ -625,10 +715,10 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
         return [kernel, scale]
 
     def _get_mla_kv_c(self, src_weight_info: MlaAttnAtomicWeight):
-        is_k = src_weight_info.name == W.mla_kc
+        is_k = self._canonical_name(src_weight_info.name) == W.mla_kc
         process_func = dequant_weight_split_k if is_k else dequant_weight_split_v
         w_name = src_weight_info.weights[0].name[: -len(W_SUFFIX)]
-        w = W.mla_kc if is_k else W.mla_vc
+        w = src_weight_info.name
 
         kernel = create_w8a8_fp8_per_block_weight(
             src_weight_info,
@@ -650,13 +740,15 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
         return [kernel, None]
 
     def _get_mla_q_quant_weight(self, src_weight_info: MlaAttnAtomicWeight):
-        assert src_weight_info.name == W.mla_q_b_w
+        assert self._canonical_name(src_weight_info.name) == W.mla_q_b_w
         assert src_weight_info.config.q_use_lora
+        w_key = src_weight_info.name
+        s_key = PerBlockFp8Weight.w8a8_weight_list[w_key]
         w_name = src_weight_info.weights[0].name[: -len(W_SUFFIX)]
 
         kernel = create_w8a8_fp8_per_block_weight(
             src_weight_info,
-            W.mla_q_b_w,
+            w_key,
             [CkptWeightInfo(w_name + QW_SUFFIX, src_weight_info.weights[0].merge_fun)],
             identity,
             data_type=torch.float8_e4m3fn,
@@ -664,7 +756,7 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
         )
         scale = create_w8a8_fp8_per_block_weight(
             src_weight_info,
-            W.mla_q_b_s,
+            s_key,
             [CkptWeightInfo(w_name + self.qs_suffix, identity)],
             identity,
             data_type=self.scale_dtype,
@@ -673,13 +765,15 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
         return [kernel, scale]
 
     def _get_fusedqkrope_quant_weight(self, src_weight_info: MlaAttnAtomicWeight):
-        assert src_weight_info.name == W.mla_fusedqkrope_w
+        assert self._canonical_name(src_weight_info.name) == W.mla_fusedqkrope_w
         assert src_weight_info.config.q_use_lora
+        w_key = src_weight_info.name
+        s_key = PerBlockFp8Weight.w8a8_weight_list[w_key]
         q_w_name = src_weight_info.weights[0].name[: -len(W_SUFFIX)]
         k_w_name = src_weight_info.weights[1].name[: -len(W_SUFFIX)]
         kernel = create_w8a8_fp8_per_block_weight(
             src_weight_info,
-            W.mla_fusedqkrope_w,
+            w_key,
             [
                 CkptWeightInfo(q_w_name + QW_SUFFIX, identity),
                 CkptWeightInfo(
@@ -692,7 +786,7 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
         )
         scale = create_w8a8_fp8_per_block_weight(
             src_weight_info,
-            W.mla_fusedqkrope_s,
+            s_key,
             [
                 CkptWeightInfo(q_w_name + self.qs_suffix, identity),
                 CkptWeightInfo(k_w_name + self.qs_suffix, identity),
@@ -705,11 +799,13 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
         return [kernel, scale]
 
     def _get_ffn_quant_weight(self, src_weight_info: FfnAtomicWeight, group_size: int):
-        assert src_weight_info.name in [W.ffn_w1, W.ffn_w2, W.ffn_w3, W.ffn_w13]
+        canonical = self._canonical_name(src_weight_info.name)
+        assert canonical in [W.ffn_w1, W.ffn_w2, W.ffn_w3, W.ffn_w13]
         weights = src_weight_info.weights
         w_name = src_weight_info.weights[0].name[: -len(W_SUFFIX)]
-        if src_weight_info.name == W.ffn_w13:
-            w, s = (W.ffn_w13, W.ffn_s13)
+        w = src_weight_info.name
+        s = PerBlockFp8Weight.w8a8_weight_list[w]
+        if canonical == W.ffn_w13:
             w1_name = weights[0].name[: -len(W_SUFFIX)]
             w3_name = weights[1].name[: -len(W_SUFFIX)]
 
@@ -745,12 +841,7 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
                     config=src_weight_info.config,
                 ),
             ]
-        elif src_weight_info.name in [W.ffn_w1, W.ffn_w3]:
-            if src_weight_info.name == W.ffn_w1:
-                w, s = [W.ffn_w1, W.ffn_s1]
-            else:
-                w, s = [W.ffn_w3, W.ffn_s3]
-
+        elif canonical in [W.ffn_w1, W.ffn_w3]:
             kernel = create_w8a8_fp8_per_block_weight(
                 src_weight_info,
                 w,
@@ -779,7 +870,7 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
         else:
             kernel = create_w8a8_fp8_per_block_weight(
                 src_weight_info,
-                W.ffn_w2,
+                w,
                 [CkptWeightInfo(w_name + QW_SUFFIX, identity)],
                 functools.partial(
                     pad,
@@ -791,7 +882,7 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
             )
             scale = create_w8a8_fp8_per_block_weight(
                 src_weight_info,
-                W.ffn_s2,
+                s,
                 [CkptWeightInfo(w_name + self.qs_suffix, identity)],
                 functools.partial(
                     pad,
@@ -956,6 +1047,8 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
 
 
 class LoadQuantPerBlockFp8Weight(PerBlockFp8Weight):
+    inline_fp8_mode = "per_block"
+
     @classmethod
     def support(
         cls, quant_config: QuantizationConfig, src_weight_info: WeightModule
@@ -965,9 +1058,10 @@ class LoadQuantPerBlockFp8Weight(PerBlockFp8Weight):
         ):
             return False
         name = src_weight_info.name
-        if name not in cls.w8a8_weight_list or name in [W.mla_kc, W.mla_vc]:
-            return False
-        return True
+        return name in cls.w8a8_weight_list and cls._canonical_name(name) not in [
+            W.mla_kc,
+            W.mla_vc,
+        ]
 
     def __init__(
         self,
@@ -1051,6 +1145,134 @@ class LoadQuantPerBlockFp8Weight(PerBlockFp8Weight):
             self.scale.name: _pack_ue8m0_scale_bytes(local_scale),
         }
 
+    def _load_moe_inline_quant(
+        self,
+        tensor_source: TensorSource,
+        layer_id: Optional[int],
+        device: str,
+        load_config: LoadConfig,
+    ):
+        """Quantize MoE weights per-expert into pre-allocated FP8 + scale storage."""
+        kernel = self.kernel
+        if kernel._process_fun_name not in (
+            "stack_moe_w1",
+            "transpose_stack_moe_w1",
+            "stack_",
+        ):
+            return None
+
+        convert_type = (
+            kernel.data_type
+            if kernel.data_type is not None
+            else load_config.compute_dtype
+        )
+        selected_experts = load_config.get_selected_experts(
+            layer_id, kernel.config.expert_num
+        )
+        num_experts = len(selected_experts)
+        if num_experts == 0:
+            return None
+
+        if kernel.stacked_ckpt_keys and tensor_source.has_tensor(
+            kernel.weights[0].tensor_name(layer_id)
+        ):
+            tensor_source = StackSplitTensorSource(
+                tensor_source, kernel._build_split_config(layer_id, load_config)
+            )
+        ckpt_weights = (
+            kernel._get_expert_weights() if kernel.stacked_ckpt_keys else kernel.weights
+        )
+        num_ckpt = len(ckpt_weights)
+
+        first_name, first_tensor = kernel._load_expert_tensor(
+            ckpt_weights[0], layer_id, selected_experts[0], tensor_source, convert_type
+        )
+        if first_tensor.dim() != 2:
+            return None
+
+        dim0, dim1 = first_tensor.shape
+        if kernel._process_fun_name == "transpose_stack_moe_w1" and (
+            dim0 % 2 != 0 or (dim0 // 2) % self.group_size != 0
+        ):
+            return None
+
+        gpu_device = torch.device(device)
+        has_prequant = tensor_source.supports_prequantized_scale
+        is_w1 = kernel._process_fun_name == "stack_moe_w1"
+        out_rows = dim0 * 2 if is_w1 else dim0
+
+        fp8_out = torch.empty(
+            [num_experts, out_rows, dim1], dtype=torch.float8_e4m3fn, device=gpu_device
+        )
+        scale_out = torch.empty(
+            [
+                num_experts,
+                ceil_div(out_rows, self.group_size),
+                ceil_div(dim1, self.group_size),
+            ],
+            dtype=torch.float32,
+            device=gpu_device,
+        )
+
+        def _load_one(cw, expert_id):
+            return kernel._load_expert_tensor(
+                cw,
+                layer_id,
+                expert_id,
+                tensor_source,
+                convert_type,
+                first_name=first_name,
+                first_tensor=first_tensor,
+            )
+
+        if is_w1 and dim0 % self.group_size != 0:
+            check_with_info(
+                num_ckpt == 2, f"stack_moe_w1 expects 2 weights, got {num_ckpt}"
+            )
+            for local_idx, expert_id in enumerate(selected_experts):
+                _, t0 = _load_one(ckpt_weights[0], expert_id)
+                _, t1 = _load_one(ckpt_weights[1], expert_id)
+                pair = torch.cat([t0, t1], dim=0).to(gpu_device)
+                del t0, t1
+                q, s = per_block_cast_to_fp8_expert(pair, group_size=self.group_size)
+                fp8_out[local_idx].copy_(q)
+                scale_out[local_idx].copy_(s)
+                del pair, q, s
+        else:
+            if not is_w1:
+                check_with_info(
+                    num_ckpt == 1, f"stack_ expects 1 ckpt_weight, got {num_ckpt}"
+                )
+            scale_rows = dim0 // self.group_size if is_w1 else scale_out.shape[1]
+            for cw_idx, ckpt_weight in enumerate(ckpt_weights):
+                row_off, scale_off = cw_idx * dim0, cw_idx * scale_rows
+                for local_idx, expert_id in enumerate(selected_experts):
+                    name, t = _load_one(ckpt_weight, expert_id)
+                    if has_prequant and tensor_source.has_prequantized_scale(name):
+                        q, s = t, tensor_source.get_scale(name)
+                    else:
+                        q, s = per_block_cast_to_fp8_expert(
+                            t.to(gpu_device), group_size=self.group_size
+                        )
+                    fp8_out[local_idx, row_off : row_off + dim0].copy_(q)
+                    scale_out[local_idx, scale_off : scale_off + scale_rows].copy_(s)
+                    del t, q, s
+        first_tensor = None
+
+        if kernel._process_fun_name == "transpose_stack_moe_w1":
+
+            def _swap_halves(tensor: torch.Tensor) -> torch.Tensor:
+                half = tensor.shape[1] // 2
+                swapped = torch.empty_like(tensor)
+                swapped[:, :half, :].copy_(tensor[:, half:, :])
+                swapped[:, half:, :].copy_(tensor[:, :half, :])
+                return swapped
+
+            fp8_out = _swap_halves(fp8_out)
+            scale_out = _swap_halves(scale_out)
+
+        return {self.kernel.name: fp8_out, self.scale.name: scale_out}
+
     def _load_raw_tensor(
         self,
         tensor_source: TensorSource,
@@ -1058,6 +1280,13 @@ class LoadQuantPerBlockFp8Weight(PerBlockFp8Weight):
         device: str,
         load_config: LoadConfig,
     ):
+        if self.kernel.is_moe_weight and self.scale is not None:
+            inline_res = self._load_moe_inline_quant(
+                tensor_source, layer_id, device, load_config
+            )
+            if inline_res is not None:
+                return inline_res
+
         kernel = self.kernel._load_raw_tensor(
             tensor_source, layer_id, device, load_config
         )
@@ -1126,77 +1355,16 @@ class LoadQuantPerBlockFp8Weight(PerBlockFp8Weight):
         return self.kernel.get_tensor_names(layer_id, load_config)
 
 
-# ---------------------------------------------------------------------------
-# DSv4 specialization
-# ---------------------------------------------------------------------------
-#
-# V4 ckpt stores FP8 weights with ``.weight`` (e4m3fn) + ``.scale``
-# (UE8M0) — not ``.weight_scale_inv`` like DSv2/V3.  Rather than overload the
-# base class's brittle if/elif chain we provide a thin subclass that builds a
-# kernel + scale pair using V4's suffix convention and restricts ``support()``
-# to V4 weight names so DSv2/V3 paths are untouched.
+class _ByteExactPerBlockFp8Mixin:
+    """Mixin for per-block FP8 weights keeping ckpt kernel/scale tensors byte-exact (no requant round-trip)."""
 
-# Mapping: V4 kernel-weight name → V4 scale name (both registered in W).
-_V4_FP8_WEIGHT_LIST: Dict[str, str] = {
-    # dense MQA self-attn
-    W.v4_attn_wq_a_w: W.v4_attn_wq_a_s,
-    W.v4_attn_wq_b_w: W.v4_attn_wq_b_s,
-    W.v4_attn_wkv_w: W.v4_attn_wkv_s,
-    W.v4_attn_wo_a_w: W.v4_attn_wo_a_s,
-    W.v4_attn_wo_b_w: W.v4_attn_wo_b_s,
-    # indexer (CSA only) — outer wq_b
-    W.v4_indexer_wq_b_w: W.v4_indexer_wq_b_s,
-    # shared expert (FP8)
-    W.v4_shared_w1_w: W.v4_shared_w1_s,
-    W.v4_shared_w2_w: W.v4_shared_w2_s,
-    W.v4_shared_w3_w: W.v4_shared_w3_s,
-    W.v4_shared_w13_w: W.v4_shared_w13_s,
-    W.v4_mtp_e_proj_w: W.v4_mtp_e_proj_s,
-    W.v4_mtp_h_proj_w: W.v4_mtp_h_proj_s,
-    W.v4_dspark_main_proj_w: W.v4_dspark_main_proj_s,
-}
+    _WEIGHT_LIST: Dict[str, str] = {}
+    _SCALE_DTYPE: torch.dtype = torch.float32
 
-# Register V4 names into the base class whitelist so support() and the
-# `LoadQuantPerBlockFp8Weight` sibling that consumes ``w8a8_weight_list``
-# both see them; ``support()`` overrides further restrict to V4 only.
-PerBlockFp8Weight.w8a8_weight_list.update(_V4_FP8_WEIGHT_LIST)
-
-
-class V4PerBlockFp8Weight(PerBlockFp8Weight):
-    """V4 FP8 per-block (128x128 e4m3) weight.
-
-    Differences vs. base ``PerBlockFp8Weight``:
-      - ckpt scale suffix is ``.scale`` (V4) instead of ``.weight_scale_inv``
-        (DSv2/V3 / vLLM convention).
-      - ``_postprocess`` is overridden to skip the base class's
-        ``requant_weight_ue8m0(w, s)`` round-trip.  That helper does
-        ``dequant(FP8, UE8M0) -> BF16 -> requant(BF16) -> (FP8', UE8M0')``
-        which re-derives a NEW UE8M0 scale via ``ceil_to_ue8m0(amax/448)``
-        of the dequantised data.  When the new power-of-2 scale picks a
-        different exponent than the original ckpt scale (which happens
-        whenever ``amax`` of the dequantised block doesn't land exactly on
-        ``original_scale * 448``), the requantised FP8 weight bits diverge
-        from the ckpt — load is no longer byte-exact and forward output
-        drifts.  Instead we keep the original UE8M0 scale and only
-        re-layout it into DeepGEMM's TMA-aligned packed int32 format
-        (``_transform_scale_ue8m0``).
-      - ``support()`` is restricted to V4 namespace so DSv2/V3 dispatch is unaffected.
-    """
-
-    V4_W_SUFFIX = ".weight"
-    V4_S_SUFFIX = ".scale"
-
-    @classmethod
-    def support(
-        cls, quant_config: QuantizationConfig, src_weight_info: WeightModule
-    ) -> bool:
-        if not quant_config.is_quanted() or not isinstance(
-            quant_config, Fp8BlockWiseQuantConfig
-        ):
-            return False
-        if not is_v4_weight(src_weight_info):
-            return False
-        return src_weight_info.name in _V4_FP8_WEIGHT_LIST
+    def _build_ckpt_infos(
+        self, src_weight_info: WeightModule
+    ) -> tuple[list[CkptWeightInfo], list[CkptWeightInfo]]:
+        raise NotImplementedError
 
     def __init__(
         self,
@@ -1205,68 +1373,35 @@ class V4PerBlockFp8Weight(PerBlockFp8Weight):
         *args: Any,
         **kwargs: Any,
     ):
-        # Bypass the base class's name-based dispatch entirely — V4 has its
-        # own set of W keys which the base's if/elif chain does not know
-        # about.  We construct kernel + scale directly.
         self.group_size = quant_config.group_size()
-        scale_name = _V4_FP8_WEIGHT_LIST[src_weight_info.name]
-
-        kernel, scale = self._v4_build_pair(
-            src_weight_info, src_weight_info.name, scale_name
+        scale_name = self._WEIGHT_LIST[src_weight_info.name]
+        weight_infos, scale_infos = self._build_ckpt_infos(src_weight_info)
+        try:
+            cfg = src_weight_info.config
+        except AttributeError:
+            cfg = None
+        kernel = create_w8a8_fp8_per_block_weight(
+            src_weight_info,
+            src_weight_info.name,
+            weight_infos,
+            src_weight_info.process_fun,
+            data_type=torch.float8_e4m3fn,
+            config=cfg,
         )
-
+        scale = create_w8a8_fp8_per_block_weight(
+            src_weight_info,
+            scale_name,
+            scale_infos,
+            src_weight_info.process_fun,
+            data_type=self._SCALE_DTYPE,
+            config=cfg,
+        )
         sub_weights = {kernel.name: kernel, scale.name: scale}
-        # Skip PerBlockFp8Weight.__init__ — call CompositeWeight.__init__
-        # directly, then set kernel/scale attrs the way the base does.
         CompositeWeight.__init__(
             self, sub_weights, quant_config=quant_config, *args, **kwargs
         )
         self.kernel = sub_weights[kernel.name]
         self.scale = sub_weights[scale.name]
-
-    def _v4_build_pair(
-        self,
-        src_weight_info: WeightModule,
-        weight_key: str,
-        scale_key: str,
-    ):
-        """Build kernel + scale ``W8A8Fp8PerBlock*AtomicWeight`` pair from a
-        V4 ``.weight`` / ``.scale`` ckpt suffix convention.  Mirrors the base
-        ``_get_quant_weight_default`` but uses ``self.V4_S_SUFFIX``."""
-        # Strip the ".weight" suffix from every underlying ckpt key, then
-        # append ".weight" / ".scale" respectively.  Most V4 FP8 weights have
-        # one ckpt key.  DSV4 shared expert w13 intentionally has two
-        # (w1.weight + w3.weight) and relies on src_weight_info.process_fun to
-        # merge them at load time.
-        weight_infos = []
-        scale_infos = []
-        for ckpt in src_weight_info.weights:
-            base_ckpt = ckpt.name
-            assert base_ckpt.endswith(self.V4_W_SUFFIX), (
-                f"expected V4 FP8 weight ckpt key to end with '{self.V4_W_SUFFIX}', "
-                f"got {base_ckpt}"
-            )
-            stem = base_ckpt[: -len(self.V4_W_SUFFIX)]
-            weight_infos.append(CkptWeightInfo(stem + self.V4_W_SUFFIX, ckpt.merge_fun))
-            scale_infos.append(CkptWeightInfo(stem + self.V4_S_SUFFIX, ckpt.merge_fun))
-
-        kernel = create_w8a8_fp8_per_block_weight(
-            src_weight_info,
-            weight_key,
-            weight_infos,
-            src_weight_info.process_fun,
-            data_type=torch.float8_e4m3fn,
-            config=getattr(src_weight_info, "config", None),
-        )
-        scale = create_w8a8_fp8_per_block_weight(
-            src_weight_info,
-            scale_key,
-            scale_infos,
-            src_weight_info.process_fun,
-            data_type=torch.float8_e8m0fnu,
-            config=getattr(src_weight_info, "config", None),
-        )
-        return [kernel, scale]
 
     def _postprocess(
         self,
@@ -1274,19 +1409,58 @@ class V4PerBlockFp8Weight(PerBlockFp8Weight):
         device: str,
         load_config: LoadConfig,
     ):
-        # Skip the base class's dequant→requant round-trip (which mutates
-        # FP8 weight bits whenever quant_weight_ue8m0 picks a new power-of-2
-        # exponent for the recomputed amax).  We keep both:
-        #   * kernel weight (FP8 e4m3fn) byte-exact from ckpt
-        #   * scale (UE8M0 ``float8_e8m0fnu``) byte-exact and in raw
-        #     ``[N//128, K//128]`` layout
-        # The DeepGEMM-required ``[N, K//128//4]`` int32 TMA-aligned packed
-        # layout is built lazily per-linear in
-        # ``rtp_llm.models_py.modules.dsv4.utils._v4_fp8_linear_from_dict``
-        # via ``_repack_v4_fp8_scale_to_int32``.  Repacking eagerly here
-        # would balloon scale memory by O(N/32) (each 1-byte UE8M0 entry
-        # becomes 4 bytes and gets row-replicated 128×) and OOM the GPU
-        # before forward gets a chance to run — see the v4-flash 1×SM103
-        # OOM at KV-cache alloc (256 MiB short on a 267 GiB device with
-        # 157 GiB held by the model).
+        # Skip base dequant->requant round-trip; DeepGEMM scale repacking is done lazily per-linear.
         return CompositeWeight._postprocess(self, tensor, device, load_config)
+
+
+_V4_FP8_WEIGHT_LIST: Dict[str, str] = {
+    W.v4_attn_wq_a_w: W.v4_attn_wq_a_s,
+    W.v4_attn_wq_b_w: W.v4_attn_wq_b_s,
+    W.v4_attn_wkv_w: W.v4_attn_wkv_s,
+    W.v4_attn_wo_a_w: W.v4_attn_wo_a_s,
+    W.v4_attn_wo_b_w: W.v4_attn_wo_b_s,
+    W.v4_indexer_wq_b_w: W.v4_indexer_wq_b_s,
+    W.v4_shared_w1_w: W.v4_shared_w1_s,
+    W.v4_shared_w2_w: W.v4_shared_w2_s,
+    W.v4_shared_w3_w: W.v4_shared_w3_s,
+    W.v4_shared_w13_w: W.v4_shared_w13_s,
+    W.v4_mtp_e_proj_w: W.v4_mtp_e_proj_s,
+    W.v4_mtp_h_proj_w: W.v4_mtp_h_proj_s,
+    W.v4_dspark_main_proj_w: W.v4_dspark_main_proj_s,
+}
+PerBlockFp8Weight.w8a8_weight_list.update(_V4_FP8_WEIGHT_LIST)
+
+
+class V4PerBlockFp8Weight(_ByteExactPerBlockFp8Mixin, PerBlockFp8Weight):
+    """DSv4 FP8 per-block (128x128 e4m3 + ``.scale`` UE8M0) byte-exact weight."""
+
+    V4_W_SUFFIX = ".weight"
+    V4_S_SUFFIX = ".scale"
+    _WEIGHT_LIST = _V4_FP8_WEIGHT_LIST
+    _SCALE_DTYPE = torch.float8_e8m0fnu
+
+    @classmethod
+    def support(
+        cls, quant_config: QuantizationConfig, src_weight_info: WeightModule
+    ) -> bool:
+        match quant_config:
+            case Fp8BlockWiseQuantConfig() if quant_config.is_quanted():
+                return (
+                    is_v4_weight(src_weight_info)
+                    and src_weight_info.name in _V4_FP8_WEIGHT_LIST
+                )
+            case _:
+                return False
+
+    def _build_ckpt_infos(
+        self, src_weight_info: WeightModule
+    ) -> tuple[list[CkptWeightInfo], list[CkptWeightInfo]]:
+        weight_infos, scale_infos = [], []
+        for ckpt in src_weight_info.weights:
+            assert ckpt.name.endswith(
+                self.V4_W_SUFFIX
+            ), f"expected V4 FP8 weight ckpt key to end with '{self.V4_W_SUFFIX}', got {ckpt.name}"
+            stem = ckpt.name[: -len(self.V4_W_SUFFIX)]
+            weight_infos.append(CkptWeightInfo(stem + self.V4_W_SUFFIX, ckpt.merge_fun))
+            scale_infos.append(CkptWeightInfo(stem + self.V4_S_SUFFIX, ckpt.merge_fun))
+        return weight_infos, scale_infos

@@ -82,13 +82,17 @@ bool parseGrpcPort(const std::string& port_text, uint32_t* port) {
     return true;
 }
 
-std::string prefillAddress(const GenerateInputPB& request) {
+const RoleAddrPB* prefillRoute(const GenerateInputPB& request) {
     for (const auto& addr : request.generate_config().role_addrs()) {
-        if (addr.role() == RoleAddrPB::PREFILL) {
-            return formatGrpcHostPort(addr.ip(), addr.grpc_port());
-        }
+        if (addr.role() == RoleAddrPB::PREFILL)
+            return &addr;
     }
-    return {};
+    return nullptr;
+}
+
+std::string prefillAddress(const GenerateInputPB& request) {
+    const auto* route = prefillRoute(request);
+    return route ? formatGrpcHostPort(route->ip(), route->grpc_port()) : std::string{};
 }
 
 }  // namespace
@@ -356,6 +360,33 @@ void DecodeRpcServer::startServices() {
     initCancelRegistry();
 }
 
+grpc::Status DecodeRpcServer::selectBatchPrefill(BatchGenerateInputPB& batch, std::string& address) {
+    const auto* first = batch.inputs().empty() ? nullptr : prefillRoute(batch.inputs(0));
+    address           = first ? formatGrpcHostPort(first->ip(), first->grpc_port()) : std::string{};
+    if (address.empty())
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "first batch item requires a valid Prefill target");
+
+    for (int i = 1; i < batch.inputs_size(); ++i) {
+        auto* item = batch.mutable_inputs(i);
+        if (item->enqueued_by_master()) {
+            if (prefillAddress(*item) != address)
+                return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "item was enqueued at a different Prefill");
+            continue;
+        }
+        auto* routes = item->mutable_generate_config()->mutable_role_addrs();
+        bool  found  = false;
+        for (auto& route : *routes) {
+            if (route.role() == RoleAddrPB::PREFILL) {
+                route = *first;
+                found = true;
+            }
+        }
+        if (!found)
+            *routes->Add() = *first;
+    }
+    return grpc::Status::OK;
+}
+
 grpc::Status DecodeRpcServer::BatchGenerateCall(grpc::ServerContext*        context,
                                                 const BatchGenerateInputPB* request,
                                                 BatchGenerateOutputsPB*     response) {
@@ -370,21 +401,20 @@ grpc::Status DecodeRpcServer::BatchGenerateCall(grpc::ServerContext*        cont
         return grpc::Status(grpc::StatusCode::UNAVAILABLE, "Decode is not initialized");
 
     const auto entry_ms = currentTimeMs();
-    const auto address  = prefillAddress(request->inputs(0));
-    if (address.empty())
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "batch requires a Prefill address");
+    auto        effective = *request;
+    std::string address;
+    auto        route_status = selectBatchPrefill(effective, address);
+    if (!route_status.ok())
+        return route_status;
     std::unordered_set<int64_t> request_ids;
     bool                        all_pd            = true;
     bool                        master_admitted   = false;
     int64_t                     batch_deadline_ms = entry_ms;
-    BatchGenerateInputPB        effective;
-    for (const auto& item : request->inputs()) {
+    for (auto& item : *effective.mutable_inputs()) {
         const bool multimodal =
             item.multimodal_inputs_size() != 0 || item.has_v41_inputs() || item.has_multimodal_token_layout();
         if (item.request_id() <= 0 || !request_ids.insert(item.request_id()).second)
             return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "batch requires distinct positive request_ids");
-        if (prefillAddress(item) != address)
-            return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "batch items require the same Prefill address");
         const auto support = checkPDSupport(item);
         if (!support.supported) {
             return serializeErrorMsg(std::to_string(item.request_id()),
@@ -393,11 +423,9 @@ grpc::Status DecodeRpcServer::BatchGenerateCall(grpc::ServerContext*        cont
         }
         all_pd = all_pd && !multimodal;
         master_admitted = master_admitted || item.enqueued_by_master();
-        auto* copy      = effective.add_inputs();
-        copy->CopyFrom(item);
         const auto timeout = clampRpcTimeoutMsToInt32(configuredRpcTimeoutMs(
             item.generate_config().timeout_ms(), maga_init_params_.pd_sep_config.max_rpc_timeout_ms));
-        copy->mutable_generate_config()->set_timeout_ms(timeout);
+        item.mutable_generate_config()->set_timeout_ms(timeout);
         batch_deadline_ms = std::max(batch_deadline_ms, entry_ms + (timeout > 0 ? timeout : kDefaultRpcTimeoutMs));
     }
     const auto client_cancelled = [context]() { return context && context->IsCancelled(); };

@@ -161,9 +161,11 @@ class V41ImageDownloadTimingTest(unittest.TestCase):
 
                 def stalled_get(url, headers, timeout):
                     timeouts.append(timeout)
-                    advance(timeout)
+                    connect_timeout, read_timeout = timeout
                     if len(timeouts) == 1:
+                        advance(connect_timeout)
                         raise requests.ConnectTimeout()
+                    advance(read_timeout)
                     raise requests.ReadTimeout()
 
                 fake_time = SimpleNamespace(monotonic=lambda: clock[0], sleep=advance)
@@ -180,13 +182,14 @@ class V41ImageDownloadTimingTest(unittest.TestCase):
                 )
                 self.assertAlmostEqual(clock[0] - 100.0, budget)
                 if budget == 2:
-                    self.assertEqual(timeouts, [2])
+                    self.assertEqual(timeouts, [(2, 2)])
                 else:
-                    # The first connect retry and the next outer GET both spend
-                    # the original budget (including 0.2 s of retry backoff).
-                    self.assertEqual(timeouts[:2], [10, 10])
+                    # Explicit (connect, read) timeouts are preserved and clamped
+                    # to the remaining download budget (including 0.2 s backoff).
+                    self.assertEqual(timeouts[:2], [(3, 20), (3, 20)])
                     self.assertEqual(len(timeouts), 3)
-                    self.assertAlmostEqual(timeouts[2], 9.8)
+                    self.assertEqual(timeouts[2][0], 3)
+                    self.assertAlmostEqual(timeouts[2][1], 6.8)
 
     def run_loader(
         self,

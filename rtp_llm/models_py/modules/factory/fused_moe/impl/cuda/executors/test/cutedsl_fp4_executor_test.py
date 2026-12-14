@@ -2,28 +2,28 @@
 
 import random
 import unittest
-from typing import Dict, Tuple, Optional
+from typing import Dict, Optional, Tuple
 
 import torch
+from flashinfer import fp4_quantize, scaled_fp4_grouped_quantize
+from torch.nn import functional as F
 
 from rtp_llm.config.model_config import ModelConfig
-from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import MoEConfigAdapter
+from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
+    MoEConfigAdapter,
+)
 from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import (
     ExpertForwardPayload,
     ExpertTokensMetadata,
 )
-from rtp_llm.ops import ParallelismConfig, MoeConfig
 from rtp_llm.models_py.modules.factory.fused_moe.defs.quant_config import (
     FusedMoEQuantConfig,
 )
 from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.cutedsl_fp4_executor import (
     CutedslFp4Executor,
 )
+from rtp_llm.ops import MoeConfig, ParallelismConfig
 from rtp_llm.utils.model_weight import W
-
-from flashinfer import fp4_quantize
-from torch.nn import functional as F
-from flashinfer import scaled_fp4_grouped_quantize
 
 
 class CutedslFp4ExecutorTestBase:
@@ -52,6 +52,7 @@ class CutedslFp4ExecutorTestBase:
         torch.manual_seed(42)
         torch.cuda.manual_seed(42)
         random.seed(42)
+        self._kE2M1_cache = {}
 
     def _generate_config(self) -> MoEConfigAdapter:
         model_config = ModelConfig()
@@ -102,17 +103,25 @@ class CutedslFp4ExecutorTestBase:
     ):
         routing_weights, topk_idx = self._compute_routing(router_logits, topk)
 
-        masked_m = []
-        for i in range(num_experts):
-            mask = topk_idx.view(-1) == i
-            masked_m.append(mask.sum())
-
-        masked_m = torch.tensor(masked_m, dtype=torch.int32)
+        flat_topk = topk_idx.reshape(-1).to(torch.long)
+        masked_m = torch.bincount(flat_topk, minlength=num_experts).to(torch.int32)
+        max_m = int(masked_m.max().item())
         hidden_states_3d = torch.empty(
-            (num_experts, max(masked_m), hidden_states.shape[1]), dtype=hidden_states.dtype
+            (num_experts, max_m, hidden_states.shape[1]),
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
         )
-        for i in range(num_experts):
-            hidden_states_3d[i, : masked_m[i], :] = hidden_states[topk_idx.view(-1) == i]
+        if flat_topk.numel() > 0:
+            order = torch.argsort(flat_topk, stable=True)
+            sorted_experts = flat_topk[order]
+            offsets = torch.cumsum(masked_m.to(torch.long), dim=0) - masked_m.to(
+                torch.long
+            )
+            slot_in_expert = (
+                torch.arange(flat_topk.numel(), device=flat_topk.device)
+                - offsets[sorted_experts]
+            )
+            hidden_states_3d[sorted_experts, slot_in_expert] = hidden_states[order]
 
         return hidden_states_3d, masked_m, topk_idx, routing_weights
 
@@ -148,7 +157,11 @@ class CutedslFp4ExecutorTestBase:
         combined = torch.stack((low, high), dim=1).flatten()
         signs = (combined & 0x08).to(torch.bool)
         abs_vals = (combined & 0x07).to(torch.long)
-        kE2M1 = self.kE2M1ToFloat.to(device=a.device)
+        cache_key = a.device
+        kE2M1 = self._kE2M1_cache.get(cache_key)
+        if kE2M1 is None:
+            kE2M1 = self.kE2M1ToFloat.to(device=cache_key)
+            self._kE2M1_cache[cache_key] = kE2M1
         values = kE2M1[abs_vals] * torch.where(signs, -1.0, 1.0)
         return values.reshape(m, n * 2).to(dtype=dtype)
 
@@ -337,11 +350,9 @@ class CutedslFp4ExecutorTestBase:
     def _filter_valid_tokens(
         self, output: torch.Tensor, expert_num_tokens: torch.Tensor
     ) -> torch.Tensor:
-        num_local_experts = output.shape[0]
-        for expert_id in range(num_local_experts):
-            num_valid_tokens = expert_num_tokens[expert_id].item()
-            if num_valid_tokens < output.shape[1]:
-                output[expert_id, num_valid_tokens:, :] = 0
+        slot_ids = torch.arange(output.shape[1], device=output.device).unsqueeze(0)
+        invalid_mask = slot_ids >= expert_num_tokens.unsqueeze(1)
+        output.masked_fill_(invalid_mask.unsqueeze(-1), 0)
         return output
 
     def test_cutedsl_fp4_executor(self):
@@ -381,29 +392,29 @@ class CutedslFp4ExecutorTestBase:
         
         num_local_experts = self.NUM_EXPERTS // self.EP_SIZE
         num_tokens = self.BATCH_SIZE
-        output_aggregated = torch.zeros(
-            num_tokens, self.K, device=output.device, dtype=output.dtype
+        flat_experts = topk_idx.reshape(-1).to(torch.long)
+        order = torch.argsort(flat_experts, stable=True)
+        sorted_experts = flat_experts[order]
+        counts = torch.bincount(flat_experts, minlength=self.NUM_EXPERTS)
+        offsets = torch.cumsum(counts, dim=0) - counts
+        pos_in_sorted = (
+            torch.arange(flat_experts.numel(), device=output.device)
+            - offsets[sorted_experts]
         )
-        expert_positions = torch.zeros(num_local_experts, dtype=torch.long, device="cuda")
-        
-        for batch_idx in range(num_tokens):
-            for k_pos in range(self.TOP_K):
-                expert_id = topk_idx[batch_idx, k_pos].item()
-                if expert_id < num_local_experts:
-                    weight = routing_weights[batch_idx, k_pos].item()
-                    expert_pos = expert_positions[expert_id].item()
-                    if expert_pos < payload.expert_tokens_meta.expert_num_tokens[expert_id]:
-                        output_aggregated[batch_idx] += (
-                            output[expert_id, expert_pos, :] * weight
-                        )
-                        expert_positions[expert_id] += 1
-        
-        print("output_aggregated shape: ", output_aggregated.shape)
-        print("ref_output shape: ", ref_output.shape)
-        print("output_aggregated: ", output_aggregated)
-        print("ref_output: ", ref_output)
-        print("diff: ", (output_aggregated - ref_output).abs().max())
-        print("diff mean: ", (output_aggregated - ref_output).abs().mean())
+        pos_in_expert = torch.empty_like(pos_in_sorted)
+        pos_in_expert[order] = pos_in_sorted
+
+        valid_expert = flat_experts < num_local_experts
+        safe_experts = flat_experts.clamp(0, num_local_experts - 1)
+        valid_slot = pos_in_expert < payload.expert_tokens_meta.expert_num_tokens[
+            safe_experts
+        ].to(torch.long)
+        valid = valid_expert & valid_slot
+        safe_pos = pos_in_expert.clamp(0, output.shape[1] - 1)
+        gathered = output[safe_experts, safe_pos]
+        weighted = gathered * routing_weights.reshape(-1, 1).to(output.dtype)
+        weighted = torch.where(valid.unsqueeze(-1), weighted, 0)
+        output_aggregated = weighted.view(num_tokens, self.TOP_K, self.K).sum(dim=1)
         torch.testing.assert_close(output_aggregated, ref_output, atol=5e-2, rtol=5e-2)
 
 

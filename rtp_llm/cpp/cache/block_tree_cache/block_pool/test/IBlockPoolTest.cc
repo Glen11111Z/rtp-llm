@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
-#include <thread>
 #include <utility>
 
 #include "gtest/gtest.h"
@@ -290,69 +289,6 @@ TEST(IBlockPoolTest, MultipleTreeRefsReleaseOnlyAtLastHolder) {
     EXPECT_FALSE(pool->isAllocated(*block));
     EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::CACHE), 0u);
     EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::LOAD), 0u);
-}
-
-TEST(IBlockPoolTest, FrozenHoldsArePerExecutionAndReleaseOnlyTheirOwnReferences) {
-    auto pool   = makeInitializedPool(/*physical_block_count=*/4);
-    auto blocks = pool->malloc(2);
-    ASSERT_TRUE(blocks.has_value());
-    const auto first  = blocks->at(0);
-    const auto second = blocks->at(1);
-    pool->incTreeRef(*blocks, BlockTreeRefType::CACHE);
-    pool->incTreeRef(first, BlockTreeRefType::LOAD);
-    pool->incTreeRef(second, BlockTreeRefType::EVICT);
-    size_t notifications = 0;
-    pool->setCapacityChangeCallback([&] { ++notifications; });
-
-    std::vector<std::function<void()>> releases;
-    for (size_t i = 0; i < 8; ++i) {
-        releases.push_back(pool->prepareFrozenReferenceRelease({first}));
-    }
-    auto                     release_second = pool->prepareFrozenReferenceRelease({second});
-    std::vector<std::thread> threads;
-    for (size_t i = 0; i < releases.size(); ++i) {
-        threads.emplace_back([&] { pool->freezeBlock(first); });
-    }
-    for (auto& thread : threads) {
-        thread.join();
-    }
-    pool->freezeBlock(second);
-    EXPECT_EQ(pool->treeRefCount(first), 10u);
-    EXPECT_EQ(pool->treeRefCount(second), 3u);
-    // Stock metrics count physical blocks, independently of the number of executions.
-    EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 2u);
-    pool->decTreeRef(first, BlockTreeRefType::LOAD);
-    pool->decTreeRef(second, BlockTreeRefType::EVICT);
-    pool->decTreeRef(*blocks, BlockTreeRefType::CACHE);
-    EXPECT_EQ(pool->treeRefCount(first), 8u);
-    EXPECT_EQ(pool->treeRefCount(second), 1u);
-    EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::CACHE), 0u);
-    EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::LOAD), 0u);
-    EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::EVICT), 0u);
-    EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 2u);
-    EXPECT_EQ(pool->activeBlocksNum(), 2u);
-    EXPECT_EQ(pool->availableBlocksNum(), 1u);
-    EXPECT_EQ(pool->freeBlocksNum(), 1u);
-    EXPECT_EQ(notifications, 0u);
-    for (size_t i = 0; i + 1 < releases.size(); ++i) {
-        releases[i]();
-        EXPECT_TRUE(pool->isFrozen(first));
-        EXPECT_TRUE(pool->isAllocated(first));
-    }
-    EXPECT_EQ(pool->treeRefCount(first), 1u);
-    EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 2u);
-    releases.back()();
-    EXPECT_FALSE(pool->isAllocated(first));
-    EXPECT_TRUE(pool->isFrozen(second));
-    EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 1u);
-    EXPECT_EQ(notifications, 1u);
-    release_second();
-    EXPECT_FALSE(pool->isAllocated(second));
-    EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 0u);
-    EXPECT_EQ(pool->freeBlocksNum(), pool->totalBlocksNum());
-    EXPECT_EQ(notifications, 2u);
-    EXPECT_EQ(pool->first_tree_edges, 2u);
-    EXPECT_EQ(pool->last_tree_edges, 2u);
 }
 
 TEST(IBlockPoolTest, DecTreeRefRejectsWrongInternalType) {

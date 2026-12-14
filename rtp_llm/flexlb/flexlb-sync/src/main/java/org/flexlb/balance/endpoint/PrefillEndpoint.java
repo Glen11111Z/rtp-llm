@@ -26,6 +26,12 @@ import java.util.Map;
 import java.util.OptionalLong;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import org.flexlb.balance.strategy.PrefillTokenWorkload;
+
+import org.flexlb.balance.scheduler.PrefillQueueFlow;
+
+import org.flexlb.balance.AdmissionVersion;
+
 
 /**
  * <p>A generation owns its Prefill state and worker batcher. Pinned offers enter that worker
@@ -104,6 +110,22 @@ public class PrefillEndpoint extends WorkerEndpoint {
                         deliveryStrategy,
                         endpointEvents);
         this.prefillState = runtime.ownedState();
+        RoutingConfig.PrefillConfig prefillRouting = config.getRouter()
+                .getRoles().getPrefill();
+        RoutingConfig.TokenBalanceConfig tokenBalance =
+                prefillRouting == null ? null : prefillRouting.getTokenBalance();
+        this.engineQueueAdmission = tokenBalance == null
+                || tokenBalance.getEngineQueueAdmissionThreshold() == null
+                ? null
+                : new EngineQueueAdmission(
+                        tokenBalance.getEngineQueueAdmissionThreshold(),
+                        tokenBalance.getEngineQueueOverloadDurationMs());
+        if (engineQueueAdmission != null) {
+            prefillState.configureEngineQueueAdmission(engineQueueAdmission);
+        }
+        RoutingConfig.HotspotReleaseConfig hotspotRelease =
+                prefillRouting == null ? null : prefillRouting.getHotspotRelease();
+        this.reportPendingTokenWork = tokenBalance != null || hotspotRelease != null && hotspotRelease.isEnabled();
     }
 
     /** Capture the canonical queue/work inputs for one pure route projection. */
@@ -119,10 +141,17 @@ public class PrefillEndpoint extends WorkerEndpoint {
     /** Publish one exact route after validating its generation pin. */
     public boolean offerPinned(GenerationPin exactPin, ScheduledRequest exactItem) {
         requirePinnedGeneration(exactPin);
-        return runtime.offer(exactItem);
+        return hasFreshSchedulingStatus() && runtime.offer(exactItem);
+    }
+
+    @Override
+    public void signalSchedulingStatusRecovered() {
+        runtime.signalSchedulingInputsChanged();
+        signalPlacementCapacityChanged();
     }
 
     /** Publish a role/group-scoped edge after real queue or status progress. */
+    @Override
     public void signalPlacementCapacityChanged() {
         WorkerStatus.TopologySnapshot topology = getStatus().topologySnapshot();
         placementAvailability.capacityChanged(getStatus().getRole(), topology.group(), ipPort());
@@ -164,23 +193,20 @@ public class PrefillEndpoint extends WorkerEndpoint {
         return result;
     }
 
-    /**
-     * Bind exact NON_BATCH ownership inside the caller's pinned placement
-     * transaction.
-     */
-    public PrefillState.ReservationResult<PrefillState.RouteReservation> reserveRouteOwnership(
-            ScheduledRequest exactItem, long predictedMs) {
-        if (isGenerationRetiringOrRetired()) {
+    /** Acquire the generation capability only when the final route commit can use fresh status. */
+    public PrefillState.ReservationResult<RouteCommitAdmission> tryBeginRouteCommitAdmission() {
+        EndpointGenerationLifecycle.HandoffPermit handoffPermit = tryAcquireGenerationHandoff();
+        if (handoffPermit == null) {
             return new PrefillState.ReservationResult<>(
                     PrefillState.CapacityStatus.ENDPOINT_RETIRED, null);
         }
-        return prefillState.reserveRoute(exactItem, predictedMs);
-    }
-
-    /** Acquire the generation capability only for the final route commit. */
-    public RouteCommitAdmission tryBeginRouteCommitAdmission() {
-        EndpointGenerationLifecycle.HandoffPermit handoffPermit = tryAcquireGenerationHandoff();
-        return handoffPermit == null ? null : new RouteCommitAdmission(handoffPermit);
+        if (!hasFreshSchedulingStatus()) {
+            handoffPermit.close();
+            return new PrefillState.ReservationResult<>(
+                    PrefillState.CapacityStatus.STATUS_STALE, null);
+        }
+        return new PrefillState.ReservationResult<>(
+                PrefillState.CapacityStatus.ACQUIRED, new RouteCommitAdmission(handoffPermit));
     }
 
     /** Exact wake source for this generation's batch admission capacity. */
@@ -193,13 +219,13 @@ public class PrefillEndpoint extends WorkerEndpoint {
         return prefillState.admissionRejectReason(priority, inflightRequestLimit);
     }
 
-    /** Advisory capacity; publication repeats the count check under the ownership lock. */
     public boolean canAcceptRequest() {
-        return inflightRequestLimit == 0L || prefillState.canAcceptRequest(inflightRequestLimit);
+        return prefillState.canDispatchRoute(inflightRequestLimit);
     }
 
-    public boolean canPreemptQueuedRequest(int priority) {
-        return prefillState.canPreemptQueuedRequest(priority, inflightRequestLimit);
+    /** Wake delivery when this worker has fresh scheduling status and a free execution slot. */
+    public CapacityBoundary.Availability routeAdmissionAvailability() {
+        return prefillState.routeAvailability(inflightRequestLimit, this::hasFreshSchedulingStatus);
     }
 
     /** Advisory endpoint ownership revision captured by queue placement. */
@@ -215,6 +241,10 @@ public class PrefillEndpoint extends WorkerEndpoint {
     public PrefillState.ReservationResult<PrefillState.RouteReservation> reserveUnqueuedRoute(
             GenerationPin pin, ScheduledRequest item, long predictedMs) {
         requirePinnedGeneration(pin);
+        if (!hasFreshSchedulingStatus()) {
+            return new PrefillState.ReservationResult<>(
+                    PrefillState.CapacityStatus.CAPACITY_FULL, null);
+        }
         return prefillState.reserveUnqueuedRoute(item, predictedMs, inflightRequestLimit);
     }
 
@@ -395,30 +425,51 @@ public class PrefillEndpoint extends WorkerEndpoint {
         // publication. Ordinary stop cleanup failures are returned only after
         // the exact worker has exited, and are aggregated below.
         Throwable retirementFailure = runtime.stopAndAwait();
+        int retiredWaitingRequests = 0;
+        long retiredWaitingComputeTokens = 0L;
         try {
-            PrefillState.Retirement retirement = prefillState.retireGenerationOwnership();
+            PrefillState.Retirement retirement =
+                    prefillState.retireGenerationOwnership();
+            retiredWaitingRequests = retirement.retiredWaitingRequests();
+            retiredWaitingComputeTokens = retirement.retiredWaitingComputeTokens();
             if (!retirement.ownedItems().isEmpty()) {
                 try {
-                    endpointEvents.onPrefillGenerationRetired(this, retirement.ownedItems());
+                    endpointEvents.onPrefillGenerationRetired(
+                            this, retirement.ownedItems());
                 } catch (Throwable callbackFailure) {
-                    retirementFailure = appendRetirementFailure(retirementFailure, callbackFailure);
+                    retirementFailure = appendRetirementFailure(
+                            retirementFailure, callbackFailure);
                 }
             }
-            retirementFailure =
-                    appendRetirementFailure(retirementFailure, retirement.invariantFailure());
-            List<PrefillState.BatchCompletion> completions = retirement.batchCompletions();
+            retirementFailure = appendRetirementFailure(
+                    retirementFailure, retirement.invariantFailure());
+            List<PrefillState.BatchCompletion> completions =
+                    retirement.batchCompletions();
             for (int index = 0; index < completions.size(); index++) {
-                PrefillState.BatchCompletion completion = completions.get(index);
+                PrefillState.BatchCompletion completion =
+                        completions.get(index);
                 try {
                     reportBatchCompletion(completion);
                 } catch (Throwable reportingFailure) {
-                    retirementFailure =
-                            appendRetirementFailure(retirementFailure, reportingFailure);
+                    retirementFailure = appendRetirementFailure(
+                            retirementFailure, reportingFailure);
                 }
             }
         } catch (Throwable committedRetirementFailure) {
-            retirementFailure =
-                    appendRetirementFailure(retirementFailure, committedRetirementFailure);
+            retirementFailure = appendRetirementFailure(
+                    retirementFailure, committedRetirementFailure);
+        }
+        try {
+            var flow = runtime.drainRetiredQueueFlow(retiredWaitingRequests, retiredWaitingComputeTokens);
+            if (!flow.entries().isEmpty()) {
+                reporter.reportPrefillQueueFlow(getStatus().getRole(), getIp(), flow);
+            }
+        } catch (Throwable reportingFailure) {
+            try {
+                logger.warn("Failed to report retired Prefill queue flow: engine={}", ipPort(), reportingFailure);
+            } catch (Throwable ignoredLoggingFailure) {
+                // Telemetry cannot prevent endpoint retirement.
+            }
         }
         rethrowEndpointRetirementFailure(retirementFailure);
     }
@@ -611,6 +662,14 @@ public class PrefillEndpoint extends WorkerEndpoint {
             this.generationHandoff = generationHandoff;
         }
 
+        public PrefillState.ReservationResult<PrefillState.RouteReservation> reserve(
+                ScheduledRequest item, long predictedMs) {
+            if (generationHandoff == null) {
+                throw new IllegalStateException("route admission no longer pins the generation");
+            }
+            return prefillState.reserveRoute(item, predictedMs, inflightRequestLimit);
+        }
+
         public PrefillState.CommittedHandoff commit(
                 List<ScheduledRequest> exactItems,
                 List<PrefillState.RouteReservation> exactReservations) {
@@ -634,4 +693,65 @@ public class PrefillEndpoint extends WorkerEndpoint {
             }
         }
     }
+
+public OptionalLong queuedComputeTokens() {
+        return prefillState.queuedComputeTokens();
+    }
+
+public long pendingTokenWork() {
+        return reportPendingTokenWork ? prefillState.pendingTokenWork() : 0L;
+    }
+
+public double tokenWorkloadScore() {
+        return tokenWorkloadSnapshot().score();
+    }
+
+public PrefillTokenWorkload.Reservation tryPlanTokenWork(
+            long expectedVersion, long tokens, long durationMs) {
+        return prefillState.tryPlanTokenWork(expectedVersion, tokens, durationMs);
+    }
+
+public PrefillTokenWorkload.Snapshot tokenWorkloadSnapshot() {
+        return prefillState.tokenWorkloadSnapshot();
+    }
+
+public PrefillTokenWorkload.Reservation planTokenWork(long tokens) {
+        return tryPlanTokenWork(AdmissionVersion.ANY, tokens, 0L);
+    }
+
+public WorkerBatcher.QueueMetrics queueMetricsSnapshot() {
+        return runtime.queueMetricsSnapshot();
+    }
+
+public boolean removeQueued(ScheduledRequest exactItem, String reason, PrefillQueueFlow.Event event) {
+        return runtime.removeQueued(exactItem, reason, event);
+    }
+
+public boolean takeWaitingForMigration(GenerationPin pin, ScheduledRequest item) {
+        requirePinnedGeneration(pin);
+        return runtime.takeWaitingForMigration(item);
+    }
+
+public boolean offerPinned(GenerationPin exactPin, ScheduledRequest exactItem, PrefillQueueFlow.Event event) {
+        requirePinnedGeneration(exactPin);
+        return runtime.offer(exactItem, event);
+    }
+
+public boolean engineQueueAdmissionBlocked() {
+        EngineQueueAdmission admission = engineQueueAdmission;
+        return admission != null
+                && admission.state() != EngineQueueAdmission.State.UNKNOWN
+                && (admission.state() == EngineQueueAdmission.State.CONGESTED
+                        || admission.dispatchBlocked());
+    }
+
+public EngineQueueAdmission.State engineQueueAdmissionState() {
+        EngineQueueAdmission admission = engineQueueAdmission;
+        return admission == null
+                ? EngineQueueAdmission.State.UNKNOWN : admission.state();
+    }
+
+private final EngineQueueAdmission engineQueueAdmission;
+
+private final boolean reportPendingTokenWork;
 }

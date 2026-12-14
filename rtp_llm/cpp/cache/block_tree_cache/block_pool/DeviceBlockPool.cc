@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/DeviceBlockPool.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/block_pool/AlignedHostMemory.h"
 
 #include <algorithm>
 #include <cassert>
@@ -17,6 +18,7 @@
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/CacheStore.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/MemoryUtil.h"
+#include "rtp_llm/models_py/bindings/core/torch_utils/TypeConvert.h"
 
 #if USING_CUDA
 #include <cuda_runtime.h>
@@ -48,6 +50,9 @@ DeviceBlockPool::DeviceBlockPool(std::shared_ptr<const DeviceBlockPoolConfig> co
     refcounts_.assign(this->config().physical_block_count, 0);
     for (auto& typed_refcounts : refcounts_by_type_) {
         typed_refcounts.assign(this->config().physical_block_count, 0);
+    }
+    if (isOffload() && this->config().offload->hbm_blocks < this->config().offload->total_blocks) {
+        setLowerTierBoundaryNoLock(this->config().offload->hbm_blocks);
     }
 }
 
@@ -220,6 +225,7 @@ bool DeviceBlockPool::tryReplaceRequestReferences(const std::vector<RequestRefer
         for (size_t i = 0; i < transfer_count; ++i) {
             auto& change     = changes[reclaimable[i]];
             change.new_count = 1;
+            onAllocatedNoLock(change.block);
             replacements.push_back(change.block);
         }
         replacements.insert(replacements.end(), fresh_blocks->begin(), fresh_blocks->end());
@@ -296,6 +302,81 @@ DeviceBlockPool::ReferenceStats DeviceBlockPool::referenceStats() const {
 
 void DeviceBlockPool::onFirstTreeRefNoLock(BlockIdxType block) {
     ++refcounts_[block];
+}
+
+bool DeviceBlockPool::isOffload() const {
+    return config().offload.has_value();
+}
+
+std::optional<BlockIdList> DeviceBlockPool::mallocForSequence(size_t       n,
+                                                              size_t       request_blocks,
+                                                              BlockIdxType last_block,
+                                                              size_t       hbm_share_denominator) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    checkInitializedNoLock();
+    RTP_LLM_CHECK_WITH_INFO(
+        hbm_share_denominator != 1, "sparse_kv_offload_hbm_share_denominator must be 0 or at least 2");
+    if (!isOffload() || !hbm_share_denominator || !request_blocks) {
+        return mallocNoLock(n);
+    }
+    const BlockIdxType hbm_boundary = static_cast<BlockIdxType>(config().offload->hbm_blocks);
+    if (hbm_boundary >= static_cast<BlockIdxType>(config().offload->total_blocks)) {
+        return mallocNoLock(n);
+    }
+    const bool prefer_host = last_block > 0 ?
+                                 last_block >= hbm_boundary :
+                                 request_blocks > lowerRangeFreeBlocksNoLock() / hbm_share_denominator;
+    return mallocNoLock(n, prefer_host);
+}
+
+const std::vector<OffloadStoragePtr>& DeviceBlockPool::allLayerOffloadStorage() const {
+    return offload_storages_;
+}
+
+void DeviceBlockPool::onAllocatedNoLock(BlockIdxType block) {
+    if (!isOffload()) {
+        return;
+    }
+    RTP_LLM_CHECK_WITH_INFO(config().offload_version_owner, "only the allocator rank may change offload generations");
+    RTP_LLM_CHECK_WITH_INFO(block >= 0 && static_cast<size_t>(block) < offload_cpu_generations_.size()
+                                && static_cast<size_t>(block) < offload_dirty_.size(),
+                            "offload block index %d out of range (generations=%zu dirty=%zu)",
+                            block,
+                            offload_cpu_generations_.size(),
+                            offload_dirty_.size());
+    auto& version = offload_cpu_generations_[block];
+    RTP_LLM_CHECK_WITH_INFO(version < std::numeric_limits<int64_t>::max(), "offload generation overflow");
+    ++version;
+    if (!offload_dirty_[block]) {
+        offload_dirty_[block] = 1;
+        offload_dirty_blocks_.push_back(block);
+    }
+}
+
+void DeviceBlockPool::markOffloadOverwrite(const BlockIdList& blocks) {
+    if (!isOffload()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    checkInitializedNoLock();
+    for (const auto block : blocks) {
+        checkAllocatedNoLock(block);
+    }
+    for (const auto block : blocks) {
+        onAllocatedNoLock(block);
+    }
+}
+
+std::vector<std::pair<BlockIdxType, int64_t>> DeviceBlockPool::takeOffloadVersionUpdates() {
+    std::lock_guard<std::mutex>                   lock(mutex_);
+    std::vector<std::pair<BlockIdxType, int64_t>> updates;
+    updates.reserve(offload_dirty_blocks_.size());
+    for (const auto block : offload_dirty_blocks_) {
+        updates.emplace_back(block, offload_cpu_generations_[block]);
+        offload_dirty_[block] = 0;
+    }
+    offload_dirty_blocks_.clear();
+    return updates;
 }
 
 bool DeviceBlockPool::onLastTreeRefNoLock(BlockIdxType block) {
@@ -386,7 +467,7 @@ void DeviceBlockPool::initializeCacheBuffer() {
     if (cfg.use_pinned_cpu_backing) {
         initializePinnedCpuBuffer();
     } else if (cfg.use_device_malloc_backing) {
-        initializeDeviceMallocBuffer();
+        initializeDeviceMallocBuffer(cfg.total_size_bytes);
     } else {
         cache_aligned_buffer_ = torch::empty({static_cast<int64_t>(cfg.total_size_bytes)},
                                              torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA));
@@ -439,12 +520,12 @@ void DeviceBlockPool::initializePinnedCpuBuffer() {
                             cfg.pool_name.c_str());
 }
 
-void DeviceBlockPool::initializeDeviceMallocBuffer() {
+void DeviceBlockPool::initializeDeviceMallocBuffer(size_t bytes) {
     const auto& cfg = config();
 #if USING_CUDA
     RTP_LLM_CHECK_WITH_INFO(!cfg.use_pinned_cpu_backing,
                             "raw device malloc block pool backing requires DEVICE allocation");
-    RTP_LLM_CHECK_WITH_INFO(cfg.total_size_bytes > 0, "raw device malloc block pool total_size_bytes must be > 0");
+    RTP_LLM_CHECK_WITH_INFO(bytes > 0, "raw device malloc block pool total_size_bytes must be > 0");
 
     int  device_id  = -1;
     auto device_err = cudaGetDevice(&device_id);
@@ -454,16 +535,19 @@ void DeviceBlockPool::initializeDeviceMallocBuffer() {
 
     const long page_size = sysconf(_SC_PAGESIZE);
     RTP_LLM_CHECK_WITH_INFO(page_size > 0, "failed to query host page size for GDR allocation");
-    const size_t allocation_size =
-        (cfg.total_size_bytes + static_cast<size_t>(page_size) - 1) / static_cast<size_t>(page_size)
-        * static_cast<size_t>(page_size);
+    const size_t align_bytes =
+        isOffload() ? std::max<size_t>(static_cast<size_t>(page_size), kOffloadRdmaAlignmentBytes) :
+                      static_cast<size_t>(page_size);
+    RTP_LLM_CHECK_WITH_INFO(bytes <= std::numeric_limits<size_t>::max() - (align_bytes - 1),
+                            "cudaMalloc block pool alignment overflow");
+    const size_t allocation_size = (bytes + align_bytes - 1) / align_bytes * align_bytes;
     void*      ptr = nullptr;
     const auto err = cudaMalloc(&ptr, allocation_size);
     RTP_LLM_CHECK_WITH_INFO(err == cudaSuccess,
                             "cudaMalloc block pool failed, pool_name=%s, logical_size=%zu bytes, "
                             "allocation_size=%zu bytes, error=%s",
                             cfg.pool_name.c_str(),
-                            cfg.total_size_bytes,
+                            bytes,
                             allocation_size,
                             cudaGetErrorString(err));
     auto deleter = [device_id](void* p) {
@@ -481,7 +565,7 @@ void DeviceBlockPool::initializeDeviceMallocBuffer() {
     };
     cache_aligned_buffer_ =
         torch::from_blob(ptr,
-                         {static_cast<int64_t>(cfg.total_size_bytes)},
+                         {static_cast<int64_t>(bytes)},
                          std::move(deleter),
                          torch::TensorOptions().dtype(torch::kUInt8).device(torch::Device(torch::kCUDA, device_id)));
     allocation_size_bytes_ = allocation_size;
@@ -490,13 +574,13 @@ void DeviceBlockPool::initializeDeviceMallocBuffer() {
                      "allocation_size=%zu bytes, device=%d",
                      cfg.pool_name.c_str(),
                      ptr,
-                     cfg.total_size_bytes,
+                     bytes,
                      allocation_size,
                      device_id);
 #elif USING_ROCM
     RTP_LLM_CHECK_WITH_INFO(!cfg.use_pinned_cpu_backing,
                             "raw device malloc block pool backing requires DEVICE allocation");
-    RTP_LLM_CHECK_WITH_INFO(cfg.total_size_bytes > 0, "raw device malloc block pool total_size_bytes must be > 0");
+    RTP_LLM_CHECK_WITH_INFO(bytes > 0, "raw device malloc block pool total_size_bytes must be > 0");
 
     int  device_id  = -1;
     auto device_err = hipGetDevice(&device_id);
@@ -505,11 +589,11 @@ void DeviceBlockPool::initializeDeviceMallocBuffer() {
                             hipGetErrorString(device_err));
 
     void*      ptr = nullptr;
-    const auto err = hipMalloc(&ptr, cfg.total_size_bytes);
+    const auto err = hipMalloc(&ptr, bytes);
     RTP_LLM_CHECK_WITH_INFO(err == hipSuccess,
                             "hipMalloc block pool failed, pool_name=%s, total_size=%zu bytes, error=%s",
                             cfg.pool_name.c_str(),
-                            cfg.total_size_bytes,
+                            bytes,
                             hipGetErrorString(err));
 
     auto deleter = [device_id](void* p) {
@@ -527,7 +611,7 @@ void DeviceBlockPool::initializeDeviceMallocBuffer() {
     };
     cache_aligned_buffer_ =
         torch::from_blob(ptr,
-                         {static_cast<int64_t>(cfg.total_size_bytes)},
+                         {static_cast<int64_t>(bytes)},
                          std::move(deleter),
                          torch::TensorOptions().dtype(torch::kUInt8).device(torch::Device(torch::kCUDA, device_id)));
     allocation_size_bytes_ = cfg.total_size_bytes;
@@ -535,11 +619,137 @@ void DeviceBlockPool::initializeDeviceMallocBuffer() {
     RTP_LLM_LOG_INFO("hipMalloc block pool backing allocated, pool_name=%s, ptr=%p, total_size=%zu bytes, device=%d",
                      cfg.pool_name.c_str(),
                      ptr,
-                     cfg.total_size_bytes,
+                     bytes,
                      device_id);
 #else
+    (void)bytes;
     RTP_LLM_FAIL("raw device malloc block pool backing requires a CUDA or ROCm build, pool_name=%s",
                  cfg.pool_name.c_str());
+#endif
+}
+
+void DeviceBlockPool::initializeOffloadStorage() {
+#if !USING_CUDA
+    RTP_LLM_FAIL("sparse KV offload requires CUDA");
+#else
+    const auto& cfg    = config();
+    const auto& tiered = *cfg.offload;
+    RTP_LLM_CHECK_WITH_INFO(!cfg.memory_layouts.empty() && !cfg.use_pinned_cpu_backing,
+                            "offload requires native layouts with DEVICE placement");
+    const auto& layout       = cfg.memory_layouts.front();
+    size_t      total_layers = 0;
+    for (const auto& module_layout : cfg.memory_layouts) {
+        RTP_LLM_CHECK_WITH_INFO(module_layout.kv_block_stride_bytes == layout.kv_block_stride_bytes
+                                    && module_layout.kv_scale_stride_bytes == layout.kv_scale_stride_bytes
+                                    && module_layout.kernel_blocks_per_kv_block == layout.kernel_blocks_per_kv_block
+                                    && module_layout.seq_size_per_block == layout.seq_size_per_block
+                                    && module_layout.dtype == layout.dtype,
+                                "offload main and draft layouts must have matching native page geometry");
+        total_layers += module_layout.layer_num;
+    }
+    const size_t pages     = layout.kernel_blocks_per_kv_block;
+    const size_t page_rows = cfg.offload_layout.rows_per_page;
+    RTP_LLM_CHECK_WITH_INFO(page_rows > 0 && pages > 0 && pages <= INT32_MAX / page_rows,
+                            "offload requires complete native pages");
+    const size_t rows     = page_rows * pages;
+    const size_t resident = tiered.residentRows(page_rows);
+    RTP_LLM_CHECK_WITH_INFO(tiered.total_blocks == cfg.physical_block_count && tiered.hbm_blocks >= 2
+                                && tiered.hbm_blocks <= tiered.total_blocks && tiered.max_selected_rows > 0 && static_cast<uint64_t>(tiered.total_blocks) * rows <= INT32_MAX
+                                && static_cast<uint64_t>(tiered.hbm_blocks) * rows + resident <= INT32_MAX,
+                            "invalid offload block counts or row capacity");
+    const auto checked_product = [](size_t a, size_t b) {
+        RTP_LLM_CHECK_WITH_INFO(a == 0 || b <= static_cast<size_t>(INT64_MAX) / a, "offload allocation overflow");
+        return a * b;
+    };
+    RTP_LLM_CHECK_WITH_INFO(layout.kv_block_stride_bytes % pages == 0 && layout.kv_scale_stride_bytes == 0,
+                            "offload requires complete native KV pages without separate scale buffers");
+    const auto align_up = [](size_t value, size_t alignment) {
+        RTP_LLM_CHECK_WITH_INFO(value <= static_cast<size_t>(INT64_MAX) - (alignment - 1),
+                                "offload alignment overflow");
+        return (value + alignment - 1) / alignment * alignment;
+    };
+    const size_t gpu_pages          = static_cast<size_t>(tiered.hbm_blocks) * pages + resident / page_rows;
+    const size_t host_pages         = static_cast<size_t>(tiered.total_blocks - tiered.hbm_blocks) * pages;
+    const size_t page_bytes         = layout.kv_block_stride_bytes / pages;
+    cfg.offload_layout.validate(page_bytes);
+    // Align each layer's GPU base to 64 KiB so DMA-BUF GPUDirect RDMA MRs stay page-aligned
+    // across layers even for non-power-of-two FP8 page widths (e.g. 37376B / 41984B).
+    // Pages inside each layer remain tightly packed with stride == page_bytes.
+    const size_t gpu_layer_bytes    = checked_product(gpu_pages, page_bytes);
+    const size_t gpu_layer_stride   = align_up(gpu_layer_bytes, kOffloadRdmaAlignmentBytes);
+    const size_t gpu_bytes          = checked_product(gpu_layer_stride, total_layers);
+    const size_t host_layer_bytes   = checked_product(host_pages, page_bytes);
+    const size_t host_bytes         = checked_product(host_layer_bytes, total_layers);
+    offload_gpu_layer_stride_bytes_ = gpu_layer_stride;
+    if (cfg.use_device_malloc_backing) {
+        initializeDeviceMallocBuffer(gpu_bytes);
+    } else {
+        RTP_LLM_CHECK_WITH_INFO(gpu_bytes <= static_cast<size_t>(INT64_MAX) - (kOffloadRdmaAlignmentBytes - 1),
+                                "offload GPU backing alignment overflow");
+        auto raw = torch::empty({static_cast<int64_t>(gpu_bytes + kOffloadRdmaAlignmentBytes - 1)},
+                                torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA));
+        const auto   raw_addr = reinterpret_cast<uintptr_t>(raw.data_ptr());
+        const size_t pad =
+            (kOffloadRdmaAlignmentBytes - (raw_addr % kOffloadRdmaAlignmentBytes)) % kOffloadRdmaAlignmentBytes;
+        cache_aligned_buffer_ = raw.narrow(0, static_cast<int64_t>(pad), static_cast<int64_t>(gpu_bytes));
+    }
+    cache_base_ptr_ = cache_aligned_buffer_.data_ptr();
+    RTP_LLM_CHECK_WITH_INFO(reinterpret_cast<uintptr_t>(cache_base_ptr_) % kOffloadRdmaAlignmentBytes == 0,
+                            "offload GPU base pointer %p must be %zu-byte aligned for GPUDirect RDMA",
+                            cache_base_ptr_,
+                            kOffloadRdmaAlignmentBytes);
+    // Register the requested bytes directly to avoid rounding large pools up
+    // to a pinned-allocator bucket. Empty host views still need pinned backing.
+    offload_host_buffer_ = allocateRegisteredPinnedHostTensor(std::max<size_t>(host_bytes, 8));
+    void*      mapped    = nullptr;
+    const auto err       = cudaHostGetDevicePointer(&mapped, offload_host_buffer_.data_ptr(), 0);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    RTP_LLM_CHECK_WITH_INFO(
+        err == cudaSuccess && mapped == offload_host_buffer_.data_ptr(),
+        "offload pinned storage requires identical host and CUDA UVA addresses (cuda_err=%s, host=%p, device=%p)",
+        cudaGetErrorString(err),
+        offload_host_buffer_.data_ptr(),
+        mapped);
+    auto generations =
+        torch::zeros({tiered.total_blocks}, torch::TensorOptions().dtype(torch::kInt64).device(torch::kCUDA));
+    size_t     gpu_offset  = 0;
+    size_t     host_offset = 0;
+    const auto plane       = [&](const torch::Tensor& buffer, size_t offset, size_t count, const CacheEntryPlane& view) {
+        const auto    dtype   = dataTypeToTorchType(view.dtype);
+        const size_t  element = c10::elementSize(dtype);
+        auto          typed   = buffer.narrow(0, offset, checked_product(count, page_bytes)).view(dtype);
+        const int64_t plane_storage_offset =
+            (count == 0) ? 0 : (typed.storage_offset() + static_cast<int64_t>(view.offset_bytes / element));
+        return typed.as_strided({static_cast<int64_t>(count), static_cast<int64_t>(page_rows), view.width},
+                                {static_cast<int64_t>(page_bytes / element), view.width, 1},
+                                plane_storage_offset);
+    };
+    for (size_t layer = 0; layer < total_layers; ++layer) {
+        auto storage            = std::make_shared<OffloadStorage>();
+        storage->hbm_blocks     = tiered.hbm_blocks;
+        storage->rows_per_block = rows;
+        storage->generations    = generations;
+        cache_aligned_buffer_
+            .narrow(0, static_cast<int64_t>(gpu_offset), static_cast<int64_t>(layout.kv_block_stride_bytes))
+            .zero_();
+        for (const auto& view : cfg.offload_layout.planes) {
+            storage->resident_planes.push_back(plane(cache_aligned_buffer_, gpu_offset, gpu_pages, view));
+            storage->host_planes.push_back(plane(offload_host_buffer_, host_offset, host_pages, view));
+        }
+        gpu_offset += gpu_layer_stride;
+        host_offset += host_layer_bytes;
+        offload_storages_.push_back(std::move(storage));
+    }
+    RTP_LLM_CHECK(gpu_offset == gpu_bytes && host_offset == host_bytes);
+    RTP_LLM_LOG_INFO("offload backing pool=%s H=%u P=%u device_bytes=%zu host_bytes=%zu logical_block_bytes=%zu",
+                     cfg.pool_name.c_str(),
+                     tiered.hbm_blocks,
+                     tiered.total_blocks - tiered.hbm_blocks,
+                     offloadDeviceSizeBytes(),
+                     offloadHostSizeBytes(),
+                     blockSizeBytes());
 #endif
 }
 
@@ -653,10 +863,46 @@ bool DeviceBlockPool::init() {
     RTP_LLM_CHECK(!initialized());
     const auto& cfg = config();
 
-    if (cfg.allocate_storage) {
+    if (isOffload() && cfg.offload_version_owner) {
+        const auto& tiered = *cfg.offload;
+        RTP_LLM_CHECK_WITH_INFO(tiered.total_blocks == cfg.physical_block_count,
+                                "offload total_blocks=%u mismatches physical_block_count=%zu",
+                                tiered.total_blocks,
+                                cfg.physical_block_count);
+        offload_cpu_generations_.assign(tiered.total_blocks, 0);
+        offload_dirty_.assign(tiered.total_blocks, 0);
+        offload_dirty_blocks_.clear();
+        offload_dirty_blocks_.reserve(tiered.total_blocks);
+    }
+
+    if (cfg.allocate_storage && isOffload()) {
+        initializeOffloadStorage();
+    } else if (cfg.allocate_storage) {
         initializeCacheBuffer();
         initializeLayerMappings();
         initializeLayoutStrategies();
+        if (cfg.init_fill_byte.has_value()) {
+            // Apply after initializeLayoutStrategies() because MemoryLayoutStrategy::init()
+            // clears KV tensors to 0 while keeping FP8 scale tensors initialized to 1.0.
+            const int64_t fill_val = static_cast<int64_t>(*cfg.init_fill_byte);
+            for (const auto& layout_cfg : cfg.memory_layouts) {
+                cache_aligned_buffer_
+                    .narrow(0,
+                            static_cast<int64_t>(layout_cfg.kv_cache_offset_bytes),
+                            static_cast<int64_t>(layout_cfg.kv_block_pool_size_bytes))
+                    .fill_(fill_val);
+                if (layout_cfg.hasScale() && layout_cfg.dtype != rtp_llm::TYPE_FP8_E4M3) {
+                    cache_aligned_buffer_
+                        .narrow(0,
+                                static_cast<int64_t>(layout_cfg.kv_scale_offset_bytes),
+                                static_cast<int64_t>(layout_cfg.kv_scale_pool_size_bytes))
+                        .fill_(fill_val);
+                }
+            }
+            if (cache_aligned_buffer_.is_cuda()) {
+                torch::cuda::synchronize(cache_aligned_buffer_.get_device());
+            }
+        }
     }
 
     markInitialized();
@@ -678,6 +924,11 @@ void DeviceBlockPool::regUserMr(size_t model_id, std::shared_ptr<CacheStore> cac
     if (cache_store_ && !kvcache_reg_mr_ && cache_base_ptr_) {
         RTP_LLM_LOG_INFO("start to register user mr, pool_name=%s", config().pool_name.c_str());
         auto       memory_util = cache_store_->getMemoryUtil();
+        if (isOffload()) {
+            changeOffloadMr(memory_util, true);
+            kvcache_reg_mr_ = true;
+            return;
+        }
         const bool gpu         = where() == MemoryType::MEMORY_GPU;
 
         for (size_t layout_idx = 0; layout_idx < config().memory_layouts.size(); ++layout_idx) {
@@ -709,6 +960,11 @@ void DeviceBlockPool::deregUserMr() {
     if (kvcache_reg_mr_ && cache_store_) {
         RTP_LLM_LOG_INFO("start to deregister user mr, pool_name=%s", config().pool_name.c_str());
         auto       memory_util = cache_store_->getMemoryUtil();
+        if (isOffload()) {
+            changeOffloadMr(memory_util, false);
+            kvcache_reg_mr_ = false;
+            return;
+        }
         const bool gpu         = where() == MemoryType::MEMORY_GPU;
 
         for (size_t layout_idx = 0; layout_idx < config().memory_layouts.size(); ++layout_idx) {
@@ -720,6 +976,91 @@ void DeviceBlockPool::deregUserMr() {
         }
         RTP_LLM_LOG_INFO("deregister user mr for block pool success, pool_name=%s", config().pool_name.c_str());
         kvcache_reg_mr_ = false;
+    }
+}
+
+void DeviceBlockPool::changeOffloadMr(const std::shared_ptr<MemoryUtil>& memory_util, bool registering) {
+    if (!registering) {
+        bool  all_ok     = true;
+        void* failed_ptr = nullptr;
+        bool  failed_gpu = false;
+        for (auto it = registered_offload_mrs_.rbegin(); it != registered_offload_mrs_.rend(); ++it) {
+            if (!memory_util->deregUserMr(it->addr, it->gpu) && all_ok) {
+                all_ok     = false;
+                failed_ptr = it->addr;
+                failed_gpu = it->gpu;
+            }
+        }
+        registered_offload_mrs_.clear();
+        RTP_LLM_CHECK_WITH_INFO(all_ok,
+                                "offload MR deregistration failed: pool=%s addr=%p gpu=%d",
+                                config().pool_name.c_str(),
+                                failed_ptr,
+                                failed_gpu);
+        return;
+    }
+
+    if (offload_storages_.empty()) {
+        return;
+    }
+    struct PendingMr {
+        void*  addr;
+        size_t size_bytes;
+        size_t aligned_size;
+        bool   gpu;
+    };
+    std::vector<PendingMr> pending;
+    pending.reserve(offload_storages_.size() + 1);
+    for (size_t layer = 0; layer < offload_storages_.size(); ++layer) {
+        const auto&  storage    = offload_storages_[layer];
+        const size_t hbm_blocks = storage->hbm_blocks;
+        if (hbm_blocks == 0) {
+            continue;
+        }
+        // Only HBM backing blocks participate in RDMA transfers; hot resident slots stay local.
+        for (const auto& buffer : convertIndexToBuffer(layer, 0)) {
+            pending.push_back({buffer.addr, hbm_blocks * buffer.size_bytes, buffer.size_bytes, true});
+        }
+    }
+    const auto&  first_storage = *offload_storages_.front();
+    const size_t host_blocks   = first_storage.totalBlocks() - first_storage.hbm_blocks;
+    if (host_blocks > 0) {
+        // Host backing packs all layers contiguously with stride == block_bytes, so one MR covers the pool.
+        const size_t block_bytes = config().memory_layouts.front().kv_block_stride_bytes;
+        const size_t host_bytes  = offload_storages_.size() * host_blocks * block_bytes;
+        pending.push_back({offload_host_buffer_.data_ptr(), host_bytes, block_bytes, false});
+    }
+
+    auto rollback = [&]() {
+        for (auto it = registered_offload_mrs_.rbegin(); it != registered_offload_mrs_.rend(); ++it) {
+            (void)memory_util->deregUserMr(it->addr, it->gpu);
+        }
+        registered_offload_mrs_.clear();
+    };
+
+    registered_offload_mrs_.clear();
+    registered_offload_mrs_.reserve(pending.size());
+    for (size_t idx = 0; idx < pending.size(); ++idx) {
+        const auto& mr       = pending[idx];
+        const auto  start_us = currentTimeUs();
+        bool        ok       = false;
+        try {
+            ok = memory_util->regUserMr(mr.addr, mr.size_bytes, mr.gpu, mr.aligned_size);
+        } catch (...) {
+            rollback();
+            throw;
+        }
+        if (!ok) {
+            rollback();
+            RTP_LLM_FAIL("offload MR registration failed: pool=%s index=%zu addr=%p size=%zu gpu=%d",
+                         config().pool_name.c_str(),
+                         idx,
+                         mr.addr,
+                         mr.size_bytes,
+                         mr.gpu);
+        }
+        registered_offload_mrs_.push_back({mr.addr, mr.gpu});
+        mr_cost_time_ms_ += (currentTimeUs() - start_us) / 1000;
     }
 }
 
@@ -779,15 +1120,21 @@ std::pair<int, int> DeviceBlockPool::mapGlobalLayerIdToLocal(int global_layer_id
 }
 
 std::vector<torch::Tensor> DeviceBlockPool::allLayerCacheBase() const {
+    RTP_LLM_CHECK_WITH_INFO(!isOffload(), "offload pool has no legacy full-GPU cache view");
     return global_layer_kv_tensors_;
 }
 
 std::vector<torch::Tensor> DeviceBlockPool::allLayerScaleCacheBase() const {
+    RTP_LLM_CHECK_WITH_INFO(!isOffload(), "offload pool has no legacy full-GPU scale view");
     return global_layer_kv_scale_tensors_;
 }
 
 BlockAddrInfo DeviceBlockPool::convertIndexToAddr(int layer_id, BlockIdxType block) const {
     RTP_LLM_CHECK(initialized());
+    if (isOffload()) {
+        const auto buffers = convertIndexToBuffer(layer_id, block);
+        return {buffers[0].addr, buffers.size() > 1 ? buffers[1].addr : nullptr};
+    }
     auto [layout_index, local_layer_id] = mapGlobalLayerIdToLocal(layer_id);
     checkLayoutValidity(layout_index);
     return layout_strategies_[static_cast<size_t>(layout_index)]->convertIndexToAddr(local_layer_id, block);
@@ -795,6 +1142,28 @@ BlockAddrInfo DeviceBlockPool::convertIndexToAddr(int layer_id, BlockIdxType blo
 
 std::vector<BlockInfo> DeviceBlockPool::convertIndexToBuffer(int layer_id, BlockIdxType block) const {
     RTP_LLM_CHECK(initialized());
+    if (isOffload()) {
+        RTP_LLM_CHECK_WITH_INFO(layer_id >= 0 && static_cast<size_t>(layer_id) < offload_storages_.size(),
+                                "invalid offload local layer id=%d",
+                                layer_id);
+        const auto& storage = *offload_storages_[layer_id];
+        RTP_LLM_CHECK_WITH_INFO(
+            block >= 0 && static_cast<uint32_t>(block) < storage.totalBlocks(), "invalid offload block id=%d", block);
+        const bool   gpu         = static_cast<uint32_t>(block) < storage.hbm_blocks;
+        const size_t local_block = gpu ? block : block - storage.hbm_blocks;
+        const auto&  backing     = gpu ? cache_aligned_buffer_ : offload_host_buffer_;
+        const auto&  layout      = config().memory_layouts.front();
+        const size_t pages       = layout.kernel_blocks_per_kv_block;
+        const size_t page_count  = (gpu ? storage.resident_planes : storage.host_planes).front().size(0);
+        const size_t layer_bytes =
+            gpu ? offload_gpu_layer_stride_bytes_ : page_count * (layout.kv_block_stride_bytes / pages);
+        char* base = static_cast<char*>(backing.data_ptr()) + layer_id * layer_bytes;
+        return {{gpu,
+                 gpu ? backing.get_device() : 0,
+                 static_cast<int32_t>(dataTypeToTorchType(layout.dtype)),
+                 base + local_block * layout.kv_block_stride_bytes,
+                 layout.kv_block_stride_bytes}};
+    }
     auto [layout_index, local_layer_id] = mapGlobalLayerIdToLocal(layer_id);
     checkLayoutValidity(layout_index);
     return layout_strategies_[static_cast<size_t>(layout_index)]->convertIndexToBuffer(local_layer_id, block);
@@ -803,6 +1172,9 @@ std::vector<BlockInfo> DeviceBlockPool::convertIndexToBuffer(int layer_id, Block
 std::vector<BlockInfo>
 DeviceBlockPool::convertIndexToBuffer(int layer_id, BlockIdxType block, int partition_count, int partition_id) const {
     RTP_LLM_CHECK(initialized());
+    if (isOffload()) {
+        return convertIndexToBuffer(layer_id, block);
+    }
     auto [layout_index, local_layer_id] = mapGlobalLayerIdToLocal(layer_id);
     checkLayoutValidity(layout_index);
     return layout_strategies_[static_cast<size_t>(layout_index)]->convertIndexToBuffer(
@@ -831,7 +1203,24 @@ int DeviceBlockPool::deviceIndex() const {
 }
 
 size_t DeviceBlockPool::getTotalSizeBytes() const {
+    if (isOffload()) {
+        return offloadDeviceSizeBytes() + offloadHostSizeBytes();
+    }
     return config().total_size_bytes;
+}
+
+size_t DeviceBlockPool::offloadHostSizeBytes() const {
+    return offload_host_buffer_.defined() ? offload_host_buffer_.nbytes() : 0;
+}
+
+size_t DeviceBlockPool::offloadDeviceSizeBytes() const {
+    if (!cache_aligned_buffer_.defined()) {
+        return 0;
+    }
+    if (offload_storages_.empty()) {
+        return cache_aligned_buffer_.nbytes();
+    }
+    return cache_aligned_buffer_.nbytes() + offload_storages_.front()->generations.nbytes();
 }
 
 size_t DeviceBlockPool::blockSizeBytes() const {

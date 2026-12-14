@@ -231,7 +231,7 @@ class BaseToolCallTestSuite:
 
     def _create_tokenizer(self, tokenizer_path):
         """创建tokenizer - 子类可以重写"""
-        return BaseTokenizer(tokenizer_path)
+        return _cached_base_tokenizer(tokenizer_path)
 
     def _create_render_params(self, tokenizer):
         """创建渲染参数 - 子类可以重写"""
@@ -464,6 +464,16 @@ class BaseToolCallTestSuite:
         self._validate_merged_result(merged_result)
 
 
+@functools.lru_cache(maxsize=32)
+def _cached_base_tokenizer(tokenizer_path: str) -> BaseTokenizer:
+    return BaseTokenizer(tokenizer_path)
+
+
+@functools.lru_cache(maxsize=8)
+def _cached_qwen_test_tokenizer(tokenizer_path: str) -> "QwenTestTokenizer":
+    return QwenTestTokenizer(tokenizer_path)
+
+
 class QwenTestTokenizer(BaseTokenizer):
     def init_tokenizer(self, tokenizer_path: str, config_json={}):
         self.tokenizer = QWenTokenizer(tokenizer_path)
@@ -486,7 +496,7 @@ class OpenaiResponseTest(IsolatedAsyncioTestCase):
         self.model_config.special_tokens = SpecialTokens()
 
     def _create_adaptive_qwen_renderer(self, think_mode="disabled"):
-        tokenizer = QwenTestTokenizer(
+        tokenizer = _cached_qwen_test_tokenizer(
             f"{self.test_data_path}/qwen_7b/tokenizer/qwen.tiktoken"
         )
         generate_env_config = GenerateEnvConfig()
@@ -507,7 +517,7 @@ class OpenaiResponseTest(IsolatedAsyncioTestCase):
         return tokenizer, renderer
 
     def _create_base_thinking_endpoint(self, think_mode):
-        tokenizer = QwenTestTokenizer(
+        tokenizer = _cached_qwen_test_tokenizer(
             f"{self.test_data_path}/qwen_7b/tokenizer/qwen.tiktoken"
         )
         generate_env_config = GenerateEnvConfig()
@@ -1004,7 +1014,7 @@ class OpenaiResponseTest(IsolatedAsyncioTestCase):
         self.assertEqual(delta.content, expected_content)
 
     async def test_parse_qwen_function_call(self):
-        tokenizer = QwenTestTokenizer(
+        tokenizer = _cached_qwen_test_tokenizer(
             f"{self.test_data_path}/qwen_7b/tokenizer/qwen.tiktoken"
         )
         test_ids = [
@@ -1103,7 +1113,7 @@ class OpenaiResponseTest(IsolatedAsyncioTestCase):
         )
 
     async def test_finish_reason(self):
-        tokenizer = QwenTestTokenizer(
+        tokenizer = _cached_qwen_test_tokenizer(
             f"{self.test_data_path}/qwen_7b/tokenizer/qwen.tiktoken"
         )
         py_env_configs = PyEnvConfigs()
@@ -1157,7 +1167,7 @@ class OpenaiResponseTest(IsolatedAsyncioTestCase):
         )
 
     async def test_parse_qwen_agent_function_call(self):
-        tokenizer = QwenTestTokenizer(
+        tokenizer = _cached_qwen_test_tokenizer(
             f"{self.test_data_path}/qwen_7b/tokenizer/qwen.tiktoken"
         )
         py_env_configs = PyEnvConfigs()
@@ -1312,7 +1322,7 @@ class OpenaiResponseTest(IsolatedAsyncioTestCase):
         )
 
     async def test_parse_qwen_agent_tool_call(self):
-        tokenizer = QwenTestTokenizer(
+        tokenizer = _cached_qwen_test_tokenizer(
             f"{self.test_data_path}/qwen_7b/tokenizer/qwen.tiktoken"
         )
         py_env_configs = PyEnvConfigs()
@@ -3517,7 +3527,7 @@ class OpenaiResponseTest(IsolatedAsyncioTestCase):
 
     async def test_debug_info_with_output_ids_and_raw_output(self):
         """Test that debug_info includes output_ids and raw_output when debug_info=True (non-streaming)"""
-        tokenizer = QwenTestTokenizer(
+        tokenizer = _cached_qwen_test_tokenizer(
             f"{self.test_data_path}/qwen_7b/tokenizer/qwen.tiktoken"
         )
         test_ids = [198, 84169, 25, 73670, 37029]
@@ -3613,7 +3623,7 @@ class OpenaiResponseTest(IsolatedAsyncioTestCase):
 
     async def test_debug_info_with_output_ids_and_raw_output_streaming(self):
         """Test that debug_info includes output_ids and raw_output when debug_info=True (streaming mode)"""
-        tokenizer = QwenTestTokenizer(
+        tokenizer = _cached_qwen_test_tokenizer(
             f"{self.test_data_path}/qwen_7b/tokenizer/qwen.tiktoken"
         )
         test_ids = [198, 84169, 25, 73670, 37029]

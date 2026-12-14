@@ -22,6 +22,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Predicate;
+import org.flexlb.balance.delivery.CapacityBoundary;
+
 
 /**
  * <p>Discovery prepares an endpoint privately before publishing its generation for routing.
@@ -47,6 +49,8 @@ public class EndpointRegistry {
      * {@link #captureDecodeGeneration(DecodeEndpoint.DecodeRoutingView)}.
      */
     private volatile List<Map.Entry<String, DecodeEndpoint>> decodeDirectory = List.of();
+
+    private volatile Map<String, WorkerStatus> vitDirectory = Map.of();
 
     private final ConfigService configService;
     private final EndpointEventProjector endpointEvents;
@@ -214,6 +218,13 @@ public class EndpointRegistry {
         };
     }
 
+    /**
+     * Returns the published ViT generations for scoring. Selection still captures the exact winner.
+     */
+    public Map<String, WorkerStatus> vitRoutingSnapshot() {
+        return vitDirectory;
+    }
+
     /** Return the endpoint only when it belongs to the expected status generation. */
     public WorkerEndpoint get(RoleType roleType, String ipPort, WorkerStatus expectedStatus) {
         WorkerEndpoint endpoint = get(roleType, ipPort);
@@ -322,6 +333,7 @@ public class EndpointRegistry {
                 prefillDirectory = List.of();
                 pdFusionDirectory = List.of();
                 decodeDirectory = List.of();
+                vitDirectory = Map.of();
                 closeOwner = true;
             }
             while (registryPhase == RegistryPhase.CLOSING
@@ -374,11 +386,6 @@ public class EndpointRegistry {
     @SuppressWarnings("unchecked")
     public Map<String, DecodeEndpoint> snapshotDecodeEndpoints() {
         return (Map<String, DecodeEndpoint>) (Map<?, ?>) Map.copyOf(endpoints(RoleType.DECODE));
-    }
-
-    public int getEndpointCount(RoleType roleType) {
-        Map<String, WorkerEndpoint> endpoints = endpoints(roleType);
-        return endpoints == null ? 0 : endpoints.size();
     }
 
     /**
@@ -446,7 +453,7 @@ public class EndpointRegistry {
         endpoints.computeIfPresent(
                 ipPort,
                 (ignored, current) -> {
-                    captured.set(current.tryPinGeneration());
+                    captured.set(current.tryPinSchedulingGeneration());
                     return current;
                 });
         return captured.get();
@@ -515,7 +522,8 @@ public class EndpointRegistry {
             BiFunction<String, WorkerEndpoint, WorkerEndpoint> mutation) {
         boolean updatesPrefillDirectory = role != null && role.supportsPrefill();
         boolean updatesDecodeDirectory = role == RoleType.DECODE;
-        if (!updatesPrefillDirectory && !updatesDecodeDirectory) {
+        boolean updatesVitDirectory = role == RoleType.VIT;
+        if (!updatesPrefillDirectory && !updatesDecodeDirectory && !updatesVitDirectory) {
             return endpoints.compute(address, mutation);
         }
         synchronized (lifecycleGate) {
@@ -536,6 +544,8 @@ public class EndpointRegistry {
                             ? decodeDirectoryAfterMutationLocked(
                                     this.decodeDirectory, address, (DecodeEndpoint) next)
                             : null;
+            Map<String, WorkerStatus> nextVitDirectory =
+                    updatesVitDirectory ? vitDirectoryAfterMutationLocked(address, next) : null;
             WorkerEndpoint published =
                     endpoints.compute(
                             address,
@@ -550,8 +560,10 @@ public class EndpointRegistry {
                             });
             if (updatesPrefillDirectory) {
                 publishPrefillDirectory(role, nextPrefillDirectory);
-            } else {
+            } else if (updatesDecodeDirectory) {
                 this.decodeDirectory = nextDecodeDirectory;
+            } else {
+                this.vitDirectory = nextVitDirectory;
             }
             return published;
         }
@@ -600,6 +612,20 @@ public class EndpointRegistry {
             entries.add(Map.entry(address, next));
         }
         return List.copyOf(entries);
+    }
+
+    private Map<String, WorkerStatus> vitDirectoryAfterMutationLocked(
+            String address, WorkerEndpoint next) {
+        if (registryPhase != RegistryPhase.OPEN) {
+            return Map.of();
+        }
+        var updated = new java.util.HashMap<>(vitDirectory);
+        if (next == null) {
+            updated.remove(address);
+        } else {
+            updated.put(address, next.getStatus());
+        }
+        return Map.copyOf(updated);
     }
 
     private void publishPrefillDirectory(RoleType role, List<PrefillRoutingEntry> directory) {
@@ -756,8 +782,8 @@ public class EndpointRegistry {
                             reporter,
                             placementAvailability);
             case DECODE -> new DecodeEndpoint(status, endpointEvents, placementAvailability);
-            case ENCODER -> new EncoderEndpoint(status, endpointEvents);
-            case VIT -> new WorkerEndpoint(status);
+            case ENCODER -> new EncoderEndpoint(status, endpointEvents, placementAvailability);
+            case VIT -> new WorkerEndpoint(status, placementAvailability);
             case FRONTEND -> throw new AssertionError("validated above");
         };
     }
@@ -980,5 +1006,9 @@ public class EndpointRegistry {
             }
             rethrowDetachedRetirementFailure(failure);
         }
+    }
+
+public CapacityBoundary.Availability observeDecodeCapacity(String group, int preemptionPriority) {
+        return placementAvailability.observeGroup(RoleType.DECODE, group, preemptionPriority);
     }
 }

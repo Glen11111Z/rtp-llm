@@ -155,6 +155,7 @@ _canonical_p2p = None
 _group = None
 _options = None
 _capture_active = False
+_capture_fast_launch_scope = None
 
 
 def prepare_collective_workspaces(model_configs, engine_config):
@@ -293,19 +294,37 @@ def init_all_reduce(group, device, parallelism, options: CollectiveConfig):
 
 
 def begin_graph_capture():
-    global _capture_active
+    global _capture_active, _capture_fast_launch_scope
     if _capture_active:
         raise RuntimeError("Nested collective graph capture is unsupported")
+    from rtp_llm.config.cuda_graph import run_pre_capture_hooks
+
+    run_pre_capture_hooks()
+    scope = None
+    try:
+        from rtp_llm.models_py.triton_kernels.fast_launch import (
+            fast_launch_capture_scope,
+        )
+
+        scope = fast_launch_capture_scope(True)
+    except ImportError:
+        scope = None
     _capture_active = True
     if _communicator is not None:
         _communicator.allow_ipc_capture = True
+    if scope is not None:
+        scope.__enter__()
+        _capture_fast_launch_scope = scope
 
 
 def abort_graph_capture():
-    global _capture_active
+    global _capture_active, _capture_fast_launch_scope
+    scope, _capture_fast_launch_scope = _capture_fast_launch_scope, None
     _capture_active = False
     if _communicator is not None:
         _communicator.allow_ipc_capture = False
+    if scope is not None:
+        scope.__exit__(None, None, None)
 
 
 def end_graph_capture():

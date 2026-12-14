@@ -268,64 +268,110 @@ def _worker(rank, world_size, pp_size, dp_size, tp_size, master_port, queue):
     except Exception as exc:  # noqa: BLE001 - propagate to parent
         queue.put((rank, None, None, None, {}, {}, None, repr(exc)))
     finally:
-        torch.distributed.destroy_process_group()
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+        from rtp_llm.models_py.distributed import collective_torch as ct
+
+        ct._initialized = False
+        ct._group_map.clear()
+        ct._parallelism_config = None
+
+
+def _persistent_worker(rank, cmd_queue, resp_queue):
+    import torch  # noqa: F401 - warm once per worker
+    import torch.distributed  # noqa: F401
+
+    from rtp_llm.models_py.distributed import collective_torch  # noqa: F401
+
+    while True:
+        task = cmd_queue.get()
+        if task is None:
+            break
+        world_size, pp_size, dp_size, tp_size, master_port = task
+        _worker(rank, world_size, pp_size, dp_size, tp_size, master_port, resp_queue)
+
+
+_POOL_MAX_WORLD_SIZE = 8
+_POOL_PROCS = []
+_POOL_CMD_QUEUES = []
+_POOL_RESP_QUEUE = None
+
+
+def _ensure_worker_pool():
+    global _POOL_PROCS, _POOL_CMD_QUEUES, _POOL_RESP_QUEUE
+    if _POOL_PROCS and all(p.is_alive() for p in _POOL_PROCS):
+        return
+    _shutdown_worker_pool()
+    ctx = mp.get_context("spawn")
+    _POOL_RESP_QUEUE = ctx.Queue()
+    _POOL_CMD_QUEUES = [ctx.Queue() for _ in range(_POOL_MAX_WORLD_SIZE)]
+    _POOL_PROCS = [
+        ctx.Process(
+            target=_persistent_worker,
+            args=(r, _POOL_CMD_QUEUES[r], _POOL_RESP_QUEUE),
+        )
+        for r in range(_POOL_MAX_WORLD_SIZE)
+    ]
+    for p in _POOL_PROCS:
+        p.start()
+
+
+def _shutdown_worker_pool():
+    global _POOL_PROCS, _POOL_CMD_QUEUES, _POOL_RESP_QUEUE
+    for q in _POOL_CMD_QUEUES:
+        try:
+            q.put(None)
+        except Exception:
+            pass
+    for p in _POOL_PROCS:
+        p.join(timeout=30)
+        if p.is_alive():
+            p.terminate()
+            p.join()
+    _POOL_PROCS = []
+    _POOL_CMD_QUEUES = []
+    _POOL_RESP_QUEUE = None
 
 
 def _run_topology(test, pp_size, dp_size, tp_size):
     world_size = pp_size * dp_size * tp_size
-    ctx = mp.get_context("spawn")
-    queue = ctx.Queue()
-    # All workers must share one master port; pick it once before spawning.
+    assert world_size <= _POOL_MAX_WORLD_SIZE
+    _ensure_worker_pool()
+    # All workers must share one master port; pick it once before dispatching.
     master_port = _free_port()
-    procs = [
-        ctx.Process(
-            target=_worker,
-            args=(r, world_size, pp_size, dp_size, tp_size, master_port, queue),
-        )
-        for r in range(world_size)
-    ]
-    for p in procs:
-        p.start()
+    task = (world_size, pp_size, dp_size, tp_size, master_port)
+    for r in range(world_size):
+        _POOL_CMD_QUEUES[r].put(task)
     results = {}
-    try:
-        for _ in range(world_size):
-            rank, pp_rank, dp_rank, tp_rank, membership, looked_up, capacities, err = (
-                queue.get(timeout=180)
+    for _ in range(world_size):
+        rank, pp_rank, dp_rank, tp_rank, membership, looked_up, capacities, err = (
+            _POOL_RESP_QUEUE.get(timeout=180)
+        )
+        test.assertIsNone(err, f"rank {rank} failed: {err}")
+        stage_size = dp_size * tp_size
+        if "STAGE" in looked_up:
+            test.assertEqual(
+                looked_up["STAGE"],
+                list(range(pp_rank * stage_size, (pp_rank + 1) * stage_size)),
             )
-            test.assertIsNone(err, f"rank {rank} failed: {err}")
-            stage_size = dp_size * tp_size
-            if "STAGE" in looked_up:
-                test.assertEqual(
-                    looked_up["STAGE"],
-                    list(range(pp_rank * stage_size, (pp_rank + 1) * stage_size)),
-                )
-            test.assertEqual(looked_up["WORLD"], list(range(world_size)))
-            results[rank] = (
-                pp_rank,
-                dp_rank,
-                tp_rank,
-                membership,
-                looked_up,
-                capacities,
-            )
-    finally:
-        timed_out = []
-        for p in procs:
-            p.join(timeout=30)
-            if p.is_alive():
-                timed_out.append(p.pid)
-        for p in procs:
-            if p.is_alive():
-                p.terminate()
-        for p in procs:
-            p.join()
-    test.assertFalse(timed_out, f"workers deadlocked: {timed_out}")
-    for rank, p in enumerate(procs):
-        test.assertEqual(p.exitcode, 0, f"rank {rank} exited with code {p.exitcode}")
+        test.assertEqual(looked_up["WORLD"], list(range(world_size)))
+        results[rank] = (
+            pp_rank,
+            dp_rank,
+            tp_rank,
+            membership,
+            looked_up,
+            capacities,
+        )
     return results
 
 
 class PPGroupTopologyTest(unittest.TestCase):
+    @classmethod
+    def tearDownClass(cls):
+        _shutdown_worker_pool()
+        super().tearDownClass()
+
     def test_pp_callbacks_route_by_group_name(self):
         import torch
 

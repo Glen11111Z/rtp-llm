@@ -187,14 +187,16 @@ class _FakeMasterClient:
         cache_key_block_size,
         input,
         request_id,
-        input_pb=None,
+        input_pb_factory=None,
     ):
         self.calls.append(
             {
                 "block_cache_keys": block_cache_keys,
                 "input": input,
                 "request_id": request_id,
-                "input_pb": input_pb,
+                "input_pb": (
+                    input_pb_factory() if input_pb_factory is not None else None
+                ),
             }
         )
         return FlexlbResponse.ok(self.role_addrs, enqueued_by_master=True)
@@ -879,6 +881,7 @@ class _MetricRetryingModelRpcClient:
 class BackendRPCServerVisitorRetryTest(unittest.IsolatedAsyncioTestCase):
     def _visitor(self, model_rpc_client) -> BackendRPCServerVisitor:
         visitor = BackendRPCServerVisitor.__new__(BackendRPCServerVisitor)
+        visitor.pd_sep_config = SimpleNamespace(role_type=RoleType.FRONTEND)
         visitor._local_prefill_addresses = []
         visitor.max_seq_len = 1024
         visitor.model_rpc_client = model_rpc_client
@@ -1713,6 +1716,82 @@ class MixedFrontendBatchTest(unittest.IsolatedAsyncioTestCase):
         visitor.model_rpc_client.batch_enqueue.assert_any_await([inputs[0], inputs[2]])
         visitor.model_rpc_client.batch_enqueue.assert_any_await([inputs[1]])
         self.assertEqual(visitor.model_rpc_client.batch_enqueue.await_count, 2)
+
+    async def test_decode_entry_forwards_batch_with_one_prefill(self):
+        visitor = self.make_visitor()
+        visitor.pd_sep_config.role_type = RoleType.DECODE
+        visitor.host_service.service_available = False
+        inputs = [_FakeRouteInput() for _ in range(3)]
+        for i, item in enumerate(inputs):
+            item.generate_config.role_addrs = [
+                RoleAddr(
+                    role=RoleType.PREFILL,
+                    ip="p",
+                    http_port=8000 + i,
+                    grpc_port=9000 + i,
+                )
+            ]
+        visitor.model_rpc_client.batch_enqueue.side_effect = lambda items: [
+            item.generate_config.role_addrs[0].grpc_port for item in items
+        ]
+        with patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor.report") as report:
+            with self.assertLogs("route_logger", level="WARNING") as warnings:
+                self.assertEqual(await visitor.batch_enqueue(inputs), [9000, 9000, 9000])
+        self.assertEqual(len(warnings.output), 2)
+        self.assertEqual(report.call_count, 2)
+        report.assert_called_with(AccMetrics.DECODE_BATCH_PREFILL_OVERRIDE_QPS_METRIC, 1)
+        visitor.model_rpc_client.batch_enqueue.assert_awaited_once_with(inputs)
+
+    async def test_decode_entry_groups_admitted_pairs_and_skips_invalid_anchors(self):
+        visitor = self.make_visitor()
+        visitor.pd_sep_config.role_type = RoleType.DECODE
+        visitor.host_service.service_available = False
+        inputs = [_FakeRouteInput() for _ in range(6)]
+        for i, item in enumerate(inputs):
+            item.request_id = i
+        fusion = RoleAddr(role=RoleType.PDFUSION, ip="f", http_port=1, grpc_port=2)
+        unused = RoleAddr(role=RoleType.PREFILL, ip="unused", http_port=1, grpc_port=2)
+        invalid = RoleAddr(role=RoleType.PREFILL, ip="bad", http_port=1, grpc_port=0)
+        a = RoleAddr(role=RoleType.PREFILL, ip="a", http_port=1, grpc_port=2)
+        b = RoleAddr(role=RoleType.PREFILL, ip="b", http_port=1, grpc_port=2)
+        # Fusion has its own route. A missing non-master target can use the
+        # first valid Decode Prefill, even when the anchor comes later.
+        inputs[0].generate_config.role_addrs = [fusion, unused]
+        inputs[2].generate_config.role_addrs = [invalid]
+        inputs[3].generate_config.role_addrs = [a]
+        inputs[4].generate_config.role_addrs = [b]
+        inputs[5].generate_config.role_addrs = [a]
+        for item in inputs[2:]:
+            item.enqueued_by_master = True
+        visitor.model_rpc_client.batch_enqueue.side_effect = lambda group: [
+            item.request_id for item in group
+        ]
+        outputs = await visitor.batch_enqueue(inputs)
+        self.assertEqual(outputs[:2], [0, 1])
+        self.assertIsInstance(outputs[2], FtRuntimeException)
+        self.assertEqual(outputs[3:], [3, 4, 5])
+        self.assertEqual(inputs[0].generate_config.role_addrs, [fusion, unused])
+        self.assertEqual(inputs[1].generate_config.role_addrs, [a])
+        self.assertEqual(inputs[4].generate_config.role_addrs, [b])
+        calls = visitor.model_rpc_client.batch_enqueue
+        self.assertEqual(calls.await_count, 4)
+        for group in ([inputs[0]], [inputs[1]], [inputs[3], inputs[5]], [inputs[4]]):
+            calls.assert_any_await(group)
+
+    async def test_decode_entry_without_valid_prefill_still_dispatches_fusion(self):
+        visitor = self.make_visitor()
+        visitor.pd_sep_config.role_type = RoleType.DECODE
+        visitor.host_service.service_available = False
+        inputs = [_FakeRouteInput() for _ in range(3)]
+        inputs[1].generate_config.role_addrs = [
+            RoleAddr(role=RoleType.PDFUSION, ip="f", http_port=1, grpc_port=2)
+        ]
+        inputs[2].enqueued_by_master = True
+        outputs = await visitor.batch_enqueue(inputs)
+        self.assertIsInstance(outputs[0], FtRuntimeException)
+        self.assertEqual(outputs[1], "result")
+        self.assertIsInstance(outputs[2], FtRuntimeException)
+        visitor.model_rpc_client.batch_enqueue.assert_awaited_once_with([inputs[1]])
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "autil/EnvUtil.h"
 #include <limits>
+#include <mutex>
 #include <map>
 #include <sstream>
 #include <algorithm>
@@ -10,6 +11,21 @@
 #include <regex>
 
 namespace rtp_llm {
+
+namespace {
+std::mutex rpc_keepalive_mutex;
+RpcKeepaliveConfig rpc_keepalive;
+}
+
+void configureRpcKeepalive(RpcKeepaliveConfig config) {
+    std::lock_guard<std::mutex> lock(rpc_keepalive_mutex);
+    rpc_keepalive = config;
+}
+
+RpcKeepaliveConfig rpcKeepaliveConfig() {
+    std::lock_guard<std::mutex> lock(rpc_keepalive_mutex);
+    return rpc_keepalive;
+}
 
 // NcclCommConfig
 std::string NcclCommConfig::to_string() const {
@@ -106,7 +122,8 @@ std::string FMHAConfig::to_string() const {
         << "use_asm_pa: " << use_asm_pa << "\n"
         << "use_triton_pa: " << use_triton_pa << "\n"
         << "absorb_opt_len: " << absorb_opt_len << "\n"
-        << "deterministic_gemm: " << deterministic_gemm << "\n";
+        << "deterministic_gemm: " << deterministic_gemm << "\n"
+        << "prefill_kv_workspace_budget_bytes: " << prefill_kv_workspace_budget_bytes << "\n";
     return oss.str();
 }
 
@@ -127,7 +144,6 @@ std::string KVCacheConfig::to_string() const {
         << "multi_task_prompt_tokens: " << (multi_task_prompt_tokens.empty() ? "empty" : "non-empty") << "\n"
         << "reserve_block_ratio: " << reserve_block_ratio << "\n"
         << "memory_cache_size_mb: " << memory_cache_size_mb << "\n"
-        << "memory_cache_swa_block_ratio: " << memory_cache_swa_block_ratio << "\n"
         << "device_host_timeout_ms: " << device_host_timeout_ms << "\n"
         << "disk_cache_paths: " << disk_cache_paths << "\n"
         << "disk_cache_size_mb: " << disk_cache_size_mb << "\n"
@@ -135,14 +151,11 @@ std::string KVCacheConfig::to_string() const {
         << "disk_to_device_timeout_ms: " << disk_to_device_timeout_ms << "\n"
         << "host_to_disk_timeout_ms: " << host_to_disk_timeout_ms << "\n"
         << "block_tree_last_tier_evict_strategy: " << block_tree_last_tier_evict_strategy << "\n"
-        << "device_cache_evict_max_pending_bytes: " << device_cache_evict_max_pending_bytes << "\n"
-        << "host_cache_evict_max_pending_bytes: " << host_cache_evict_max_pending_bytes << "\n"
-        << "disk_cache_staging_block_count: " << disk_cache_staging_block_count << "\n"
-        << "disk_cache_full_staging_block_count: " << disk_cache_full_staging_block_count.value_or(disk_cache_staging_block_count) << "\n"
-        << "disk_cache_swa_staging_block_count: " << disk_cache_swa_staging_block_count.value_or(disk_cache_staging_block_count) << "\n"
-        << "disk_cache_linear_staging_block_count: " << disk_cache_linear_staging_block_count.value_or(disk_cache_staging_block_count) << "\n"
+        << "device_cache_evict_mib_per_sec: " << device_cache_evict_mib_per_sec << "\n"
+        << "host_cache_evict_mib_per_sec: " << host_cache_evict_mib_per_sec << "\n"
         << "memory_cache_max_descriptors_per_transfer_batch: " << memory_cache_max_descriptors_per_transfer_batch
         << "\n"
+        << "btc_device_copy_backend: " << btc_device_copy_backend << "\n"
         << "block_tree_task_pool_size: " << block_tree_task_pool_size << "\n"
         << "block_tree_transfer_worker_count: " << block_tree_transfer_worker_count << "\n"
         << "block_tree_business_queue_max_size: " << block_tree_business_queue_max_size << "\n"
@@ -167,11 +180,17 @@ std::string KVCacheConfig::to_string() const {
         << "seq_size_per_block: " << seq_size_per_block << "\n"
         << "kernel_seq_size_per_block: " << kernel_seq_size_per_block << "\n"
         << "test_block_num: " << test_block_num << "\n"
-
+        << "enable_sparse_kv_offload: " << enable_sparse_kv_offload << "\n"
+        << "sparse_kv_offload_host_mb_per_rank: " << sparse_kv_offload_host_mb_per_rank << "\n"
+        << "sparse_kv_offload_hot_rows: " << sparse_kv_offload_hot_rows << "\n"
+        << "sparse_kv_offload_policy: " << sparse_kv_offload_policy << "\n"
+        << "sparse_kv_offload_hbm_share_denominator: " << sparse_kv_offload_hbm_share_denominator << "\n"
         << "enable_device_cache: " << enable_device_cache << "\n"
         << "enable_memory_cache: " << enable_memory_cache << "\n"
         << "enable_disk_cache: " << enable_disk_cache << "\n"
         << "enable_remote_cache: " << enable_remote_cache << "\n"
+        << "enable_synthetic_kv_cache: " << enable_synthetic_kv_cache << "\n"
+        << "synthetic_kv_cache_auth_configured: " << !synthetic_kv_cache_auth_token.empty() << "\n"
         << "enable_crc: " << enable_crc << "\n"
         << "device_eviction_policy: " << device_eviction_policy << "\n"
         << "memory_eviction_policy: " << memory_eviction_policy << "\n"
@@ -187,7 +206,9 @@ std::string KVCacheConfig::to_string() const {
         << "kv_cache_event_snapshot_interval_ms: " << kv_cache_event_snapshot_interval_ms << "\n"
         << "kvcm_asyncwrapper_thread_num: " << kvcm_asyncwrapper_thread_num << "\n"
         << "kvcm_asyncwrapper_queue_size: " << kvcm_asyncwrapper_queue_size << "\n"
-        << "block_tree_full_prefix_scan_interval_ms: " << block_tree_full_prefix_scan_interval_ms << "\n";
+        << "block_tree_full_prefix_scan_interval_ms: " << block_tree_full_prefix_scan_interval_ms << "\n"
+        << "memory_cache_pool_block_weights: " << memory_cache_pool_block_weights << "\n"
+        << "disk_cache_pool_block_weights: " << disk_cache_pool_block_weights << "\n";
     return oss.str();
 }
 
@@ -249,6 +270,7 @@ std::string HWKernelConfig::to_string() const {
         << "enable_decode_cascade_attention: " << enable_decode_cascade_attention << "\n"
         << "disable_dpc_random: " << disable_dpc_random << "\n"
         << "rocm_disable_custom_ag: " << rocm_disable_custom_ag << "\n"
+        << "indexer_fused_topk: " << indexer_fused_topk << "\n"
         << "enable_fuse_kernels: " << enable_fuse_kernels << ", glm5_cp_opt: " << glm5_cp_opt
         << ", enable_glm5_cmp: " << enable_glm5_cmp;
     return oss.str();
@@ -269,7 +291,8 @@ std::string MoeConfig::to_string() const {
         << "use_all_gather: " << use_all_gather << "\n"
         << "ll_num_max_token: " << ll_num_max_token << "\n"
         << "moe_strategy: " << moe_strategy << "\n"
-        << "fp4_moe_op: " << fp4_moe_op;
+        << "fp4_moe_op: " << fp4_moe_op << "\n"
+        << "shared_expert_weight_shard: " << shared_expert_weight_shard;
     return oss.str();
 }
 
@@ -390,10 +413,12 @@ std::string CacheStoreConfig::to_string() const {
         << "rdma_max_block_pairs_per_connection: " << rdma_max_block_pairs_per_connection << "\n"
         << "p2p_transfer_not_done_resource_hold_ms: " << p2p_transfer_not_done_resource_hold_ms << "\n"
         << "p2p_lease_query_timeout_ms: " << p2p_lease_query_timeout_ms << "\n"
+        << "p2p_kv_force_release_timeout_ms: " << p2p_kv_force_release_timeout_ms << "\n"
         << "p2p_cancel_broadcast_timeout_ms: " << p2p_cancel_broadcast_timeout_ms << "\n"
         << "p2p_cancelled_keys_ttl_ms: " << p2p_cancelled_keys_ttl_ms << "\n"
         << "cache_store_tcp_anet_rpc_thread_num: " << cache_store_tcp_anet_rpc_thread_num << "\n"
         << "cache_store_tcp_anet_rpc_queue_num: " << cache_store_tcp_anet_rpc_queue_num << "\n"
+        << "cache_store_tcp_client_queue_limit: " << cache_store_tcp_client_queue_limit << "\n"
         << "cache_store_tcp_worker_queue_size: " << cache_store_tcp_worker_queue_size << "\n"
         << "rdma_transfer_worker_thread_count: " << rdma_transfer_worker_thread_count << "\n"
         << "rdma_transfer_worker_queue_size: " << rdma_transfer_worker_queue_size << "\n"
@@ -467,6 +492,8 @@ std::string GrammarConfig::to_string() const {
 std::string RuntimeConfig::to_string() const {
     std::ostringstream oss;
     oss << "max_generate_batch_size: " << max_generate_batch_size << "\n"
+        << "torch_cuda_pool_prealloc_mb: " << torch_cuda_pool_prealloc_mb << "\n"
+        << "torch_cuda_pool_prealloc_safety_mb: " << torch_cuda_pool_prealloc_safety_mb << "\n"
         << "reserve_runtime_mem_mb: " << reserve_runtime_mem_mb << "\n"
         << "warm_up: " << warm_up << "\n"
         << "warm_up_with_loss: " << warm_up_with_loss << "\n"
@@ -573,6 +600,8 @@ std::string GrpcConfig::to_string() const {
     std::ostringstream oss;
     append_grpc_maps_to_stream(oss, *this);
     oss << "max_server_pollers: " << max_server_pollers << "\n";
+    oss << "grpc_keepalive_time_ms: " << grpc_keepalive_time_ms << "\n";
+    oss << "grpc_keepalive_timeout_ms: " << grpc_keepalive_timeout_ms << "\n";
     return oss.str();
 }
 

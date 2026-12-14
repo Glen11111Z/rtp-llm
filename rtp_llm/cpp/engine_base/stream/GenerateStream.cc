@@ -204,7 +204,6 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
                              config.return_all_hidden_states                 ? "return_all_hidden_states" :
                              getReturnAllProbs() != ReturnAllProbsMode::NONE ? "return_all_probs" :
                              input->custom_output_token_position >= 0        ? "custom_output" :
-                             multimodalFeaturesLength() != 0                 ? "multimodal" :
                                                                                nullptr;
         if (reason != nullptr) {
             reportEvent(
@@ -888,10 +887,16 @@ vector<int> GenerateStream::textTokensMask() const {
     if (!generate_input_->text_tokens_mask) {
         return {};
     }
-    auto& mask  = generate_input_->text_tokens_mask.value();
-    auto* data  = mask.data_ptr<int>();
-    int   start = reuseLength() > 0 ? reuseLength() : 0;
-    return vector<int>(data + start, data + mask.numel());
+    const auto&   mask  = generate_input_->text_tokens_mask.value();
+    const auto*   data  = mask.data_ptr<int>();
+    const int64_t start = std::max(reuseLength(), 0);
+    const int64_t end   = isContextStream() ? start + contextLength() : mask.numel();
+    RTP_LLM_CHECK_WITH_INFO(start <= end && end <= mask.numel(),
+                            "invalid text mask window [%ld, %ld) for mask size %ld",
+                            start,
+                            end,
+                            mask.numel());
+    return vector<int>(data + start, data + end);
 }
 
 torch::Tensor GenerateStream::generateContextPositionIds() {
@@ -1395,7 +1400,7 @@ bool GenerateStream::prepareMtpCacheForNextStep() {
     std::vector<BlockIndicesType> previous_linear_blocks(tags.size());
     std::vector<size_t>           previous_kernel_sizes(tags.size(), 0);
     for (size_t row = 0; row < tags.size(); ++row) {
-        if (config.isLegacyLinearGroup(static_cast<int>(row))) {
+        if (config.isLegacyLinearGroup(config.groups()[row])) {
             previous_linear_blocks[row] = resource.blocks(0, tags[row]);
             previous_kernel_sizes[row]  = resource.kernelBlocks(0, tags[row]).size();
         }
@@ -1480,7 +1485,7 @@ bool GenerateStream::canReserveMtpCacheWithoutBookkeepingJoin(const MtpAsyncDevi
     if (!manager || (manager->cpSlotMapper() && manager->cpSlotMapper()->isSharded())) {
         return false;
     }
-    for (const auto& group : manager->cacheConfig().topology().groups()) {
+    for (const GroupBase& group : manager->cacheConfig().groups()) {
         if (group.policy.group_type == CacheGroupType::LINEAR) {
             return false;
         }
@@ -1874,6 +1879,7 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info,
                                    + " out of vocab size: " + std::to_string(vocab_size_));
         return;
     }
+    recordDecodeSecondTokenWithoutLock(old_seq_length);
     num_new_tokens = std::max(0, seqLength() - old_seq_length);
 
     int nxt_cached_len   = seqLength() - 1;
@@ -1953,11 +1959,9 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info,
     // for spec-decode linear attention, we need to adjust cache blocks
     if (accept_token_num > 1 && stream_cache_resource_) {
         const auto& config   = stream_cache_resource_->resourceContext().cache_manager->cacheConfig();
-        const auto& topology = config.topology();
-        for (const auto& group : topology.groups()) {
-            const int group_id = static_cast<int>(topology.groupIdForTag(group.tag));
+        for (const GroupBase& group : config.groups()) {
             // Replay commits accepted state through its log, without proposal-slot swaps.
-            if (!config.isLegacyLinearGroup(group_id)) {
+            if (!config.isLegacyLinearGroup(group)) {
                 continue;
             }
             // Calculate the two swaps in this LINEAR group's block-table coordinates.
@@ -2146,6 +2150,7 @@ void GenerateStream::updateWithoutLock(const StreamUpdateInfo& update_info,
                                        + " out of vocab size: " + std::to_string(vocab_size_));
             return;
         }
+        recordDecodeSecondTokenWithoutLock(old_seq_length);
     }
 
     resizeSubGenerateStatus(update_info.new_tokens.size(0));
@@ -2502,11 +2507,19 @@ void GenerateStream::CopyOnWrite(const GenerateStream& other_stream, bool copy_l
     }
 }
 
+void GenerateStream::recordDecodeSecondTokenWithoutLock(int previous_seq_length) {
+    if (pd_token_timing_.decode_second_token_us == 0 && previous_seq_length - inputLength() < 2
+        && seqLength() - inputLength() >= 2 && queryPdSep() && resourceContext().role_type == RoleType::DECODE) {
+        pd_token_timing_.decode_second_token_us = autil::TimeUtility::currentTimeInMicroSeconds();
+    }
+}
+
 GenerateStream::TimeInfo GenerateStream::getTimeInfo() {
     std::lock_guard<std::mutex> lock(*mutex_);
     const auto                  first_token_time_us = complete_token_ids_->firstTokenTimeUs();
 
     TimeInfo time_info;
+    time_info.pd_tokens               = pd_token_timing_;
     time_info.begin_time_us           = begin_time_us_;
     time_info.wait_time_us            = wait_time_us_;
     time_info.running_started         = running_started_;

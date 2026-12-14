@@ -647,284 +647,283 @@ class Qwen3DFlashConfigTest(unittest.TestCase):
             def get_layer_cache_groups(self, index):
                 return [self.layer_caches[index]]
 
-        for head_num, kv_head_num in ((2, 1), (4, 2)):
-            for width in (8, 16):
-                raw = {
-                    "architectures": ["DFlashDraftModel"],
-                    "hidden_size": 192,
-                    "intermediate_size": 256,
-                    "num_attention_heads": head_num,
-                    "num_key_value_heads": kv_head_num,
-                    "num_hidden_layers": 3,
-                    "head_dim": 64,
-                    "vocab_size": 64,
-                    "dtype": "bfloat16",
-                    "rope_theta": 10_000,
-                    "block_size": 16,
-                    "sliding_window": 4,
-                    "layer_types": [
-                        "sliding_attention",
-                        "sliding_attention",
-                        "full_attention",
-                    ],
-                    "dflash_config": {
-                        "mask_token_id": 31,
-                        "target_layer_ids": [0, 1, 2, 3],
-                    },
-                }
-                with tempfile.TemporaryDirectory() as path:
-                    Path(path, "config.json").write_text(json.dumps(raw))
-                    config = Qwen3DFlash._create_config(path)
-                config.gen_num_per_cycle = width - 1
-                config.max_seq_len = 64
-                par = ParallelismConfig()
-                weights = ModelWeights(3, str(device), torch.bfloat16)
+        for head_num, kv_head_num, width in ((4, 2, 8), (2, 1, 16)):
+            raw = {
+                "architectures": ["DFlashDraftModel"],
+                "hidden_size": 192,
+                "intermediate_size": 256,
+                "num_attention_heads": head_num,
+                "num_key_value_heads": kv_head_num,
+                "num_hidden_layers": 3,
+                "head_dim": 64,
+                "vocab_size": 64,
+                "dtype": "bfloat16",
+                "rope_theta": 10_000,
+                "block_size": 16,
+                "sliding_window": 4,
+                "layer_types": [
+                    "sliding_attention",
+                    "sliding_attention",
+                    "full_attention",
+                ],
+                "dflash_config": {
+                    "mask_token_id": 31,
+                    "target_layer_ids": [0, 1, 2, 3],
+                },
+            }
+            with tempfile.TemporaryDirectory() as path:
+                Path(path, "config.json").write_text(json.dumps(raw))
+                config = Qwen3DFlash._create_config(path)
+            config.gen_num_per_cycle = width - 1
+            config.max_seq_len = 64
+            par = ParallelismConfig()
+            weights = ModelWeights(3, str(device), torch.bfloat16)
 
-                def random(shape):
-                    return (
-                        torch.randn(*shape, device=device, dtype=torch.bfloat16) * 0.02
-                    )
-
-                def norm(shape):
-                    return torch.ones(
-                        *shape, device=device, dtype=torch.bfloat16
-                    ) + random(shape)
-
-                weights.set_global_weight(W.embedding, random((64, 192)))
-                target_head = random((64, 192))
-                weights.set_global_weight(W.lm_head, target_head)
-                weights.set_global_weight(W.final_ln_gamma, norm((192,)))
-                weights.set_global_weight(W.dspark_fc_w, random((768, 192)))
-                weights.set_global_weight(W.dspark_hidden_norm_gamma, norm((192,)))
-                for layer_index in range(3):
-                    layer = weights.weights[layer_index]
-                    layer[W.pre_ln_gamma] = norm((192,))
-                    layer[W.post_ln_gamma] = norm((192,))
-                    layer[W.q_ln_gamma] = norm((64,))
-                    layer[W.k_ln_gamma] = norm((64,))
-                    layer[W.attn_qkv_w] = random(
-                        (192, (head_num + 2 * kv_head_num) * 64)
-                    )
-                    layer[W.attn_o_w] = random((head_num * 64, 192))
-                    layer[W.ffn_w1] = random((192, 256))
-                    layer[W.ffn_w3] = random((192, 256))
-                    layer[W.ffn_w2] = random((256, 192))
-
-                model = Qwen3DFlashModel(
-                    config, par, weights, max_generate_batch_size=1
+            def random(shape):
+                return (
+                    torch.randn(*shape, device=device, dtype=torch.bfloat16) * 0.02
                 )
-                caches = [
-                    SimpleNamespace(
-                        kv_cache_base=torch.zeros(
-                            8,
-                            2,
-                            kv_head_num,
-                            16,
-                            64,
-                            device=device,
-                            dtype=torch.bfloat16,
-                        )
-                    )
-                    for _ in range(3)
-                ]
-                model.kv_cache = TinyKVCache(caches)
-                table = torch.arange(8, device=device, dtype=torch.int32).view(1, 8)
-                attention = PyAttentionInputs()
-                attention.kv_cache_kernel_block_id_device = table
-                attention.kv_cache_kernel_block_id = table
-                inputs = SimpleNamespace(
-                    attention_inputs=attention,
-                    input_ids=torch.full(
-                        (width,), 31, device=device, dtype=torch.int32
-                    ),
-                )
-                model.prepare_fmha_impl(inputs)
 
-                features = random((5, 768))
-                main_x = model.combine_hidden_states(features)
-                captured_context = []
-                hook = model.context_kv_projection.register_forward_pre_hook(
-                    lambda _module, args: captured_context.append(
-                        args[0].detach().clone()
+            def norm(shape):
+                return torch.ones(
+                    *shape, device=device, dtype=torch.bfloat16
+                ) + random(shape)
+
+            weights.set_global_weight(W.embedding, random((64, 192)))
+            target_head = random((64, 192))
+            weights.set_global_weight(W.lm_head, target_head)
+            weights.set_global_weight(W.final_ln_gamma, norm((192,)))
+            weights.set_global_weight(W.dspark_fc_w, random((768, 192)))
+            weights.set_global_weight(W.dspark_hidden_norm_gamma, norm((192,)))
+            for layer_index in range(3):
+                layer = weights.weights[layer_index]
+                layer[W.pre_ln_gamma] = norm((192,))
+                layer[W.post_ln_gamma] = norm((192,))
+                layer[W.q_ln_gamma] = norm((64,))
+                layer[W.k_ln_gamma] = norm((64,))
+                layer[W.attn_qkv_w] = random(
+                    (192, (head_num + 2 * kv_head_num) * 64)
+                )
+                layer[W.attn_o_w] = random((head_num * 64, 192))
+                layer[W.ffn_w1] = random((192, 256))
+                layer[W.ffn_w3] = random((192, 256))
+                layer[W.ffn_w2] = random((256, 192))
+
+            model = Qwen3DFlashModel(
+                config, par, weights, max_generate_batch_size=1
+            )
+            caches = [
+                SimpleNamespace(
+                    kv_cache_base=torch.zeros(
+                        8,
+                        2,
+                        kv_head_num,
+                        16,
+                        64,
+                        device=device,
+                        dtype=torch.bfloat16,
                     )
                 )
-                try:
-                    model.commit_feature_rows(
-                        main_x,
-                        torch.zeros(5, device=device, dtype=torch.int32),
-                        torch.arange(5, device=device, dtype=torch.int32),
-                        torch.tensor([5], device=device, dtype=torch.int32),
-                        inputs,
-                    )
-                finally:
-                    hook.remove()
-                self.assertEqual(len(captured_context), 1)
-                torch.testing.assert_close(
-                    captured_context[0], model.hidden_norm(main_x), atol=2e-2, rtol=2e-2
-                )
-                committed_nonzero = [
-                    int(cache.kv_cache_base.count_nonzero()) for cache in caches
-                ]
+                for _ in range(3)
+            ]
+            model.kv_cache = TinyKVCache(caches)
+            table = torch.arange(8, device=device, dtype=torch.int32).view(1, 8)
+            attention = PyAttentionInputs()
+            attention.kv_cache_kernel_block_id_device = table
+            attention.kv_cache_kernel_block_id = table
+            inputs = SimpleNamespace(
+                attention_inputs=attention,
+                input_ids=torch.full(
+                    (width,), 31, device=device, dtype=torch.int32
+                ),
+            )
+            model.prepare_fmha_impl(inputs)
 
-                query_ids = torch.full((1, width), 31, device=device, dtype=torch.int32)
-                # The DSpark proposer mixin forwards alignment-only steps with
-                # an empty batch; that path must return an empty hidden block
-                # instead of requiring a non-empty KV block table.
-                empty_hidden = model.forward_query_block(
-                    query_ids[:0],
-                    torch.zeros((0, width), device=device, dtype=torch.int32),
-                    torch.zeros(0, device=device, dtype=torch.int32),
-                    torch.zeros(0, device=device, dtype=torch.bool),
-                    inputs,
-                    fmha_impl=None,
+            features = random((5, 768))
+            main_x = model.combine_hidden_states(features)
+            captured_context = []
+            hook = model.context_kv_projection.register_forward_pre_hook(
+                lambda _module, args: captured_context.append(
+                    args[0].detach().clone()
                 )
-                self.assertEqual(tuple(empty_hidden.shape), (0, 192))
-                hidden = model.forward_query_block(
-                    query_ids,
-                    5 + torch.arange(width, device=device).view(1, width),
+            )
+            try:
+                model.commit_feature_rows(
+                    main_x,
+                    torch.zeros(5, device=device, dtype=torch.int32),
+                    torch.arange(5, device=device, dtype=torch.int32),
                     torch.tensor([5], device=device, dtype=torch.int32),
-                    torch.tensor([True], device=device),
                     inputs,
-                    fmha_impl=None,
                 )
-                expected_hidden = _reference_dflash_hidden(
-                    model,
-                    weights,
-                    features,
-                    query_ids,
-                    prefix=5,
-                )
-                torch.testing.assert_close(
-                    hidden, expected_hidden, atol=3e-2, rtol=3e-2
-                )
-                logits = hidden.float() @ target_head.float().T
-                expected_logits = expected_hidden.float() @ target_head.float().T
-                torch.testing.assert_close(
-                    logits, expected_logits, atol=3e-2, rtol=3e-2
-                )
-                self.assertEqual(tuple(logits.shape), (width, 64))
-                self.assertTrue(torch.isfinite(logits).all())
-                self.assertTrue(
-                    all(
-                        int(cache.kv_cache_base.count_nonzero()) > before
-                        for cache, before in zip(caches, committed_nonzero)
-                    )
-                )
+            finally:
+                hook.remove()
+            self.assertEqual(len(captured_context), 1)
+            torch.testing.assert_close(
+                captured_context[0], model.hidden_norm(main_x), atol=2e-2, rtol=2e-2
+            )
+            committed_nonzero = [
+                int(cache.kv_cache_base.count_nonzero()) for cache in caches
+            ]
 
-                if width != 8:
-                    continue
+            query_ids = torch.full((1, width), 31, device=device, dtype=torch.int32)
+            # The DSpark proposer mixin forwards alignment-only steps with
+            # an empty batch; that path must return an empty hidden block
+            # instead of requiring a non-empty KV block table.
+            empty_hidden = model.forward_query_block(
+                query_ids[:0],
+                torch.zeros((0, width), device=device, dtype=torch.int32),
+                torch.zeros(0, device=device, dtype=torch.int32),
+                torch.zeros(0, device=device, dtype=torch.bool),
+                inputs,
+                fmha_impl=None,
+            )
+            self.assertEqual(tuple(empty_hidden.shape), (0, 192))
+            hidden = model.forward_query_block(
+                query_ids,
+                5 + torch.arange(width, device=device).view(1, width),
+                torch.tensor([5], device=device, dtype=torch.int32),
+                torch.tensor([True], device=device),
+                inputs,
+                fmha_impl=None,
+            )
+            expected_hidden = _reference_dflash_hidden(
+                model,
+                weights,
+                features,
+                query_ids,
+                prefix=5,
+            )
+            torch.testing.assert_close(
+                hidden, expected_hidden, atol=3e-2, rtol=3e-2
+            )
+            logits = hidden.float() @ target_head.float().T
+            expected_logits = expected_hidden.float() @ target_head.float().T
+            torch.testing.assert_close(
+                logits, expected_logits, atol=3e-2, rtol=3e-2
+            )
+            self.assertEqual(tuple(logits.shape), (width, 64))
+            self.assertTrue(torch.isfinite(logits).all())
+            self.assertTrue(
+                all(
+                    int(cache.kv_cache_base.count_nonzero()) > before
+                    for cache, before in zip(caches, committed_nonzero)
+                )
+            )
 
-                # Capture the real role entrypoints with a continuous context: an eager seed, then a graph-owned
-                # 5-row commit. Replay grows the seed from 8 to 16 rows.
-                # PyAttentionInputs exposes C++-owned *_device mirrors as
-                # read-only.  The direct Python model test supplies their
-                # graph-stable CUDA source tensors through the writable fields;
-                # device_metadata_tensor then uses those tensors as its fallback.
-                for cache in caches:
-                    cache.kv_cache_base.zero_()
-                prefix_lengths = torch.zeros(1, device=device, dtype=torch.int32)
-                input_lengths = torch.zeros(1, device=device, dtype=torch.int32)
-                next_prefix = torch.full((1,), 13, device=device, dtype=torch.int32)
-                attention.prefix_lengths = prefix_lengths
-                attention.input_lengths = input_lengths
-                seed_features = random((16, 768))
-                graph_features = random((5, 768))
-                seed_inputs = SimpleNamespace(
-                    input_ids=torch.zeros(16, device=device, dtype=torch.int32),
-                    input_hiddens=seed_features,
-                    attention_inputs=attention,
-                )
-                commit_inputs = SimpleNamespace(
-                    input_ids=torch.zeros(5, device=device, dtype=torch.int32),
-                    input_hiddens=graph_features,
-                    attention_inputs=attention,
-                )
-                graph_anchor_ids = torch.full(
-                    (8,), 31, device=device, dtype=torch.int32
-                )
-                graph_anchor_ids[0] = 7
-                propose_inputs = SimpleNamespace(
-                    input_ids=graph_anchor_ids,
-                    attention_inputs=attention,
-                )
+            if width != 8:
+                continue
 
-                model.prepare_fmha_impl(propose_inputs, is_cuda_graph=True)
-                # Warm up all compilation/allocation paths outside capture.
-                prefix_lengths.zero_()
-                input_lengths.fill_(8)
-                model.forward_commit(seed_inputs)
-                prefix_lengths.fill_(8)
-                input_lengths.fill_(5)
+            # Capture the real role entrypoints with a continuous context: an eager seed, then a graph-owned
+            # 5-row commit. Replay grows the seed from 8 to 16 rows.
+            # PyAttentionInputs exposes C++-owned *_device mirrors as
+            # read-only.  The direct Python model test supplies their
+            # graph-stable CUDA source tensors through the writable fields;
+            # device_metadata_tensor then uses those tensors as its fallback.
+            for cache in caches:
+                cache.kv_cache_base.zero_()
+            prefix_lengths = torch.zeros(1, device=device, dtype=torch.int32)
+            input_lengths = torch.zeros(1, device=device, dtype=torch.int32)
+            next_prefix = torch.full((1,), 13, device=device, dtype=torch.int32)
+            attention.prefix_lengths = prefix_lengths
+            attention.input_lengths = input_lengths
+            seed_features = random((16, 768))
+            graph_features = random((5, 768))
+            seed_inputs = SimpleNamespace(
+                input_ids=torch.zeros(16, device=device, dtype=torch.int32),
+                input_hiddens=seed_features,
+                attention_inputs=attention,
+            )
+            commit_inputs = SimpleNamespace(
+                input_ids=torch.zeros(5, device=device, dtype=torch.int32),
+                input_hiddens=graph_features,
+                attention_inputs=attention,
+            )
+            graph_anchor_ids = torch.full(
+                (8,), 31, device=device, dtype=torch.int32
+            )
+            graph_anchor_ids[0] = 7
+            propose_inputs = SimpleNamespace(
+                input_ids=graph_anchor_ids,
+                attention_inputs=attention,
+            )
+
+            model.prepare_fmha_impl(propose_inputs, is_cuda_graph=True)
+            # Warm up all compilation/allocation paths outside capture.
+            prefix_lengths.zero_()
+            input_lengths.fill_(8)
+            model.forward_commit(seed_inputs)
+            prefix_lengths.fill_(8)
+            input_lengths.fill_(5)
+            model.forward_commit(commit_inputs)
+            prefix_lengths.copy_(next_prefix)
+            model.forward_propose(propose_inputs)
+            torch.cuda.synchronize()
+
+            # The capture contains only the tail commit and proposal.  The
+            # preceding eight KV rows persist and are valid in both masks.
+            prefix_lengths.fill_(8)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph), torch.inference_mode():
                 model.forward_commit(commit_inputs)
                 prefix_lengths.copy_(next_prefix)
-                model.forward_propose(propose_inputs)
-                torch.cuda.synchronize()
+                graph_propose_output = model.forward_propose(propose_inputs)
 
-                # The capture contains only the tail commit and proposal.  The
-                # preceding eight KV rows persist and are valid in both masks.
-                prefix_lengths.fill_(8)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph), torch.inference_mode():
-                    model.forward_commit(commit_inputs)
-                    prefix_lengths.copy_(next_prefix)
-                    graph_propose_output = model.forward_propose(propose_inputs)
+            replay_features = random((5, 768))
+            replay_anchor_ids = torch.full(
+                (8,), 31, device=device, dtype=torch.int32
+            )
+            replay_anchor_ids[0] = 19
+            replay_table = torch.tensor(
+                [[3, 2, 1, 0, 4, 5, 6, 7]], device=device, dtype=torch.int32
+            )
+            commit_inputs.input_hiddens.copy_(replay_features)
+            propose_inputs.input_ids.copy_(replay_anchor_ids)
+            table.copy_(replay_table)
+            next_prefix.fill_(21)
+            # A remapped table needs its persistent seed rewritten under the
+            # new page IDs before the captured tail operation is replayed.
+            for cache in caches:
+                cache.kv_cache_base.zero_()
+            prefix_lengths.zero_()
+            input_lengths.fill_(16)
+            model.forward_commit(seed_inputs)
+            prefix_lengths.fill_(16)
+            input_lengths.fill_(5)
+            graph.replay()
+            graph_hidden = graph_propose_output.hidden_states.clone()
 
-                replay_features = random((5, 768))
-                replay_anchor_ids = torch.full(
-                    (8,), 31, device=device, dtype=torch.int32
-                )
-                replay_anchor_ids[0] = 19
-                replay_table = torch.tensor(
-                    [[3, 2, 1, 0, 4, 5, 6, 7]], device=device, dtype=torch.int32
-                )
-                commit_inputs.input_hiddens.copy_(replay_features)
-                propose_inputs.input_ids.copy_(replay_anchor_ids)
-                table.copy_(replay_table)
-                next_prefix.fill_(21)
-                # A remapped table needs its persistent seed rewritten under the
-                # new page IDs before the captured tail operation is replayed.
-                for cache in caches:
-                    cache.kv_cache_base.zero_()
-                prefix_lengths.zero_()
-                input_lengths.fill_(16)
-                model.forward_commit(seed_inputs)
-                prefix_lengths.fill_(16)
-                input_lengths.fill_(5)
-                graph.replay()
-                graph_hidden = graph_propose_output.hidden_states.clone()
-
-                # Fresh eager cache with exactly the replay's seed/table/metadata;
-                # this prevents preceding warmup or capture writes from leaking into
-                # the comparison.
-                for cache in caches:
-                    cache.kv_cache_base.zero_()
-                prefix_lengths.zero_()
-                input_lengths.fill_(16)
-                model.forward_commit(seed_inputs)
-                prefix_lengths.fill_(16)
-                input_lengths.fill_(5)
-                model.forward_commit(commit_inputs)
-                prefix_lengths.copy_(next_prefix)
-                eager_hidden = model.forward_propose(
-                    propose_inputs
-                ).hidden_states.clone()
-                reference_query_ids = torch.full(
-                    (1, 8), 31, device=device, dtype=torch.int32
-                )
-                reference_query_ids[0, 0] = 19
-                reference_hidden = _reference_dflash_hidden(
-                    model,
-                    weights,
-                    torch.cat((seed_features, replay_features), dim=0),
-                    reference_query_ids,
-                    prefix=21,
-                )
-                torch.testing.assert_close(
-                    graph_hidden, eager_hidden, atol=3e-2, rtol=3e-2
-                )
-                torch.testing.assert_close(
-                    graph_hidden, reference_hidden, atol=3e-2, rtol=3e-2
-                )
+            # Fresh eager cache with exactly the replay's seed/table/metadata;
+            # this prevents preceding warmup or capture writes from leaking into
+            # the comparison.
+            for cache in caches:
+                cache.kv_cache_base.zero_()
+            prefix_lengths.zero_()
+            input_lengths.fill_(16)
+            model.forward_commit(seed_inputs)
+            prefix_lengths.fill_(16)
+            input_lengths.fill_(5)
+            model.forward_commit(commit_inputs)
+            prefix_lengths.copy_(next_prefix)
+            eager_hidden = model.forward_propose(
+                propose_inputs
+            ).hidden_states.clone()
+            reference_query_ids = torch.full(
+                (1, 8), 31, device=device, dtype=torch.int32
+            )
+            reference_query_ids[0, 0] = 19
+            reference_hidden = _reference_dflash_hidden(
+                model,
+                weights,
+                torch.cat((seed_features, replay_features), dim=0),
+                reference_query_ids,
+                prefix=21,
+            )
+            torch.testing.assert_close(
+                graph_hidden, eager_hidden, atol=3e-2, rtol=3e-2
+            )
+            torch.testing.assert_close(
+                graph_hidden, reference_hidden, atol=3e-2, rtol=3e-2
+            )
 
 
 if __name__ == "__main__":

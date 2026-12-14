@@ -24,24 +24,24 @@ triton==3.6.0
 nvidia-cutlass-dsl[cu13]==4.8.1
 
 # Use the CUDA 13.2 artifacts from the same RTP FlashInfer build.
-flashinfer-python[cu13]==0.7.5+57f949b8.cu132
-flashinfer-cubin==0.7.5+57f949b8.cu132
+flashinfer-python[cu13]==0.7.6.post1+4682e296.cu132
+flashinfer-cubin==0.7.6.post1+4682e296.cu132
 # FlashInfer's fabric probe reads the NVML fabric UUID as bytes.
 pynvml==13.0.1
 nvidia-ml-py==13.610.43
 
 # Hadamard transform used by the GLM5 indexer.
-fast-hadamard-transform @ https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/whls/fast_hadamard/fast_hadamard_transform-1.1.0-cp310-cp310-linux_x86_64.whl
+fast-hadamard-transform==1.1.0
 # Upstream v2.8.3.post1@a8aa52b1 with CUTLASS dc481792, rebuilt for CUDA 13.2.
 flash-attn==2.8.3.post1+cu13torch2.11cxx11abitrue.r1
 
-# Wheels built against torch 2.11+cu130.
-# Preserve the GLM5 kernel versions used by the validated inference path.
-# Re-pinned from 2.8.0+6d6aaad.cu132 / 1.0.0+49e2000.cu132: those wheels were
-# removed from the wheel index and cold-cache builds could no longer resolve them.
-deep-gemm==2.8.2+341b656.cu132
-https://search-ad.oss-cn-hangzhou-zmf-internal.aliyuncs.com/rtp-llm-deps/dsv41/20261013/x86-cuda132/flash_mla-1.0.0%2B2e5429f-cp310-cp310-linux_x86_64.whl
-https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/miji/whl/eplb-20261023-01a16309/flash_mla_legacy-1.0.0%2B9241ae3.rtp1-cp310-cp310-linux_x86_64.whl
+# Self-built wheels against torch 2.11+cu130.
+# Merged DeepGEMM 104db9e (release_v2.8.2: K3 Mega MoE + DSv4.1 projections + SM120 lazy import)
+# and unified FlashMLA db0745d (current + legacy namespaces).
+deep-gemm==2.8.2+104db9e.cu132
+flash-mla==1.0.0+db0745d.cu132
+cuda-linear-attention==0.1.dev88+dcce4719.cu132
+flash-linear-attention==0.5.0+rtp.3a9ce1c.6
 
 # Official DeepEP main@a56d6156 with legacy Buffer and V2 APIs.
 deep-ep==2.1.0+a56d615
@@ -79,5 +79,5 @@ av==16.1.0 ; platform_machine == "x86_64"
 
 # V4.1 attention and CuTe runtime dependencies.
 quack-kernels @ https://github.com/Dao-AILab/quack/archive/77a750c0d9548d4a6e23c0f64062d61b3ea420ff.tar.gz#sha256=ebc940da966e88a05be318c3dc3f650a7359a281642f8f2f77c28ba4e9affa05
-flash-attn-4 @ https://files.pythonhosted.org/packages/44/1c/7ee1a5949e9b275eb62017d6fcc70e385db161b5341b686a29beb94ea181/flash_attn_4-4.0.0b21-py3-none-any.whl#sha256=8ad0cdd22b279ef2ca8b4e43a4fb33b7dc78936d36c41788bad9d67372056949
+flash-attn-4==4.0.0b21
 torch-c-dlpack-ext==0.1.5

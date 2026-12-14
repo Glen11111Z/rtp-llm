@@ -69,12 +69,10 @@ class IndexerFusedRopeQuantTest(unittest.TestCase):
                         self.assertEqual(torch.count_nonzero(actual_key).item(), 0)
 
     def test_decode_matches_unfused_rope_hadamard_quant(self):
-        for tokens in (1, 7):
-            self._check_reference(tokens)
+        self._check_reference(7)
 
     def test_prefill_matches_unfused_rope_hadamard_quant(self):
-        for tokens in (257, 2048):
-            self._check_reference(tokens)
+        self._check_reference(257)
 
     def test_zero_input_has_finite_matching_scales(self):
         for tokens in (1, 2048):

@@ -17,9 +17,7 @@ size_t checkedProduct(size_t a, size_t b) {
     return a * b;
 }
 
-bool compatible(const CacheConfig& config, const std::string& lhs_tag, const std::string& rhs_tag) {
-    const auto& lhs = config.topology().group(lhs_tag);
-    const auto& rhs = config.topology().group(rhs_tag);
+bool compatible(const GroupBase& lhs, const GroupBase& rhs) {
     return lhs.policy.group_type == rhs.policy.group_type && lhs.seqSizePerBlock() == rhs.seqSizePerBlock()
            && lhs.policy.cp_mapping == rhs.policy.cp_mapping
            && (lhs.policy.group_type != CacheGroupType::SWA
@@ -39,7 +37,7 @@ size_t positive(int64_t value, const char* name) {
 
 bool buildBlockTreeGroupMembers(const CacheConfig& config, std::vector<std::vector<std::string>>& members) {
     members.clear();
-    for (const auto& group : config.topology().groups()) {
+    for (const GroupBase& group : config.groups()) {
         if (!group.policy.enable_prefix_reuse)
             continue;
         const auto type = group.policy.group_type;
@@ -47,13 +45,13 @@ bool buildBlockTreeGroupMembers(const CacheConfig& config, std::vector<std::vect
             RTP_LLM_LOG_ERROR("unsupported reusable cache group type for tag=%s", group.tag.c_str());
             return false;
         }
-        auto it = std::find_if(members.begin(), members.end(), [&](const auto& tags) {
-            return config.topology().group(tags.front()).policy.group_type == type;
+        auto it = std::find_if(members.begin(), members.end(), [&](const auto& group_tags) {
+            return config.group(group_tags.front()).policy.group_type == type;
         });
         if (it == members.end()) {
             members.push_back({group.tag});
         } else {
-            if (!compatible(config, it->front(), group.tag)) {
+            if (!compatible(config.group(it->front()), group)) {
                 RTP_LLM_LOG_ERROR("incompatible BlockTree reuse coordinates for tags=%s and %s",
                                   it->front().c_str(),
                                   group.tag.c_str());
@@ -65,10 +63,21 @@ bool buildBlockTreeGroupMembers(const CacheConfig& config, std::vector<std::vect
     return true;
 }
 
+DeviceCopyBackend parseDeviceCopyBackend(const std::string& name) {
+    if (name == "auto")
+        return DeviceCopyBackend::Auto;
+    if (name == "staged")
+        return DeviceCopyBackend::Staged;
+    if (name == "3d")
+        return DeviceCopyBackend::Copy3D;
+    throw std::invalid_argument("btc_device_copy_backend must be auto, staged or 3d: " + name);
+}
+
 BackingLayout computeBlockTreeBackingLayout(const CacheConfig&              config,
                                             const std::vector<std::string>& members,
                                             bool                            enable_crc,
-                                            size_t                          alignment) {
+                                            size_t                          alignment,
+                                            DeviceCopyBackend               backend) {
     BackingLayout layout;
     for (const auto& tag : members) {
         const auto bytes = config.blockSizeBytesForGroup(tag);
@@ -78,11 +87,13 @@ BackingLayout computeBlockTreeBackingLayout(const CacheConfig&              conf
                                 "invalid group set payload for tag=%s",
                                 tag.c_str());
         layout.payload_bytes += bytes;
-        if (enable_crc && config.topology().group(tag).policy.memory_placement != CacheMemoryPlacement::DEVICE)
-            throw std::invalid_argument("CRC transfer requires GPU-resident device pool: " + tag);
+        if ((enable_crc || backend != DeviceCopyBackend::Auto)
+            && config.group(tag).policy.memory_placement != CacheMemoryPlacement::DEVICE)
+            throw std::invalid_argument("GPU transfer workspace requires GPU-resident device pool: " + tag);
     }
     if (layout.payload_bytes == 0)
         return layout;
+    layout.copy_backend  = backend;
     layout.crc_enabled   = enable_crc;
     layout.storage_bytes = enable_crc ? CrcCopyWorkspace::encodedBytes(layout.payload_bytes) : layout.payload_bytes;
     RTP_LLM_CHECK_WITH_INFO(alignment > 0
@@ -100,18 +111,19 @@ size_t crcTransferWorkspaceCount(size_t workers, size_t slots_per_loop) {
 
 BlockTreeCrcWorkspacePlan
 planBlockTreeCrcWorkspaces(const CacheConfig& config, const KVCacheConfig& options, size_t budget_bytes) {
-    if (!options.enable_crc || (!options.enable_memory_cache && !options.enable_disk_cache)
+    const auto backend = parseDeviceCopyBackend(options.btc_device_copy_backend);
+    if ((!options.enable_crc && backend == DeviceCopyBackend::Auto) || (!options.enable_memory_cache && !options.enable_disk_cache)
         || !CrcCopyWorkspace::available())
         return {};
     std::vector<std::vector<std::string>> members;
     RTP_LLM_CHECK_WITH_INFO(buildBlockTreeGroupMembers(config, members), "invalid BlockTree group aggregation");
     size_t max_payload = 0, max_tiles = 0;
-    for (const auto& tags : members) {
-        const auto layout = computeBlockTreeBackingLayout(config, tags, true, 16);
-        size_t tiles = 0;
-        for (const auto& tag : tags)
+    for (const auto& group_tags : members) {
+        const auto layout = computeBlockTreeBackingLayout(config, group_tags, options.enable_crc, 16, backend);
+        size_t     tiles  = 0;
+        for (const auto& tag : group_tags)
             for (const auto layer : config.layerIdsForGroup(tag)) {
-                const auto& physical = config.physicalGroupForLayer(layer, tag);
+                const auto& physical = config.groupForLayer(layer, tag);
                 tiles += (physical.kvBlockStrideBytes() > 0) + (physical.kvScaleStrideBytes() > 0);
             }
         max_payload = std::max(max_payload, layout.payload_bytes);
@@ -121,12 +133,15 @@ planBlockTreeCrcWorkspaces(const CacheConfig& config, const KVCacheConfig& optio
         return {};
     const auto workers               = positive(options.block_tree_transfer_worker_count, "transfer workers");
     const auto device_bytes_per_slot = [&](size_t batch) {
-        const auto usage = CrcCopyWorkspace::memoryUsage(batch, max_payload, checkedProduct(batch, max_tiles));
+        const auto usage = CrcCopyWorkspace::memoryUsage(
+            batch, max_payload, checkedProduct(batch, max_tiles), backend, options.enable_crc);
         return checkedProduct(crcTransferWorkspaceCount(workers, 1), usage.device_bytes);
     };
 
     auto batch      = positive(options.memory_cache_max_descriptors_per_transfer_batch, "transfer batch size");
     auto slot_bytes = device_bytes_per_slot(batch);
+    if (!slot_bytes)
+        return {batch, kDefaultCrcSlotsPerWorkLoop, 0};
     if (slot_bytes > budget_bytes) {
         // Find the largest batch fitting one slot on each WorkLoop. A minimum
         // plan is returned even when it needs more than the preferred budget.

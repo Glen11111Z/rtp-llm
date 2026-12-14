@@ -14,10 +14,9 @@ from mock_framework.execution.launch import prepare_launch
 from mock_framework.execution.runner import run_case
 from mock_framework.execution.step.step_registry import StepRegistry
 from mock_framework.execution.test.helpers.input import write_inputs
-from test_master import KnownMasterFailure, configuration, known_vit_routing_failure
+from test_master import KnownMasterFailure, configuration
 
 
-@known_vit_routing_failure
 def test_vision_playback_through_real_master(tmp_path):
     root = FRAMEWORK
     java = str(Path(os.environ["JAVA_HOME"]) / "bin/java")

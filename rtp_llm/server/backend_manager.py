@@ -1,5 +1,6 @@
 import gc
 import logging
+import math
 import threading
 import time
 from typing import TYPE_CHECKING, Optional
@@ -7,7 +8,7 @@ from typing import TYPE_CHECKING, Optional
 from rtp_llm.access_logger.access_logger import AccessLogger
 from rtp_llm.config.engine_config import EngineConfig, update_worker_addrs
 from rtp_llm.config.log_config import get_log_path
-from rtp_llm.config.mega_moe import MEGA_MOE_STRATEGIES
+from rtp_llm.config.mega_moe import is_mega_moe_strategy
 from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.distribute.distributed_server import DistributedServer, get_world_info
 from rtp_llm.metrics import kmonitor
@@ -26,6 +27,11 @@ if TYPE_CHECKING:
     from rtp_llm.async_decoder_engine.base_engine import BaseEngine
 
 USAGE_HEADER = "USAGE"
+
+# Serve-loop full GC cadence (seconds), aligned to wall-clock multiples so EP
+# ranks collect in the same window instead of skewing collective barriers.
+# Constant by policy: no env vars or config knobs.
+_FULL_GC_INTERVAL_S = 300.0
 
 
 class BackendManager(object):
@@ -73,7 +79,10 @@ class BackendManager(object):
         from rtp_llm.models_py.distributed import pynccl_cp
 
         # Each spawned worker must publish this before CP communicators are built.
-        pynccl_cp.configure(self.py_env_configs.py_hw_kernel_config.glm5_cp_opt)
+        hw = self.py_env_configs.py_hw_kernel_config
+        pynccl_cp.configure(
+            hw.glm5_cp_opt, defer_padded_scatter=hw.glm5_cp_defer_padded_scatter
+        )
         if engine_config.parallelism_config.world_size > 1:
             init_distributed_environment(
                 engine_config.parallelism_config,
@@ -99,7 +108,7 @@ class BackendManager(object):
         )
         self._engine_config = engine_config
         self._world_info = world_info
-        # Build main model_config
+        # Resolve the draft budget before building the model's cache descriptors.
         model_config = ModelFactory.create_model_config(
             model_args=self.py_env_configs.model_args,
             lora_config=self.py_env_configs.lora_config,
@@ -111,6 +120,7 @@ class BackendManager(object):
             render_config=self.py_env_configs.render_config,
             eplb_config=self.py_env_configs.eplb_config,
             vit_config=self.py_env_configs.vit_config,
+            gen_num_per_cycle=engine_config.active_draft_tokens_per_cycle,
         )
         # Let engine_config finalize based on model_config (e.g. scheduler config)
         ModelFactory.update_engine_config_from_model_config(
@@ -161,7 +171,7 @@ class BackendManager(object):
             # DeepEP/NVSHMEM wrapper. Initializing it anyway poisons the CUDA
             # context when unused NVSHMEM device state cannot start, so the
             # wrapper is skipped for those strategies.
-            skip_deepep = engine_config.moe_config.moe_strategy in MEGA_MOE_STRATEGIES
+            skip_deepep = is_mega_moe_strategy(engine_config.moe_config.moe_strategy)
             if skip_deepep and engine_config.moe_config.use_deepep_moe:
                 logging.info(
                     "moe_strategy=%s does not use DeepEP; skipping DeepEP wrapper "
@@ -300,12 +310,46 @@ class BackendManager(object):
 
     def serve_forever(self):
         """Enter service loop to keep the process alive until shutdown is requested"""
-        # freeze all current tracked objects to reduce gc cost
+        # GC hardening, motivated by decode rank skew: freeze startup/warmup
+        # heap objects into the permanent generation, then disable automatic
+        # cyclic GC (which otherwise freezes individual ranks on the GIL and
+        # skews EP NVLink collectives). Run full collections on a coarse
+        # wall-clock boundary (_FULL_GC_INTERVAL_S) instead of unaligned ticks.
+        gc_was_enabled = gc.isenabled()
         gc.collect()
         gc.freeze()
+        gc.disable()
+        logging.info(
+            "gc hardening active: automatic cyclic gc disabled after freeze; "
+            "wall-clock-aligned full gc every %.0fs in the serve loop",
+            _FULL_GC_INTERVAL_S,
+        )
         logging.info("BackendManager entering serve_forever loop")
-        while not self._shutdown_requested.is_set():
-            time.sleep(0.1)  # Check shutdown flag more frequently
+        now = time.time()
+        next_gc_wall_s = (
+            math.floor(now / _FULL_GC_INTERVAL_S) + 1.0
+        ) * _FULL_GC_INTERVAL_S
+        try:
+            while not self._shutdown_requested.is_set():
+                sleep_s = min(0.1, max(0.0, next_gc_wall_s - now))
+                if self._shutdown_requested.wait(timeout=sleep_s):
+                    break
+                now = time.time()
+                if now >= next_gc_wall_s:
+                    gc.collect()
+                    next_gc_wall_s = (
+                        math.floor(now / _FULL_GC_INTERVAL_S) + 1.0
+                    ) * _FULL_GC_INTERVAL_S
+                    logging.debug("full gc collection completed in the serve loop")
+                elif now < next_gc_wall_s - _FULL_GC_INTERVAL_S:
+                    # Wall clock jumped backward (e.g. NTP step); realign to the next
+                    # boundary so periodic full GC is not delayed indefinitely.
+                    next_gc_wall_s = (
+                        math.floor(now / _FULL_GC_INTERVAL_S) + 1.0
+                    ) * _FULL_GC_INTERVAL_S
+        finally:
+            if gc_was_enabled:
+                gc.enable()
         logging.info("Shutdown requested, stopping BackendManager...")
         self.stop()
         logging.info("BackendManager stopped successfully")

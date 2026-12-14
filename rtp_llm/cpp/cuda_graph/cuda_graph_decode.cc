@@ -34,7 +34,13 @@ std::vector<int> CudaGraphRunner::getDecodeBatchSizesToCapture() {
     int              max_generate_batch_size = max_bs_;
     RTP_LLM_LOG_INFO("max_generate_batch_size for cuda graph: %d", max_generate_batch_size);
     // Add key batch sizes up to 32
-    for (int i : {1, 8, 16, 24, 32}) {
+    capture_bs.push_back(1);
+    if (uses_glm5_buckets_) {
+        for (int i = 2; i < 8 && i <= max_generate_batch_size; ++i) {
+            capture_bs.push_back(i);
+        }
+    }
+    for (int i : {8, 16, 24, 32}) {
         if (i <= max_generate_batch_size) {
             capture_bs.push_back(i);
         }
@@ -64,7 +70,14 @@ void CudaGraphRunner::captureDecode() {
         int           bs = capture_range_[i];
         PyModelInputs inputs;
         // Prepare common inputs using shared function
-        prepareCaptureInputs(inputs, bs, bs * num_tokens_per_bs_);
+        const int rows = dspark_fractional_capacities_.empty() ? bs * num_tokens_per_bs_ :
+                                                                 dspark_fractional_capacities_[bs].token_capacity;
+        prepareCaptureInputs(inputs, bs, rows);
+        if (!dspark_fractional_capacities_.empty()) {
+            RTP_LLM_CHECK_WITH_INFO(inputs.input_ids.numel() == rows && inputs.input_hiddens.size(0) == rows
+                                        && inputs.attention_inputs.cu_seqlens.data_ptr<int32_t>()[bs] == rows,
+                                    "fractional DSpARK capture buffers/lengths must match the frozen catalog");
+        }
 
         // calculate context_total_kv_length
         int max_input_len  = inputs.attention_inputs.input_lengths.max().item<int>();
@@ -72,15 +85,17 @@ void CudaGraphRunner::captureDecode() {
         if (inputs.attention_inputs.prefix_lengths.defined() && inputs.attention_inputs.prefix_lengths.numel() > 0) {
             max_prefix_len = inputs.attention_inputs.prefix_lengths.max().item<int>();
         }
-        inputs.attention_inputs.context_total_kv_length = bs * (max_input_len + max_prefix_len);
+        inputs.attention_inputs.context_total_kv_length =
+            dspark_fractional_capacities_.empty() ? bs * (max_input_len + max_prefix_len) : bs * max_prefix_len + rows;
         // capture-specific metadata above was written after prepareCaptureInputs synchronized the tag map.
         refreshTaggedAttentionInputs(inputs);
 
-        graph_instances_[bs].mem_hold_ = createCaptureMemoryHold(inputs, bs * num_tokens_per_bs_);
-        graph_instances_[bs].mem_hold_.attn_pyobj_ =
-            prepareFmhaImpl(graph_instances_[bs].mem_hold_.py_model_inputs_, true);
-        graph_instances_[bs].mem_hold_.skip_host_block_table_mirror_d2h_ =
-            shouldSkipHostBlockTableMirrorD2H(graph_instances_[bs].mem_hold_.attn_pyobj_);
+        auto& graph     = graph_instances_[bs];
+        graph.mem_hold_ = createCaptureMemoryHold(inputs, rows);
+        graph.mem_hold_.attn_pyobj_ =
+            prepareFmhaImpl(graph.mem_hold_.py_model_inputs_,
+                            true,
+                            is_target_verify_ ? &graph.requires_uniform_verify_lengths : nullptr);
         captureDecodeOneBatchSize(bs);
         cuda_graph::finish_capture_session();
         replayAndSyncCheck(bs, "batch size");

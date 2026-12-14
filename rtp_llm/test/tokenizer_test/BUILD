@@ -1,6 +1,7 @@
 py_test(
     name = "native_batch_decode_test",
     srcs = ["native_batch_decode_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm:testlib"],
 )
 
@@ -20,11 +21,10 @@ py_test(
     data = [
         ":testdata",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -35,6 +35,7 @@ py_test(
     data = [
         ":testdata",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
@@ -43,5 +44,6 @@ py_test(
 py_test(
     name = "base_tokenizer_lock_test",
     srcs = ["base_tokenizer_lock_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm:testlib"],
 )

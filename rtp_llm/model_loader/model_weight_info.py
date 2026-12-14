@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 import torch
 
 from rtp_llm.config.layer_partition import local_layer_range
-from rtp_llm.config.mega_moe import FP4_MEGA_MOE_STRATEGIES, FUSED_SHARED_STRATEGIES
+from rtp_llm.config.mega_moe import has_fused_shared_experts, is_fp4_mega_moe_strategy
 from rtp_llm.config.quant_config import (
     Fp8PerTensorQuantConfig,
     ModelOptFp4Config,
@@ -17,7 +17,7 @@ from rtp_llm.config.quant_config import (
 )
 from rtp_llm.model_loader.attn_weight import AttnConfig
 from rtp_llm.model_loader.ffn_weight import FfnConfig, FfnWeight
-from rtp_llm.model_loader.load_config import LoadConfig, LoadMethod
+from rtp_llm.model_loader.load_config import LoadConfig
 from rtp_llm.model_loader.weight_module import (
     AtomicWeight,
     CompositeWeight,
@@ -36,7 +36,6 @@ from rtp_llm.utils.model_weight import (
     ones,
     tolerate_failed,
 )
-from rtp_llm.utils.weight_type import WEIGHT_TYPE
 
 if TYPE_CHECKING:
     from rtp_llm.config.kv_cache_config import KVCacheConfig
@@ -117,11 +116,11 @@ def _apply_mega_moe_fp4_wrappers(
     )
     from rtp_llm.model_loader.per_block_fp8_quant_weight import PerBlockFp8Weight
 
-    if moe_strategy not in FP4_MEGA_MOE_STRATEGIES:
+    if not is_fp4_mega_moe_strategy(moe_strategy):
         return weight_info
 
     is_offline = is_offline_mega_moe_fp4_ckpt(database)
-    include_shared_expert = moe_strategy in FUSED_SHARED_STRATEGIES
+    include_shared_expert = has_fused_shared_experts(moe_strategy)
     scale_dtype = (
         PerBlockFp8Weight._get_scale_dtype(getattr(quant_config, "scale_fmt", None))
         if is_offline
@@ -309,12 +308,14 @@ class ModelDeployWeightInfo:
         kv_cache_config: "KVCacheConfig",
         merge_lora: bool = False,
         moe_strategy: str = "auto",
+        shared_expert_weight_shard: bool = False,
         **kwargs,
     ):
         """Initialize ModelDeployWeightInfo with independent configuration objects."""
         self.model_config = model_config
         self.layer_range = local_layer_range(model_config, parallelism_config)
         self.moe_strategy = moe_strategy
+        self.shared_expert_weight_shard = shared_expert_weight_shard
         self.merge_lora = merge_lora
         # Model-specific descriptor builders may use the serving role to retain
         # only tensors reachable by a role-specialized execution graph.
@@ -900,6 +901,7 @@ class ModelDeployWeightInfo:
         exported_device: Optional[Any] = None,
         force_cpu_load_weights: bool = False,
         moe_pure_tp_preshard: bool = False,
+        repeat_layer_weights: bool = False,
     ):
         merge_lora = False
 
@@ -964,6 +966,7 @@ class ModelDeployWeightInfo:
             use_swizzleA=self._use_swizzleA,
             force_cpu_load_weights=force_cpu_load_weights,
             moe_pure_tp_preshard=moe_pure_tp_preshard,
+            repeat_layer_weights=repeat_layer_weights,
         )
         return load_config
 

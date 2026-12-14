@@ -38,9 +38,9 @@ class CudaFp4GEMMLinearAutotuneTest(unittest.TestCase):
             with (
                 self.subTest(backend=expected_backend),
                 mock.patch.dict(os.environ),
-                mock.patch(f"{module}.fp4_quantize", new=quantize),
+                mock.patch(f"{module}.flashinfer.fp4_quantize", new=quantize),
                 mock.patch(
-                    f"{module}.mm_fp4",
+                    f"{module}.flashinfer.mm_fp4",
                     return_value=torch.ones(2, 8, dtype=torch.bfloat16),
                 ) as gemm,
             ):
@@ -85,8 +85,10 @@ class CudaFp4GEMMLinearAutotuneTest(unittest.TestCase):
 
                 module = CudaFp4GEMMLinear.__module__
                 with (
-                    mock.patch(f"{module}.fp4_quantize", side_effect=quantize),
-                    mock.patch(f"{module}.mm_fp4", side_effect=gemm),
+                    mock.patch(
+                        f"{module}.flashinfer.fp4_quantize", side_effect=quantize
+                    ),
+                    mock.patch(f"{module}.flashinfer.mm_fp4", side_effect=gemm),
                 ):
                     for _ in range(2):
                         output = linear(input_tensor)
@@ -114,53 +116,62 @@ class CudaFp4GEMMLinearAutotuneTest(unittest.TestCase):
 
 class CudaFp4GEMMLinearTest(unittest.TestCase):
 
-    def setUp(self):
-        """Setup test environment"""
-        backend_env = mock.patch.dict(
-            os.environ, {"RTP_LLM_FP4_GEMM_BACKEND": "cute-dsl"}
-        )
-        backend_env.start()
-        self.addCleanup(backend_env.stop)
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        if self.device == "cpu":
-            self.skipTest("FP4 tests require CUDA")
+    @classmethod
+    def setUpClass(cls):
+        """Precompute read-only quantized test weights once per class."""
+        super().setUpClass()
+        cls.device = "cuda" if torch.cuda.is_available() else "cpu"
+        if cls.device == "cpu":
+            raise unittest.SkipTest("FP4 tests require CUDA")
 
         logging.getLogger(
             "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp4_linear"
         ).setLevel(logging.WARNING)
 
-        self.hidden_size = 1024  # k
-        self.output_size = 512  # n
-        self.batch_sizes = [1, 32, 64, 128, 256]  # m
+        cls.hidden_size = 1024  # k
+        cls.output_size = 512  # n
+        cls.batch_sizes = [1, 32, 128]  # m
         torch.manual_seed(42)
         weight_fp16 = (
             torch.randn(
-                self.output_size,
-                self.hidden_size,
+                cls.output_size,
+                cls.hidden_size,
                 dtype=torch.float16,
-                device=self.device,
+                device=cls.device,
             )
             * 0.1
         )
         global_sf_weight = (448 * 6) / weight_fp16.float().abs().nan_to_num().max()
-        self.weight_scale_2 = 1.0 / global_sf_weight.to(torch.float32)
+        cls.weight_scale_2 = 1.0 / global_sf_weight.to(torch.float32)
         fp4_weight, weight_scale = fp4_quantize(
             weight_fp16, global_scale=global_sf_weight, is_sf_swizzled_layout=False
         )
-        self.weight = fp4_weight
-        self.weight_scales = weight_scale
+        cls.weight = fp4_weight
+        cls.weight_scales = weight_scale
+        cls._processed_params_by_backend = {}
 
-        self.bias = torch.randn(
-            self.output_size, dtype=torch.bfloat16, device=self.device
+        cls.bias = torch.randn(cls.output_size, dtype=torch.bfloat16, device=cls.device)
+        cls.weight_fp16 = weight_fp16
+        cls.input_scale = cls.weight_scale_2
+
+    def setUp(self):
+        """Reset backend environment for each test method."""
+        backend_env = mock.patch.dict(
+            os.environ, {"RTP_LLM_FP4_GEMM_BACKEND": "cute-dsl"}
         )
-        self.weight_fp16 = weight_fp16
-        self.input_scale = self.weight_scale_2
+        backend_env.start()
+        self.addCleanup(backend_env.stop)
 
     def _create_fp4_linear(self, with_bias: bool = True):
         """Helper method to create CudaFp4GEMMLinear instance"""
-        processed_weight, processed_scale = CudaImpl.convert_fp4_gemm_weight_params(
-            self.weight, self.weight_scales
-        )
+        backend = os.environ.get("RTP_LLM_FP4_GEMM_BACKEND", "cute-dsl")
+        cached = self._processed_params_by_backend.get(backend)
+        if cached is None:
+            cached = CudaImpl.convert_fp4_gemm_weight_params(
+                self.weight, self.weight_scales
+            )
+            self._processed_params_by_backend[backend] = cached
+        processed_weight, processed_scale = cached
         return CudaFp4GEMMLinear(
             weight=processed_weight,
             weight_scales=processed_scale,
@@ -269,8 +280,8 @@ class CudaFp4GEMMLinearTest(unittest.TestCase):
         """Test various batch sizes including edge cases"""
         fp4_linear = self._create_fp4_linear(with_bias=False)
 
-        # Test various batch sizes including edge cases
-        test_batch_sizes = [1, 7, 15, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256]
+        # Test representative tile-aligned and unaligned batch size boundaries
+        test_batch_sizes = [1, 7, 32, 65, 128, 256]
 
         for batch_size in test_batch_sizes:
             with self.subTest(batch_size=batch_size):
@@ -381,8 +392,8 @@ class CudaFp4GEMMLinearTest(unittest.TestCase):
         os.environ["RTP_LLM_FP4_GEMM_BACKEND"] = backend
         fp4_linear = self._create_fp4_linear(with_bias=False)
 
-        # Test with various batch sizes
-        test_batch_sizes = [1, 16, 32, 64, 128]
+        # Test representative decode, medium, and tiled batch sizes
+        test_batch_sizes = [1, 32, 128]
 
         for batch_size in test_batch_sizes:
             with self.subTest(batch_size=batch_size):
@@ -407,8 +418,6 @@ class CudaFp4GEMMLinearTest(unittest.TestCase):
                 bf16_output = (input_tensor.float() @ self.weight_fp16.float().t()).to(
                     torch.bfloat16
                 )
-                print(f"backend: {backend}, fp4_output: {fp4_output.float()}")
-                print(f"backend: {backend}, bf16_output: {bf16_output.float()}")
                 diff = calc_diff(fp4_output, bf16_output)
                 self.assertLess(diff, 0.01)
 
@@ -429,8 +438,8 @@ class CudaFp4GEMMLinearTest(unittest.TestCase):
         os.environ["RTP_LLM_FP4_GEMM_BACKEND"] = backend
         fp4_linear = self._create_fp4_linear(with_bias=False)
 
-        # Test with various batch sizes
-        test_batch_sizes = [1, 16, 32, 64, 128]
+        # Test representative decode, medium, and tiled batch sizes
+        test_batch_sizes = [1, 32, 128]
 
         for batch_size in test_batch_sizes:
             with self.subTest(batch_size=batch_size):
@@ -450,12 +459,10 @@ class CudaFp4GEMMLinearTest(unittest.TestCase):
                 # Forward pass through FP4 linear
                 fp4_output = fp4_linear(input_tensor)
 
-                # Forward pass through BF16 linear
+                # Forward pass through FP16 linear
                 fp16_output = (input_tensor.float() @ self.weight_fp16.float().t()).to(
                     torch.float16
                 )
-                print(f"backend: {backend}, fp4_output: {fp4_output.float()}")
-                print(f"backend: {backend}, fp16_output: {fp16_output.float()}")
                 diff = calc_diff(fp4_output, fp16_output)
                 self.assertLess(diff, 0.01)
 

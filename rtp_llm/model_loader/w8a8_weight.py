@@ -47,7 +47,9 @@ class W8A8Int8AtomicWeight(AtomicWeight):
         super().__init__(*args, **kwargs)
 
     def _get_split_func(self):
-        return self.gpt_style_tp_strategy[self.name]
+        if self.name in self.gpt_style_tp_strategy:
+            return self.gpt_style_tp_strategy[self.name]
+        return W.gpt_style_tp_strategy[self.name]
 
 
 class W8A8Int8AttnAtomicWeight(AttnAtomicWeight, W8A8Int8AtomicWeight):
@@ -127,7 +129,9 @@ class W8A8Fp8AtomicWeight(AtomicWeight):
         super().__init__(*args, **kwargs)
 
     def _get_split_func(self):
-        return self.gpt_style_tp_strategy[self.name]
+        if self.name in self.gpt_style_tp_strategy:
+            return self.gpt_style_tp_strategy[self.name]
+        return W.gpt_style_tp_strategy[self.name]
 
 
 class W8A8Fp8AttnAtomicWeight(AttnAtomicWeight, W8A8Fp8AtomicWeight):

@@ -55,9 +55,10 @@ public:
                                 int                start_step,
                                 int                num_steps,
                                 bool               profile_light = false) override;
+    static int calculateReserveStep(const EngineInitParams& params);
 
 private:
-    static int calculateReserveStep(const EngineInitParams& params);
+    static void validateSparseKvOffloadConfig(const EngineInitParams& params, bool has_propose_model, bool is_cuda);
 #if USING_CUDA
     static std::vector<AccuracyScenario> accuracyScenariosForStartup(const ModelConfig& model_config,
                                                                     const RuntimeConfig& runtime_config,
@@ -66,9 +67,10 @@ private:
                                                                     size_t temporary_block_num);
 #endif
 
-    void                            initScheduler();
+    void                            initScheduler(std::optional<int64_t> fractional_limit = std::nullopt);
+    static std::optional<int64_t>   fractionalDSparkBatchLimit(const EngineInitParams& params);
     std::shared_ptr<GenerateStream> createStream(const std::shared_ptr<GenerateInput>& input);
-    bool                            validateStreamForScheduling(const GenerateStreamPtr& stream) const;
+    bool validateStreamForScheduling(const GenerateStreamPtr& stream, bool require_decode = true) const;
     std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
     enqueuePreparedGroup(std::vector<GenerateStreamPtr> streams);
     std::shared_ptr<GenerateStream> createMinFakeStream(int32_t max_new_tokens);
@@ -86,7 +88,8 @@ private:
     absl::Status                    trySaveStepError() const;
     void                            loop();
     void                            normalizeSystemPromptCacheConfig();
-    void                            initCacheManager(std::optional<WarmUpResult> warm_up_result);
+    void                            initCacheManager(std::optional<WarmUpResult> warm_up_result,
+                                                     const ModelConfig*          draft_model_config);
     static void                     initializeAndPublishCacheManager(ResourceContext&                            resource_context,
                                                                      int&                                        kv_cache_group_num,
                                                                      RoleType                                    role_type,

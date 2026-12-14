@@ -4,8 +4,14 @@ from rtp_llm.utils.backend_registry import run_backend_registrations
 MOE_STRATEGY_CHOICES = (
     "auto",
     "no_auant_ep_low_latency",
+    # Corrected spelling of no_auant_ep_low_latency (typo kept for compatibility).
+    "no_quant_ep_low_latency",
     "no_quant_cpp",
     "no_auant_dp_normal",
+    # Corrected spelling of no_auant_dp_normal (typo kept for compatibility).
+    "no_quant_dp_normal",
+    "no_quant_pure_cp",
+    "no_quant_pure_dp",
     "fp8_per_block_no_dp_masked",
     "fp8_per_block_no_dp",
     "fp8_per_block_ep_low_latency",
@@ -42,6 +48,14 @@ def init_moe_group_args(parser, moe_config, eplb_config, deep_ep_config):
     # MOE 特性
     ##############################################################################################################
     moe_group = parser.add_argument_group("MOE 专家并行")
+    moe_group.add_argument(
+        "--shared_expert_weight_shard",
+        env_name="SHARED_EXPERT_WEIGHT_SHARD",
+        bind_to=(moe_config, "shared_expert_weight_shard"),
+        type=str2bool,
+        default=False,
+        help="Prefill shared expert 权重分片驻留，默认关闭",
+    )
     moe_group.add_argument(
         "--use_deepep_moe",
         env_name="USE_DEEPEP_MOE",

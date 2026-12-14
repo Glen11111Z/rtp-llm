@@ -40,6 +40,12 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
 import static org.flexlb.dao.loadbalance.Response.buildErrorResponse;
+import java.util.function.Supplier;
+
+import org.flexlb.balance.strategy.SelectedRole;
+
+import org.flexlb.balance.endpoint.WorkerEndpoint.GenerationPin;
+
 
 /**
  * Canonical request directory and global admission barrier.
@@ -124,7 +130,7 @@ public class RequestRegistry {
                     if (replaced) {
                         withdrawal
                                 .slot()
-                                .detachWithdrawnRoute(withdrawal.claim(), withdrawal.item());
+                                .detachWithdrawnRoute(withdrawal.claim(), withdrawal.item(), "DECODE_RESERVATION_YIELDED" );
                     }
                 } catch (Throwable detachFailure) {
                     failure = RequestTerminalCleanup.appendFailure(failure, detachFailure);
@@ -257,10 +263,6 @@ public class RequestRegistry {
                 exitAdmissionHandleGate();
             }
         }
-    }
-
-    public void finishYielded(ScheduledRequest victim, String detail) {
-        finishVictim(victim, StrategyErrorType.PRIORITY_PREEMPTED, detail);
     }
 
     public Optional<PreemptionRegistration> tryClaim(
@@ -442,28 +444,13 @@ public class RequestRegistry {
                 : slot.prepareDispatch(item, () -> transaction.append(item, evaluator));
     }
 
-    public DeliveryClaim claimBatchDelivery(
-            ScheduledRequest item, BatchDeliveryStrategy.BatchTransaction transaction) {
-        RequestSlot slot = entryFor(item);
-        return slot == null
-                ? null
-                : slot.claimDelivery(
-                        item,
-                        DeliveryClaimKind.BATCH_ENQUEUE,
-                        transaction.batchId(),
-                        () -> transaction.transferToEndpoint(item));
+    public DeliveryClaim claimBatchDelivery(ScheduledRequest item, BatchDeliveryStrategy.BatchTransaction transaction) {
+        return claimDelivery(item, DeliveryClaimKind.BATCH_ENQUEUE, transaction.batchId(),
+                () -> transaction.transferToEndpoint(item));
     }
 
-    public DeliveryClaim claimRouteDelivery(
-            ScheduledRequest item, PrefillAdmissionResources.CommittedAdmissionOwner admission) {
-        RequestSlot slot = entryFor(item);
-        return slot == null
-                ? null
-                : slot.claimDelivery(
-                        item,
-                        DeliveryClaimKind.ROUTE_DECISION,
-                        0L,
-                        () -> admission.transferToEndpoint(item));
+    public DeliveryClaim claimRouteDelivery(ScheduledRequest item, PrefillAdmissionResources.CommittedAdmissionOwner admission) {
+        return claimDelivery(item, DeliveryClaimKind.ROUTE_DECISION, 0L, () -> admission.transferToEndpoint(item));
     }
 
     public void setDeliveryPrediction(
@@ -733,16 +720,6 @@ public class RequestRegistry {
         }
     }
 
-    void onQueuedItemPreempted(ScheduledRequest victim, ScheduledRequest incoming) {
-        finishYielded(victim, "preempted by higher-priority request " + incoming.requestId());
-        requestReporter.reportVictim(
-                victim.priority(),
-                incoming.priority(),
-                "prefill_queued",
-                "prefill_inflight_requests");
-        requestReporter.reportPriorityPreempt("prefill_queued");
-    }
-
     /**
      * Retain registered IDs, including terminal records, during endpoint orphan cleanup.
      * Called under endpoint locks: never acquire a Slot lock here. Read the current
@@ -853,13 +830,6 @@ public class RequestRegistry {
         }
     }
 
-    private void finishVictim(ScheduledRequest item, StrategyErrorType error, String detail) {
-        RequestSlot slot = entryFor(item);
-        if (slot != null) {
-            slot.recordSchedulingFailure(error, detail);
-        }
-    }
-
     private RequestSlot entryFor(ScheduledRequest item) {
         RequestSlot entry = requestSlots.get(item.requestId());
         if (entry == null) {
@@ -911,4 +881,154 @@ public class RequestRegistry {
 
     public record TrackedRequestStats(
             int generationRequests, int encoderRequests, long oldestAgeMs) {}
+
+private DeliveryClaim claimDelivery(ScheduledRequest item, DeliveryClaimKind kind,
+                                        long correlationId, BooleanSupplier transfer) {
+        RequestSlot slot = entryFor(item);
+        if (slot == null) { return null; }
+        DeliveryClaim claim = slot.claimDelivery(item, kind, correlationId, transfer);
+        if (claim != null && item.decodeEp() != null) {
+            // Candidate ownership and its Cancel target must both be visible before waking other Prefills.
+            item.decodeEp().signalEngineOwnerAvailable(item.priority());
+        }
+        return claim;
+    }
+
+void tryPreemptForDispatch(ScheduledRequest item) {
+        var queue = globalQueue;
+        var slot = entryFor(item);
+        if (queue == null || slot == null || !isDispatchPending(item)) { return; }
+        var wait = slot.beginDispatchPreemption(item);
+        if (wait == null) { return; }
+        try {
+            var control = queue.preemptForDispatch(item);
+            if (control == null) {
+                item.finishDecodePreemption(wait);
+                return;
+            }
+            control.whenComplete((response, failure) -> {
+                try {
+                    if (failure != null) { slot.failDeliveryPreparation(item, failure); }
+                    else if (response != null) { slot.rejectDeliveryPreparation(item, response); }
+                } finally {
+                    item.finishDecodePreemption(wait);
+                }
+            });
+        } catch (RuntimeException failure) {
+            item.finishDecodePreemption(wait);
+            slot.failDeliveryPreparation(item, failure);
+        }
+    }
+
+public boolean isDispatchPending(ScheduledRequest item) {
+        if (shuttingDown.get() || item.requestExpired(System.currentTimeMillis())) { return false; }
+        RequestSlot slot = requestSlots.get(item.requestId());
+        if (slot == null) { return false; }
+        synchronized (slot) {
+            return isCurrentSlot(slot) && slot.ownsPreparedDeliveryLocked(item);
+        }
+    }
+
+void replanIfCacheImproved(ScheduledRequest item) {
+        GlobalQueueCoordinator queue = globalQueue;
+        var binding = item.decodeBinding();
+        if (queue == null || item.future().isDone() || item.pendingDecodePreemption() != null || !binding.isDeferred()) {
+            return;
+        }
+        try {
+            if (!binding.decodeSelector().hasDispatchCapacity(binding, binding.decodeGroup())
+                    || !queue.hasBetterResidentPrefix(item)) { return; }
+        } catch (RuntimeException failure) {
+            // A failed advisory lookup must not strand the registered request or stop this Prefill runtime.
+            Logger.warn("Could not refresh Prefill cache after Decode wait for request " + item.requestId(), failure);
+            return;
+        }
+        if (!enterAdmissionHandleGate()) { return; }
+        RequestSlot slot = requestSlots.get(item.requestId());
+        AdmissionHandle claim = slot == null ? null : slot.tryBeginCacheReplan(item);
+        if (claim == null) {
+            exitAdmissionHandleGate();
+            return;
+        }
+        try (claim) {
+            try {
+                slot.detachWithdrawnRoute(claim, item, "DECODE_WAKE_CACHE_IMPROVED");
+            } catch (Throwable failure) {
+                claim.terminate(buildErrorResponse(StrategyErrorType.DISPATCH_FAILED, "cache replan withdrawal failed"));
+                Logger.warn("Failed to withdraw route after Decode wait for request " + item.requestId(), failure);
+                return;
+            }
+        }
+        if (slot.isOpen() && !queue.requeue(item)) {
+            completeError(item.future(), StrategyErrorType.DISPATCH_FAILED, "scheduler closed during cache replan");
+        }
+    }
+
+private void restoreAfterMigration(RequestSlot slot, AdmissionHandle claim, ScheduledRequest original,
+                                       GenerationPin sourcePin) {
+        try {
+            if (slot.commitRoute(original, () -> original.prefillEp().offerPinned(
+                    sourcePin, original, PrefillQueueFlow.Event.MIGRATION_RESTORED))
+                    == PlacementResult.Status.SUCCESS) { return; }
+        } catch (RuntimeException publicationFailure) {
+            Logger.warn("Could not restore request " + original.requestId() + " to its original Prefill", publicationFailure);
+        }
+        // Republish to the same global queue generation only after the placement handle is free.
+        claim.close();
+        if (!slot.isOpen()) { return; }
+        var queue = globalQueue;
+        if (queue == null || !queue.requeue(original)) {
+            completeError(original.future(), StrategyErrorType.DISPATCH_FAILED, "scheduler closed during Prefill migration");
+        }
+    }
+
+private boolean transferQueued(RequestSlot slot, AdmissionHandle claim, ScheduledRequest original,
+                                  GenerationPin sourcePin, RouteAdmission target) {
+        var replacement = target.createScheduledRequest(original.ctx(), original.future(), original.enqueuedAtMs());
+        if (!original.prefillEp().takeWaitingForMigration(sourcePin, original)) { return false; }
+        slot.detachMigrationSource(claim, original);
+        boolean published = false;
+        try {
+            published = slot.commitRoute(replacement, () -> target.offerMigration(replacement))
+                    == PlacementResult.Status.SUCCESS;
+            if (published) {
+                slot.recordMigrationCommitted();
+                target.markCommitted();
+                original.prefillEp().signalPlacementCapacityChanged();
+            } else {
+                target.noteHotspotAbandon("PREFILL_ADMISSION_BLOCKED");
+            }
+            return published;
+        } finally {
+            if (!published && slot.isOpen()) { restoreAfterMigration(slot, claim, original, sourcePin); }
+        }
+    }
+
+public boolean tryMigrateQueued(ScheduledRequest original, int maxAttempts, Supplier<SelectedRole> selectTarget) {
+        var slot = requestSlots.get(original.requestId());
+        if (shuttingDown.get() || slot == null || !slot.canMigrateQueued(original, maxAttempts)) { return false; }
+        // Selecting a target may read several cache indices. Normal source dispatch remains free to win.
+        try (var selected = selectTarget.get()) {
+            if (selected == null) { return false; }
+            try (var target = RouteAdmission.prepareMigration(original, selected);
+                    var sourcePin = original.prefillEp().tryPinGeneration()) {
+                if (target == null || sourcePin == null || !enterAdmissionHandleGate()) { return false; }
+                var claim = slot.tryBeginMigration(original, maxAttempts);
+                if (claim == null) {
+                    exitAdmissionHandleGate();
+                    return false;
+                }
+                try (claim) {
+                    return transferQueued(slot, claim, original, sourcePin, target);
+                } finally {
+                    if (claim.needsDispatchPreemptionRetry()) { tryPreemptForDispatch(original); }
+                }
+            }
+        }
+    }
+
+public boolean canMigrateQueued(ScheduledRequest original, int maxAttempts) {
+        var slot = requestSlots.get(original.requestId());
+        return !shuttingDown.get() && slot != null && slot.canMigrateQueued(original, maxAttempts);
+    }
 }

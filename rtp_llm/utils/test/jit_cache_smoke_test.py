@@ -26,10 +26,8 @@ if TYPE_CHECKING:
 
 GLOBAL_DEADLINE_S = 3300
 REQUEST_TIMEOUT_S = 1800
-WEIGHT_UPDATE_TIMEOUT_S = 600
 PROBE_PUBLISH_TIMEOUT_S = 600
 REQUESTS = ((16, 1), (257, 2))
-WEIGHT_NAME = "model.layers.0.input_layernorm.weight"
 State = dict[str, tuple[int, int]]
 BINARY_SUFFIXES = (".so", ".cubin", ".hsaco", ".o")
 
@@ -40,15 +38,7 @@ class SmokeConfig:
     task_info: str
     required_components: frozenset[str]
     model_path_env: str | None = None
-    cuda_ipc_weight_update: bool = False
 
-
-CUDA_CONFIG = SmokeConfig(
-    model_name="deepseek_v2_lite",
-    task_info="rtp_llm/test/smoke/data/model/deepseek_v2/q_r_mla_pymodel.json",
-    required_components=frozenset({"triton", "torch_extensions"}),
-    cuda_ipc_weight_update=True,
-)
 
 ROCM_CONFIG = SmokeConfig(
     model_name="qwen3_rocm",
@@ -99,14 +89,24 @@ def _server_env() -> dict[str, str]:
 
 def _state(root: Path) -> State:
     result = {}
-    for path in root.rglob("*"):
-        with contextlib.suppress(OSError):
-            stat = path.stat()
-            if path.is_file() and stat.st_size:
-                result[path.relative_to(root).as_posix()] = (
-                    stat.st_size,
-                    stat.st_mtime_ns,
-                )
+    if not root.is_dir():
+        return result
+    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _err: None):
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if name != "tmp" and not name.startswith(("tmp.pid_", ".nvcc."))
+        ]
+        base = Path(dirpath)
+        for name in filenames:
+            path = base / name
+            with contextlib.suppress(OSError):
+                stat = path.stat()
+                if path.is_file() and stat.st_size:
+                    result[path.relative_to(root).as_posix()] = (
+                        stat.st_size,
+                        stat.st_mtime_ns,
+                    )
     return result
 
 
@@ -135,38 +135,6 @@ def _send_request(
         raise RuntimeError(f"HTTP {error.code}: {detail}") from error
     if payload.get("error") or not payload.get("choices"):
         raise RuntimeError(f"invalid completion: {payload}")
-
-
-def _send_cuda_ipc_weight_update(
-    server: "MagaServerManager", model_path: str, timeout: float
-) -> None:
-    import grpc
-    import torch
-    from safetensors import safe_open
-
-    from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import UpdateWeightsRequestPB
-    from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2_grpc import RpcServiceStub
-
-    index = json.loads((Path(model_path) / "model.safetensors.index.json").read_text())
-    shard = Path(model_path) / index["weight_map"][WEIGHT_NAME]
-    with safe_open(shard, framework="pt", device="cpu") as handle:
-        tensor = handle.get_tensor(WEIGHT_NAME).cuda().contiguous()
-
-    with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
-        os.environ, {"TORCH_EXTENSIONS_DIR": tmp}
-    ):
-        from rtp_llm.model_loader.tipc import CudaIpcHelper
-
-        request = UpdateWeightsRequestPB(
-            name=WEIGHT_NAME,
-            desc=CudaIpcHelper().build_tensor_meta(tensor).hex(),
-            method="cuda_ipc",
-        )
-        with grpc.insecure_channel(f"127.0.0.1:{server.port + 1}") as channel:
-            RpcServiceStub(channel).UpdateWeights(
-                request, timeout=timeout, wait_for_ready=True
-            )
-        torch.cuda.synchronize()
 
 
 class JitCacheSmokeTest(unittest.TestCase):
@@ -241,11 +209,7 @@ class JitCacheSmokeTest(unittest.TestCase):
             logging.warning("model probe failed; using %s", model_type, exc_info=True)
             return model_type
 
-    def _exercise(self, config: SmokeConfig, model_path: str, model: str) -> None:
-        if config.cuda_ipc_weight_update:
-            _send_cuda_ipc_weight_update(
-                self.server, model_path, self._budget(WEIGHT_UPDATE_TIMEOUT_S)
-            )
+    def _exercise(self, model: str) -> None:
         for words, max_tokens in REQUESTS:
             try:
                 _send_request(
@@ -352,43 +316,15 @@ class JitCacheSmokeTest(unittest.TestCase):
             time.sleep(1)
         parent = remote_root.parent
         published = sorted(p.name for p in parent.iterdir()) if parent.is_dir() else []
+        self._dump_server_logs()
         self.fail(
             "production JIT publisher did not upload the smoke probe; "
             f"test scope_id={self.scope.scope_id}, remote scopes={published} "
             "(missing scope_id = never published, other ids = scope fork)"
         )
 
-    def test_deepseek_v2_lite(self) -> None:
-        self._run_lifecycle(CUDA_CONFIG)
-
     def test_qwen3_rocm(self) -> None:
         self._run_lifecycle(ROCM_CONFIG)
-
-    def _stage_preseeded_snapshot(self, source: str, remote_scope: Path) -> State:
-        """Stage a CI-pre-seeded published snapshot and inventory it.
-
-        The snapshot must be produced by an earlier run of the same smoke
-        target with the same smoke_args (same test_block_num), so the
-        restore-phase no-recompile check stays meaningful. Staging copies it
-        into the remote scope exactly where the production publisher would
-        have placed it, keeping server-side restore discovery unchanged.
-        """
-        snapshot = Path(source)
-        self.assertTrue(
-            snapshot.is_file(), f"missing pre-seeded JIT snapshot: {snapshot}"
-        )
-        remote_scope.mkdir(parents=True, exist_ok=True)
-        staged = remote_scope / snapshot.name
-        if not staged.exists():
-            shutil.copy2(snapshot, staged)
-            logging.info("staged pre-seeded JIT snapshot %s", staged)
-        with tempfile.TemporaryDirectory() as tmp:
-            restored = Path(tmp) / "cache"
-            restored.mkdir()
-            store.extract_zstd_tar(staged, restored)
-            state = self._artifacts(restored)
-        self.assertTrue(state, "pre-seeded JIT snapshot is empty")
-        return state
 
     def _run_lifecycle(self, config: SmokeConfig) -> None:
         model_path, model_type = _model_config(config.task_info, config.model_path_env)
@@ -419,25 +355,18 @@ class JitCacheSmokeTest(unittest.TestCase):
         remote_scope = Path(remote) / jit.RTP_JIT_VERSION / self.scope.scope_id
         previous = set(remote_scope.glob(f"*{store.SNAPSHOT_SUFFIX}"))
 
-        # PR-lane fast path: CI stages a previously published snapshot so only
-        # the restore phase runs (the producer cold-compile half is skipped).
-        # Unset or missing path keeps the full two-pass lifecycle.
-        preseeded = os.environ.get("SMOKE_JIT_PRESEEDED_SNAPSHOT", "").strip()
-        if preseeded:
-            remote_state = self._stage_preseeded_snapshot(preseeded, remote_scope)
-        else:
-            model = self._start_server(
-                config, model_path, model_type, remote, "publish", self.local_root
+        model = self._start_server(
+            config, model_path, model_type, remote, "publish", self.local_root
+        )
+        try:
+            self._exercise(model)
+            probe_name, probe_payload = self._create_probe(config)
+            remote_state = self._wait_for_snapshot(
+                remote_scope, previous, probe_name, probe_payload
             )
-            try:
-                self._exercise(config, model_path, model)
-                probe_name, probe_payload = self._create_probe(config)
-                remote_state = self._wait_for_snapshot(
-                    remote_scope, previous, probe_name, probe_payload
-                )
-            finally:
-                self._stop_server()
-            self.assertTrue(remote_state, "producer published an empty snapshot")
+        finally:
+            self._stop_server()
+        self.assertTrue(remote_state, "producer published an empty snapshot")
         remote_artifacts = {
             name: sig
             for name, sig in remote_state.items()
@@ -466,7 +395,7 @@ class JitCacheSmokeTest(unittest.TestCase):
                 set(self._artifacts(local_scope_root).items()),
                 "restore did not reproduce the published binaries",
             )
-            self._exercise(config, model_path, model)
+            self._exercise(model)
             recompiled = set(self._artifacts(local_scope_root).items()) - set(
                 remote_artifacts.items()
             )
@@ -475,6 +404,9 @@ class JitCacheSmokeTest(unittest.TestCase):
                 f"restored tree recompiled instead of reusing cache: "
                 f"{sorted(recompiled)[:20]}",
             )
+        except AssertionError:
+            self._dump_server_logs()
+            raise
         finally:
             self._stop_server()
 

@@ -1,0 +1,16 @@
+{
+  "router": {
+    "roles": {
+      "prefill": {
+        "executionTimeEstimator": {
+          "expression": "64.866258 + 0.0031204401 * sum(computeTokens) + 0.0000628035 * sum(hitCacheTokens)"
+        }
+      },
+      "decode": {
+        "availability": {
+          "maxRunningStreamSize": 128
+        }
+      }
+    }
+  }
+}

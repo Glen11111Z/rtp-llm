@@ -13,7 +13,7 @@ public final class DecisionPolicyConfig {
     public static final int DEFAULT_MAX_REQUESTS = 8;
     public static final long DEFAULT_MAX_COLLECTION_WAIT_MS = 300L;
 
-    private Type type = Type.FIXED_WINDOW;
+    private Type type = Type.SINGLE;
 
     private int maxRequests = DEFAULT_MAX_REQUESTS;
     private long maxCollectionWaitMs = DEFAULT_MAX_COLLECTION_WAIT_MS;
@@ -40,5 +40,11 @@ public final class DecisionPolicyConfig {
     public enum Type {
         SINGLE,
         FIXED_WINDOW
+    }
+
+public static DecisionPolicyConfig fixedWindow() {
+        DecisionPolicyConfig config = new DecisionPolicyConfig();
+        config.setType(Type.FIXED_WINDOW);
+        return config;
     }
 }

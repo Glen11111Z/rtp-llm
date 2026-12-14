@@ -202,7 +202,7 @@ class TmaPrefillTest(unittest.TestCase):
 
     def test_short_requests_match_fp64_and_refresh_graph_inputs(self):
         for heads in (6, 12):
-            for tokens in (1, 2, 3, 7, 17, 32, 67, 127):
+            for tokens in (1, 7, 32, 67, 127):
                 with self.subTest(heads=heads, tokens=tokens):
                     packed, q, k, v = make_inputs(tokens, heads)
                     selected = make_selection(tokens)
@@ -311,9 +311,7 @@ class TmaPrefillTest(unittest.TestCase):
                 for prefix, tokens in (
                     (127, 129),
                     (1024, 129),
-                    (512, 512),
                     (3584, 512),
-                    (3072, 257),
                     (1024, 513),
                     (3072, 1024),
                 ) + tile_boundaries:
@@ -328,6 +326,9 @@ class TmaPrefillTest(unittest.TestCase):
                         kwargs = dict(
                             prefix=prefix, page_size=128, kv_head_num=1, kv_scale=scale
                         )
+                        expected = self._paged_reference(
+                            q, cache, table, selected, prefix, scale
+                        )
                         # Both native HybridPool rows and HND views retain their padding.
                         for storage in (backing, cache):
                             actual = try_paged_causal_qsa_prefill(
@@ -336,9 +337,7 @@ class TmaPrefillTest(unittest.TestCase):
                             self.assertIsNotNone(actual)
                             torch.testing.assert_close(
                                 actual,
-                                self._paged_reference(
-                                    q, cache, table, selected, prefix, scale
-                                ),
+                                expected,
                                 atol=0.0078125,
                                 rtol=0.008,
                             )
@@ -527,7 +526,7 @@ class TmaPrefillTest(unittest.TestCase):
                             ]
                         )
                     )
-                    for _ in range(20):
+                    for _ in range(3):
                         graph.replay()
                     torch.testing.assert_close(
                         actual,

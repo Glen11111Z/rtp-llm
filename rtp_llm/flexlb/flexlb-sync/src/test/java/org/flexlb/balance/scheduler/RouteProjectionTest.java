@@ -11,6 +11,8 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.flexlb.balance.scheduler.RouteProjectionTestSupport.BATCH;
 import static org.flexlb.balance.scheduler.RouteProjectionTestSupport.NOW_MS;
@@ -373,20 +375,66 @@ class RouteProjectionTest {
     }
 
     @Test
-    void unknownRequestWorkIsExplicitlyUnmodeled() {
+    void unknownRequestWorkWithoutDetailsIsIgnoredByProjection() {
         RouteProjection.Candidate candidate =
                 project(
                         queue(true, constraints(1, 0L), List.of()),
-                        work(List.of(), List.of(), 1L),
+                        work(
+                                List.of(
+                                        new WorkSnapshot.RequestWork(
+                                                "1", WorkSnapshot.Phase.COMMITTED, 30L)),
+                                List.of(),
+                                1L),
                         TOKEN_EVALUATOR,
                         probe(99L, 50, 20L, 0L),
                         ROUTE);
 
-        assertEquals(RouteProjection.Candidate.State.UNMODELED_ENGINE_WORK, candidate.state());
-        assertEquals("ENGINE_WORK_UNOBSERVABLE", candidate.detail());
-        assertFalse(candidate.selectable());
-        assertTrue(candidate.engineWorkUnmodeled());
-        assertEquals(20L, candidate.incomingPrefillMs());
+        assertModeled(candidate, 50L);
+    }
+
+    @Test
+    void detailedForeignEngineWorkIsIncludedAndRunningWorkDecays() {
+        WorkSnapshot workWithForeign =
+                new WorkSnapshot(
+                        NOW_MS,
+                        List.of(),
+                        List.of(),
+                        2L,
+                        List.of(
+                                new WorkSnapshot.ForeignWork(
+                                        "foreign-queued",
+                                        WorkSnapshot.Phase.ENGINE_QUEUED,
+                                        100L,
+                                        20L,
+                                        0L),
+                                new WorkSnapshot.ForeignWork(
+                                        "foreign-running",
+                                        WorkSnapshot.Phase.ENGINE_RUNNING,
+                                        100L,
+                                        0L,
+                                        30L)));
+
+        // Queued foreign = (100 - 20) + 0.3 * 20 = 86ms (no decay);
+        // Running foreign = 100 - 30 = 70ms; Probe = 20ms => 176ms
+        RouteProjection.Candidate atCapture =
+                project(
+                        queue(true, constraints(1, 0L), List.of()),
+                        workWithForeign,
+                        TOKEN_EVALUATOR,
+                        probe(99L, 50, 20L, 0L),
+                        ROUTE);
+        assertModeled(atCapture, 176L);
+
+        // 20ms later: Running foreign decays to 50ms, Queued remains 86ms => 86 + 50 + 20 = 156ms
+        RouteProjection.Candidate later =
+                RouteProjection.project(
+                        new RouteProjection.Inputs(
+                                queue(true, constraints(1, 0L), List.of()), workWithForeign),
+                        probe(99L, 50, 20L, 0L),
+                        TOKEN_EVALUATOR,
+                        ROUTE,
+                        NOW_MS + 20L);
+        assertModeled(later, 156L);
     }
 
     @Test
@@ -675,6 +723,71 @@ class RouteProjectionTest {
         assertTrue(project(empty, noCommittedWork(), second, probe, BATCH).selectable());
         assertEquals(1, singleCalls.get());
         assertEquals(1, batchCalls.get());
+    }
+
+    @Test
+    void foreignWorkCacheRepricesWhenEvaluatorSnapshotIdentityChanges() {
+        Object snapshotV1 = new Object();
+        Object snapshotV2 = new Object();
+        AtomicReference<Object> currentSnapshot = new AtomicReference<>(snapshotV1);
+        AtomicLong multiplier = new AtomicLong(1L);
+        AtomicInteger singleCalls = new AtomicInteger();
+        PrefillTimePredictor.Evaluator evaluator =
+                new PrefillTimePredictor.Evaluator() {
+                    @Override
+                    public Object snapshotIdentity() {
+                        return currentSnapshot.get();
+                    }
+
+                    @Override
+                    public long estimateMs(long totalTokens, long hitTokens) {
+                        singleCalls.incrementAndGet();
+                        return (totalTokens - hitTokens) * multiplier.get();
+                    }
+
+                    @Override
+                    public double predictBatchMs(PrefillBatchFeatures features) {
+                        return features.items().stream()
+                                .mapToLong(
+                                        item ->
+                                                (item.seqLen() - item.hitCache())
+                                                        * multiplier.get())
+                                .sum();
+                    }
+                };
+        WorkSnapshot committed =
+                new WorkSnapshot(
+                        NOW_MS,
+                        List.of(),
+                        List.of(),
+                        0L,
+                        List.of(
+                                new WorkSnapshot.ForeignWork(
+                                        "f1", WorkSnapshot.Phase.ENGINE_RUNNING, 100L, 0L, 10L),
+                                new WorkSnapshot.ForeignWork(
+                                        "f2", WorkSnapshot.Phase.ENGINE_QUEUED, 200L, 0L, 0L)));
+        QueueSnapshot emptyQueue = queue(false, constraints(1, 0L), List.of());
+        RouteProjection.Inputs inputs = new RouteProjection.Inputs(emptyQueue, committed);
+        RouteProjection.Probe probe = probe(99L, 50, 20L, 0L);
+
+        RouteProjection.Candidate first =
+                RouteProjection.project(inputs, probe, evaluator, ROUTE, NOW_MS + 5L);
+        assertModeled(first, (90L - 5L) + 200L + 20L);
+        assertEquals(3, singleCalls.get());
+
+        // Second projection with identical snapshotIdentity reuses cached foreign pricing and probe cache.
+        RouteProjection.Candidate cached =
+                RouteProjection.project(inputs, probe, evaluator, ROUTE, NOW_MS + 10L);
+        assertModeled(cached, (90L - 10L) + 200L + 20L);
+        assertEquals(3, singleCalls.get());
+
+        // Changing snapshotIdentity invalidates the snapshot cache and reprices foreign work.
+        currentSnapshot.set(snapshotV2);
+        multiplier.set(2L);
+        RouteProjection.Candidate repriced =
+                RouteProjection.project(inputs, probe, evaluator, ROUTE, NOW_MS + 10L);
+        assertModeled(repriced, 180L + 400L + 40L);
+        assertEquals(6, singleCalls.get());
     }
 
     private static PrefillTimePredictor.Evaluator sharedEvaluator(

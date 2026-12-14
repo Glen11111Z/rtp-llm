@@ -5,6 +5,7 @@ py_test_deps = [
 py_test(
     name = "test_load_quant_w8a8_int8",
     srcs = ["test_load_quant_w8a8_int8.py"],
+    env = {"GPU_COUNT": "0"},
     deps = py_test_deps,
 )
 
@@ -21,7 +22,7 @@ py_test(
     srcs = ["test_pure_tp_preshard.py"],
     deps = ["//rtp_llm/models_py/standalone:auto_model"],
     # CPU-only test: hides GPUs so the weight-preshard logic stays device-free.
-    env = {"CUDA_VISIBLE_DEVICES": ""},
+    env = {"CUDA_VISIBLE_DEVICES": "", "GPU_COUNT": "0"},
 )
 
 py_test(
@@ -35,6 +36,7 @@ py_test(
 py_test(
     name = "test_per_channel_fp8_helpers",
     srcs = ["test_per_channel_fp8_helpers.py"],
+    env = {"GPU_COUNT": "0"},
     deps = py_test_deps,
 )
 
@@ -50,36 +52,39 @@ py_test(
     tags = ["L20_CU13"],
 )
 
+# Zero-CUDA test; keeps L20 image solely for librtp_compute_ops -> libcuda.so.1
+# import while reserving zero GPUs.
 py_test(
     name = "test_swizzle_load_config",
     srcs = ["test_swizzle_load_config.py"],
-    deps = py_test_deps,
-    exec_properties = {"gpu": "L20_CU13"},
+    env = {"GPU_COUNT": "0"},
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "0"},
     tags = ["L20_CU13"],
+    deps = py_test_deps,
 )
 
 py_test(
     name = "test_fp4_exclude_modules",
     srcs = ["test_fp4_exclude_modules.py"],
+    env = {"GPU_COUNT": "0"},
     deps = py_test_deps,
 )
 
 py_test(
     name = "test_pp_layer_filter",
     srcs = ["test_pp_layer_filter.py"],
+    env = {"GPU_COUNT": "0"},
     deps = py_test_deps,
 )
 
 py_test(
     name = "test_model_weight_info",
     srcs = ["test_model_weight_info.py"],
+    env = {"GPU_COUNT": "0"},
     deps = py_test_deps + [
         # auto_model: the finalize coverage imports rtp_llm.models.base_model.
         "//rtp_llm/models_py/standalone:auto_model",
     ],
-    exec_properties = {"gpu": "L20_CU13"},
-    # Metadata-only test; L20_CU13 supplies the runtime without an H20 reservation.
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -95,12 +100,14 @@ py_test(
 py_test(
     name = "test_online_modelopt_fp4",
     srcs = ["test_online_modelopt_fp4.py"],
+    env = {"GPU_COUNT": "0"},
     deps = py_test_deps,
 )
 
 py_test(
     name = "test_fastsafetensors_fanout",
     srcs = ["test_fastsafetensors_fanout.py"],
+    env = {"GPU_COUNT": "0"},
     deps = py_test_deps,
 )
 
@@ -125,5 +132,12 @@ py_test(
     name = "test_per_block_fp8_moe_weight",
     srcs = ["test_per_block_fp8_moe_weight.py"],
     deps = py_test_deps,
-    env = {"CUDA_VISIBLE_DEVICES": ""},
+    env = {"CUDA_VISIBLE_DEVICES": "", "GPU_COUNT": "0"},
+)
+
+py_test(
+    name = "test_repeat_layer_weights",
+    srcs = ["test_repeat_layer_weights.py"],
+    deps = ["//rtp_llm/models_py/standalone:auto_model"],
+    env = {"CUDA_VISIBLE_DEVICES": "", "GPU_COUNT": "0"},
 )

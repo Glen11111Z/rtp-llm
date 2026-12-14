@@ -56,7 +56,8 @@ using block_tree_cache_test::chooseTransferVictimsForTest;
 std::optional<EvictionDropTask>
 chooseDropTaskForTest(BlockTreeEvictor& evictor, size_t group_set_id, Tier source_tier) {
     BlockTreeEvictor::DropBatchContext context;
-    return evictor.chooseDropTask(group_set_id, source_tier, context);
+    return evictor.chooseDropTask(
+        group_set_id, source_tier, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
 }
 
 auto chooseAndReserveVictimsForTest(
@@ -280,12 +281,8 @@ void initializeGroups(const std::vector<GroupSetPtr>&                          g
     size_t group_set_id = 0;
     for (const auto& tag : topology->groupTags()) {
         groups[group_set_id]->initialize(group_set_id,
-                                         topology,
-                                         {tag},
-                                         {},
-                                         groups[group_set_id]->diskPool() ?
-                                             groups[group_set_id]->diskPool()->strideBytes() :
-                                             topology->blockSizeBytesForGroup(tag));
+                                         block_transfer_engine_test::makeTestMembers(*topology, {tag}),
+                                         {}, std::nullopt);
         ++group_set_id;
     }
 }
@@ -591,7 +588,7 @@ public:
 
     bool init(CacheGroupType secondary_type              = CacheGroupType::LINEAR,
               size_t         max_descriptors_per_batch   = 8,
-              size_t         secondary_disk_stride_bytes = 64) {
+              size_t         disk_stride_bytes           = 64) {
         const auto* test_info = ::testing::UnitTest::GetInstance()->current_test_info();
         if (test_info == nullptr) {
             return false;
@@ -600,8 +597,8 @@ public:
         device_pools_               = {makeTestDevicePool(4, test_name + "_device_0"),
                                        makeTestDevicePool(4, test_name + "_device_1")};
         host_pools_                 = {makePinnedHostPool(4), makePinnedHostPool(4)};
-        disk_pools_                 = {makeTestDiskPool(4, test_name + "_disk_0"),
-                                       makeTestDiskPool(4, test_name + "_disk_1", secondary_disk_stride_bytes)};
+        disk_pools_                 = {makeTestDiskPool(4, test_name + "_disk_0", disk_stride_bytes),
+                                       makeTestDiskPool(4, test_name + "_disk_1", disk_stride_bytes)};
         if (device_pools_[0] == nullptr || device_pools_[1] == nullptr || host_pools_[0] == nullptr
             || host_pools_[1] == nullptr || disk_pools_[0] == nullptr || disk_pools_[1] == nullptr) {
             return false;
@@ -730,8 +727,8 @@ class HostDiskWatermarkTest: public ::testing::Test {
 protected:
     void SetUp() override {
         ASSERT_TRUE(
-            env_.init(CacheGroupType::SWA, /*max_descriptors_per_batch=*/1, /*secondary_disk_stride_bytes=*/128));
-        hostLimits().max_pending_bytes          = 64;
+            env_.init(CacheGroupType::SWA, /*max_descriptors_per_batch=*/1, /*disk_stride_bytes=*/128));
+        hostLimits().write_mib_per_sec          = 1000;
         env_.evictor_->schedule_capacity_check_ = [this] {
             ++env_.watermark_checks_;
             env_.evictor_->scheduleWatermarkEvictions(Tier::HOST, watermark_);
@@ -742,12 +739,12 @@ protected:
         if (env_.evictor_ == nullptr) {
             return;
         }
+        env_.task_pool_->stopAdmission();
         env_.task_pool_->waitForIdle();
         {
             std::lock_guard<std::mutex> lock(env_.cache_mutex_);
             env_.evictor_->schedule_capacity_check_ = [] {};
         }
-        env_.task_pool_->stopAdmission();
         for (size_t i = 0; !env_.transfer_engine_->batchDescriptors(i).empty(); ++i) {
             env_.transfer_engine_->completeBatch(i, false);
         }
@@ -756,6 +753,12 @@ protected:
 
     EvictionBatchLimits& hostLimits() {
         return env_.evictor_->watermarkStrategy(Tier::HOST)->limits_;
+    }
+
+    void leaveWriteBudgetForBlocks(size_t blocks) {
+        // Simulate outstanding writes against the fixture's 100 MiB watermark.
+        env_.evictor_->watermarkStrategy(Tier::HOST)->pending_bytes_ =
+            100 * 1024 * 1024 - blocks * env_.groups_[0]->diskTransferBytes();
     }
 
     void insertHostNodes(size_t count, std::optional<size_t> group_set_id = std::nullopt) {
@@ -861,7 +864,110 @@ TEST(BlockTreeEvictorCascadeTest, DiskEvictionRecomputesHostDemandAfterSparseLin
     }
 }
 
+TEST_F(HostDiskWatermarkTest, ChargesEachDirectionItsTransferLengthForPacingAndPendingWrites) {
+    using Clock = WatermarkEvictionStrategy::Clock;
+    const auto& group = *env_.groups_[1];
+    ASSERT_GT(group.storageBytes(), 0u);
+    ASSERT_LT(group.storageBytes(), group.diskTransferBytes());
+    for (const auto source : {Tier::DEVICE, Tier::HOST}) {
+        SCOPED_TRACE(tierName(source));
+        const size_t bytes = source == Tier::DEVICE ? group.storageBytes() : group.diskTransferBytes();
+        auto& strategy = *env_.evictor_->watermarkStrategy(source);
+        strategy.limits_.write_mib_per_sec = 1;
+        strategy.updatePending(group, 3, true);
+        EXPECT_EQ(strategy.pending_bytes_, 3 * bytes);
+        strategy.updatePending(group, 3, false);
+        EXPECT_EQ(strategy.pending_bytes_, 0u);
+
+        constexpr size_t mib = 1024 * 1024;
+        ASSERT_EQ(mib % bytes, 0u);
+        const auto start = Clock::now();
+        strategy.recordAdmission(group, mib / bytes);
+        const auto next = strategy.nextAdmissionTime();
+        ASSERT_TRUE(next);
+        EXPECT_GE(*next, start + std::chrono::seconds(1));
+        EXPECT_LE(*next, Clock::now() + std::chrono::seconds(1));
+        bool waiting = false;
+        strategy.transferBatchSize(*env_.groups_[0], 1, waiting);
+        EXPECT_TRUE(waiting);
+    }
+}
+
+TEST_F(HostDiskWatermarkTest, BandwidthWaitCreatesTheTransferOnlyAfterTheTimerFires) {
+    leaveWriteBudgetForBlocks(1);
+    insertHostNodes(3, 0);
+    auto& strategy = *env_.evictor_->watermarkStrategy(Tier::HOST);
+    {
+        std::lock_guard<std::mutex> lock(env_.cache_mutex_);
+        strategy.next_admission_ = WatermarkEvictionStrategy::Clock::now() + std::chrono::hours(1);
+    }
+    schedule();
+    {
+        std::lock_guard<std::mutex> lock(env_.cache_mutex_);
+        EXPECT_EQ(strategy.watermark_rounds_[0].pending_count, 0u);
+        EXPECT_EQ(env_.disk_pools_[0]->referencedBlocksNum(BlockTreeRefType::EVICT), 0u);
+        strategy.next_admission_ = WatermarkEvictionStrategy::Clock::now() + std::chrono::milliseconds(100);
+    }
+    schedule();
+    ASSERT_TRUE(env_.transfer_engine_->waitForBatchCount(1, std::chrono::seconds(2)));
+    expectBatch(0, 0);
+}
+
+TEST_F(HostDiskWatermarkTest, CapacityScanUsesEarliestWriteDeadlineAcrossTiers) {
+    ASSERT_EQ(env_.insertParentDeviceChildHost().size(), 2u);
+    env_.config_.device_watermark = env_.config_.host_watermark = TierWatermark{0.0, 0.25};
+    auto& host_write = *env_.evictor_->watermarkStrategy(Tier::DEVICE);
+    auto& disk_write = *env_.evictor_->watermarkStrategy(Tier::HOST);
+    host_write.limits_.write_mib_per_sec = disk_write.limits_.write_mib_per_sec = 1;
+    const auto now = WatermarkEvictionStrategy::Clock::now();
+    disk_write.next_admission_ = now + std::chrono::hours(2);
+    host_write.next_admission_ = now + std::chrono::hours(3);
+
+    host_write.pending_bytes_ = disk_write.pending_bytes_ = 1024 * 1024;
+    env_.evictor_->checkCapacity();
+    EXPECT_FALSE(env_.task_pool_->capacity_thread_.joinable());
+
+    host_write.pending_bytes_ = disk_write.pending_bytes_ = 0;
+    env_.evictor_->checkCapacity();
+    EXPECT_EQ(env_.task_pool_->capacity_wakeup_time_, disk_write.next_admission_);
+
+    host_write.next_admission_ = now + std::chrono::hours(1);
+    env_.evictor_->checkCapacity();
+    EXPECT_EQ(env_.task_pool_->capacity_wakeup_time_, host_write.next_admission_);
+}
+
+TEST_F(HostDiskWatermarkTest, PendingWriteVolumeGatesOnlyItsOwnDirection) {
+    env_.config_.device_evict_mib_per_sec = 1;
+    env_.config_.host_evict_mib_per_sec = 1;
+    const auto make_strategy = [&](Tier source) {
+        return WatermarkEvictionStrategy::create(source, env_.config_, env_.groups_.size(), env_.metrics_reporter_);
+    };
+    auto disk = make_strategy(Tier::HOST);
+    auto host = make_strategy(Tier::DEVICE);
+    const auto& group = *env_.groups_[0];
+    const size_t block_bytes = group.diskTransferBytes();
+    ASSERT_GT(block_bytes, 0u);
+    const size_t blocks = (1024 * 1024 / 10 + block_bytes - 1) / block_bytes;
+    ASSERT_GT(blocks, 2u);
+    disk->updatePending(group, blocks - 2, true);
+    disk->updatePending(group, 1, true);
+    bool waiting = false;
+    disk->transferBatchSize(group, 1, waiting);
+    EXPECT_FALSE(waiting);
+    disk->updatePending(group, 1, true);
+    disk->transferBatchSize(*env_.groups_[1], 1, waiting);
+    EXPECT_TRUE(waiting);
+    EXPECT_FALSE(disk->nextAdmissionTime());
+    waiting = false;
+    host->transferBatchSize(group, 1, waiting);
+    EXPECT_FALSE(waiting);
+    disk->updatePending(group, 1, false);
+    disk->transferBatchSize(group, 1, waiting);
+    EXPECT_FALSE(waiting);
+}
+
 TEST_F(HostDiskWatermarkTest, SettlesOneBatchAtATimeInRoundRobinOrder) {
+    leaveWriteBudgetForBlocks(1);
     insertHostNodes(3);
     schedule();
     for (size_t i = 0; i < 4; ++i) {
@@ -885,6 +991,7 @@ TEST_F(HostDiskWatermarkTest, SettlesOneBatchAtATimeInRoundRobinOrder) {
 }
 
 TEST_F(HostDiskWatermarkTest, BothGroupsMakeProgressUnderContinuousGrowth) {
+    leaveWriteBudgetForBlocks(1);
     insertHostNodes(3);
     schedule();
     for (size_t i = 0; i < 6; ++i) {
@@ -903,7 +1010,7 @@ TEST_F(HostDiskWatermarkTest, BothGroupsMakeProgressUnderContinuousGrowth) {
 }
 
 TEST_F(HostDiskWatermarkTest, LargeBudgetSubmitsOneBatchPerGroupPerCheck) {
-    hostLimits().max_pending_bytes = 256 * 1024 * 1024;
+    leaveWriteBudgetForBlocks(2);
     insertHostNodes(3);
     schedule();
     ASSERT_EQ(env_.transfer_engine_->batchDescriptors(0).size(), 1u);
@@ -922,7 +1029,8 @@ TEST_F(HostDiskWatermarkTest, LargeBudgetSubmitsOneBatchPerGroupPerCheck) {
 }
 
 TEST_F(HostDiskWatermarkTest, NextGroupEvictsDiskWhileFirstWriteUsesTheBudget) {
-    hostLimits().max_descriptors_per_batch = 3;
+    leaveWriteBudgetForBlocks(1);
+    hostLimits().max_descriptors_per_batch = 1;
     insertHostNodes(3);
     {
         std::lock_guard<std::mutex> lock(env_.cache_mutex_);
@@ -948,6 +1056,7 @@ TEST_F(HostDiskWatermarkTest, NextGroupEvictsDiskWhileFirstWriteUsesTheBudget) {
 }
 
 TEST_F(HostDiskWatermarkTest, NewHostWatermarkEvictsItsOwnDiskWhileAnotherWriteIsPending) {
+    leaveWriteBudgetForBlocks(1);
     insertHostNodes(3, /*group_set_id=*/0);
     schedule();
     expectBatch(0, 0);
@@ -966,7 +1075,7 @@ TEST_F(HostDiskWatermarkTest, NewHostWatermarkEvictsItsOwnDiskWhileAnotherWriteI
 }
 
 TEST_F(HostDiskWatermarkTest, NextGroupSubmitsBeforeFirstWriteCompletesWhenBudgetAllows) {
-    hostLimits().max_pending_bytes = 192;
+    leaveWriteBudgetForBlocks(2);
     insertHostNodes(3);
     {
         std::lock_guard<std::mutex> lock(env_.cache_mutex_);
@@ -981,6 +1090,7 @@ TEST_F(HostDiskWatermarkTest, NextGroupSubmitsBeforeFirstWriteCompletesWhenBudge
 }
 
 TEST_F(HostDiskWatermarkTest, FrozenHostLeavesPreparedDiskSpaceForRetryAndLetsNextGroupSubmit) {
+    leaveWriteBudgetForBlocks(1);
     insertHostNodes(3);
     BlockIdList frozen;
     {
@@ -1001,8 +1111,8 @@ TEST_F(HostDiskWatermarkTest, FrozenHostLeavesPreparedDiskSpaceForRetryAndLetsNe
     env_.host_pools_[0]->prepareFrozenReferenceRelease(frozen)();
 }
 
-TEST_F(HostDiskWatermarkTest, LargerGroupWaitsForBudgetWithoutSmallGroupRefilling) {
-    hostLimits().max_pending_bytes = 128;
+TEST_F(HostDiskWatermarkTest, NextGroupCanUseTheFirstReturnedBatchSlot) {
+    leaveWriteBudgetForBlocks(2);
     insertHostNodes(3, /*group_set_id=*/0);
     schedule();
     schedule();
@@ -1012,89 +1122,13 @@ TEST_F(HostDiskWatermarkTest, LargerGroupWaitsForBudgetWithoutSmallGroupRefillin
     ASSERT_EQ(env_.transfer_engine_->batchDescriptors(1).size(), 1u);
     insertHostNodes(1, 0);
     complete(0);
-    // Only 64 bytes are free; leave them for the waiting 128-byte SWA block.
-    EXPECT_TRUE(env_.transfer_engine_->batchDescriptors(2).empty());
-    schedule();
-    EXPECT_TRUE(env_.transfer_engine_->batchDescriptors(2).empty());
-    complete(1);
-    expectBatch(2, 1);
-    complete(2);
-    expectBatch(3, 0);
-}
-
-TEST_F(HostDiskWatermarkTest, PendingGroupAllowsOtherGroupToReachLowWithinSharedBudget) {
-    hostLimits().max_pending_bytes         = 256;
-    hostLimits().max_descriptors_per_batch = 2;
-    insertHostNodes(3);
-    schedule();
-    ASSERT_FALSE(env_.transfer_engine_->batchDescriptors(0).empty());
-    const size_t full_index = env_.transfer_engine_->batchDescriptors(0).front().group_set_id == 0 ? 0 : 1;
-    const size_t swa_index  = 1 - full_index;
-    const auto   full       = env_.transfer_engine_->batchDescriptors(full_index);
-    const auto   swa        = env_.transfer_engine_->batchDescriptors(swa_index);
-    ASSERT_EQ(full.size(), 2u);
-    ASSERT_EQ(swa.size(), 1u);
-    EXPECT_EQ(full.front().group_set_id, 0u);
-    EXPECT_EQ(swa.front().group_set_id, 1u);
-    EXPECT_EQ(env_.pendingReleaseCount(), 3u);
-    EXPECT_EQ(full.size() * env_.disk_pools_[0]->strideBytes() + swa.size() * env_.disk_pools_[1]->strideBytes(),
-              hostLimits().max_pending_bytes);
-    schedule();
-    EXPECT_TRUE(env_.transfer_engine_->batchDescriptors(2).empty());
-
-    complete(swa_index);
-    const auto next_swa = env_.transfer_engine_->batchDescriptors(2);
-    ASSERT_EQ(next_swa.size(), 1u);
-    EXPECT_EQ(next_swa.front().group_set_id, 1u);
-    EXPECT_EQ(env_.pendingReleaseCount(), 3u);
-    complete(2);
-    EXPECT_EQ(env_.host_pools_[0]->usedBlocksNum(), 3u);
-    EXPECT_EQ(env_.host_pools_[1]->usedBlocksNum(), 1u);
-    EXPECT_EQ(env_.pendingReleaseCount(), 2u);
+    ASSERT_EQ(env_.transfer_engine_->batchDescriptors(2).size(), 1u);
+    EXPECT_EQ(env_.transfer_engine_->batchDescriptors(2).front().group_set_id, 1u);
     EXPECT_TRUE(env_.transfer_engine_->batchDescriptors(3).empty());
-
-    complete(full_index);
-    EXPECT_EQ(env_.host_pools_[0]->usedBlocksNum(), 1u);
-    EXPECT_EQ(env_.pendingReleaseCount(), 0u);
-}
-
-TEST_F(HostDiskWatermarkTest, CompletedBatchKeepsRoundWhileWaitingForSharedBudget) {
-    hostLimits().max_pending_bytes         = 256;
-    hostLimits().max_descriptors_per_batch = 2;
-    insertHostNodes(3);
-    schedule();
-    ASSERT_FALSE(env_.transfer_engine_->batchDescriptors(0).empty());
-    const size_t full_index = env_.transfer_engine_->batchDescriptors(0).front().group_set_id == 0 ? 0 : 1;
-    const size_t swa_index  = 1 - full_index;
-    ASSERT_EQ(env_.transfer_engine_->batchDescriptors(full_index).size(), 2u);
-    ASSERT_EQ(env_.transfer_engine_->batchDescriptors(swa_index).size(), 1u);
-
-    insertHostNodes(1, /*group_set_id=*/0);
-    complete(swa_index);
-    const auto next_full = env_.transfer_engine_->batchDescriptors(2);
-    ASSERT_EQ(next_full.size(), 1u);
-    EXPECT_EQ(next_full.front().group_set_id, 0u);
-    EXPECT_TRUE(env_.transfer_engine_->batchDescriptors(3).empty());
-    const auto& swa_round = env_.evictor_->watermarkStrategy(Tier::HOST)->watermark_rounds_[1];
-    EXPECT_TRUE(swa_round.watermark.has_value());
-    EXPECT_EQ(swa_round.required_count, 2u);
-    EXPECT_EQ(swa_round.scheduled_count, 1u);
-    EXPECT_EQ(swa_round.pending_count, 0u);
-
-    complete(full_index);
-    const auto next_swa = env_.transfer_engine_->batchDescriptors(3);
-    ASSERT_EQ(next_swa.size(), 1u);
-    EXPECT_EQ(next_swa.front().group_set_id, 1u);
-    complete(2);
-    complete(3);
-    EXPECT_EQ(env_.host_pools_[0]->usedBlocksNum(), 1u);
-    EXPECT_EQ(env_.host_pools_[1]->usedBlocksNum(), 1u);
-    EXPECT_EQ(env_.pendingReleaseCount(), 0u);
-    EXPECT_TRUE(env_.transfer_engine_->batchDescriptors(4).empty());
 }
 
 TEST_F(HostDiskWatermarkTest, FinishedGroupRestartsWhileAnotherGroupRemainsPending) {
-    hostLimits().max_pending_bytes         = 384;
+    leaveWriteBudgetForBlocks(4);
     hostLimits().max_descriptors_per_batch = 2;
     insertHostNodes(3);
     schedule();
@@ -1132,7 +1166,7 @@ TEST_F(HostDiskWatermarkTest, FinishedGroupRestartsWhileAnotherGroupRemainsPendi
 
 TEST_F(HostDiskWatermarkTest, ReportsEvictionBlockQpsAndFailuresBeforeRoundFinishes) {
     block_tree_cache_test::ScopedServingMetrics serving_metrics;
-    hostLimits().max_pending_bytes         = 128;
+    leaveWriteBudgetForBlocks(1);
     hostLimits().max_descriptors_per_batch = 2;
     auto* metrics = env_.metricsReporter()->getMetricsGroup<RtpLLMCacheEvictionMetrics>();
     ASSERT_NE(metrics, nullptr);
@@ -1150,6 +1184,7 @@ TEST_F(HostDiskWatermarkTest, ReportsEvictionBlockQpsAndFailuresBeforeRoundFinis
     ASSERT_EQ(env_.transfer_engine_->batchDescriptors(0).size(), 2u);
     EXPECT_DOUBLE_EQ(snapshotQps(metrics->eviction_blocks_qps_metric, evictionBlockTags(full_tags, "total")), 0);
 
+    hostLimits().max_descriptors_per_batch = 1;
     complete(0);
     expectBatch(1, 1);
     const auto& full_round = env_.evictor_->watermarkStrategy(Tier::HOST)->watermark_rounds_[0];
@@ -1180,6 +1215,7 @@ TEST_F(HostDiskWatermarkTest, ReportsEvictionBlockQpsAndFailuresBeforeRoundFinis
 }
 
 TEST_F(HostDiskWatermarkTest, IdleChecksDoNotBlockLaterEviction) {
+    leaveWriteBudgetForBlocks(1);
     schedule();
     insertHostNodes(1);
     schedule();
@@ -1190,6 +1226,7 @@ TEST_F(HostDiskWatermarkTest, IdleChecksDoNotBlockLaterEviction) {
 }
 
 TEST_F(HostDiskWatermarkTest, FailureRollsBackAndAllowsRetryOnNextWatermarkCheck) {
+    leaveWriteBudgetForBlocks(1);
     insertHostNodes(3);
     schedule();
     expectBatch(0, 0);
@@ -1221,7 +1258,45 @@ TEST_F(HostDiskWatermarkTest, FailureRollsBackAndAllowsRetryOnNextWatermarkCheck
     EXPECT_EQ(env_.pendingReleaseCount(), 0u);
 }
 
+TEST_F(HostDiskWatermarkTest, BandwidthWakeupDoesNotRestartFailedDiskWrites) {
+    leaveWriteBudgetForBlocks(1);
+    insertHostNodes(3);
+    schedule();
+    expectBatch(0, 0);
+
+    auto& strategy = *env_.evictor_->watermarkStrategy(Tier::HOST);
+    strategy.next_admission_ = WatermarkEvictionStrategy::Clock::now() + std::chrono::hours(1);
+    complete(0, false);
+    ASSERT_TRUE(env_.transfer_engine_->batchDescriptors(1).empty());
+    std::function<void()> wakeup;
+    {
+        std::lock_guard<std::mutex> lock(env_.task_pool_->lifecycle_mutex_);
+        wakeup = env_.task_pool_->capacity_wakeup_;
+    }
+    ASSERT_TRUE(wakeup);
+    strategy.next_admission_ = WatermarkEvictionStrategy::Clock::now();
+    env_.task_pool_->scheduleCapacityWakeup(strategy.next_admission_, std::move(wakeup));
+    ASSERT_TRUE(env_.transfer_engine_->waitForBatchCount(2, std::chrono::seconds(2)));
+    env_.task_pool_->waitForIdle();
+    expectBatch(1, 1);
+    EXPECT_FALSE(strategy.watermark_rounds_[0].watermark);
+
+    complete(1, false);
+    EXPECT_TRUE(env_.transfer_engine_->batchDescriptors(2).empty());
+    EXPECT_EQ(env_.pendingReleaseCount(), 0u);
+    EXPECT_FALSE(strategy.watermark_rounds_[1].watermark);
+    EXPECT_EQ(env_.watermark_checks_.load(), 0u);
+    {
+        std::lock_guard<std::mutex> lock(env_.task_pool_->lifecycle_mutex_);
+        EXPECT_FALSE(env_.task_pool_->capacity_wakeup_);
+    }
+
+    schedule();
+    expectBatch(2, 0);
+}
+
 TEST_F(HostDiskWatermarkTest, NewGrowthContinuesUntilActualLowWatermark) {
+    leaveWriteBudgetForBlocks(1);
     insertHostNodes(3);
     schedule();
     insertHostNodes(1);
@@ -1235,36 +1310,8 @@ TEST_F(HostDiskWatermarkTest, NewGrowthContinuesUntilActualLowWatermark) {
     EXPECT_EQ(env_.host_pools_[1]->usedBlocksNum(), 1u);
 }
 
-TEST_F(HostDiskWatermarkTest, RefillsByteBudgetWithMultipleBatchesAndNewGrowth) {
-    hostLimits().max_pending_bytes = 128;
-    insertHostNodes(3, /*group_set_id=*/0);
-    schedule();
-    schedule();
-    insertHostNodes(3, /*group_set_id=*/1);
-    schedule();
-    ASSERT_EQ(env_.transfer_engine_->batchDescriptors(0).size(), 1u);
-    ASSERT_EQ(env_.transfer_engine_->batchDescriptors(1).size(), 1u);
-    EXPECT_TRUE(env_.transfer_engine_->batchDescriptors(2).empty());
-    EXPECT_EQ(env_.pendingReleaseCount(), 2u);
-    insertHostNodes(1);
-    complete(1);
-    EXPECT_TRUE(env_.transfer_engine_->batchDescriptors(2).empty());
-    EXPECT_EQ(env_.pendingReleaseCount(), 1u);
-    complete(0);
-    expectBatch(2, 1);
-    complete(2);
-    for (size_t i = 3; i < 6; ++i) {
-        expectBatch(i, i == 3 ? 0 : 1);
-        complete(i);
-    }
-    EXPECT_EQ(env_.host_pools_[0]->usedBlocksNum(), 1u);
-    EXPECT_EQ(env_.host_pools_[1]->usedBlocksNum(), 1u);
-    EXPECT_EQ(env_.pendingReleaseCount(), 0u);
-    EXPECT_TRUE(env_.transfer_engine_->batchDescriptors(6).empty());
-}
-
-TEST_F(HostDiskWatermarkTest, SharesByteBudgetAcrossFailedAndFollowingGroups) {
-    hostLimits().max_pending_bytes = 192;
+TEST_F(HostDiskWatermarkTest, ReturnsBatchSlotAfterFailure) {
+    leaveWriteBudgetForBlocks(2);
     insertHostNodes(3, /*group_set_id=*/0);
     schedule();
     schedule();
@@ -1302,29 +1349,8 @@ TEST_F(HostDiskWatermarkTest, SharesByteBudgetAcrossFailedAndFollowingGroups) {
     EXPECT_EQ(env_.host_pools_[0]->usedBlocksNum(), 1u);
 }
 
-TEST_F(HostDiskWatermarkTest, WaitsWhenRemainingBudgetCannotFitNextGroupBlock) {
-    hostLimits().max_pending_bytes = 128;
-    insertHostNodes(3, /*group_set_id=*/0);
-    schedule();
-    schedule();
-    insertHostNodes(3, /*group_set_id=*/1);
-    schedule();
-    complete(0, false);
-    EXPECT_EQ(env_.pendingReleaseCount(), 1u);
-    EXPECT_TRUE(env_.transfer_engine_->batchDescriptors(2).empty());
-    complete(1);
-    expectBatch(2, 1);
-    complete(2);
-    expectBatch(3, 0);
-    complete(3);
-    expectBatch(4, 1);
-    complete(4);
-    EXPECT_TRUE(env_.transfer_engine_->batchDescriptors(5).empty());
-    EXPECT_EQ(env_.pendingReleaseCount(), 0u);
-}
-
-TEST_F(HostDiskWatermarkTest, ZeroByteLimitKeepsDescriptorLimitWithWritesPending) {
-    hostLimits().max_pending_bytes         = 0;
+TEST_F(HostDiskWatermarkTest, DisabledRateKeepsDescriptorLimitWithWritesPending) {
+    hostLimits().write_mib_per_sec         = 0;
     hostLimits().max_descriptors_per_batch = 1;
     insertHostNodes(3, /*group_set_id=*/0);
     schedule();
@@ -1335,38 +1361,10 @@ TEST_F(HostDiskWatermarkTest, ZeroByteLimitKeepsDescriptorLimitWithWritesPending
     EXPECT_TRUE(env_.transfer_engine_->batchDescriptors(2).empty());
 }
 
-TEST_F(HostDiskWatermarkTest, OversizedBlocksRunExclusively) {
-    hostLimits().max_pending_bytes = 32;
-    insertHostNodes(3);
-    schedule();
-    for (size_t i = 0; i < 4; ++i) {
-        expectBatch(i, i % 2);
-        complete(i);
-    }
-    EXPECT_EQ(env_.pendingReleaseCount(), 0u);
-}
-
-TEST_F(HostDiskWatermarkTest, ByteLimitBoundsDescriptorsWithinEachBatch) {
-    hostLimits().max_pending_bytes         = 128;
-    hostLimits().max_descriptors_per_batch = 8;
-    insertHostNodes(3);
-    schedule();
-    const auto full = env_.transfer_engine_->batchDescriptors(0);
-    ASSERT_EQ(full.size(), 2u);
-    EXPECT_EQ(full.front().group_set_id, 0u);
-    EXPECT_TRUE(env_.transfer_engine_->batchDescriptors(1).empty());
-    complete(0);
-    expectBatch(1, 1);
-    complete(1);
-    expectBatch(2, 1);
-    complete(2);
-    EXPECT_EQ(env_.pendingReleaseCount(), 0u);
-}
-
 class FullHostWatermarkOrderTest: public HostDiskWatermarkTest, public ::testing::WithParamInterface<bool> {};
 
 TEST_P(FullHostWatermarkOrderTest, FullParentCompetesAfterBothHostChildrenAreSelected) {
-    hostLimits().max_pending_bytes         = 0;
+    hostLimits().write_mib_per_sec         = 0;
     hostLimits().max_descriptors_per_batch = 3;
     auto insert_leaf                       = [&](const CacheKeysType& keys) {
         std::vector<std::vector<GroupSetResource>> resources(keys.size(), std::vector<GroupSetResource>(2));
@@ -1400,7 +1398,7 @@ TEST_P(FullHostWatermarkOrderTest, FullParentCompetesAfterBothHostChildrenAreSel
 INSTANTIATE_TEST_SUITE_P(ParentRecentlyAccessed, FullHostWatermarkOrderTest, ::testing::Bool());
 
 TEST_F(HostDiskWatermarkTest, PendingLeafCompletionMakesParentEligible) {
-    hostLimits().max_pending_bytes = 192;
+    leaveWriteBudgetForBlocks(2);
     {
         std::lock_guard<std::mutex>                lock(env_.cache_mutex_);
         std::vector<std::vector<GroupSetResource>> resources(3, std::vector<GroupSetResource>(2));
@@ -1435,6 +1433,7 @@ TEST_F(HostDiskWatermarkTest, PendingLeafCompletionMakesParentEligible) {
 }
 
 TEST_F(HostDiskWatermarkTest, DiskAllocationFailureSkipsGroup) {
+    leaveWriteBudgetForBlocks(1);
     block_tree_cache_test::ScopedServingMetrics serving_metrics;
     insertHostNodes(3);
     const auto occupied = allocateBlocksForTest(*env_.groups_[0], 4, Tier::DISK, BlockTreeRefType::CACHE);
@@ -1478,6 +1477,7 @@ TEST_F(HostDiskWatermarkTest, AdmissionRejectionClearsPassAndReservations) {
 }
 
 TEST_F(HostDiskWatermarkTest, DetachedCompletionStillAdvancesPass) {
+    leaveWriteBudgetForBlocks(1);
     const auto path = env_.insertParentDeviceChildHost();
     ASSERT_EQ(path.size(), 2u);
     next_key_ = 300;
@@ -1505,6 +1505,7 @@ TEST_F(HostDiskWatermarkTest, DetachedCompletionStillAdvancesPass) {
 }
 
 TEST_F(HostDiskWatermarkTest, ExpiredBatchesDoNotLeavePassStuck) {
+    leaveWriteBudgetForBlocks(1);
     block_tree_cache_test::ScopedServingMetrics serving_metrics;
     insertHostNodes(3);
     env_.config_.host_to_disk_timeout_ms = 0;
@@ -2260,7 +2261,7 @@ TEST(BlockTreeEvictorSinglePassTest, EvictionBatchesPreserveOrderAndVisitEachCan
         for (const auto policy : {EvictionPolicy::LRU, EvictionPolicy::LFU, EvictionPolicy::FIFO}) {
             SCOPED_TRACE(static_cast<int>(policy));
             // Full batches, rejected prefixes, exhaustion with/without remaining
-            // rejected entries, and zero limit retain the logical metric boundaries.
+            // rejected candidates, and zero limit retain the logical metric boundaries.
             for (const auto& [rejected, limit] :
                  {std::pair<size_t, size_t>{0, 3}, {2, 3}, {5, 3}, {3, 5}, {0, 8}, {2, 0}}) {
                 SCOPED_TRACE(::testing::Message() << "rejected=" << rejected << " limit=" << limit);
@@ -2270,7 +2271,7 @@ TEST(BlockTreeEvictorSinglePassTest, EvictionBatchesPreserveOrderAndVisitEachCan
     }
 }
 
-TEST_F(BlockTreeEvictorTest, EvictionBatchKeepsRejectedCandidatesAndErasesStaleEntry) {
+TEST_F(BlockTreeEvictorTest, EvictionBatchKeepsRejectedCandidatesAndErasesStaleCandidate) {
     auto host_pool = makePinnedHostPool(7);
     ASSERT_NE(host_pool, nullptr);
     resetGroup(host_pool);
@@ -2378,7 +2379,7 @@ TEST_F(BlockTreeEvictorTest, PendingReleasesCountEveryDeviceMemberBlock) {
                                                       block_transfer_engine_test::makeTestGroupBase(policy, {1}, 16)});
     group_ =
         std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pool_, device_pool_}, nullptr, nullptr);
-    group_->initialize(0, topology, topology->groupTags(), {}, 0);
+    group_->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, topology->groupTags()), {}, std::nullopt);
     groups_  = {group_};
     tree_    = std::make_unique<BlockTree>(groups_);
     evictor_ = evictor_runtime_.make(tree_.get());
@@ -2447,7 +2448,7 @@ TEST_F(BlockTreeEvictorTest, PendingReleaseSettlementIsTransactionalAcrossDevice
                                                       block_transfer_engine_test::makeTestGroupBase(policy, {1}, 16)});
     group_ = std::make_shared<FullGroupSet>(
         std::vector<DeviceBlockPoolPtr>{device_pool_, second_device_pool}, nullptr, nullptr);
-    group_->initialize(0, topology, topology->groupTags(), {}, 0);
+    group_->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, topology->groupTags()), {}, std::nullopt);
     groups_  = {group_};
     tree_    = std::make_unique<BlockTree>(groups_);
     evictor_ = evictor_runtime_.make(tree_.get());
@@ -2942,10 +2943,10 @@ TEST_P(LastTierEvictionTest, WatermarkDropsOneBatchPerLockUntilLow) {
 
 TEST_P(LastTierEvictionTest, DeviceRequestEvictsItsDeficitWhileWatermarkTransferIsPending) {
     resetEvictor(LastTierEvictionMode::WATERMARK, 1);
-    const size_t bytes = group_->evictionBlockBytes();
+    const size_t bytes = group_->storageBytes();
     ASSERT_GT(bytes, 0u);
     auto& watermark_strategy                     = *evictor_->watermarkStrategy(Tier::DEVICE);
-    watermark_strategy.limits_.max_pending_bytes = bytes;
+    watermark_strategy.limits_.write_mib_per_sec = 1;
     ASSERT_TRUE(tasks_.start());
     evictor_runtime_.transferEngine()->enqueue(true);
     {
@@ -2970,12 +2971,11 @@ TEST_P(LastTierEvictionTest, DeviceRequestEvictsItsDeficitWhileWatermarkTransfer
 
 TEST_P(LastTierEvictionTest, UpperWatermarkUsesItsOwnByteAndDescriptorLimits) {
     ASSERT_TRUE(tasks_.start());
-    const size_t bytes = group_->evictionBlockBytes();
+    const size_t bytes = group_->blockWriteBytes(target());
     ASSERT_GT(bytes, 0u);
-    evictor_->watermarkStrategy(source())->limits_ =
-        source() == Tier::DEVICE ? EvictionBatchLimits{bytes, 3} : EvictionBatchLimits{3 * bytes, 2};
-    evictor_runtime_.transferEngine()->enqueue(false);
     const size_t expected = source() == Tier::DEVICE ? 1u : 2u;
+    evictor_->watermarkStrategy(source())->limits_ = {1, expected};
+    evictor_runtime_.transferEngine()->enqueue(false);
     {
         std::lock_guard<std::mutex> lock(evictor_runtime_.mutex_);
         for (int i = 0; i < 4; ++i) {
@@ -3534,50 +3534,6 @@ TEST_P(EvictionQueueTimeoutTest, BatchTimeoutRollsBackEveryPlannedDescriptorOnce
 
 INSTANTIATE_TEST_SUITE_P(AdmissionAndQueueExpiry, EvictionQueueTimeoutTest, ::testing::Bool());
 
-TEST_F(BlockTreeEvictorTest, WatermarkReservesOnlyTheRemainingPendingBudget) {
-    auto host_pool = makePinnedHostPool(2);
-    ASSERT_NE(host_pool, nullptr);
-    resetGroup(host_pool);
-    BlockTreeTaskPool task_pool(1, 4, "remaining_pending_budget");
-    ASSERT_TRUE(task_pool.start());
-    evictor_          = evictor_runtime_.make(tree_.get(), &task_pool);
-    const auto blocks = allocateDeviceBlocksForTest(*group_, 2, BlockTreeRefType::CACHE);
-    ASSERT_EQ(blocks.size(), 2u);
-    for (size_t i = 0; i < blocks.size(); ++i) {
-        insert({static_cast<CacheKeyType>(i + 1)}, {{makeResource(Tier::DEVICE, blocks[i].front())}});
-    }
-    unreferenceDeviceBlocksForTest(*group_, blocks, BlockTreeRefType::CACHE);
-    {
-        std::lock_guard<std::mutex> lock(*evictor_->mutex_);
-        auto&                       strategy = *evictor_->watermarkStrategy(Tier::DEVICE);
-        strategy.limits_.max_pending_bytes   = std::numeric_limits<size_t>::max();
-        const auto initial                   = strategy.limits_.max_pending_bytes - group_->evictionBlockBytes();
-        strategy.pending_bytes_              = initial;
-        const auto batch                     = chooseTransferVictimsForTest(*evictor_, 0, Tier::DEVICE, Tier::HOST, 2);
-        ASSERT_EQ(batch.descriptors.size(), 2u);
-        EXPECT_THROW(evictor_->updatePendingRelease(batch.descriptors, true), std::exception);
-        EXPECT_EQ(strategy.pending_bytes_, initial);
-        EXPECT_EQ(strategy.watermark_rounds_[0].pending_count, 0u);
-        EXPECT_TRUE(evictor_->group_contexts_[0].pending_timings.empty());
-        EXPECT_TRUE(evictor_->pending_release_counts_.empty());
-        EXPECT_EQ(evictor_->candidateCount(0, Tier::DEVICE), 2u);
-        EXPECT_EQ(host_pool->freeBlocksNum(), 2u);
-        EXPECT_EQ(host_pool->referencedBlocksNum(BlockTreeRefType::EVICT), 0u);
-        EXPECT_EQ(evictor_runtime_.transferEngine()->submittedBatchCount(), 0u);
-        evictor_runtime_.transferEngine()->enqueue(true);
-        bool waiting_for_budget = false;
-        evictor_->scheduleWatermarkGroupLocked(0, Tier::DEVICE, TierWatermark{0.0, 0.01}, waiting_for_budget);
-        EXPECT_EQ(strategy.pending_bytes_, strategy.limits_.max_pending_bytes);
-        EXPECT_EQ(strategy.watermark_rounds_[0].pending_count, 1u);
-        EXPECT_EQ(host_pool->referencedBlocksNum(BlockTreeRefType::EVICT), 1u);
-    }
-    task_pool.waitForIdle();
-    EXPECT_EQ(evictor_runtime_.transferEngine()->submittedDescriptorCount(), 1u);
-    EXPECT_EQ(device_pool_->usedBlocksNum(), 1u);
-    EXPECT_EQ(host_pool->referencedBlocksNum(BlockTreeRefType::EVICT), 0u);
-    EXPECT_EQ(host_pool->referencedBlocksNum(BlockTreeRefType::CACHE), 1u);
-}
-
 TEST_F(BlockTreeEvictorTest, BatchTargetExhaustionLeavesEntirePlannedBatchUnchanged) {
     auto host_pool = makePinnedHostPool(2);
     ASSERT_NE(host_pool, nullptr);
@@ -3657,7 +3613,7 @@ TEST_F(BlockTreeEvictorTest, DeviceWatermarkUsesMaximumDeficitAcrossMemberPools)
         block_transfer_engine_test::makeTestTopology({block_transfer_engine_test::makeTestGroupBase(policy, {0}, 16),
                                                       block_transfer_engine_test::makeTestGroupBase(policy, {1}, 16)});
     group_ = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{narrow_pool, wide_pool}, nullptr, nullptr);
-    group_->initialize(0, topology, topology->groupTags(), {}, 0);
+    group_->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, topology->groupTags()), {}, std::nullopt);
     groups_  = {group_};
     tree_    = std::make_unique<BlockTree>(groups_);
     evictor_ = evictor_runtime_.make(tree_.get());
@@ -3945,7 +3901,8 @@ TEST(BlockTreeEvictorCascadeTest, InteriorSwaDropInvalidatesAncestorMatches) {
         BlockTreeEvictor::DropBatchContext context;
         const auto                         drop_leaf = [&](size_t expected_blocks) {
             if (same_pass) {
-                auto task = evictor->chooseDropTask(0, Tier::HOST, context);
+                auto task = evictor->chooseDropTask(
+                    0, Tier::HOST, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
                 if (!task) {
                     return false;
                 }
@@ -4316,7 +4273,7 @@ TEST_F(BlockTreeEvictorTest, ChooseVictimMetricsFrozenSourcesAndFirstRejectionRe
     }
 }
 
-TEST_F(BlockTreeEvictorTest, ChooseVictimSkipsInvalidHeapEntry) {
+TEST_F(BlockTreeEvictorTest, ChooseVictimSkipsInvalidCandidate) {
     MultiNodeBlocks device_blocks = allocateDeviceBlocksForTest(*group_, 2, BlockTreeRefType::CACHE);
     ASSERT_EQ(device_blocks.size(), 2u);
 
@@ -4511,7 +4468,8 @@ TEST_F(BlockTreeEvictorTest, PrefixReclaimClearsCertificateOnExceptionAfterCompl
     const auto drop_then_throw = [&] {
         BlockTreeEvictor::DropBatchContext context;
         context.rejected_prefix_scope.emplace(heap.rejected_prefix_, context.rejected_candidates);
-        auto task = evictor_->chooseDropTask(0, Tier::DEVICE, context);
+        auto task =
+            evictor_->chooseDropTask(0, Tier::DEVICE, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
         ASSERT_TRUE(task.has_value());
         evictor_->runDropTask(std::move(*task), &context);
         EXPECT_TRUE(heap.isSkippingRejectedPrefix());
@@ -4543,7 +4501,9 @@ TEST_F(BlockTreeEvictorTest, PrefixTerminalSelectionsPreserveLogicalMetricsWitho
         context.rejected_candidates.insert(nodes.begin(), nodes.end());
         context.rejected_prefix_scope.emplace(heap.rejected_prefix_, context.rejected_candidates);
         for (size_t i = 0; i < 2; ++i) {
-            EXPECT_FALSE(evictor_->chooseDropTask(0, Tier::DEVICE, context).has_value());
+            EXPECT_FALSE(
+                evictor_->chooseDropTask(0, Tier::DEVICE, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr)
+                    .has_value());
         }
     }
     const auto  metrics  = evictor_->getAndResetEvictionVictimMetrics();
@@ -4568,7 +4528,8 @@ TEST_F(BlockTreeEvictorTest, OtherBatchStartsAtHeapHeadWhilePrefixIsActive) {
         BlockTreeEvictor::DropBatchContext other_context;
         owning_context.rejected_prefix_scope.emplace(evictor_->candidatesFor(0, Tier::DEVICE)->heap_.rejected_prefix_,
                                                      owning_context.rejected_candidates);
-        const auto task = evictor_->chooseDropTask(0, Tier::DEVICE, owning_context);
+        const auto task = evictor_->chooseDropTask(
+            0, Tier::DEVICE, owning_context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
         ASSERT_TRUE(task.has_value());
         EXPECT_EQ(task->primary_desc.node, insertedNode(second));
         ASSERT_EQ(owning_context.rejected_candidates.count(insertedNode(first)), 1u);
@@ -4576,18 +4537,21 @@ TEST_F(BlockTreeEvictorTest, OtherBatchStartsAtHeapHeadWhilePrefixIsActive) {
         ASSERT_TRUE(device_pool_->canReclaimCacheBlock(blocks[0][0]));
 
         // A different rejection set must not inherit the outer batch's boundary.
-        const auto independent_task = evictor_->chooseDropTask(0, Tier::DEVICE, other_context);
+        const auto independent_task = evictor_->chooseDropTask(
+            0, Tier::DEVICE, other_context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
         ASSERT_TRUE(independent_task);
         EXPECT_EQ(independent_task->primary_desc.node, insertedNode(first));
 
-        const auto scoped_task = evictor_->chooseDropTask(0, Tier::DEVICE, owning_context);
+        const auto scoped_task = evictor_->chooseDropTask(
+            0, Tier::DEVICE, owning_context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
         ASSERT_TRUE(scoped_task.has_value());
         EXPECT_EQ(scoped_task->primary_desc.node, insertedNode(second));
         EXPECT_EQ(owning_context.rejected_candidates.count(insertedNode(first)), 1u);
     }
 
     BlockTreeEvictor::DropBatchContext next_context;
-    const auto                         next_task = evictor_->chooseDropTask(0, Tier::DEVICE, next_context);
+    const auto                         next_task =
+        evictor_->chooseDropTask(0, Tier::DEVICE, next_context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
     ASSERT_TRUE(next_task.has_value());
     EXPECT_EQ(next_task->primary_desc.node, insertedNode(first));
     EXPECT_EQ(reclaimForTest(*evictor_, 0, 0, 2), 2u);
@@ -5076,6 +5040,35 @@ TEST_F(BlockTreeEvictorTest, ReclaimUsesPhysicalProgressAfterZeroOrNegativeNetRe
     }
 }
 
+TEST(BlockTreeEvictorSharedPoolTest, RegistersOnlyPhysicalPoolsWithMultipleMembers) {
+    auto shared   = makeTestDevicePool(4, "partially_shared");
+    auto separate = makeTestDevicePool(4, "dedicated");
+    auto other    = makeTestDevicePool(4, "other");
+    auto host     = makePinnedHostPool(4);
+    auto disk     = makeTestDiskPool(4, "dedicated_disk");
+    auto full = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{shared, separate, shared}, host, disk);
+    auto swa  = std::make_shared<SWAGroupSet>(128, 64, std::vector<DeviceBlockPoolPtr>{other}, host, nullptr);
+    const auto full_policy = defaultCacheGroupPolicy(CacheGroupType::FULL);
+    const auto topology    = block_transfer_engine_test::makeTestTopology(
+        {block_transfer_engine_test::makeTestGroupBase(full_policy, {0}, 16),
+            block_transfer_engine_test::makeTestGroupBase(full_policy, {1}, 16),
+            block_transfer_engine_test::makeTestGroupBase(full_policy, {2}, 16),
+            block_transfer_engine_test::makeTestGroupBase(defaultCacheGroupPolicy(CacheGroupType::SWA), {3}, 16)});
+    const auto tags = topology->groupTags();
+    full->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, {tags[0], tags[1], tags[2]}), {}, std::nullopt);
+    swa->initialize(1, block_transfer_engine_test::makeTestMembers(*topology, {tags[3]}), {}, std::nullopt);
+    BlockTree          tree({full, swa});
+    TestEvictorRuntime runtime;
+    auto               config = makeEvictorConfig(8);
+    config.enable_host_cache  = true;
+    config.tier_pools[Tier::DEVICE].push_back({"shared", {tags[0], tags[2]}, 1});
+    config.tier_pools[Tier::HOST].push_back({"shared", {tags[0], tags[1], tags[2], tags[3]}, 1});
+    auto evictor        = runtime.make(&tree, config, nullptr);
+    ASSERT_EQ(evictor->shared_candidates_.size(), 2u);
+    EXPECT_TRUE(evictor->shared_candidates_[0].usesPool(shared.get()));
+    EXPECT_TRUE(evictor->shared_candidates_[1].usesPool(host.get()));
+}
+
 TEST(BlockTreeEvictorPrefixTest, ReclaimAccountsForMultiBlockCascade) {
     constexpr size_t requested = 32;
     constexpr size_t eligible  = 24;
@@ -5094,8 +5087,8 @@ TEST(BlockTreeEvictorPrefixTest, ReclaimAccountsForMultiBlockCascade) {
     ASSERT_EQ(tags.size(), 2u);
     auto full   = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool}, nullptr, nullptr);
     auto linear = std::make_shared<LinearGroupSet>(std::vector<DeviceBlockPoolPtr>{pool}, nullptr, nullptr);
-    full->initialize(0, topology, {tags[0]}, {}, 0);
-    linear->initialize(1, topology, {tags[1]}, {}, 0);
+    full->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, {tags[0]}), {}, std::nullopt);
+    linear->initialize(1, block_transfer_engine_test::makeTestMembers(*topology, {tags[1]}), {}, std::nullopt);
     BlockTree          tree({full, linear});
     TestEvictorRuntime runtime;
     auto               evictor   = runtime.make(&tree);
@@ -5207,7 +5200,7 @@ TEST(BlockTreeEvictorPrefixTest, CrossGroupPruneRemovesRejectedBoundaryAndEmptyA
         auto&                                   heap = evictor->candidatesFor(0, Tier::DEVICE)->heap_;
         EvictionCandidates::RejectedPrefixScope rejected_prefix_scope(heap.rejected_prefix_, rejected_candidates);
         const auto qualify = [&](TreeNode* node) { return rejected_candidates.count(node) == 0; };
-        EXPECT_FALSE(heap.bestForDrop(qualify, rejected_candidates).has_value());
+        EXPECT_FALSE(heap.bestForDrop(qualify, rejected_candidates, nullptr, nullptr).has_value());
         EXPECT_EQ(evictor->candidateCount(0, Tier::DEVICE), 1u);
         // The already rejected FULL candidate becomes physically reclaimable,
         // then a real SWA drop cascades to FULL and removes the empty prefix.
@@ -5215,7 +5208,7 @@ TEST(BlockTreeEvictorPrefixTest, CrossGroupPruneRemovesRejectedBoundaryAndEmptyA
         BlockTreeEvictorTestPeer::runDropTask(*evictor, leaf, 1, Tier::DEVICE);
         EXPECT_EQ(tree.size(), 0u);
         EXPECT_TRUE(tree.findNode({100, 101}).empty());
-        EXPECT_FALSE(heap.bestForDrop(qualify, rejected_candidates).has_value());
+        EXPECT_FALSE(heap.bestForDrop(qualify, rejected_candidates, nullptr, nullptr).has_value());
         EXPECT_EQ(evictor->candidateCount(0, Tier::DEVICE), 0u);
         EXPECT_TRUE(evictor->candidateNodes(0, Tier::DEVICE).empty());
         // R retains the erased identity, but the copied boundary was invalidated
@@ -5250,8 +5243,8 @@ TEST(BlockTreeEvictorPrefixTest, ReclaimStopsOnRequestedMemberPhysicalFreeDelta)
         auto full =
             std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{first_pool, second_pool}, nullptr, nullptr);
         auto linear = std::make_shared<LinearGroupSet>(std::vector<DeviceBlockPoolPtr>{first_pool}, nullptr, nullptr);
-        full->initialize(0, topology, {tags[0], tags[1]}, {}, 0);
-        linear->initialize(1, topology, {tags[2]}, {}, 0);
+        full->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, {tags[0], tags[1]}), {}, std::nullopt);
+        linear->initialize(1, block_transfer_engine_test::makeTestMembers(*topology, {tags[2]}), {}, std::nullopt);
         BlockTree          tree({full, linear});
         TestEvictorRuntime runtime;
         auto               evictor = runtime.make(&tree);
@@ -5342,7 +5335,8 @@ TEST_F(BlockTreeEvictorTest, WatermarkDropSelectionDefersReleasedCandidateUntilN
     constexpr auto                         trigger = EvictionVictimTrigger::WATERMARK;
     BlockTreeEvictor::DropBatchContext     context;
     context.watermark_drop = true;
-    const auto first       = evictor_->chooseDropTask(0, Tier::DEVICE, context);
+    const auto first =
+        evictor_->chooseDropTask(0, Tier::DEVICE, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
     ASSERT_TRUE(first.has_value());
     EXPECT_EQ(first->primary_desc.node, nodes[1]);
     EXPECT_EQ(context.rejected_candidates.count(nodes[0]), 1u);
@@ -5351,11 +5345,13 @@ TEST_F(BlockTreeEvictorTest, WatermarkDropSelectionDefersReleasedCandidateUntilN
     // Model a concurrent request release. The same pass must not revisit
     // the held prefix, even after its pool reference has gone away.
     device_pool_->decRef(blocks[0][0]);
-    const auto second = evictor_->chooseDropTask(0, Tier::DEVICE, context);
+    const auto second =
+        evictor_->chooseDropTask(0, Tier::DEVICE, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
     ASSERT_TRUE(second.has_value());
     EXPECT_EQ(second->primary_desc.node, nodes[2]);
     reserveEvictionSourceForTest(*evictor_, second->primary_desc);
-    EXPECT_FALSE(evictor_->chooseDropTask(0, Tier::DEVICE, context).has_value());
+    EXPECT_FALSE(evictor_->chooseDropTask(0, Tier::DEVICE, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr)
+                     .has_value());
 
     const auto selection = evictor_->getAndResetEvictionVictimMetrics();
     expectEvictionVictimCounters(
@@ -5367,7 +5363,8 @@ TEST_F(BlockTreeEvictorTest, WatermarkDropSelectionDefersReleasedCandidateUntilN
 
     BlockTreeEvictor::DropBatchContext next_context;
     next_context.watermark_drop = true;
-    const auto next_pass        = evictor_->chooseDropTask(0, Tier::DEVICE, next_context);
+    const auto next_pass =
+        evictor_->chooseDropTask(0, Tier::DEVICE, next_context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
     ASSERT_TRUE(next_pass.has_value());
     EXPECT_EQ(next_pass->primary_desc.node, nodes[0]);
     const auto retried = evictor_->getAndResetEvictionVictimMetrics();
@@ -6124,7 +6121,7 @@ TEST_F(BlockTreeEvictorTest, DeviceWatermarkSkipsHeldMemberAndMigratesIdleCandid
              block_transfer_engine_test::makeTestGroupBase(policy, {1}, 16)});
         group_ = std::make_shared<FullGroupSet>(
             std::vector<DeviceBlockPoolPtr>{device_pool_, second_pool}, host_pool, disk_pool);
-        group_->initialize(0, topology, topology->groupTags(), {}, 0);
+        group_->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, topology->groupTags()), {}, std::nullopt);
         groups_ = {group_};
         tree_   = std::make_unique<BlockTree>(groups_);
         BlockTreeTaskPool task_pool(1, 4, "held_device_watermark");
@@ -6249,7 +6246,8 @@ TEST_F(BlockTreeEvictorTest, ChooseVictimSkipsDeviceParentOfLoadingChildUnlessFo
 
         BlockTreeEvictor::DropBatchContext context;
         context.watermark_drop = true;
-        auto task              = evictor_->chooseDropTask(0, Tier::DEVICE, context);
+        auto task =
+            evictor_->chooseDropTask(0, Tier::DEVICE, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
         ASSERT_TRUE(task.has_value());
         EXPECT_EQ(task->primary_desc.node, parent);
         EXPECT_EQ(evictor_->candidateStats().device_candidates, 2u);
@@ -7136,7 +7134,8 @@ TEST_F(BlockTreeEvictorTest, SharedSourceBlockReleasedOncePerEvictionDescriptor)
         EXPECT_EQ(resource.host_block, desc.target_blocks.front());
     }
     BlockTreeEvictor::DropBatchContext context;
-    const auto                         task = evictor_->chooseDropTask(0, Tier::HOST, context);
+    const auto                         task =
+        evictor_->chooseDropTask(0, Tier::HOST, context, BlockTreeEvictor::DropMode::CASCADE, false, nullptr);
     ASSERT_TRUE(task);
     EXPECT_EQ(evictor_->candidateCount(0, Tier::HOST), 2u);
 }
@@ -7646,10 +7645,8 @@ TEST(BlockTreeEvictorAsyncTest, HostExecutionFailurePreservesSourceForRetry) {
     ASSERT_TRUE(environment.init());
     const auto& group = environment.groups_[0];
     group->initialize(group->groupSetId(),
-                      group->topologyPtr(),
-                      group->groupTags(),
-                      block_transfer_engine_test::makeTestBackingLayout(group->payloadBytes(), true),
-                      group->evictionBlockBytes());
+                      group->members(),
+                      block_transfer_engine_test::makeTestBackingLayout(group->payloadBytes(), true), std::nullopt);
     const auto path = environment.insertParentDeviceChildHost();
     ASSERT_EQ(path.size(), 2u);
     TreeNode* child = path[1];
@@ -7668,10 +7665,8 @@ TEST(BlockTreeEvictorAsyncTest, DeviceStoreFailurePreservesDeviceSource) {
     ASSERT_TRUE(environment.init());
     const auto& group = environment.groups_[0];
     group->initialize(group->groupSetId(),
-                      group->topologyPtr(),
-                      group->groupTags(),
-                      block_transfer_engine_test::makeTestBackingLayout(group->payloadBytes(), true),
-                      group->evictionBlockBytes());
+                      group->members(),
+                      block_transfer_engine_test::makeTestBackingLayout(group->payloadBytes(), true), std::nullopt);
     TreeNode* node = environment.insertDeviceNode();
     ASSERT_NE(node, nullptr);
     ASSERT_TRUE(environment.evictor_->batchEvictLocked(0, Tier::DEVICE, 1));

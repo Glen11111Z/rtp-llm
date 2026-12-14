@@ -8,7 +8,8 @@
                 "generate_config": {
                     "max_new_tokens": 128,
                     "top_k": 1,
-                    "return_output_ids": true
+                    "return_output_ids": true,
+                    "reuse_cache": false
                 }
             },
             "result": {
@@ -82,7 +83,8 @@
                 ],
                 "generate_config": {
                     "max_new_tokens": 64,
-                    "top_k": 1
+                    "top_k": 1,
+                    "reuse_cache": false
                 }
             },
             "result": {
@@ -94,6 +96,132 @@
                         "response": "17 + 25 = 42"
                     }
                 ]
+            }
+        },
+        {
+            "query": {
+                "prompt": "$prompt:sm120_reuse_archive_north",
+                "generate_config": {
+                    "max_new_tokens": 16,
+                    "top_k": 1,
+                    "random_seed": 42,
+                    "reuse_cache": false
+                }
+            },
+            "result": {
+                "response": "MAPLE",
+                "aux_info": {
+                    "input_len": 6580,
+                    "reuse_len": 0
+                }
+            }
+        },
+        {
+            "query": {
+                "prompt": "$prompt:sm120_reuse_archive_south",
+                "generate_config": {
+                    "max_new_tokens": 16,
+                    "top_k": 1,
+                    "random_seed": 42,
+                    "reuse_cache": false
+                }
+            },
+            "result": {
+                "response": "CEDAR",
+                "aux_info": {
+                    "input_len": 6580,
+                    "reuse_len": 0
+                }
+            }
+        },
+        {
+            "query": {
+                "prompt": "$prompt:sm120_reuse_archive_north",
+                "generate_config": {
+                    "max_new_tokens": 16,
+                    "top_k": 1,
+                    "random_seed": 42,
+                    "reuse_cache": true
+                }
+            },
+            "result": {
+                "response": "MAPLE",
+                "aux_info": {
+                    "input_len": 6580,
+                    "reuse_len": 0
+                }
+            }
+        },
+        {
+            "query": {
+                "prompt": "$prompt:sm120_reuse_archive_north",
+                "generate_config": {
+                    "max_new_tokens": 16,
+                    "top_k": 1,
+                    "random_seed": 42,
+                    "reuse_cache": true
+                }
+            },
+            "result": {
+                "response": "MAPLE",
+                "aux_info": {
+                    "input_len": 6580,
+                    "reuse_len": 6144
+                }
+            }
+        },
+        {
+            "query": {
+                "prompt": "$prompt:sm120_reuse_archive_south",
+                "generate_config": {
+                    "max_new_tokens": 16,
+                    "top_k": 1,
+                    "random_seed": 42,
+                    "reuse_cache": true
+                }
+            },
+            "result": {
+                "response": "CEDAR",
+                "aux_info": {
+                    "input_len": 6580,
+                    "reuse_len": 6144
+                }
+            }
+        },
+        {
+            "query": {
+                "prompt": "$prompt:sm120_reuse_archive_south",
+                "generate_config": {
+                    "max_new_tokens": 16,
+                    "top_k": 1,
+                    "random_seed": 42,
+                    "reuse_cache": true
+                }
+            },
+            "result": {
+                "response": "CEDAR",
+                "aux_info": {
+                    "input_len": 6580,
+                    "reuse_len": 6144
+                }
+            }
+        },
+        {
+            "query": {
+                "prompt": "$prompt:sm120_reuse_archive_north",
+                "generate_config": {
+                    "max_new_tokens": 16,
+                    "top_k": 1,
+                    "random_seed": 42,
+                    "reuse_cache": false
+                }
+            },
+            "result": {
+                "response": "MAPLE",
+                "aux_info": {
+                    "input_len": 6580,
+                    "reuse_len": 0
+                }
             }
         }
     ]

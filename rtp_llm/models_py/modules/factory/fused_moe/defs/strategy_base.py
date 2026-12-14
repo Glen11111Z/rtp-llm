@@ -5,7 +5,7 @@ Defines the unified interface for all MOE strategies.
 
 import logging
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Optional, Type
+from typing import Any, Dict, Optional, Tuple, Type
 
 import torch
 
@@ -41,6 +41,11 @@ class MoeStrategy(ABC):
     # Unnamed extension strategies remain eligible and decide in can_handle(),
     # including for explicit requests that the in-tree registry does not know.
     strategy_name: Optional[str] = None
+    strategy_aliases: Tuple[str, ...] = ()
+
+    @classmethod
+    def matches_strategy_name(cls, requested: str) -> bool:
+        return requested == cls.strategy_name or requested in cls.strategy_aliases
 
     def can_handle(self, config: MoEConfigAdapter) -> bool:
         """Determine whether this strategy can handle the given configuration

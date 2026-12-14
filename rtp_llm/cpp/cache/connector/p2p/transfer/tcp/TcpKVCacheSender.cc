@@ -107,10 +107,11 @@ TcpKVCacheSender::TcpKVCacheSender(const kmonitor::MetricsReporterPtr& metrics_r
     metrics_reporter_(metrics_reporter), cuda_copy_util_(std::make_unique<CudaCopyUtil>()) {}
 
 bool TcpKVCacheSender::init(int                       io_thread_count,
+                            int                       queue_limit,
                             std::chrono::milliseconds channel_idle_ttl,
                             std::uint64_t             sweep_interval_calls) {
     tcp_client_ = std::make_shared<transfer::TcpClient>();
-    if (!tcp_client_->init(io_thread_count, channel_idle_ttl, sweep_interval_calls)) {
+    if (!tcp_client_->init(io_thread_count, queue_limit, channel_idle_ttl, sweep_interval_calls)) {
         RTP_LLM_LOG_WARNING("TcpKVCacheSender: create tcp client failed");
         return false;
     }

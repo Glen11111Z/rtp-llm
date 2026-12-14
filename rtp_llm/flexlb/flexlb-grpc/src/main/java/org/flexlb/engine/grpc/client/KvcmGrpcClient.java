@@ -36,6 +36,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import org.flexlb.kvcm.grpc.StorageType;
+
 
 /**
  * High-level KVCM cache matching client.
@@ -256,16 +258,31 @@ public class KvcmGrpcClient {
             throw new KvcmQueryException("KVCM leader is unavailable");
         }
 
-        GetHostCacheStateRequest request =
-                GetHostCacheStateRequest.newBuilder()
-                        .setTraceId(requestId)
-                        .setInstanceId(namespace)
-                        .setQueryType(queryType)
-                        .addAllBlockCacheKeys(blockCacheKeys)
-                        .addAllMedium(config.getMedium())
-                        .setGlobalKvsHostCount(Math.max(0, config.getGlobalKvsHostCount()))
-                        .setEnableP2P(config.isEnableP2p())
-                        .build();
+        GetHostCacheStateRequest.Builder builder = GetHostCacheStateRequest.newBuilder()
+                .setTraceId(requestId)
+                .setInstanceId(namespace)
+                .setQueryType(queryType)
+                .addAllBlockCacheKeys(blockCacheKeys)
+                .addAllMedium(config.getMedium())
+                .setGlobalKvsHostCount(config.getTopKHostCount());
+        if (config.getTopKHostCount() > 0) {
+            if (config.isEnableP2p()) {
+                builder.setEnableP2P(true);
+            } else {
+                // New KVCM masters read packed StorageType values on tag 8. Legacy masters
+                // read a varint bool there and ignore the length-delimited representation.
+                var filters = org.flexlb.kvcm.grpc.BackendFilters.newBuilder();
+                for (var backend : config.getBackendTypes()) {
+                    filters.addBackendTypes(StorageType.valueOf(backend.name()));
+                }
+                try {
+                    builder.mergeFrom(filters.build().toByteString());
+                } catch (com.google.protobuf.InvalidProtocolBufferException error) {
+                    throw new IllegalStateException("Invalid generated KVCM backend filter", error);
+                }
+            }
+        }
+        GetHostCacheStateRequest request = builder.build();
 
         long startTimeNanos = System.nanoTime();
         int responseBytes = 0;

@@ -8,6 +8,14 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.ConcurrentSkipListMap;
+
+import java.util.Set;
+
+import org.flexlb.util.PriorityNormalizer;
+
+import org.flexlb.balance.delivery.CapacityBoundary;
+
 
 /**
  * Versioned, O(1) notification edge for logical placement capacity.
@@ -68,13 +76,13 @@ public final class PlacementAvailability {
         lastChanged.merge(key, next, Math::max);
         if (key.endpoint() != null) {
             // Exact waiters follow role/address across topology group changes.
-            lastChanged.merge(
-                    PlacementKey.exact(key.role(), null, key.endpoint()), next, Math::max);
+            lastChanged.merge(PlacementKey.exact(key.role(), null, key.endpoint()), next, Math::max);
             lastChanged.merge(new PlacementKey(key.role(), key.group()), next, Math::max);
         }
         if (key.group() != null) {
             lastChanged.merge(PlacementKey.anyGroup(key.role()), next, Math::max);
         }
+        signalGroups(key.role(), key.group(), PriorityNormalizer.NO_PRIORITY);
         Event event = new Event(key, kind);
         // One physical capacity edge produces one callback. The exact key is
         // sufficient for group/role waiters through their relevance match and
@@ -83,7 +91,8 @@ public final class PlacementAvailability {
             try {
                 listener.onAvailabilityChanged(event);
             } catch (Throwable failure) {
-                Logger.warn("Placement availability listener failed", failure);
+                Logger.warn(
+                        "Placement availability listener failed", failure);
             }
         }
     }
@@ -110,5 +119,56 @@ public final class PlacementAvailability {
     @FunctionalInterface
     interface Listener {
         void onAvailabilityChanged(Event event);
+    }
+
+private void signalGroup(PlacementKey key, int victimPriority) {
+        var priorities = dispatchGroups.get(key);
+        if (priorities == null) { return; }
+        var eligible = PriorityNormalizer.hasPriority(victimPriority)
+                ? priorities.tailMap(victimPriority, false) : priorities;
+        eligible.values().forEach(GroupChanges::signal);
+    }
+
+private void signalGroups(RoleType role, String group, int victimPriority) {
+        if (dispatchGroups.isEmpty()) { return; }
+        signalGroup(new PlacementKey(role, group), victimPriority);
+        if (group != null) { signalGroup(PlacementKey.anyGroup(role), victimPriority); }
+    }
+
+public void decodeVictimAvailable(String group, int victimPriority) {
+        if (PriorityNormalizer.hasPriority(victimPriority)) {
+            signalGroups(RoleType.DECODE, group, victimPriority);
+        }
+    }
+
+public CapacityBoundary.Availability observeGroup(RoleType role, String group, int preemptionPriority) {
+        var priorities = dispatchGroups.computeIfAbsent(new PlacementKey(role, group),
+                ignored -> new ConcurrentSkipListMap<>());
+        GroupChanges changes = priorities.computeIfAbsent(preemptionPriority, ignored -> new GroupChanges());
+        long observed = changes.version.get();
+        return new CapacityBoundary.Availability() {
+            @Override public boolean isAvailable() { return changes.version.get() != observed; }
+            @Override public void addListener(Runnable listener) { changes.listeners.add(listener); }
+            @Override public void removeListener(Runnable listener) { changes.listeners.remove(listener); }
+        };
+    }
+
+private final ConcurrentMap<PlacementKey, ConcurrentSkipListMap<Integer, GroupChanges>> dispatchGroups =
+            new ConcurrentHashMap<>();
+
+private static final class GroupChanges {
+        private final AtomicLong version = new AtomicLong();
+        private final Set<Runnable> listeners = ConcurrentHashMap.newKeySet();
+
+        void signal() {
+            version.incrementAndGet();
+            for (Runnable listener : listeners) {
+                try {
+                    listener.run();
+                } catch (Throwable failure) {
+                    Logger.warn("Group capacity listener failed", failure);
+                }
+            }
+        }
     }
 }

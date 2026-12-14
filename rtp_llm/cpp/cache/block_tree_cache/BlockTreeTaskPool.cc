@@ -64,10 +64,18 @@ bool BlockTreeTaskPool::submit(BlockTreeTaskClass               task_class,
         } catch (...) {}
         return true;
     }
-    if (task_class == BlockTreeTaskClass::CAPACITY_CHECK && queued_capacity_check_) {
+    const bool capacity =
+        task_class == BlockTreeTaskClass::CAPACITY_CHECK || task_class == BlockTreeTaskClass::CAPACITY_RESUME;
+    if (capacity && queued_capacity_check_) {
+        if (queued_capacity_resume_ && task_class == BlockTreeTaskClass::CAPACITY_CHECK) {
+            queued_capacity_check_->run.swap(task);
+            queued_capacity_check_->on_timeout.swap(on_timeout);
+            queued_capacity_check_->deadline = deadline;
+            queued_capacity_resume_          = false;
+        }
         return true;
     }
-    if (queue_size_ != 0 && task_class != BlockTreeTaskClass::CAPACITY_CHECK) {
+    if (queue_size_ != 0 && !capacity) {
         const size_t background = background_queue_.size() - (queued_capacity_check_ != nullptr);
         if (load_queue_.size() + background >= queue_size_) {
             return false;
@@ -79,12 +87,50 @@ bool BlockTreeTaskPool::submit(BlockTreeTaskClass               task_class,
 
     auto& queue = task_class == BlockTreeTaskClass::LOAD ? load_queue_ : background_queue_;
     queue.push_back(QueuedTask{std::move(task), std::move(on_timeout), std::move(deadline)});
-    if (task_class == BlockTreeTaskClass::CAPACITY_CHECK) {
-        queued_capacity_check_ = &queue.back();
+    if (capacity) {
+        queued_capacity_check_  = &queue.back();
+        queued_capacity_resume_ = task_class == BlockTreeTaskClass::CAPACITY_RESUME;
     }
     taskStarted();
     queue_cv_.notify_one();
     return true;
+}
+
+void BlockTreeTaskPool::scheduleCapacityWakeup(Clock::time_point when, std::function<void()> check) {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    if (!check || !started_ || shutdown_ || admission_stopped_ || (capacity_wakeup_ && capacity_wakeup_time_ <= when)) {
+        return;
+    }
+    if (!capacity_thread_.joinable()) {
+        capacity_thread_ = std::thread(&BlockTreeTaskPool::capacityWakeupLoop, this);
+    }
+    capacity_wakeup_.swap(check);
+    capacity_wakeup_time_ = when;
+    capacity_cv_.notify_one();
+}
+
+void BlockTreeTaskPool::capacityWakeupLoop() {
+    std::unique_lock<std::mutex> lock(lifecycle_mutex_);
+    while (!admission_stopped_) {
+        if (!capacity_wakeup_) {
+            capacity_cv_.wait(lock);
+            continue;
+        }
+        const auto when = capacity_wakeup_time_;
+        if (Clock::now() < when) {
+            capacity_cv_.wait_until(lock, when);
+            continue;
+        }
+        auto check = std::exchange(capacity_wakeup_, {});
+        taskStarted();
+        lock.unlock();
+        try {
+            check();
+        } catch (...) {}
+        check = {};
+        taskFinished();
+        lock.lock();
+    }
 }
 
 bool BlockTreeTaskPool::submitCompletion(std::function<void()> task) {
@@ -102,8 +148,11 @@ bool BlockTreeTaskPool::submitCompletion(std::function<void()> task) {
 }
 
 void BlockTreeTaskPool::stopAdmission() {
+    std::function<void()>       cancelled;
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     admission_stopped_ = true;
+    capacity_wakeup_.swap(cancelled);
+    capacity_cv_.notify_one();
 }
 
 size_t BlockTreeTaskPool::backgroundLimit() const {
@@ -197,6 +246,7 @@ void BlockTreeTaskPool::shutdown() {
     std::deque<QueuedTask>                    dropped_load;
     std::deque<QueuedTask>                    dropped_background;
     std::deque<std::function<void()>>         dropped_completions;
+    std::function<void()>                     cancelled_wakeup;
     bool                                       was_started   = false;
     size_t                                     dropped_tasks = 0;
     {
@@ -206,6 +256,7 @@ void BlockTreeTaskPool::shutdown() {
         }
         admission_stopped_ = true;
         shutdown_          = true;
+        capacity_wakeup_.swap(cancelled_wakeup);
         dropped_tasks      = normalQueueSizeLocked() + completion_queue_.size();
         dropped_load.swap(load_queue_);
         dropped_background.swap(background_queue_);
@@ -214,12 +265,14 @@ void BlockTreeTaskPool::shutdown() {
         thread_pool = thread_pool_;
         was_started = started_;
         queue_cv_.notify_all();
+        capacity_cv_.notify_one();
     }
 
     // Lease destruction may try to submit follow-up work, which shutdown rejects.
     dropped_load.clear();
     dropped_background.clear();
     dropped_completions.clear();
+    cancelled_wakeup = {};
 
     if (dropped_tasks > 0) {
         const int dropped   = static_cast<int>(dropped_tasks);
@@ -230,6 +283,9 @@ void BlockTreeTaskPool::shutdown() {
         }
     }
 
+    if (capacity_thread_.joinable()) {
+        capacity_thread_.join();
+    }
     if (thread_pool != nullptr && was_started) {
         thread_pool->stop(autil::ThreadPool::STOP_AFTER_QUEUE_EMPTY);
         thread_pool->join();

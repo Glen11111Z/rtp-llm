@@ -18,6 +18,9 @@ class RMSNorm(BaseNorm):
     def __init__(self, weight: torch.Tensor, eps: float = 1e-6):
         super().__init__(weight, eps)
 
+    def forward_allow_inplace(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self(hidden_states, output=hidden_states)
+
     def forward(
         self, hidden_states: torch.Tensor, output: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
@@ -131,6 +134,8 @@ class FusedQKRMSNorm(nn.Module):
 
 
 class AddBiasResLayerNorm(BaseAddBiasResLayerNorm):
+    supports_quantized_output = True
+
     def __init__(self, weight: torch.Tensor, beta: torch.Tensor, eps: float = 1e-6):
         super().__init__(weight, beta, eps)
 

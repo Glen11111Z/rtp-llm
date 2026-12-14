@@ -30,7 +30,11 @@ public sealed interface PrefillActiveIndex extends Iterable<ScheduledRequest>
     }
 
     static PrefillActiveIndex ordered(int initialCapacity, Comparator<ScheduledRequest> ordering) {
-        return new Ordered(initialCapacity, ordering);
+        return ordered(initialCapacity, ordering, null);
+    }
+
+    static PrefillActiveIndex ordered(int initialCapacity, Comparator<ScheduledRequest> ordering, Runnable decodeCapacityChanged) {
+        return new Ordered(initialCapacity, ordering, decodeCapacityChanged);
     }
 
     boolean add(ScheduledRequest item);
@@ -58,11 +62,16 @@ public sealed interface PrefillActiveIndex extends Iterable<ScheduledRequest>
     final class Capture {
         private static final Capture EMPTY = new Capture(List.of());
         private final List<Entry> entries;
+        private final Object projectionLock = new Object();
         private volatile List<ScheduledRequest> items;
         private volatile List<GroupPlanner.Item> projectedItems;
 
         private Capture(Collection<Entry> entries) {
             this.entries = List.copyOf(entries);
+        }
+
+        public boolean isEmpty() {
+            return entries.isEmpty();
         }
 
         public List<ScheduledRequest> items() {
@@ -87,7 +96,8 @@ public sealed interface PrefillActiveIndex extends Iterable<ScheduledRequest>
             if (result != null) {
                 return result;
             }
-            synchronized (this) {
+            // Queue readers may build items() under the queue lock while projection is in progress.
+            synchronized (projectionLock) {
                 if (projectedItems == null) {
                     List<GroupPlanner.Item> resultItems = new ArrayList<>(entries.size());
                     for (Entry entry : entries) {
@@ -106,9 +116,11 @@ public sealed interface PrefillActiveIndex extends Iterable<ScheduledRequest>
     final class Entry {
         private final ScheduledRequest request;
         private final long sequence;
+        private final DecodeEndpoint subscribedDecode;
         private volatile GroupPlanner.Item projectedItem;
 
-        private Entry(ScheduledRequest request, long sequence) {
+        private Entry(ScheduledRequest request, long sequence, DecodeEndpoint subscribedDecode) {
+            this.subscribedDecode = subscribedDecode;
             this.request = request;
             this.sequence = sequence;
         }
@@ -205,8 +217,14 @@ public sealed interface PrefillActiveIndex extends Iterable<ScheduledRequest>
         private long nextSequence;
         private Capture capture;
 
-        private Ordered(int initialCapacity, Comparator<ScheduledRequest> ordering) {
+        private final Runnable decodeCapacityChanged;
+        // One subscription per distinct Decode, not one callback per request.
+        private final IdentityHashMap<DecodeEndpoint, int[]> decodeReferences = new IdentityHashMap<>();
+
+        private Ordered(int initialCapacity, Comparator<ScheduledRequest> ordering, Runnable decodeCapacityChanged) {
+
             Objects.requireNonNull(ordering, "ordering");
+            this.decodeCapacityChanged = decodeCapacityChanged;
             identities = new IdentityHashMap<>(initialCapacity);
             queue =
                     new TreeSet<>(
@@ -225,10 +243,19 @@ public sealed interface PrefillActiveIndex extends Iterable<ScheduledRequest>
             if (identities.containsKey(item)) {
                 return false;
             }
-            Entry entry = new Entry(item, nextSequence++);
+            Entry entry = new Entry(item, nextSequence++, decodeCapacityChanged == null ? null : item.decodeEp());
             queue.add(entry);
             identities.put(item, entry);
             priorityCounts[item.priority()]++;
+            if (entry.subscribedDecode != null) {
+                int[] references = decodeReferences.get(entry.subscribedDecode);
+                if (references == null) {
+                    references = new int[1];
+                    decodeReferences.put(entry.subscribedDecode, references);
+                    entry.subscribedDecode.addEngineDispatchCapacityListener(decodeCapacityChanged);
+                }
+                references[0]++;
+            }
             capture = null;
             return true;
         }
@@ -242,6 +269,13 @@ public sealed interface PrefillActiveIndex extends Iterable<ScheduledRequest>
             queue.remove(entry);
             identities.remove(item);
             priorityCounts[item.priority()]--;
+            if (entry.subscribedDecode != null) {
+                int[] references = decodeReferences.get(entry.subscribedDecode);
+                if (--references[0] == 0) {
+                    decodeReferences.remove(entry.subscribedDecode);
+                    entry.subscribedDecode.removeEngineDispatchCapacityListener(decodeCapacityChanged);
+                }
+            }
             capture = null;
             return true;
         }
@@ -273,6 +307,12 @@ public sealed interface PrefillActiveIndex extends Iterable<ScheduledRequest>
 
         @Override
         public void clear() {
+            if (decodeCapacityChanged != null) {
+                for (DecodeEndpoint endpoint : decodeReferences.keySet()) {
+                    endpoint.removeEngineDispatchCapacityListener(decodeCapacityChanged);
+                }
+                decodeReferences.clear();
+            }
             Arrays.fill(priorityCounts, 0);
             queue.clear();
             identities.clear();

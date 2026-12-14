@@ -150,6 +150,39 @@ class CacheMatchConfigurationTest {
         assertEquals(CacheMatchMode.KVCM, configuration.getConfiguredMode());
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void hotReloadsRemoteKvsEnabled() {
+        ModelMetaConfig modelMeta = mock(ModelMetaConfig.class);
+        when(modelMeta.getServiceRoutes()).thenReturn(List.of());
+
+        FlexlbConfig initial = new FlexlbConfig();
+        LocalGlobalCacheMatchingConfig localGlobalInitial = new LocalGlobalCacheMatchingConfig();
+        localGlobalInitial.setRemoteKvsEnabled(true);
+        initial.setCacheMatching(localGlobalInitial);
+
+        ConfigService configService = mock(ConfigService.class);
+        when(configService.loadBalanceConfig()).thenReturn(initial);
+
+        CacheMatchConfiguration cacheConfig =
+                new CacheMatchConfiguration(modelMeta, configService);
+        assertTrue(cacheConfig.isRemoteKvsEnabled());
+
+        ArgumentCaptor<Consumer<FlexlbConfig>> listenerCaptor =
+                ArgumentCaptor.forClass(Consumer.class);
+        verify(configService).addUpdateListener(listenerCaptor.capture());
+
+        FlexlbConfig updated = new FlexlbConfig();
+        LocalGlobalCacheMatchingConfig localGlobalUpdated = new LocalGlobalCacheMatchingConfig();
+        localGlobalUpdated.setRemoteKvsEnabled(false);
+        updated.setCacheMatching(localGlobalUpdated);
+        listenerCaptor.getValue().accept(updated);
+
+        assertFalse(
+                cacheConfig.isRemoteKvsEnabled(),
+                "CacheMatchConfiguration must reflect hot-reloaded remoteKvsEnabled changes");
+    }
+
     private FlexlbConfig kvcmConfig(boolean autoSwitch) {
         KvcmCacheMatchingConfig kvcm = new KvcmCacheMatchingConfig();
         kvcm.getLocalStandby().setAutoSwitch(autoSwitch);

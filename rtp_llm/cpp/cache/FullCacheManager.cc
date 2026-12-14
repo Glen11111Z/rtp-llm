@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/cache/FullCacheManager.h"
+#include <algorithm>
 #include "rtp_llm/cpp/utils/Logger.h"
 
 namespace rtp_llm {
@@ -94,7 +95,12 @@ bool FullCacheManager::malloc(BlockIds&            block_ids,
         }
     }
 
-    auto result = block_pool_->malloc(static_cast<size_t>(need_blocks_num));
+    const auto last = std::find_if(
+        existing_blocks.rbegin(), existing_blocks.rend(), [](BlockIdxType block) { return !isNullBlockIdx(block); });
+    const BlockIdxType last_block     = last == existing_blocks.rend() ? 0 : *last;
+    const size_t       request_blocks = static_cast<size_t>(needBlocksNum(std::max(seq_len, 0), 0, 0));
+    auto               result         = block_pool_->mallocForSequence(
+        static_cast<size_t>(need_blocks_num), request_blocks, last_block, hbm_share_denominator_);
     if (!result.has_value() || result->size() != static_cast<size_t>(need_blocks_num)) {
         return false;
     }

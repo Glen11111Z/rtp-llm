@@ -1,32 +1,109 @@
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test")
+load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
+
 py_test_deps = [
     "//rtp_llm/models_py/standalone:py_standalone_testlib",
 ]
 
+k31_review_test_deps = py_test_deps + [
+    "//rtp_llm:models",
+    "//rtp_llm:testlib",
+    "//rtp_llm/models_py:models",
+]
+
 py_test(
-    name = "dynamic_decode_gate_test",
-    srcs = ["dynamic_decode_gate_test.py"],
-    deps = py_test_deps,
+    name = "kimi_k3_startup_integration_test",
+    srcs = ["kimi_k3_startup_integration_test.py"],
+    deps = k31_review_test_deps,
     env = {"GPU_COUNT": "1"},
-    tags = ["H20_CU13"],
-    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
+    tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "kimi_k31_review_regression_test",
+    srcs = ["kimi_k31_review_regression_test.py"],
+    deps = k31_review_test_deps,
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
+    tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "kimi_k31_norm_contract_test",
+    srcs = ["kimi_k31_norm_contract_test.py"],
+    deps = k31_review_test_deps,
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
+    tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "kimi_k31_device_input_test",
+    srcs = ["kimi_k31_device_input_test.py"],
+    deps = k31_review_test_deps,
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
+    tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "kimi_k31_capacity_contract_test",
+    srcs = ["kimi_k31_capacity_contract_test.py"],
+    deps = k31_review_test_deps,
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
+    tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "kimi_k31_cpu_weight_conversion_test",
+    srcs = ["kimi_k31_cpu_weight_conversion_test.py"],
+    deps = k31_review_test_deps,
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
+    tags = ["SM103_CU13"],
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
+    name = "kimi_k31_prefill_layout_test",
+    srcs = ["kimi_k31_prefill_layout_test.py"],
+    deps = k31_review_test_deps,
+    env = {"GPU_COUNT": "2"},
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "2"},
+    tags = ["L20_CU13", "multi_device"],
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+# Dynamic decode gate + scheduler contract tests (GateRecorder allocates a CUDA
+# buffer and queries get_sm(), so this merged target needs 1 H20 GPU).
+models_py_merged_test(
+    name = "dynamic_decode_h20_test",
+    srcs = [
+        "dynamic_decode_gate_test.py",
+        "dynamic_decode_scheduler_test.py",
+    ],
+    gpu = "H20_CU13",
+    gpus = 1,
+    testlib = "//rtp_llm/models_py/standalone:py_standalone_testlib",
     target_compatible_with = select({
         "@//:using_cu12_9_or_13_x86": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
 )
 
-py_test(
+test_suite(
+    name = "dynamic_decode_gate_test",
+    tests = [":dynamic_decode_h20_test"],
+    visibility = ["//visibility:public"],
+)
+
+test_suite(
     name = "dynamic_decode_scheduler_test",
-    srcs = ["dynamic_decode_scheduler_test.py"],
-    main = "dynamic_decode_scheduler_test.py",
-    deps = py_test_deps,
-    env = {"GPU_COUNT": "1"},
-    tags = ["H20_CU13"],
-    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
-    target_compatible_with = select({
-        "@//:using_cu12_9_or_13_x86": [],
-        "//conditions:default": ["@platforms//:incompatible"],
-    }),
+    tests = [":dynamic_decode_h20_test"],
+    visibility = ["//visibility:public"],
 )
 
 py_test(
@@ -43,23 +120,79 @@ py_test(
     },
 )
 
+models_py_merged_test(
+    name = "model_desc_qwen_l20_test",
+    srcs = [
+        "qwen_gdn_graph_replay_test.py",
+        "qwen3_next_moe_test.py",
+        "qwen3_next_qkvz_ba_fusion_test.py",
+        "pp_stage_construction_test.py",
+        "embedding_lookup_op_test.py",
+    ],
+    data = ["//rtp_llm/cpp/cuda_graph/tests:test_cuda_graph_runner"],
+    gpu = "L20_CU13",
+    testlib = "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    deps = [
+        "//rtp_llm:config",
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py:models",
+        "//rtp_llm/models_py:modules",
+    ],
+)
+
 py_test(
-    name = "qwen_gdn_graph_replay_test",
+    name = "qwen_gdn_graph_replay_test_arm",
     srcs = ["qwen_gdn_graph_replay_test.py"],
     main = "qwen_gdn_graph_replay_test.py",
     data = ["//rtp_llm/cpp/cuda_graph/tests:test_cuda_graph_runner"],
     deps = py_test_deps,
     env = {"GPU_COUNT": "1"},
     exec_properties = {
-        "gpu": "L20_CU13",
+        "gpu": "SM100_ARM_CU13",
         "gpu_count": "1",
     },
-    tags = ["L20_CU13"],
+    tags = ["SM100_ARM_CU13"],
+    target_compatible_with = select({
+        "@//:using_cuda13_arm": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+models_py_merged_test(
+    name = "model_desc_routing_glm_l20_test",
+    srcs = [
+        "attention_input_routing_test.py",
+        "forward_post_layers_test.py",
+        "generic_moe_allreduce_test.py",
+        "glm5_fmha_dispatch_test.py",
+        "glm5_mtp_indexer_state_test.py",
+    ],
+    gpu = "L20_CU13",
+    testlib = "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    deps = [
+        "//rtp_llm:config",
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py:models",
+        "//rtp_llm/models_py:modules",
+    ],
+)
+
+test_suite(
+    name = "qwen_gdn_graph_replay_test",
+    tests = [":model_desc_qwen_l20_test"],
+    visibility = ["//visibility:public"],
+)
+
+test_suite(
+    name = "qwen3_next_moe_test",
+    tests = [":model_desc_qwen_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
 py_test(
-    name = "qwen3_next_moe_test",
+    name = "qwen3_next_moe_test_arm",
     srcs = ["qwen3_next_moe_test.py"],
+    main = "qwen3_next_moe_test.py",
     deps = py_test_deps + [
         "//rtp_llm:config",
         "//rtp_llm:testlib",
@@ -67,10 +200,14 @@ py_test(
     ],
     env = {"GPU_COUNT": "1"},
     exec_properties = {
-        "gpu": "L20_CU13",
+        "gpu": "SM100_ARM_CU13",
         "gpu_count": "1",
     },
-    tags = ["L20_CU13"],
+    tags = ["SM100_ARM_CU13"],
+    target_compatible_with = select({
+        "@//:using_cuda13_arm": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 py_test(
@@ -82,28 +219,17 @@ py_test(
         "//rtp_llm:config",
     ],
     env = {"GPU_COUNT": "1"},
-    tags = ["H20_CU13"],
-    exec_properties = {
-        "gpu": "H20_CU13",
-        "gpu_count": "1",
-    },
-)
-
-py_test(
-    name = "generic_moe_allreduce_test",
-    srcs = ["generic_moe_allreduce_test.py"],
-    deps = py_test_deps + [
-        "//rtp_llm:config",
-        "//rtp_llm/models_py:models",
-    ],
-    env = {"GPU_COUNT": "1"},
+    tags = ["L20_CU13"],
     exec_properties = {
         "gpu": "L20_CU13",
         "gpu_count": "1",
     },
-    # CPU-only contract test (mocks + CPU tensors); needs an accelerator image
-    # solely to import librtp_compute_ops, so any CUDA worker works — no H20 pin.
-    tags = ["L20_CU13"],
+)
+
+test_suite(
+    name = "generic_moe_allreduce_test",
+    tests = [":model_desc_routing_glm_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
 py_test(
@@ -122,41 +248,16 @@ py_test(
     },
 )
 
-py_test(
+test_suite(
     name = "attention_input_routing_test",
-    srcs = ["attention_input_routing_test.py"],
-    deps = [
-        "//rtp_llm/models_py/standalone:py_standalone_testlib",
-    ],
-    env = {"GPU_COUNT": "1"},
-    exec_properties = {
-        "gpu": "L20_CU13",
-        "gpu_count": "1",
-    },
-    # Mock-based routing test on CPU tensors; needs only a generic CUDA worker
-    # (librtp_compute_ops import), not an H20.
-    tags = ["L20_CU13"],
+    tests = [":model_desc_routing_glm_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
-py_test(
+test_suite(
     name = "qwen3_next_qkvz_ba_fusion_test",
-    srcs = ["qwen3_next_qkvz_ba_fusion_test.py"],
-    deps = [
-        "//rtp_llm/models_py/standalone:py_standalone_testlib",
-    ],
-    env = {"GPU_COUNT": "1"},
-    tags = ["H20_CU13"],
-    # Back on H20 after measuring on sm86: test_fused_slice_equals_separate_gemms
-    # mismatches 282 of 4096 elements, greatest abs diff 0.25 against atol=1e-2.
-    # Byte-identical across two sm86 runs, and it passes on H20. This is a plain
-    # bf16 x @ w GEMM -- the tolerance was tuned for the sm90/hipBLASLt tiling
-    # (see the test's own comment) and the sm86 cuBLAS kernel accumulates in a
-    # different order. Staying on H20 by decision: loosening an exact-output check
-    # to relocate a test trades real coverage for a scheduling preference.
-    exec_properties = {
-        "gpu": "H20_CU13",
-        "gpu_count": "1",
-    },
+    tests = [":model_desc_qwen_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
 py_test(
@@ -192,15 +293,10 @@ alias(
     actual = "//rtp_llm/models_py/model_desc/test/qwen4_exp:mtp_test",
 )
 
-py_test(
+test_suite(
     name = "pp_stage_construction_test",
-    srcs = ["pp_stage_construction_test.py"],
-    deps = [
-        "//rtp_llm/models_py/standalone:py_standalone_testlib",
-    ],
-    env = {"GPU_COUNT": "1"},
-    tags = ["H20_CU13"],
-    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+    tests = [":model_desc_qwen_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
 py_test(
@@ -210,20 +306,16 @@ py_test(
     deps = ["//rtp_llm:torch"],
 )
 
-py_test(
+test_suite(
     name = "glm5_fmha_dispatch_test",
-    tags = ["L20_CU13"],
-    exec_properties = {"gpu": "L20_CU13"},
-    srcs = ["glm5_fmha_dispatch_test.py"],
-    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:modules"],
+    tests = [":model_desc_routing_glm_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
-py_test(
+test_suite(
     name = "glm5_mtp_indexer_state_test",
-    tags = ["L20_CU13"],
-    exec_properties = {"gpu": "L20_CU13"},
-    srcs = ["glm5_mtp_indexer_state_test.py"],
-    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:modules"],
+    tests = [":model_desc_routing_glm_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
 # Keep the broader Bert model integration suite on H20. The focused operator
@@ -238,12 +330,72 @@ py_test(
     exec_properties = {'gpu': 'H20_CU13', 'gpu_count': '1'},
 )
 
-py_test(
+test_suite(
     name = "embedding_lookup_op_cuda_test",
-    srcs = ["embedding_lookup_op_test.py"],
-    main = "embedding_lookup_op_test.py",
-    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    tests = [":model_desc_qwen_l20_test"],
+    visibility = ["//visibility:public"],
+)
+
+test_suite(
+    name = "forward_post_layers_test",
+    tests = [":model_desc_routing_glm_l20_test"],
+    visibility = ["//visibility:public"],
+)
+
+py_test(
+    name = "kimi_k3_fp8_attn_res_test",
+    srcs = ["kimi_k3_fp8_attn_res_test.py"],
+    deps = py_test_deps + [
+        "//rtp_llm:models",
+        "//rtp_llm/models_py:models",
+    ],
     env = {"GPU_COUNT": "1"},
-    tags = ["H20_CU13"],
-    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "kimi_k3_mtp_local_projection_test",
+    srcs = ["kimi_k3_mtp_local_projection_test.py"],
+    deps = py_test_deps + [
+        "//rtp_llm:async_model",
+        "//rtp_llm:models",
+        "//rtp_llm/models_py:models",
+    ],
+    env = {"GPU_COUNT": "1"},
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "kimi_k3_multimodal_embedding_test",
+    srcs = ["kimi_k3_multimodal_embedding_test.py"],
+    deps = py_test_deps + [
+        "//rtp_llm:async_model",
+        "//rtp_llm:models",
+        "//rtp_llm/models_py:models",
+    ],
+    env = {"GPU_COUNT": "1"},
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
+    tags = ["L20_CU13"],
+)
+
+cuda13_sm100_py_test(
+    name = "kimi_k31_mega_query_cp_integration_test",
+    srcs = ["kimi_k31_mega_query_cp_integration_test.py"],
+    deps = k31_review_test_deps,
+    gpu_count = 2,
+    tags = ["multi_device"],
+    timeout = "long",
+)
+
+test_suite(
+    name = "kimi_k31_cuda13_x86_unit",
+    tests = [
+        ":kimi_k31_mega_query_cp_integration_test_x86",
+        ":kimi_k31_prefill_layout_test",
+        "//rtp_llm/models_py/modules/kimi_k3/test:k31_verify_all_gather_test",
+        "//rtp_llm/models_py/triton_kernels/moe/test:test_k31_decode_topk",
+    ],
+    visibility = ["//visibility:public"],
 )

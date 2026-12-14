@@ -4,12 +4,11 @@ import org.flexlb.balance.PlacementResult;
 import org.flexlb.balance.delivery.DeliveryStrategy;
 import org.flexlb.balance.scheduler.EndpointEventProjector;
 import org.flexlb.balance.strategy.CostBasedPrefillStrategy;
-import org.flexlb.balance.strategy.SelectedRole;
-import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.dao.master.WorkerStatusResponse;
 import org.flexlb.dao.route.RoleType;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
@@ -30,24 +29,30 @@ import static org.mockito.Mockito.mock;
 class PrefillAdmissionFailurePerformanceTest {
     @Test
     void unchangedFleetDoesNotAllocatePerWorker() throws Throwable {
-        var classify =
+        var lookup =
                 MethodHandles.privateLookupIn(
-                                CostBasedPrefillStrategy.class, MethodHandles.lookup())
-                        .findStatic(
-                                CostBasedPrefillStrategy.class,
-                                "classifyAdmissionFailure",
-                                MethodType.methodType(
-                                        PlacementResult.class,
-                                        List.class,
-                                        int.class,
-                                        RoleType.class,
-                                        String.class));
+                        CostBasedPrefillStrategy.class, MethodHandles.lookup());
+        var discoveryType =
+                lookup.findClass(CostBasedPrefillStrategy.class.getName() + "$EndpointDiscovery");
+        var newDiscovery =
+                lookup.findConstructor(
+                        discoveryType,
+                        MethodType.methodType(void.class, List.class, List.class, int.class));
+        var classify =
+                lookup.findStatic(
+                        CostBasedPrefillStrategy.class,
+                        "classifyAdmissionFailure",
+                        MethodType.methodType(
+                                PlacementResult.class,
+                                discoveryType,
+                                int.class,
+                                RoleType.class,
+                                String.class));
         var bean = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
         assertTrue(bean.isThreadAllocatedMemorySupported());
         bean.setThreadAllocatedMemoryEnabled(true);
         long threadId = Thread.currentThread().threadId();
-        FlexlbConfig config = new FlexlbConfig();
-        config.setDispatcher(DispatcherConfig.nonBatch());
+        FlexlbConfig config = PriorityQueueFixture.create();
         config.getDispatcher().setMaxInflightPerPrefillWorker(1);
         var delivery = mock(DeliveryStrategy.class);
         var events = mock(EndpointEventProjector.class);
@@ -67,21 +72,23 @@ class PrefillAdmissionFailurePerformanceTest {
                 directory.add(
                         new EndpointRegistry.PrefillRoutingEntry(status.getIpPort(), endpoint));
             }
-            directory = List.copyOf(directory);
-            PlacementResult<SelectedRole, RoleType> result = null;
+            // The stable directory has no eligible workers. Keep discovery outside the measured
+            // loop.
+            var classifyFleet =
+                    classify.bindTo(
+                            newDiscovery.invoke(List.copyOf(directory), List.of(), workerCount));
+            PlacementResult<?, ?> result = null;
             for (int i = 0; i < 10_000; i++) {
                 result =
-                        (PlacementResult<SelectedRole, RoleType>)
-                                classify.invokeExact(
-                                        directory, 50, RoleType.PREFILL, (String) null);
+                        (PlacementResult<?, ?>)
+                                classifyFleet.invokeExact(50, RoleType.PREFILL, (String) null);
             }
             long before = bean.getThreadAllocatedBytes(threadId);
             long started = System.nanoTime();
             for (int i = 0; i < 10_000; i++) {
                 result =
-                        (PlacementResult<SelectedRole, RoleType>)
-                                classify.invokeExact(
-                                        directory, 50, RoleType.PREFILL, (String) null);
+                        (PlacementResult<?, ?>)
+                                classifyFleet.invokeExact(50, RoleType.PREFILL, (String) null);
             }
             long nsPerFailure = (System.nanoTime() - started) / 10_000;
             long bytesPerFailure = (bean.getThreadAllocatedBytes(threadId) - before) / 10_000;

@@ -26,7 +26,6 @@ public:
                             const std::shared_ptr<KVCacheManager>& cache_manager,
                             bool                                   warm_up                = false,
                             bool                                   is_propose             = false,
-                            int                                    propose_model_index    = 0,
                             std::function<void()>                  profile_step_start     = nullptr,
                             std::function<void()>                  profile_step_finish    = nullptr,
                             bool                                   allow_cuda_graph       = true,
@@ -61,13 +60,10 @@ public:
 protected:
     // Stream-async dispatch gate. Reuses the same env var as MtpExecutor so a
     // single launcher knob (`RTP_LLM_STREAM_ASYNC=1`) flips both paths.
-    // Default off — production behaviour unchanged unless explicitly enabled.
+    // Default off — when enabled, automatically skips the front-loaded
+    // broad sync and joins only at the narrow pre-sampler boundary (or before
+    // host-fallback gather).
     bool useStreamAsync() const;
-
-    // Skip the front-loaded previous-worker sync when DROP_BROAD_SYNC=1.
-    // Host stream state may still be mutating; eligible decode streams use
-    // one published token/length epoch through grouping and model gather.
-    bool useDropBroadSync() const;
 
     // Stream-async dispatch. Records sampler_event on the main stream after
     // sampler_->forward, then forks the bookkeeping worker to wait on the
@@ -83,13 +79,12 @@ protected:
     void publishNormalDeviceState(const StreamGroups& stream_groups, const SamplerOutput& sampler_output);
     void prepareGrpcNormalDeviceState(const std::list<GenerateStreamPtr>& streams);
 
-    // Env-gated path that moves metadata tensors to CUDA before tpSyncModelInputs.
-    // This routes them through one GPU packed-buffer broadcast instead of CPU
-    // execBroadcastCpu plus per-rank unpack/copy work.
+    // Device-input path (always enabled when CUDA/ROCm is available) moves
+    // decode/mixed-batch metadata tensors to CUDA before tpSyncModelInputs so
+    // broadcasts use one GPU packed-buffer path instead of CPU execBroadcastCpu,
+    // while keeping pure prefill host-resident for CP/cache-store/CUDA graph.
     bool useDeviceInput() const;
-    bool checkDeviceInput() const;
     void ensureModelInputsOnCuda(GptModelInputs& model_input, const char* tag);
-    void checkModelInputsOnCuda(const GptModelInputs& model_input, const char* tag) const;
 
 private:
     std::unique_ptr<ModelBase>                                               model_;
@@ -99,6 +94,7 @@ private:
     std::shared_ptr<ModelInputsLogger>                                       model_inputs_logger_;
     bool                                                                     warm_up_;
     bool                                                                     accuracy_check_mode_;
+    torch::Tensor                                                            output_vocab_ids_gpu_;
     bool                                                                     use_all_gather_;
     kmonitor::MetricsReporterPtr                                             metrics_reporter_ = nullptr;
     MetricsLoopReporter<RtpLLMTokenPSMetrics, RtpLLMTokenPSMetricsCollector> tps_reporter_;
@@ -106,7 +102,6 @@ private:
     bool enable_detail_log_       = false;
 
     bool                  is_propose_          = false;
-    int                   propose_model_index_ = 0;
     int                   tp_rank_             = 0;
     ParallelismConfig     parallelism_config_;
     RoleType              role_type_ = RoleType::PDFUSION;

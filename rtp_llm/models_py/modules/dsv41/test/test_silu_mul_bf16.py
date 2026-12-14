@@ -279,7 +279,19 @@ class SiluMulGroup32QuantEquivTest(unittest.TestCase):
         for mode in ("legacy", "v2"):
             for clamp in (0.0, 10.0):
                 with self.subTest(mode=mode, clamp=clamp):
-                    self.check(gate_up, clamp, mode)
+                    actual = self.check(gate_up, clamp, mode)
+                    if clamp == 0.0:
+                        scales = actual[1].clone(
+                            memory_format=torch.contiguous_format
+                        )
+                        codes = scales.view(torch.uint8)[:, :8]
+                        # +inf (group 1) and bf16.max^2 overflow (group 7) must
+                        # produce deterministic UE8M0 0xFF (255) without UB.
+                        self.assertTrue(bool((codes[:, 1] == 255).all()))
+                        self.assertTrue(bool((codes[:, 7] == 255).all()))
+                        if mode == "legacy":
+                            for idx in (0, 2, 3, 4):
+                                self.assertTrue(bool((codes[:, idx] == 94).all()))
 
     def test_bf16_only_buffers_empty_input_and_contiguous_slices(self):
         gate_up = torch.ones(3, 4608, device="cuda", dtype=torch.bfloat16)
@@ -438,6 +450,49 @@ class SiluMulGroup32QuantEquivTest(unittest.TestCase):
                 gate_up[:, 2304:].mul_(sign)
                 graph.replay()
                 self.assert_exact(actual, self.fp32_quant_reference(gate_up, 10), 2304)
+
+
+class LegacyUe8m0BitcastExponentTest(unittest.TestCase):
+    """CPU-runnable equivalence checks for legacy UE8M0 bitcast exponent extraction."""
+
+    @staticmethod
+    def _bitcast_ue8m0_code(amax: torch.Tensor) -> torch.Tensor:
+        raw = torch.clamp(amax / 448.0, min=1.0e-10)
+        scale = torch.exp2(torch.ceil(torch.log2(raw)))
+        return (scale.view(torch.int32) >> 23) & 0xFF
+
+    def test_finite_zero_subnormal_and_inf_codes(self):
+        # Every representable finite legacy exponent e in [-33, 127] matches
+        # exact log2(scale) + 127 without float->int conversion UB.
+        exps = torch.arange(-33, 128, dtype=torch.float32)
+        finite_scales = torch.exp2(exps)
+        actual_finite = (finite_scales.view(torch.int32) >> 23) & 0xFF
+        expected_finite = exps.to(torch.int32) + 127
+        self.assertTrue(torch.equal(actual_finite, expected_finite))
+
+        # Edge amax values: zero, subnormal, tiny, floor, unit, large finite,
+        # float32 max, and +inf.
+        edge_amax = torch.tensor(
+            [
+                0.0,
+                2.0**-149,
+                2.0**-126,
+                1.0e-10 * 448.0,
+                448.0,
+                448.0 * 2.0**100,
+                torch.finfo(torch.float32).max,
+                float("inf"),
+            ],
+            dtype=torch.float32,
+        )
+        codes = self._bitcast_ue8m0_code(edge_amax)
+        self.assertEqual(codes.tolist(), [94, 94, 94, 94, 127, 227, 247, 255])
+
+        # Also verify raw > 2**127 overflows exp2(ceil(log2(raw))) to +inf -> 255.
+        overflow_raw = torch.tensor([2.0**127, 1.5 * 2.0**127], dtype=torch.float32)
+        overflow_scale = torch.exp2(torch.ceil(torch.log2(overflow_raw)))
+        overflow_codes = (overflow_scale.view(torch.int32) >> 23) & 0xFF
+        self.assertEqual(overflow_codes.tolist(), [254, 255])
 
 
 if __name__ == "__main__":

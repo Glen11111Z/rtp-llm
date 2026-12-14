@@ -2,7 +2,6 @@ package org.flexlb.balance.scheduler;
 
 import org.flexlb.balance.endpoint.DecodeEndpoint;
 import org.flexlb.balance.endpoint.PrefillEndpoint;
-import org.flexlb.balance.endpoint.PrefillState;
 import org.flexlb.balance.prediction.DecodeCostFormula;
 import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
@@ -14,7 +13,18 @@ import org.flexlb.util.Prioritized;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
+import org.flexlb.dao.route.RoleType;
+
+import org.flexlb.config.VictimStage;
+
+import org.flexlb.balance.strategy.PrefillTokenWorkload;
+
+import org.flexlb.balance.strategy.DecodeSelector;
+
+import org.flexlb.balance.delivery.RouteDispatchTiming;
+
+import org.flexlb.balance.delivery.CapacityBoundary;
+
 
 /**
  * A single inference request queued for a priority scheduling decision.
@@ -36,23 +46,19 @@ public final class ScheduledRequest implements Prioritized {
     private final Response routeResponse;
     private final ServerStatus prefill;
     private final PrefillEndpoint prefillEp;
-    private final DecodeBinding decodeBinding;
+    private volatile DecodeBinding decodeBinding;
 
     private final long enqueuedAtMs;
     private final long enqueueSequence;
     private final long expiresAtMs;
     private final long hitCache;
     private final int maxInflightBatchesPerPrefillWorker;
-    private final boolean routeDelivery;
 
     /**
-     * Publish-time ownership for NON_BATCH and BATCH client-route fallback. It has exactly one downstream owner:
+     * Delivery-time ownership for NON_BATCH and BATCH client-route fallback. It has exactly one downstream owner:
      * this ACTIVE item until RouteDeliveryStrategy takes it, then the route
      * transaction. ACTIVE terminal paths take and close the same capability.
      */
-    private final AtomicReference<PrefillState.RouteReservation> publishedRouteReservation =
-            new AtomicReference<>();
-
     public ScheduledRequest(
             BalanceContext ctx,
             CompletableFuture<Response> future,
@@ -87,40 +93,21 @@ public final class ScheduledRequest implements Prioritized {
             DecodeEndpoint.ReservationHandle decodeReservation,
             long enqueuedAtMs,
             DecodeBinding frozenDecode) {
-        this.ctx = Objects.requireNonNull(ctx, "ctx");
-        this.future = future;
-        this.routeResponse = routeResponse;
-        this.prefill = prefill;
-        this.prefillEp = prefillEp;
-        this.decodeBinding = frozenDecode.bind(decode, decodeEp, decodeReservation);
-        if (ctx.getWorkerEnqueueSequence() == 0L) {
-            ctx.setFirstWorkerEnqueueTime(enqueuedAtMs);
-            ctx.setWorkerEnqueueSequence(ENQUEUE_SEQUENCE.incrementAndGet());
-        }
-        this.enqueuedAtMs = ctx.getFirstWorkerEnqueueTime();
-        this.enqueueSequence = ctx.getWorkerEnqueueSequence();
-        this.expiresAtMs = ctx.getRequestExpiresAtMs();
-        this.hitCache = hitCacheOf(prefill);
-        FlexlbConfig schedulingConfig =
-                Objects.requireNonNull(ctx.getConfig(), "request scheduling config");
-        this.routeDelivery =
-                schedulingConfig.getDispatcher().getType() == DispatcherConfig.Type.NON_BATCH
-                        || BatchDeliveryStrategy.requiresClientRoute(ctx);
-        this.maxInflightBatchesPerPrefillWorker =
-                routeDelivery
-                        ? 0
-                        : schedulingConfig.getDispatcher().getMaxInflightPerPrefillWorker();
+        this(ctx, future, routeResponse, prefill, decode, prefillEp, decodeEp, decodeReservation, enqueuedAtMs, frozenDecode, null);
     }
 
     /** O(1) wire-size bound; grouping must not parse or copy GenerateInput payloads. */
     public long batchPayloadSizeUpperBound() {
         var input = ctx().getGenerateInputPb();
+        // A queued PD request can be grouped before its Decode address is known.
+        // Reserve space for a full-length DNS host (also covers IP literals).
+        long decodeAddressBytes = decodeBinding().isDeferred()
+                ? 64L + 255L : roleAddressSizeUpperBound(decode());
         // Input/external-input/DP-slot envelopes, priority and config length growth.
         // Charge a separate DP envelope per item, which also bounds mixed-DP batches.
-        return (input == null ? 0L : input.size())
-                + 64L
+        return (input == null ? 0L : input.size()) + 64L
                 + roleAddressSizeUpperBound(prefill())
-                + roleAddressSizeUpperBound(decode());
+                + decodeAddressBytes;
     }
 
     // -- accessors --
@@ -177,11 +164,6 @@ public final class ScheduledRequest implements Prioritized {
         return maxInflightBatchesPerPrefillWorker;
     }
 
-    /** Whether ACTIVE publication must atomically own one route reservation. */
-    public boolean requiresRouteReservation() {
-        return routeDelivery;
-    }
-
     /**
      * Normalized request priority. Satisfies {@link Prioritized#priority()}
      * for the per-worker ordered active index.
@@ -215,34 +197,6 @@ public final class ScheduledRequest implements Prioritized {
     /** Cache-hit tokens on the assigned prefill endpoint. */
     public long hitCache() {
         return hitCache;
-    }
-
-    /** Bind the sole publish-time route reservation before ACTIVE becomes visible. */
-    boolean bindPublishedRouteReservation(PrefillState.RouteReservation reservation) {
-        return publishedRouteReservation.compareAndSet(
-                null, Objects.requireNonNull(reservation, "reservation"));
-    }
-
-    /** Transfer the sole uncommitted route reservation to delivery or cleanup. */
-    PrefillState.RouteReservation takePublishedRouteReservation() {
-        return publishedRouteReservation.getAndSet(null);
-    }
-
-    /** Observe without transferring; optimistic preparation does not transfer ownership. */
-    PrefillState.RouteReservation publishedRouteReservation() {
-        return publishedRouteReservation.get();
-    }
-
-    /** Transfer only the reservation validated during optimistic preparation. */
-    boolean takePublishedRouteReservation(PrefillState.RouteReservation expected) {
-        return publishedRouteReservation.compareAndSet(
-                Objects.requireNonNull(expected, "expected"), null);
-    }
-
-    /** Restore ownership after a pre-commit operation made no state change. */
-    boolean restorePublishedRouteReservation(PrefillState.RouteReservation reservation) {
-        return publishedRouteReservation.compareAndSet(
-                null, Objects.requireNonNull(reservation, "reservation"));
     }
 
     private static long roleAddressSizeUpperBound(ServerStatus status) {
@@ -294,7 +248,9 @@ public final class ScheduledRequest implements Prioritized {
             long inputAndMaxOutputKvTokens,
             DecodeEndpoint.AdmissionCapacity capacity,
             DecodeMode mode,
-            DecodeCostFormula costFormula) {
+            DecodeCostFormula costFormula,
+            DecodeSelector decodeSelector,
+            String decodeGroup ) {
         public DecodeBinding {
             Objects.requireNonNull(capacity, "capacity");
             Objects.requireNonNull(mode, "mode");
@@ -327,7 +283,7 @@ public final class ScheduledRequest implements Prioritized {
                             availability.getMaxEngineRequests() == null
                                     ? 0L
                                     : availability.getMaxEngineRequests(),
-                            availability.getMaxKvUsagePercent()),
+                            availability.getMaxKvUsagePercent(), availability.getMaxRunningStreamSize() ),
                     DecodeMode.from(config),
                     decode.getCostEstimator().compiledFormula());
         }
@@ -346,12 +302,147 @@ public final class ScheduledRequest implements Prioritized {
                     inputAndMaxOutputKvTokens,
                     capacity,
                     mode,
-                    costFormula);
+                    costFormula, decodeSelector, decodeGroup);
         }
 
         /** Absence is a topology choice; a partial binding is still an error. */
         boolean isAbsent() {
-            return status == null && endpoint == null && reservation == null;
+            return decodeSelector == null && status == null && endpoint == null && reservation == null;
         }
+    
+boolean isDeferred() {
+            return decodeSelector != null && endpoint == null;
+        }
+
+DecodeBinding defer(DecodeSelector selector, String group) {
+            return new DecodeBinding(null, null, null, requestId, priority, inputKvTokens,
+                    inputAndMaxOutputKvTokens, capacity, mode, costFormula,
+                    Objects.requireNonNull(selector, "Decode selector"), group);
+        }
+
+public DecodeBinding(ServerStatus status, DecodeEndpoint endpoint,
+                             DecodeEndpoint.ReservationHandle reservation,
+                             String requestId, int priority, long hardKvTokens, long expectedKvTokens,
+                             DecodeEndpoint.AdmissionCapacity capacity, DecodeMode mode,
+                             DecodeCostFormula costFormula) {
+            this(status, endpoint, reservation, requestId, priority, hardKvTokens,
+                    expectedKvTokens, capacity, mode, costFormula, null, null);
+        }
+}
+
+void recordCapacityWait(RoleType role) { capacityWaitRole = role; }
+
+RoleType capacityWaitRole() { return capacityWaitRole; }
+
+public PrefillTokenWorkload.Reservation prefillTokenReservation() { return prefillTokenReservation; }
+
+public RouteDispatchTiming dispatchTiming() { return dispatchTiming; }
+
+ScheduledRequest(BalanceContext ctx,
+                     CompletableFuture<Response> future,
+                     Response routeResponse,
+                     ServerStatus prefill,
+                     ServerStatus decode,
+                     PrefillEndpoint prefillEp,
+                     DecodeEndpoint decodeEp,
+                     DecodeEndpoint.ReservationHandle decodeReservation,
+                     long enqueuedAtMs,
+                     DecodeBinding frozenDecode,
+                     PrefillTokenWorkload.Reservation prefillTokenReservation) {
+        this.ctx = Objects.requireNonNull(ctx, "ctx");
+        this.future = future;
+        this.routeResponse = routeResponse;
+        this.prefill = prefill;
+        this.prefillEp = prefillEp;
+        this.decodeBinding = frozenDecode.bind(decode, decodeEp, decodeReservation);
+        assignQueueSequence(ctx);
+        if (ctx.getFirstWorkerEnqueueTime() == 0L) {
+            ctx.setFirstWorkerEnqueueTime(enqueuedAtMs);
+        }
+        this.enqueuedAtMs = ctx.getFirstWorkerEnqueueTime();
+        this.enqueueSequence = ctx.getWorkerEnqueueSequence();
+        this.expiresAtMs = ctx.getRequestExpiresAtMs();
+        this.hitCache = hitCacheOf(prefill);
+        FlexlbConfig schedulingConfig =
+                Objects.requireNonNull(ctx.getConfig(), "request scheduling config");
+        this.maxInflightBatchesPerPrefillWorker =
+                schedulingConfig.getDispatcher().getType() == DispatcherConfig.Type.NON_BATCH
+                        ? 0
+                        : schedulingConfig.getDispatcher().getMaxInflightPerPrefillWorker();
+        this.prefillTokenReservation = prefillTokenReservation;
+        this.dispatchTiming = schedulingConfig.isSingleDecision()
+                && schedulingConfig.getDispatcher().getType() == DispatcherConfig.Type.NON_BATCH ? new RouteDispatchTiming() : null;
+    }
+
+static void assignQueueSequence(BalanceContext ctx) {
+        if (ctx.getWorkerEnqueueSequence() == 0L) {
+            ctx.setWorkerEnqueueSequence(ENQUEUE_SEQUENCE.incrementAndGet());
+        }
+    }
+
+void finishDecodePreemption(DecodePreemptionWait wait) {
+        pendingDecodePreemption = null;
+        wait.finish();
+    }
+
+DecodePreemptionWait beginDecodePreemption() {
+        DecodePreemptionWait wait = new DecodePreemptionWait();
+        pendingDecodePreemption = wait;
+        return wait;
+    }
+
+DecodePreemptionWait pendingDecodePreemption() { return pendingDecodePreemption; }
+
+boolean allowsDecodeEnginePreemption() {
+        return decodeBinding().mode() == DecodeMode.PREEMPT_AT_PLACEMENT
+                && ctx.getConfig().queueScheduler().getOrdering().preemptionPolicy().map(policy -> policy.allows(VictimStage.DECODE_ENGINE_OWNED)).orElse(false);
+    }
+
+static final class DecodePreemptionWait implements CapacityBoundary.Availability {
+        private volatile boolean finished;
+        private volatile Runnable listener;
+        @Override public boolean isAvailable() { return finished; }
+        @Override public void addListener(Runnable listener) { this.listener = listener; }
+        @Override public void removeListener(Runnable listener) { this.listener = null; }
+        private void finish() {
+            finished = true;
+            Runnable subscribed = listener;
+            if (subscribed != null) { subscribed.run(); }
+        }
+    }
+
+private volatile DecodePreemptionWait pendingDecodePreemption;
+
+private final PrefillTokenWorkload.Reservation prefillTokenReservation;
+
+private final RouteDispatchTiming dispatchTiming;
+
+private volatile RoleType capacityWaitRole;
+
+Response deliveryResponse(boolean enqueuedByMaster) {
+        Response result = Response.buildSuccessResponse(routeResponse, enqueuedByMaster);
+        var binding = decodeBinding;
+        if (binding.decodeSelector() != null) {
+            addSelectedDecode(result, Objects.requireNonNull(binding.status(), "Decode must be bound before delivery"));
+        }
+        return result;
+    }
+
+private static void addSelectedDecode(Response result, ServerStatus status) {
+        var roles = result.getServerStatus();
+        // Keep the public selection order (a preselected VIT may precede the PD pair).
+        int index = 0;
+        while (index < roles.size() && !roles.get(index).getRole().supportsPrefill()) { index++; }
+        if (index < roles.size() && roles.get(index).getRole() == RoleType.PDFUSION) { index++; }
+        roles.add(index, ServerStatus.copyOf(status));
+    }
+
+void commitDecodeBinding(ScheduledRequest.DecodeBinding selected) {
+        decodeBinding = selected;
+    }
+
+public boolean decodeReadyForDispatch() {
+        return decodeBinding.isAbsent() || decodeBinding.endpoint() == null
+                || decodeBinding.endpoint().shouldRetryDispatch(requestId(), decodeBinding.capacity());
     }
 }

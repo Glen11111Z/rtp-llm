@@ -185,6 +185,15 @@ std::string makeReasoningStructuralTagWithTokenEnd(int budget, int end_token_id)
            + R"(}},{"type":"regex","pattern":"a"}]}})";
 }
 
+constexpr char kK3ThinkToResponse[] = "<|close|>think<|sep|><|open|>response<|sep|>";
+
+std::string makeK3ReasoningStructuralTag(int budget) {
+    return R"({"type":"structural_tag","format":{"type":"sequence","elements":[)"
+           R"({"type":"tag","begin":"","content":{"type":"any_text","max_tokens":)"
+           + std::to_string(budget) + R"(},"end":")" + kK3ThinkToResponse
+           + R"("},{"type":"regex","pattern":"a"}]}})";
+}
+
 std::string makeUnboundedAnyTextStructuralTag() {
     return R"({"type":"structural_tag","format":{"type":"any_text"}})";
 }
@@ -1295,6 +1304,325 @@ TEST(GrammarLogitsProcessorTest, StructuralTagReasoningBudgetForcesTokenEndAndFi
 
     EXPECT_EQ(proc->committedOutputLen().value(), 0);
     EXPECT_EQ(proc.matcher->numAcceptedTokens(), 0);
+}
+
+namespace {
+
+// Minimal vocab where a dedicated closing token (id 3 = `</end>`) coexists
+// with BPE byte fragments (`<`, `/`, `</`, `end`, `>`, `</end`) that must be
+// masked once `max_tokens` expires.
+constexpr int kBudgetEos        = 0;
+constexpr int kBudgetEnd        = 3;
+constexpr int kBudgetBodyStart  = 4;
+constexpr int kBudgetLt         = 14;
+constexpr int kBudgetSlash      = 15;
+constexpr int kBudgetLtSlash    = 16;
+constexpr int kBudgetPartialEnd = 20;
+constexpr int kBudgetLBrace     = 23;
+constexpr int kBudgetRBrace     = 24;
+constexpr int kBudgetJsonField  = 25;
+constexpr int kBudgetVocabSize  = 26;
+
+xgrammar::TokenizerInfo makeBudgetTokenizerInfo() {
+    std::vector<std::string> vocab = {
+        "<eos>",    // 0 (stop)
+        "<term>",   // 1
+        "<open>",   // 2
+        "</end>",   // 3
+        "We",       // 4
+        " need",    // 5
+        " answer",  // 6
+        " in",      // 7
+        " detail",  // 8
+        ".",        // 9
+        " User",    // 10
+        " asks",    // 11
+        " about",   // 12
+        " items",   // 13
+        "<",        // 14
+        "/",        // 15
+        "</",       // 16
+        "end",      // 17
+        ">",        // 18
+        "end>",     // 19
+        "</end",    // 20
+        "\n",       // 21
+        "\n\n",     // 22
+        "{",        // 23
+        "}",        // 24
+        "\"a\":1",  // 25
+    };
+    return xgrammar::TokenizerInfo(vocab,
+                                   xgrammar::VocabType::RAW,
+                                   static_cast<int>(vocab.size()),
+                                   /*stop_token_ids=*/std::vector<int32_t>{kBudgetEos});
+}
+
+std::shared_ptr<XGrammarBackend> makeBudgetBackend(bool terminate_without_stop_token = false) {
+    return XGrammarBackend::create(makeBudgetTokenizerInfo().SerializeJSON(),
+                                   grammarConfig(terminate_without_stop_token));
+}
+
+std::string makeAnyTokensBudgetStructuralTag(int budget, const std::string& final_node_json) {
+    return R"({"type":"structural_tag","format":{"type":"sequence","elements":[)"
+           R"({"type":"tag","begin":"","content":{"type":"any_tokens","max_tokens":)"
+           + std::to_string(budget) + R"(},"end":{"type":"token","token":)" + std::to_string(kBudgetEnd) + R"(}},)"
+           + final_node_json + R"(]}})";
+}
+
+}  // namespace
+
+// Speculative verification calls fillBitmask + provisional acceptToken + rollback,
+// clearing XGrammar's internal pending-budget flag. Subsequent committed updates
+// crossing max_tokens must continue enforcing the budget via RtpGrammarMatcher.
+TEST(GrammarLogitsProcessorTest, SpeculativeRollbackThenMultiTokenCommitEnforcesTokenBudget) {
+    const std::vector<std::pair<std::string, bool>> cases = {
+        {R"({"type":"json_schema","json_schema":{"type":"object"}})", true},
+        {R"({"type":"any_text"})", false},
+    };
+
+    for (const auto& [final_node_json, is_json] : cases) {
+        SCOPED_TRACE(final_node_json);
+        auto backend = makeBudgetBackend(/*terminate_without_stop_token=*/is_json);
+        ASSERT_TRUE(backend);
+        auto proc = makeProcessorFromKey(
+            backend, {"structural_tag", makeAnyTokensBudgetStructuralTag(/*budget=*/10, final_node_json)});
+        ASSERT_TRUE(proc.proc);
+
+        const int    propose_step = 2;
+        const size_t words        = SpecLogitsProcessorRequest::bitmaskWordCount(kBudgetVocabSize);
+
+        auto run_spec = [&](const std::vector<int32_t>& draft, std::vector<int32_t>& bm) -> int {
+            bm.assign(static_cast<size_t>(propose_step + 1) * words, 0);
+            SpecLogitsProcessorRequest req;
+            req.draft_tokens       = draft.data();
+            req.propose_step       = propose_step;
+            req.bitmask_cpu_out    = bm.data();
+            req.bitmask_size_int32 = words;
+            req.vocab_size         = kBudgetVocabSize;
+            return expectCapOk(proc->prepareSpeculative(req));
+        };
+
+        std::vector<int32_t> bm;
+        EXPECT_EQ(run_spec({4, 5}, bm), 2);
+        ASSERT_FALSE(proc->updateStatus(torch::tensor({4, 5, 6, 7}, torch::kInt32).reshape({1, 4}), 4).has_value());
+
+        EXPECT_EQ(run_spec({8, 9}, bm), 2);
+        ASSERT_FALSE(proc->updateStatus(torch::tensor({8, 9, 10, 11}, torch::kInt32).reshape({1, 4}), 4).has_value());
+
+        EXPECT_EQ(run_spec({12, 13}, bm), 2);
+        EXPECT_TRUE(rowAllows(bm, words, 2, kBudgetEnd));
+        EXPECT_FALSE(rowAllows(bm, words, 2, kBudgetLt));
+        EXPECT_FALSE(rowAllows(bm, words, 2, kBudgetSlash));
+        EXPECT_FALSE(rowAllows(bm, words, 2, kBudgetLtSlash));
+        EXPECT_FALSE(rowAllows(bm, words, 2, kBudgetPartialEnd));
+        EXPECT_FALSE(rowAllows(bm, words, 2, kBudgetBodyStart));
+
+        ASSERT_FALSE(
+            proc->updateStatus(torch::tensor({12, 13, kBudgetEnd}, torch::kInt32).reshape({1, 3}), 3).has_value());
+
+        if (is_json) {
+            EXPECT_EQ(run_spec({kBudgetLBrace, kBudgetJsonField}, bm), 2);
+            EXPECT_TRUE(rowAllows(bm, words, 0, kBudgetLBrace));
+            EXPECT_FALSE(rowAllows(bm, words, 0, kBudgetEnd));
+            EXPECT_FALSE(rowAllows(bm, words, 0, kBudgetBodyStart));
+            ASSERT_FALSE(
+                proc->updateStatus(
+                        torch::tensor({kBudgetLBrace, kBudgetJsonField, kBudgetRBrace}, torch::kInt32).reshape({1, 3}),
+                        3)
+                    .has_value());
+            EXPECT_TRUE(matcherTerminated(*proc.matcher));
+        } else {
+            EXPECT_EQ(run_spec({kBudgetBodyStart, kBudgetBodyStart + 1}, bm), 2);
+            EXPECT_TRUE(rowAllows(bm, words, 0, kBudgetBodyStart));
+            EXPECT_TRUE(rowAllows(bm, words, 0, kBudgetBodyStart + 1));
+            EXPECT_TRUE(rowAllows(bm, words, 0, kBudgetEos));
+        }
+    }
+}
+
+TEST(GrammarLogitsProcessorTest, SpeculativeRollbackThenSingleTokenCommitAtExactBudgetBoundary) {
+    auto backend = makeBudgetBackend(/*terminate_without_stop_token=*/true);
+    ASSERT_TRUE(backend);
+    auto proc = makeProcessorFromKey(
+        backend,
+        {"structural_tag",
+         makeAnyTokensBudgetStructuralTag(/*budget=*/2, R"({"type":"json_schema","json_schema":{"type":"object"}})")});
+    ASSERT_TRUE(proc.proc);
+
+    ASSERT_FALSE(proc->updateStatus(torch::tensor({4, 5}, torch::kInt32).reshape({1, 2}), 2).has_value());
+
+    const int            propose_step = 2;
+    const size_t         words        = SpecLogitsProcessorRequest::bitmaskWordCount(kBudgetVocabSize);
+    std::vector<int32_t> bm(static_cast<size_t>(propose_step + 1) * words, 0);
+    std::vector<int32_t> draft{kBudgetEnd, kBudgetLBrace};
+
+    SpecLogitsProcessorRequest req;
+    req.draft_tokens       = draft.data();
+    req.propose_step       = propose_step;
+    req.bitmask_cpu_out    = bm.data();
+    req.bitmask_size_int32 = words;
+    req.vocab_size         = kBudgetVocabSize;
+
+    EXPECT_EQ(expectCapOk(proc->prepareSpeculative(req)), 2);
+    EXPECT_TRUE(rowAllows(bm, words, 0, kBudgetEnd));
+    EXPECT_FALSE(rowAllows(bm, words, 0, kBudgetBodyStart));
+    EXPECT_TRUE(rowAllows(bm, words, 1, kBudgetLBrace));
+    EXPECT_FALSE(rowAllows(bm, words, 1, kBudgetEnd));
+
+    ASSERT_FALSE(proc->updateStatus(torch::tensor({kBudgetEnd}, torch::kInt32).reshape({1, 1}), 1).has_value());
+
+    auto logits = torch::zeros({1, kBudgetVocabSize}, torch::kFloat32);
+    ASSERT_FALSE(proc->process(makeSamplerInputs(logits), 0, 1).has_value());
+    auto values = logitsVec(logits);
+    expectTokenAllowed(values, kBudgetLBrace);
+    expectTokenMasked(values, kBudgetEnd);
+    expectTokenMasked(values, kBudgetBodyStart);
+}
+
+TEST(GrammarLogitsProcessorTest, ZeroBudgetAndCommitRollbackPreserveBudgetEnforcement) {
+    auto backend = makeBudgetBackend(/*terminate_without_stop_token=*/true);
+    ASSERT_TRUE(backend);
+    auto proc = makeProcessorFromKey(
+        backend,
+        {"structural_tag",
+         makeAnyTokensBudgetStructuralTag(/*budget=*/0, R"({"type":"json_schema","json_schema":{"type":"object"}})")});
+    ASSERT_TRUE(proc.proc);
+
+    const int            propose_step = 2;
+    const size_t         words        = SpecLogitsProcessorRequest::bitmaskWordCount(kBudgetVocabSize);
+    std::vector<int32_t> bm(static_cast<size_t>(propose_step + 1) * words, 0);
+    std::vector<int32_t> draft{kBudgetEnd, kBudgetLBrace};
+
+    SpecLogitsProcessorRequest req;
+    req.draft_tokens       = draft.data();
+    req.propose_step       = propose_step;
+    req.bitmask_cpu_out    = bm.data();
+    req.bitmask_size_int32 = words;
+    req.vocab_size         = kBudgetVocabSize;
+
+    EXPECT_EQ(expectCapOk(proc->prepareSpeculative(req)), 2);
+    EXPECT_TRUE(rowAllows(bm, words, 0, kBudgetEnd));
+    EXPECT_FALSE(rowAllows(bm, words, 0, kBudgetBodyStart));
+
+    auto err = proc->updateStatus(torch::tensor({kBudgetEnd, kBudgetBodyStart}, torch::kInt32).reshape({1, 2}), 2);
+    ASSERT_TRUE(err.has_value());
+    EXPECT_EQ(err->code(), ErrorCode::GRAMMAR_PARSER_REJECTED_TOKEN);
+    EXPECT_EQ(proc->committedOutputLen().value(), 0);
+
+    ASSERT_FALSE(
+        proc->updateStatus(torch::tensor({kBudgetEnd, kBudgetLBrace}, torch::kInt32).reshape({1, 2}), 2).has_value());
+    auto logits = torch::zeros({1, kBudgetVocabSize}, torch::kFloat32);
+    ASSERT_FALSE(proc->process(makeSamplerInputs(logits), 0, 1).has_value());
+    auto values = logitsVec(logits);
+    expectTokenAllowed(values, kBudgetRBrace);
+    expectTokenAllowed(values, kBudgetJsonField);
+    expectTokenMasked(values, kBudgetEnd);
+}
+
+TEST(GrammarLogitsProcessorTest, K3ThinkingBudgetForcesFullXtmlTransitionBeforeFinalGrammar) {
+    auto backend = makeBackend();
+    ASSERT_TRUE(backend);
+    auto proc = makeProcessorFromKey(backend, {"structural_tag", makeK3ReasoningStructuralTag(/*budget=*/1)});
+    ASSERT_TRUE(proc.proc);
+
+    auto reasoning_logits = torch::zeros({1, 128}, torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+    ASSERT_FALSE(proc->process(makeSamplerInputs(reasoning_logits), 0, 1).has_value());
+    EXPECT_FLOAT_EQ(logitsVec(reasoning_logits)[kX], 0.0f);
+    expectTokenMasked(logitsVec(reasoning_logits), kEos);
+
+    ASSERT_FALSE(proc->updateStatus(torch::tensor({kX}, torch::kInt32).reshape({1, 1}), 1).has_value());
+
+    // Speculative verification must see each character of the boundary, but
+    // leave the committed matcher at the preceding reasoning token.
+    constexpr int propose_step = 2;
+    const size_t  words        = SpecLogitsProcessorRequest::bitmaskWordCount(128);
+    std::vector<int32_t> bitmask(static_cast<size_t>(propose_step + 1) * words, 0);
+    std::vector<int32_t> draft{'<', '|'};
+    SpecLogitsProcessorRequest request;
+    request.draft_tokens       = draft.data();
+    request.propose_step       = propose_step;
+    request.bitmask_cpu_out    = bitmask.data();
+    request.bitmask_size_int32 = words;
+    request.vocab_size         = 128;
+    EXPECT_EQ(expectCapOk(proc->prepareSpeculative(request)), propose_step);
+    EXPECT_TRUE(rowAllows(bitmask, words, 0, '<'));
+    EXPECT_TRUE(rowAllows(bitmask, words, 1, '|'));
+    EXPECT_TRUE(rowAllows(bitmask, words, 2, 'c'));
+    EXPECT_FALSE(rowAllows(bitmask, words, 0, kEos));
+    EXPECT_FALSE(rowAllows(bitmask, words, 1, kEos));
+    EXPECT_EQ(proc.matcher->numAcceptedTokens(), 1);
+
+    for (const char token : std::string(kK3ThinkToResponse)) {
+        auto logits = torch::zeros({1, 128}, torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+        ASSERT_FALSE(proc->process(makeSamplerInputs(logits), 0, 1).has_value());
+        const auto values = logitsVec(logits);
+        expectTokenAllowed(values, static_cast<unsigned char>(token));
+        expectTokenMasked(values, kX);
+        expectTokenMasked(values, kEos);
+        ASSERT_FALSE(proc->updateStatus(
+            torch::tensor({static_cast<int32_t>(token)}, torch::kInt32).reshape({1, 1}), 1).has_value());
+    }
+
+    auto final_logits = torch::zeros({1, 128}, torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+    ASSERT_FALSE(proc->process(makeSamplerInputs(final_logits), 0, 1).has_value());
+    expectTokenAllowed(logitsVec(final_logits), kA);
+    expectTokenMasked(logitsVec(final_logits), kX);
+    expectTokenMasked(logitsVec(final_logits), kEos);
+}
+
+TEST(GrammarLogitsProcessorTest, K3SpeculativeFullXtmlTransitionMatchesSequentialCommit) {
+    auto backend = makeBackend();
+    ASSERT_TRUE(backend);
+    auto speculative = makeProcessorFromKey(backend, {"structural_tag", makeK3ReasoningStructuralTag(/*budget=*/1)});
+    auto sequential  = makeProcessorFromKey(backend, {"structural_tag", makeK3ReasoningStructuralTag(/*budget=*/1)});
+    ASSERT_TRUE(speculative.proc);
+    ASSERT_TRUE(sequential.proc);
+
+    const auto think_token = torch::tensor({kX}, torch::kInt32).reshape({1, 1});
+    ASSERT_FALSE(speculative->updateStatus(think_token, 1).has_value());
+    ASSERT_FALSE(sequential->updateStatus(think_token, 1).has_value());
+
+    std::vector<int32_t> proposal;
+    for (const unsigned char token : std::string(kK3ThinkToResponse)) {
+        proposal.push_back(token);
+    }
+    proposal.push_back(kA);
+    const int    propose_step = static_cast<int>(proposal.size());
+    const size_t words        = SpecLogitsProcessorRequest::bitmaskWordCount(128);
+    std::vector<int32_t> bitmask(static_cast<size_t>(propose_step + 1) * words, 0);
+    SpecLogitsProcessorRequest request;
+    request.draft_tokens       = proposal.data();
+    request.propose_step       = propose_step;
+    request.bitmask_cpu_out    = bitmask.data();
+    request.bitmask_size_int32 = words;
+    request.vocab_size         = 128;
+
+    EXPECT_EQ(expectCapOk(speculative->prepareSpeculative(request)), propose_step);
+    for (int row = 0; row < propose_step; ++row) {
+        EXPECT_TRUE(rowAllows(bitmask, words, row, proposal[row])) << "proposal row " << row;
+        EXPECT_FALSE(rowAllows(bitmask, words, row, kEos)) << "EOS before final grammar token at row " << row;
+    }
+    EXPECT_TRUE(rowAllows(bitmask, words, propose_step, kEos));
+    EXPECT_FALSE(rowAllows(bitmask, words, propose_step, kX));
+    EXPECT_EQ(speculative.matcher->numAcceptedTokens(), 1) << "proposal must not commit matcher state";
+
+    auto committed = torch::tensor(proposal, torch::kInt32).reshape({1, propose_step});
+    ASSERT_FALSE(speculative->updateStatus(committed, propose_step).has_value());
+    for (int32_t token : proposal) {
+        ASSERT_FALSE(sequential->updateStatus(torch::tensor({token}, torch::kInt32).reshape({1, 1}), 1).has_value());
+    }
+
+    EXPECT_EQ(speculative->committedOutputLen(), sequential->committedOutputLen());
+    EXPECT_EQ(speculative.matcher->numAcceptedTokens(), sequential.matcher->numAcceptedTokens());
+    auto speculative_logits =
+        torch::zeros({1, 128}, torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+    auto sequential_logits  = torch::zeros_like(speculative_logits);
+    ASSERT_FALSE(speculative->process(makeSamplerInputs(speculative_logits), 0, 1).has_value());
+    ASSERT_FALSE(sequential->process(makeSamplerInputs(sequential_logits), 0, 1).has_value());
+    EXPECT_EQ(logitsVec(speculative_logits), logitsVec(sequential_logits));
+    expectTokenAllowed(logitsVec(speculative_logits), kEos);
+    expectTokenMasked(logitsVec(speculative_logits), kX);
 }
 
 }  // namespace rtp_llm

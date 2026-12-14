@@ -21,9 +21,10 @@ public:
     PrefillRpcServer() {}
     ~PrefillRpcServer();
 
-    grpc::Status init(const EngineInitParams&                                maga_init_params,
-                      std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
-                      py::object                                             mm_process_engine) override;
+    __attribute__((visibility("default"))) grpc::Status
+    init(const EngineInitParams&                                maga_init_params,
+         std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
+         py::object                                             mm_process_engine) override;
     void startServices() override;
 
     void beginShutdown();

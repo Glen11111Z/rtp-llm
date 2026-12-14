@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import struct
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -240,6 +241,18 @@ def _parse_optional_scalar_int(request, tensor_name: str) -> int | None:
     return int(ids[0])
 
 
+def _parse_optional_scalar_bool(request, tensor_name: str) -> bool | None:
+    inp, raw = _find_input_raw(request, tensor_name)
+    if inp is None or not raw:
+        return None
+    if inp.datatype == "BOOL":
+        return raw[0] != 0
+    value = _parse_optional_scalar_int(request, tensor_name)
+    if value is None:
+        value = _parse_optional_scalar_float(request, tensor_name)
+    return value != 0 if value is not None else None
+
+
 def _parse_optional_scalar_float(request, tensor_name: str) -> float | None:
     inp, raw = _find_input_raw(request, tensor_name)
     if inp is None or raw is None or not raw:
@@ -339,6 +352,25 @@ def _parse_optional_bool(value: Any) -> bool | None:
         return True
     if s in {"0", "false", "no", "n", "off", "disable", "disabled"}:
         return False
+    return None
+
+
+def _parse_optional_parameter_bool_list(
+    request: predict_v2_pb2.ModelInferRequest,
+    param_name: str,
+) -> bool | None:
+    parsed = _parse_optional_parameter_bool(request, param_name)
+    if parsed is not None:
+        return parsed
+    raw = _parse_optional_parameter_string(request, param_name)
+    if raw is None:
+        return None
+    try:
+        decoded = json.loads(raw)
+    except Exception:
+        return None
+    if type(decoded) is list and decoded:
+        return _parse_optional_bool(decoded[0])
     return None
 
 
@@ -533,7 +565,10 @@ def _parse_guided_json_response_format(value: Any) -> dict[str, Any] | None:
 
 
 def _decode_structural_tag_payload(
-    value: Any, field_name: str
+    value: Any,
+    field_name: str,
+    *,
+    adapt_tool_call_wrapper: bool = True,
 ) -> dict[str, Any] | None:
     if value is None:
         return None
@@ -556,13 +591,15 @@ def _decode_structural_tag_payload(
         validate_structural_tag_shape(value, field_name)
     except DashScStructuralTagError as e:
         raise DashScParameterError(str(e)) from None
-    return adapt_dashscope_tool_call_wrapper_to_tag(value)
+    if adapt_tool_call_wrapper:
+        return adapt_dashscope_tool_call_wrapper_to_tag(value)
+    return value
 
 
 def _parse_grammar_controls(
     request: predict_v2_pb2.ModelInferRequest,
     ds_attrs: dict[str, Any] | None = None,
-) -> tuple[str | None, bool, str | None]:
+) -> tuple[str | None, bool, str | None, bool, str]:
     response_format = _parse_optional_parameter_string(request, "response_format")
     guided_json = _parse_optional_parameter_string(request, "guided_json")
     json_format_value = _parse_optional_parameter_bool(request, "json_format")
@@ -587,21 +624,40 @@ def _parse_grammar_controls(
             _lookup_ds_request_control(ds_attrs, "json_format")
         )
 
-    raw_structural_tag = _parse_optional_parameter_string(
-        request, "tool_call_structural_tag"
+    raw_unified_structural_tag = _parse_optional_parameter_string(
+        request, "unified_structural_tag"
     )
-    if raw_structural_tag is None:
-        raw_structural_tag = _parse_optional_parameter_string(request, "structural_tag")
-    if raw_structural_tag is None:
-        raw_structural_tag = _lookup_ds_request_control(
-            ds_attrs, "tool_call_structural_tag"
+    structural_tag_field_name = "tool_call_structural_tag"
+    structural_tag: dict[str, Any] | None = None
+    if raw_unified_structural_tag is not None:
+        structural_tag = _decode_structural_tag_payload(
+            raw_unified_structural_tag,
+            "unified_structural_tag",
+            adapt_tool_call_wrapper=False,
         )
-    if raw_structural_tag is None:
-        raw_structural_tag = _lookup_ds_request_control(ds_attrs, "structural_tag")
+        if structural_tag is not None:
+            structural_tag_field_name = "unified_structural_tag"
+            response_format = None
+            json_format_value = False
 
-    structural_tag = _decode_structural_tag_payload(
-        raw_structural_tag, "tool_call_structural_tag"
-    )
+    if structural_tag is None:
+        raw_structural_tag = _parse_optional_parameter_string(
+            request, "tool_call_structural_tag"
+        )
+        if raw_structural_tag is None:
+            raw_structural_tag = _parse_optional_parameter_string(
+                request, "structural_tag"
+            )
+        if raw_structural_tag is None:
+            raw_structural_tag = _lookup_ds_request_control(
+                ds_attrs, "tool_call_structural_tag"
+            )
+        if raw_structural_tag is None:
+            raw_structural_tag = _lookup_ds_request_control(ds_attrs, "structural_tag")
+
+        structural_tag = _decode_structural_tag_payload(
+            raw_structural_tag, "tool_call_structural_tag"
+        )
 
     if isinstance(response_format, dict):
         if response_format.get("type") == "structural_tag":
@@ -618,10 +674,19 @@ def _parse_grammar_controls(
                 structural_tag = response_structural_tag
             response_format = None
 
+    has_think_prefix = bool(
+        structural_tag is not None
+        and _parse_optional_parameter_bool_list(
+            request, "structural_tag_has_think_prefix"
+        )
+    )
+
     return (
         _jsonable_to_string(response_format),
         bool(json_format_value),
         _jsonable_to_string(structural_tag),
+        has_think_prefix,
+        structural_tag_field_name,
     )
 
 
@@ -723,6 +788,7 @@ class DashScRequestControls:
 
     return_input_ids: bool = False
     force_sp_accept: bool = False
+    can_use_pd_separation: bool = True
     enable_thinking: bool | None = None
     max_new_think_tokens: int | None = None
     timeout_ms: int | None = None
@@ -753,6 +819,10 @@ class SamplingParams:
     response_format: str | None = None
     json_format: bool = False
     structural_tag: str | None = None
+    structural_tag_has_think_prefix: bool = False
+    structural_tag_field_name: str = "tool_call_structural_tag"
+    logprobs: bool = False
+    top_logprobs: int = 0
 
     @property
     def n(self) -> int:
@@ -808,6 +878,11 @@ class SamplingParams:
             max_thinking_tokens = request_max_think
         return GenerateConfig(
             max_new_tokens=backend_max_new_tokens,
+            can_use_pd_separation=(
+                request_controls.can_use_pd_separation
+                if request_controls is not None
+                else True
+            ),
             num_return_sequences=self.num_return_sequences,
             top_k=self.top_k,
             top_p=self.top_p,
@@ -820,6 +895,8 @@ class SamplingParams:
             stop_words_list=self.stop_words_list_py(),
             max_thinking_tokens=max_thinking_tokens,
             return_input_ids=return_input_ids,
+            return_logprobs=self.logprobs,
+            top_logprobs=self.top_logprobs if self.logprobs else 0,
             is_streaming=True,
             response_format=response_format,
             structural_tag=structural_tag,
@@ -913,7 +990,7 @@ def parse_sampling_params(
     ``top_p``, ``top_k``, ``stop_words_list``, ``temperature``,
     ``min_new_tokens`` (or DashScope alias ``min_length``), ``seed``,
     ``repetition_penalty``, ``frequency_penalty``, ``presence_penalty``,
-    ``max_new_think_tokens`` / ``max_think_length``.
+    ``max_new_think_tokens`` / ``max_think_length``, ``logprobs``, ``top_logprobs``.
 
     Legacy: if there is no ``top_k`` input, ``request.parameters["top_k"].int64_param``
     is used instead.
@@ -980,6 +1057,22 @@ def parse_sampling_params(
     if vf is not None:
         presence_penalty = vf
 
+    logprobs = _parse_optional_scalar_bool(request, "logprobs")
+    if logprobs is None:
+        logprobs = _parse_optional_parameter_bool(request, "logprobs")
+    if logprobs is None:
+        logprobs = _parse_optional_bool(
+            _lookup_ds_request_control(ds_attrs, "logprobs")
+        )
+
+    top_logprobs = _parse_optional_scalar_int(request, "top_logprobs")
+    if top_logprobs is None:
+        top_logprobs = _parse_optional_parameter_int(request, "top_logprobs")
+    if top_logprobs is None:
+        top_logprobs = _parse_optional_int_value(
+            _lookup_ds_request_control(ds_attrs, "top_logprobs")
+        )
+
     for tensor_name in ("max_think_length", "max_new_think_tokens"):
         v = _parse_optional_scalar_int(request, tensor_name)
         if v is not None:
@@ -990,9 +1083,13 @@ def parse_sampling_params(
     if sw is not None:
         stop_words_list = sw
 
-    response_format, json_format, structural_tag = _parse_grammar_controls(
-        request, ds_attrs
-    )
+    (
+        response_format,
+        json_format,
+        structural_tag,
+        structural_tag_has_think_prefix,
+        structural_tag_field_name,
+    ) = _parse_grammar_controls(request, ds_attrs)
 
     return SamplingParams(
         max_new_tokens=max_new_tokens,
@@ -1012,6 +1109,10 @@ def parse_sampling_params(
         response_format=response_format,
         json_format=json_format,
         structural_tag=structural_tag,
+        structural_tag_has_think_prefix=structural_tag_has_think_prefix,
+        structural_tag_field_name=structural_tag_field_name,
+        logprobs=bool(logprobs),
+        top_logprobs=top_logprobs or 0,
     )
 
 
@@ -1054,6 +1155,10 @@ def parse_request_controls(
         enable_thinking = _parse_optional_bool(
             _lookup_ds_request_control(ds_attrs, "enable_thinking")
         )
+
+    can_use_pd_separation = _parse_optional_parameter_bool(
+        request, "can_use_pd_separation"
+    )
 
     max_new_think_tokens = _parse_optional_scalar_int(request, "max_new_think_tokens")
     if max_new_think_tokens is None:
@@ -1117,6 +1222,8 @@ def parse_request_controls(
         "x-dashscope-service",
         "x-dashscope-apikeyid",
         "x-dashscope-inner-qos-level",
+        "x-dashscope-inner-expected-max-ttl",
+        "x-dashscope-inner-requestreadytime",
     ):
         value = _normalize_non_empty_str(ds_attrs.get(header_name))
         if value is not None:
@@ -1125,6 +1232,9 @@ def parse_request_controls(
     return DashScRequestControls(
         return_input_ids=return_input_ids,
         force_sp_accept=force_sp_accept,
+        can_use_pd_separation=(
+            can_use_pd_separation if can_use_pd_separation is not None else True
+        ),
         enable_thinking=enable_thinking,
         max_new_think_tokens=max_new_think_tokens,
         timeout_ms=timeout_ms,
@@ -1361,6 +1471,78 @@ def _token_ids_list_from_generate_output(out_py: GenerateOutput) -> list[int]:
     return ids
 
 
+def _append_logprobs_parameter(
+    infer: predict_v2_pb2.ModelInferResponse,
+    out_py: GenerateOutput,
+    generated_ids: list[int],
+    top_logprobs: int,
+) -> None:
+    rows: list[dict[str, float | None]] = []
+    if generated_ids:
+        source_ids = _token_ids_list_from_generate_output(out_py)
+        # A thinking phase may stop inside a backend frame. Its emitted IDs
+        # must be a prefix of the original IDs, which compact placement refers to.
+        offset, count = out_py.logprobs_offset, out_py.logprobs_count
+        if offset is None and count is None:
+            # Older compact responses had a score for every generated token.
+            offset, count = 0, len(source_ids)
+        if (
+            offset is None
+            or count is None
+            or offset < 0
+            or count < 0
+            or offset + count != len(source_ids)
+            or source_ids[: len(generated_ids)] != generated_ids
+        ):
+            raise RuntimeError("compact logprobs cannot be aligned with generated_ids")
+
+        rows.extend({str(token_id): None} for token_id in generated_ids[:offset])
+        emitted_scored_count = len(generated_ids) - len(rows)
+        if emitted_scored_count:
+            token_logprobs = out_py.token_logprobs
+            if token_logprobs is None or token_logprobs.shape != (count,):
+                raise RuntimeError(
+                    "token_logprobs is missing or cannot be aligned with generated_ids"
+                )
+            candidate_rows: list[dict[str, float | None]] = [
+                {} for _ in range(emitted_scored_count)
+            ]
+            if top_logprobs:
+                candidate_ids = out_py.top_logprob_token_ids
+                candidate_scores = out_py.top_logprobs
+                if (
+                    candidate_ids is None
+                    or candidate_scores is None
+                    or candidate_ids.dim() != 2
+                    or candidate_ids.shape != candidate_scores.shape
+                    or candidate_ids.shape[0] != count
+                    or candidate_ids.shape[1] > top_logprobs
+                ):
+                    raise RuntimeError(
+                        "top logprobs are missing or cannot be aligned with generated_ids"
+                    )
+                for row, ids, scores in zip(
+                    candidate_rows,
+                    candidate_ids[:emitted_scored_count].tolist(),
+                    candidate_scores[:emitted_scored_count].tolist(),
+                ):
+                    row.update(
+                        (str(token_id), score)
+                        for token_id, score in zip(ids, scores)
+                        if math.isfinite(score)
+                    )
+            for row, token_id, score in zip(
+                candidate_rows,
+                generated_ids[offset:],
+                token_logprobs[:emitted_scored_count].tolist(),
+            ):
+                row[str(token_id)] = score if math.isfinite(score) else None
+            rows.extend(candidate_rows)
+    infer.parameters["logprobs"].string_param = json.dumps(
+        rows, allow_nan=False, separators=(",", ":")
+    )
+
+
 def _first_int(value: int | list[int] | tuple[int, ...] | None) -> int | None:
     if value is None:
         return None
@@ -1434,9 +1616,22 @@ def prepend_to_generated_ids_tensor(
         cur_len = shape[-1] if shape else 0
         if cur_len <= 0:
             return False
+        prefixed_logprobs = None
+        if "logprobs" in infer.parameters:
+            rows = json.loads(infer.parameters["logprobs"].string_param)
+            if type(rows) is not list or len(rows) != cur_len:
+                raise ValueError("logprobs rows must match generated_ids before echo")
+            # Prompt echo has no generated probability. Preserve token alignment.
+            prefixed_logprobs = json.dumps(
+                [{str(token_id): None} for token_id in token_ids] + rows,
+                allow_nan=False,
+                separators=(",", ":"),
+            )
         prefix_raw = struct.pack("<%di" % len(token_ids), *token_ids)
         infer.raw_output_contents[i] = prefix_raw + bytes(infer.raw_output_contents[i])
         out.shape[:] = [1, cur_len + len(token_ids)]
+        if prefixed_logprobs is not None:
+            infer.parameters["logprobs"].string_param = prefixed_logprobs
         return True
     return False
 
@@ -1577,6 +1772,7 @@ def build_stream_response_from_generate_outputs(
     stream_finished: bool | None = None,
     token_ids: list[int] | None = None,
     log_input_output: bool = True,
+    emit_logprobs: bool = True,
 ) -> predict_v2_pb2.ModelStreamInferResponse:
     """Build ``ModelStreamInferResponse`` from one ``GenerateOutputs`` chunk.
 
@@ -1616,6 +1812,14 @@ def build_stream_response_from_generate_outputs(
         out_py,
         prompt_token_fallback=len(request_input_ids or []),
     )
+    if (
+        emit_logprobs
+        and generate_config is not None
+        and generate_config.return_logprobs
+    ):
+        _append_logprobs_parameter(
+            infer, out_py, generated_ids, generate_config.top_logprobs
+        )
     infer.parameters["incremental_output"].int64_param = 1 if is_streaming else 0
     _append_dashllm_limit_parameters(
         infer,
@@ -1726,6 +1930,7 @@ class StreamResponseBuilder:
         finish_reason_override: int | None = None,
         stream_finished: bool | None = None,
         token_ids: list[int] | None = None,
+        emit_logprobs: bool = True,
     ) -> predict_v2_pb2.ModelStreamInferResponse:
         if not go.generate_outputs:
             raise ValueError("StreamResponseBuilder.build expects non-empty outputs")
@@ -1755,6 +1960,10 @@ class StreamResponseBuilder:
             else self._prompt_token_fallback
         )
         cached_tokens = int(aux_info.reuse_len) if aux_info is not None else 0
+        config = self._generate_config
+        include_logprobs = (
+            emit_logprobs and config is not None and config.return_logprobs
+        )
 
         if self._template is None:
             response = predict_v2_pb2.ModelStreamInferResponse()
@@ -1799,6 +2008,11 @@ class StreamResponseBuilder:
             self._template_prompt_tokens = prompt_tokens
             self._template_cached_tokens = cached_tokens
             self._template_think_token_num = generate_think_token_num
+            # Scores belong to this frame and must stay out of the template.
+            if include_logprobs:
+                _append_logprobs_parameter(
+                    infer, out_py, generated_ids, config.top_logprobs
+                )
             logging.debug(
                 "[DashScGrpc] [%s] generated_ids: %s",
                 self._request_log_tag,
@@ -1816,6 +2030,10 @@ class StreamResponseBuilder:
         response = predict_v2_pb2.ModelStreamInferResponse()
         response.CopyFrom(self._template)
         infer = response.infer_response
+        if include_logprobs:
+            _append_logprobs_parameter(
+                infer, out_py, generated_ids, config.top_logprobs
+            )
 
         generated_raw = (
             struct.pack("<%di" % len(generated_ids), *generated_ids)

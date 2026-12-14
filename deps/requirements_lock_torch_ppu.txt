@@ -856,7 +856,7 @@ deep-ep @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_ep/2.2.1+v0
 deep-gemm @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_gemm/1.0.0+v0.4.0.ppu2.2.0/deep_gemm-1.0.0+cu130torch2.11.0alios7u2oe-cp312-cp312-linux_x86_64.whl#sha256=7e42900e3e86927f874daac8466f2d8611efe9b0c2ffeea30a306fe5e445a0cd \
     --hash=sha256:7e42900e3e86927f874daac8466f2d8611efe9b0c2ffeea30a306fe5e445a0cd
     # via -r work/requirements.in
-deep-gemm-mega @ https://rtp-opensource.oss-cn-hangzhou.aliyuncs.com/rtp_llm/ppu/deep_gemm_mega-2.1.0%2Bppu2.2.0.torch2.11.cu130.r1-cp312-cp312-linux_x86_64.whl#sha256=48039c6fbac4832b8990fdc1ace9ce1b5bfc3a7c4d7fa02a9b5172e01f78c392 \
+deep-gemm-mega==2.1.0+ppu2.2.0.torch2.11.cu130.r1 \
     --hash=sha256:48039c6fbac4832b8990fdc1ace9ce1b5bfc3a7c4d7fa02a9b5172e01f78c392
     # via -r requirements_torch_ppu.txt
 einops==0.8.2 \
@@ -873,6 +873,9 @@ fast-hadamard-transform @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/
 fastapi==0.115.6 \
     --hash=sha256:9ec46f7addc14ea472958a96aae5b5de65f39721a46aaf5705c480d9a8b76654 \
     --hash=sha256:e9240b29e36fa8f4bb7290316988e90c381e5092e0cbe84e7818cc3713bcf305
+    # via -r work/requirements.in
+fastsafetensors==0.3.4.dev20260908+ali.fuseshm.gfb2c381b.aone70048596 \
+    --hash=sha256:203354f51f614929271c979e3c737a1de90fb244760fa82dc13719bcd05190f0
     # via -r work/requirements.in
 filelock==4.2.4 \
     --hash=sha256:301241438c57936ef93f4243a94f2559022268bfcf9b375a9a72eb0f8db8358e \
@@ -4381,7 +4384,9 @@ truststore==0.10.5 \
 typer==0.27.3 \
     --hash=sha256:d0396f770a560ab1b0a8504e13b5f254b728cedb05c61cf0359e944e50ce8901 \
     --hash=sha256:e50022f28b82a86313e54501317a1db64bf8f8d036ff8cfe5ca7e47675454aff
-    # via dashscope
+    # via
+    #   dashscope
+    #   fastsafetensors
 typing-extensions==4.16.0 \
     --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8 \
     --hash=sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5

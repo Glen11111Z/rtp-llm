@@ -68,6 +68,6 @@ private:
     std::atomic<bool> is_server_ready_{false};
 };
 
-void registerRtpEmbeddingOp(const py::module& m);
+__attribute__((visibility("default"))) void registerRtpEmbeddingOp(const py::module& m);
 
 }  // namespace rtp_llm

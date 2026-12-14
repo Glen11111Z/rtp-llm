@@ -340,6 +340,58 @@ class FrontendRequestMetricsTest(unittest.TestCase):
             ),
         )
 
+    def test_pd_delivery_uses_backend_attempt_and_outward_batch_item(self):
+        state = self.begin()
+
+        def raw(unit, attempt, stamp):
+            state.observe_tps(
+                FrontendMetricFrame.from_output(
+                    GenerateOutputs(decode_first_token_enqueued_us=stamp),
+                    attempt=attempt,
+                    unit_id=unit,
+                )
+            )
+
+        metric = GaugeMetrics.PD_DECODE_ENQUEUE_TO_FRONTEND_FIRST_VISIBLE_US
+        with patch("time.time_ns", return_value=1_000_000):
+            raw(0, 0, 800)
+            raw(1, 0, 900)
+            raw(0, 1, 0)
+            raw(2, 0, 400)
+            raw(2, 1, 0)
+            state.observe(
+                _batch_response(_response(""), _response("B"), _response("C"))
+            )
+            raw(2, 1, 960)
+            state.observe(
+                _batch_response(_response(""), _response(""), _response("more C"))
+            )
+            raw(0, 1, 950)
+            state.observe(_batch_response(_response("A"), _response("more B")))
+            raw(0, 1, 950)
+            state.observe(_batch_response(_response("more A"), _response("B")))
+        self.assertEqual(self.sink.values(metric), [100, 50])
+
+    def test_pd_delivery_dash_phase_change_before_first_visible_token(self):
+        state = self.metrics.begin(
+            rank_id="0", server_id="1", source="dash_sc", streaming=True
+        )
+        metric = GaugeMetrics.PD_DECODE_ENQUEUE_TO_FRONTEND_FIRST_VISIBLE_US
+        with patch("time.time_ns", return_value=1_000_000):
+            for phase, stamp, payload in [
+                (0, 100, ""),
+                (1, 700, "tokens"),
+                (1, 700, "more"),
+            ]:
+                state.observe_tps(
+                    {
+                        "_frontend_metric_unit_id": phase,
+                        "decode_first_token_enqueued_us": stamp,
+                    }
+                )
+                state.observe(_response(payload, output_len=int(bool(payload))))
+        self.assertEqual(self.sink.values(metric), [300])
+
     def test_tool_call_buffering_counts_all_tokens_in_first_payload(self):
         state = self.begin()
         state.observe(

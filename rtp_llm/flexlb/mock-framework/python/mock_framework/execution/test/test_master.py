@@ -20,13 +20,6 @@ class KnownMasterFailure(AssertionError):
     """Matches only the diagnosed Master failure in a strict xfail case."""
 
 
-known_vit_routing_failure = pytest.mark.xfail(
-    reason="Master looks up ViT using a physical address instead of its logical worker address",
-    raises=KnownMasterFailure,
-    strict=True,
-)
-
-
 @register_step("test/master_sample_engines", effect="read")
 async def sample_engine_addresses(
     ctx, args: MasterListEnginesArgs
@@ -134,8 +127,8 @@ def test_generic_transport_probe_does_not_require_a_native_master(tmp_path):
         (1, True, False, False, False),
         (2, True, False, False, False),
         (1, False, True, False, False),
-        pytest.param(1, False, False, True, True, marks=known_vit_routing_failure),
-        pytest.param(1, False, False, False, True, marks=known_vit_routing_failure),
+        (1, False, False, True, True),
+        (1, False, False, False, True),
     ],
     ids=[
         "single-one-master",

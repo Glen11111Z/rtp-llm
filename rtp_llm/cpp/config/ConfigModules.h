@@ -13,6 +13,14 @@
 
 namespace rtp_llm {
 
+struct RpcKeepaliveConfig {
+    int time_ms    = 10000;
+    int timeout_ms = 5000;
+};
+
+void               configureRpcKeepalive(RpcKeepaliveConfig config);
+RpcKeepaliveConfig rpcKeepaliveConfig();
+
 enum class HiddenStateCaptureDtype : int32_t {
     BF16     = 0,
     FP8_E4M3 = 1,
@@ -41,8 +49,8 @@ enum class CPAllGatherImpl {
 };
 struct PrefillCPConfig {
     CPAllGatherImpl all_gather_impl  = CPAllGatherImpl::LEGACY;
-    CPRotateMethod method           = CPRotateMethod::DISABLED;
-    size_t         comm_buffer_size = 512 * 1024 * 1024;  // 512MB
+    CPRotateMethod  method           = CPRotateMethod::DISABLED;
+    size_t          comm_buffer_size = 512 * 1024 * 1024;  // 512MB
     // When true + tp_size > 1, KV cache uses page-level round-robin sharding
     // across the CP (== TP) group. Each rank physically holds only owned blocks
     // (block_idx % cp_size == cp_rank); see rtp_llm/cpp/cache/CPSlotMapper.h.
@@ -52,7 +60,7 @@ struct PrefillCPConfig {
     // Hybrid attention retains TP-sharded linear weights/state while CP owns
     // token rows. Individual attention implementations bind their head layout.
     bool preserve_tp_layout = false;
-    bool    is_enabled() const {
+    bool is_enabled() const {
         return method != CPRotateMethod::DISABLED && method != CPRotateMethod::UNKNOWN
                && method != CPRotateMethod::PREFILL_CP;
     }
@@ -138,6 +146,7 @@ enum class FMHAType {
 
 struct FMHAConfig {
     bool deterministic_gemm                  = false;
+    bool indexer_native_mtp                  = true;
     bool enable_flashinfer_trtllm_gen        = true;
     bool enable_flashinfer_trt_fmha_v2       = true;
     bool enable_paged_flashinfer_trt_fmha_v2 = true;
@@ -152,15 +161,16 @@ struct FMHAConfig {
     // the latter is the ROCm generation-prefill graph-capable backend.
     bool        use_triton_pa  = false;
     int64_t     absorb_opt_len = 1024;
+    int64_t     prefill_kv_workspace_budget_bytes = int64_t{6} << 30;
     std::string to_string() const;
 };
 
-constexpr double kDefaultDeviceLowWatermarkRatio        = 0.82;
-constexpr double kDefaultDeviceHighWatermarkRatio       = 0.90;
-constexpr double kDefaultMemoryLowWatermarkRatio        = 0.90;
-constexpr double kDefaultMemoryHighWatermarkRatio       = 0.94;
-constexpr double kDefaultDiskLowWatermarkRatio          = 0.92;
-constexpr double kDefaultDiskHighWatermarkRatio         = 0.97;
+constexpr double kDefaultDeviceLowWatermarkRatio  = 0.82;
+constexpr double kDefaultDeviceHighWatermarkRatio = 0.90;
+constexpr double kDefaultMemoryLowWatermarkRatio  = 0.90;
+constexpr double kDefaultMemoryHighWatermarkRatio = 0.94;
+constexpr double kDefaultDiskLowWatermarkRatio    = 0.92;
+constexpr double kDefaultDiskHighWatermarkRatio   = 0.97;
 
 struct KVCacheConfig {
     bool                                    reuse_cache           = false;
@@ -176,37 +186,34 @@ struct KVCacheConfig {
     int64_t                                 disk_to_device_timeout_ms = 3000;
     int64_t                                 host_to_disk_timeout_ms   = 3000;
 
-    std::string block_tree_last_tier_evict_strategy               = "on_demand";
-    int64_t     device_cache_evict_max_pending_bytes              = 0;
-    int64_t     memory_cache_max_descriptors_per_transfer_batch   = 32;
-    int64_t     host_cache_evict_max_pending_bytes                = 100 * 1024 * 1024;
-    int64_t     disk_cache_staging_block_count                    = 128;
-    std::optional<int64_t> disk_cache_full_staging_block_count;
-    std::optional<int64_t> disk_cache_swa_staging_block_count;
-    std::optional<int64_t> disk_cache_linear_staging_block_count;
-    int         block_tree_task_pool_size                         = 4;
-    int64_t     block_tree_transfer_worker_count                  = 2;
-    int64_t block_tree_business_queue_max_size = 10000;
-    int64_t block_tree_transfer_queue_max_size = 10000;
-    int64_t block_tree_frozen_force_release_timeout_ms   = 300000;
+    std::string            block_tree_last_tier_evict_strategy             = "on_demand";
+    int64_t                device_cache_evict_mib_per_sec                  = 0;
+    std::string            btc_device_copy_backend                         = "auto";
+    int64_t                memory_cache_max_descriptors_per_transfer_batch = 64;
+    int64_t                host_cache_evict_mib_per_sec                    = 0;
+    int                    block_tree_task_pool_size                    = 4;
+    int64_t                block_tree_transfer_worker_count             = 2;
+    int64_t                block_tree_business_queue_max_size           = 10000;
+    int64_t                block_tree_transfer_queue_max_size           = 10000;
+    int64_t                block_tree_frozen_force_release_timeout_ms   = 300000;
     // Reuses full-block prefixes among streams admitted in the same scheduling epoch.
     // Private entries stay device-only and never enter the block tree.
-    bool    enable_reuse_cache_in_batch           = false;
-    size_t  block_tree_batch_private_max_entries  = 4096;
-    double  block_tree_device_evict_low_watermark_ratio  = kDefaultDeviceLowWatermarkRatio;
-    double  block_tree_device_evict_high_watermark_ratio = kDefaultDeviceHighWatermarkRatio;
-    double  block_tree_memory_evict_low_watermark_ratio  = kDefaultMemoryLowWatermarkRatio;
-    double  block_tree_memory_evict_high_watermark_ratio = kDefaultMemoryHighWatermarkRatio;
-    double  block_tree_disk_evict_low_watermark_ratio    = kDefaultDiskLowWatermarkRatio;
-    double  block_tree_disk_evict_high_watermark_ratio   = kDefaultDiskHighWatermarkRatio;
-    int      reuse_cache_tail_blocks                           = std::numeric_limits<int>::max();
-    uint32_t linear_pool_blocks                                = 0;
-    uint32_t swa_pool_blocks                                   = 0;
+    bool                   enable_reuse_cache_in_batch                  = false;
+    size_t                 block_tree_batch_private_max_entries         = 4096;
+    double                 block_tree_device_evict_low_watermark_ratio  = kDefaultDeviceLowWatermarkRatio;
+    double                 block_tree_device_evict_high_watermark_ratio = kDefaultDeviceHighWatermarkRatio;
+    double                 block_tree_memory_evict_low_watermark_ratio  = kDefaultMemoryLowWatermarkRatio;
+    double                 block_tree_memory_evict_high_watermark_ratio = kDefaultMemoryHighWatermarkRatio;
+    double                 block_tree_disk_evict_low_watermark_ratio    = kDefaultDiskLowWatermarkRatio;
+    double                 block_tree_disk_evict_high_watermark_ratio   = kDefaultDiskHighWatermarkRatio;
+    int                    reuse_cache_tail_blocks                      = std::numeric_limits<int>::max();
+    uint32_t               linear_pool_blocks                           = 0;
+    uint32_t               swa_pool_blocks                              = 0;
     // Opt-in request policy; only models declaring history-state reclaim support may enable it.
     bool enable_linear_cache_reclaim = false;
-    // Optional JSON map from cache-group tags to positive pool block-count weights.
-    // Empty preserves the existing pool sizing policy.
     std::string kv_cache_pool_block_weights = "";
+    std::string memory_cache_pool_block_weights;
+    std::string disk_cache_pool_block_weights;
     // Fields merged from PyKvCacheConfig
     int fp8_kv_cache = 0;
     // "auto" preserves a model-declared recurrent-state dtype. Models
@@ -218,14 +225,23 @@ struct KVCacheConfig {
     int         seq_size_per_block        = 0;
     int         kernel_seq_size_per_block = 0;
     int         test_block_num            = 0;
+    bool        enable_sparse_kv_offload           = false;
+    int64_t     sparse_kv_offload_host_mb_per_rank = 0;
+    int64_t     sparse_kv_offload_hot_rows         = 2048;
+    std::string sparse_kv_offload_policy                = "shared_rr";
+    int64_t     sparse_kv_offload_hbm_share_denominator = 3;
     bool        enable_device_cache       = true;
     bool        enable_memory_cache       = false;
     bool        enable_disk_cache         = false;
     bool        enable_remote_cache       = false;
-    bool        enable_crc                = true;
-    std::string device_eviction_policy    = "lru";
-    std::string memory_eviction_policy    = "lru";
-    std::string disk_eviction_policy      = "lru";
+    // Dedicated opt-in switch and mandatory auth token for synthetic KV cache
+    // seeding (/insert_kv_cache) and non-zero KV pool initialization in perf tests.
+    bool        enable_synthetic_kv_cache     = false;
+    std::string synthetic_kv_cache_auth_token = "";
+    bool        enable_crc                    = true;
+    std::string device_eviction_policy        = "lru";
+    std::string memory_eviction_policy        = "lru";
+    std::string disk_eviction_policy          = "lru";
 
     // DSV4 fixed-allocation pool block count. 0 means the fixed regions
     // (INDEXER_STATE / CSA_STATE / HCA_STATE / SWA_KV) use the normal
@@ -234,9 +250,6 @@ struct KVCacheConfig {
 
     // Optional V4.1 decoder-only SWA override, including reserved block zero.
     uint32_t dsv41_decoder_swa_pool_blocks = 0;
-
-    // Usable HOST SWA blocks per FULL block; does not change checkpoint spacing.
-    double memory_cache_swa_block_ratio = 1.0;
 
     // Optional DSV4 HCA_STATE pool block count override. 0 means HCA_STATE
     // follows dsv4_fixed_pool_blocks or the normal automatically derived count.
@@ -361,6 +374,11 @@ struct HWKernelConfig {
     bool             enable_fuse_kernels             = true;
     bool             glm5_cp_opt                     = false;
     bool             enable_glm5_cmp                 = false;
+    bool             indexer_fused_topk              = false;
+    bool             glm5_eh_fusion                  = true;
+    bool             glm5_cmp_moe_dual_stream        = true;
+    bool             fused_router_pad                = true;
+    bool             glm5_cp_defer_padded_scatter    = false;
     std::string      to_string() const;
 };
 
@@ -378,6 +396,7 @@ struct MoeConfig {
     int         ll_num_max_token           = 0;
     std::string moe_strategy               = "auto";
     std::string fp4_moe_op                 = "auto";
+    bool        shared_expert_weight_shard = false;
     std::string to_string() const;
 };
 
@@ -413,9 +432,12 @@ struct SpeculativeExecutionConfig {
     // verifies a confidence-selected prefix using a budget fixed before draw.
     std::string sp_dspark_confidence_mode        = "off";
     double      sp_dspark_confidence_temperature = 1.0;
-    // Average draft positions per request (not including the anchor), or -1
-    // for the full gamma budget. Also the cold-start budget in adaptive mode.
-    int64_t sp_dspark_verify_budget = -1;
+    // Average draft positions per request, excluding the anchor. Fixed mode
+    // accepts fractional averages; adaptive uses an integral cold-start budget.
+    // The -1 sentinel requests the full gamma width.
+    double sp_dspark_verify_budget = -1.0;
+    // Derived at engine startup for fractional fixed budgets. Index B stores the draft rows for B requests.
+    std::vector<int64_t> sp_dspark_draft_rows_by_batch;
     // dense preserves the legacy physical width; packed computes only each
     // selected prefix and its anchor in DeepSeek V4.1 decode.
     std::string sp_dspark_verify_mode = "dense";
@@ -453,10 +475,14 @@ struct VitConfig {
 };
 
 struct CacheStoreConfig {
-    bool    p2p_writeback_enable                = false;
-    bool    p2p_writeback_require_device_prefix = true;
-    double  p2p_writeback_max_kv_ratio          = 0.3;
+    static constexpr int kDefaultP2PKvForceReleaseTimeoutMs = 5 * 60 * 1000;
 
+    bool   p2p_writeback_enable                = false;
+    bool   p2p_writeback_require_device_prefix = true;
+    double p2p_writeback_max_kv_ratio          = 0.3;
+
+    static constexpr int kDefaultTcpClientQueueLimit = 8192;
+    int cache_store_tcp_client_queue_limit = kDefaultTcpClientQueueLimit;
     bool    cache_store_rdma_mode               = false;
     int     thread_count                        = 32;
     int     rdma_connect_timeout_ms             = 250;
@@ -467,23 +493,24 @@ struct CacheStoreConfig {
     int     messager_worker_thread_count        = 32;
     int     rdma_max_block_pairs_per_connection = 0;  // 每条 RDMA 连接可处理的最大 block_pair 数量，0 表示不限制
     int64_t p2p_transfer_not_done_resource_hold_ms =
-        10 * 1000;  // D 后等待 RDMA 物理完成的时间；到期后 close 相关 connection
+        10 * 1000;                             // D 后等待 RDMA 物理完成的时间；到期后 close 相关 connection
     int64_t p2p_lease_query_timeout_ms = 500;  // 单轮 lease 查询的超时上限，内部最多等待 500ms
+    int     p2p_kv_force_release_timeout_ms = kDefaultP2PKvForceReleaseTimeoutMs;
 
-    int64_t p2p_cancel_broadcast_timeout_ms              = 1000;
+    int64_t p2p_cancel_broadcast_timeout_ms = 1000;
     // TTL for cancelled_keys_ tombstones; should cover the longest expected
     // decode StartLoad arrival skew so we can tell "request expired" vs
     // "request never seen". Keep ≥ business deadline upper bound.
     int64_t p2p_cancelled_keys_ttl_ms           = 3600 * 1000;
-    int     cache_store_tcp_anet_rpc_thread_num     = 3;
-    int     cache_store_tcp_anet_rpc_queue_num      = 100;
-    int     cache_store_tcp_worker_queue_size        = 500;
-    int     rdma_transfer_worker_thread_count        = 16;
-    int     rdma_transfer_worker_queue_size           = 100;
-    bool    p2p_rdma_enable_h2d_copy                  = false;
-    int64_t p2p_rdma_staging_total_bytes              = 0;
-    int     p2p_prefill_sender_thread_count          = 4;
-    int     p2p_prefill_sender_queue_size            = 10000;
+    int     cache_store_tcp_anet_rpc_thread_num = 3;
+    int     cache_store_tcp_anet_rpc_queue_num  = 4096;
+    int     cache_store_tcp_worker_queue_size   = 5000;
+    int     rdma_transfer_worker_thread_count   = 16;
+    int     rdma_transfer_worker_queue_size     = 4096;
+    bool    p2p_rdma_enable_h2d_copy            = false;
+    int64_t p2p_rdma_staging_total_bytes        = 0;
+    int     p2p_prefill_sender_thread_count     = 4;
+    int     p2p_prefill_sender_queue_size       = 10000;
 
     std::string to_string() const;
 };
@@ -515,16 +542,16 @@ struct FIFOSchedulerConfig {
     //   "N"   -> 1 prefill : N decode (decode-heavy); "1" = strict alternation.
     //   "1/X" -> X prefill : 1 decode (prefill-heavy).
     //   invalid input falls back to "1".
-    std::string decode_prefill_ratio           = "1";
-    bool        cp_force_single_prefill        = true;
+    std::string decode_prefill_ratio    = "1";
+    bool        cp_force_single_prefill = true;
     // Unconditional single-stream prefill rounds: at most one stream per
     // prefill forward regardless of the context-parallel setup. Used by the
     // deterministic batched serving mode to pin the prefill batch-total M to
     // each request's own length.
-    bool        force_single_prefill           = false;
-    int64_t     max_inited_kv_cache_streams    = 0;
-    int64_t     max_batch_tokens_without_cache = 0;
-    int64_t     max_batch_kv_len               = 0;
+    bool    force_single_prefill           = false;
+    int64_t max_inited_kv_cache_streams    = 0;
+    int64_t max_batch_tokens_without_cache = 0;
+    int64_t max_batch_kv_len               = 0;
     // Global real-context token budget per chunked-prefill forward; <=0 disables, >0 enables.
     // Config injection requires at least one seq_size_per_block and floor-aligns larger values.
     int64_t     prefill_chunk_size = 0;
@@ -555,7 +582,6 @@ struct GrammarConfig {
 struct RuntimeConfig {
     int64_t max_generate_batch_size = 1;
 
-
     int64_t reserve_runtime_mem_mb = 0;
     bool    warm_up                = false;
     bool    warm_up_with_loss      = false;
@@ -577,23 +603,28 @@ struct RuntimeConfig {
 
     std::string specify_gpu_arch = "";
 
+    int64_t torch_cuda_pool_prealloc_mb        = -1;
+    int64_t torch_cuda_pool_prealloc_safety_mb = 8192;
+    // The worker sets its own slot after spawn. It must not be inherited through a config pickle.
+    std::string prefill_progress_slot;
+
     std::string to_string() const;
 };
 
 struct PDSepConfig {
-    RoleType role_type                       = RoleType::PDFUSION;
-    bool     cache_store_rdma_mode           = true;
-    int64_t  cache_store_listen_port         = 0;
-    int64_t  cache_store_connect_port        = 0;
-    int64_t  cache_store_rdma_listen_port    = 0;
-    int64_t  cache_store_rdma_connect_port   = 0;
-    int64_t  remote_rpc_server_port          = 0;
-    int64_t  prefill_retry_times             = 0;
-    int64_t  prefill_retry_timeout_ms        = 0;
-    int64_t  load_cache_timeout_ms           = 5000;
-    int64_t  max_rpc_timeout_ms              = 2 * 3600 * 1000;  // 2h default
-    int64_t  worker_port_offset              = 0;
-    bool     decode_linear_tail_only         = false;
+    RoleType role_type                     = RoleType::PDFUSION;
+    bool     cache_store_rdma_mode         = true;
+    int64_t  cache_store_listen_port       = 0;
+    int64_t  cache_store_connect_port      = 0;
+    int64_t  cache_store_rdma_listen_port  = 0;
+    int64_t  cache_store_rdma_connect_port = 0;
+    int64_t  remote_rpc_server_port        = 0;
+    int64_t  prefill_retry_times           = 0;
+    int64_t  prefill_retry_timeout_ms      = 0;
+    int64_t  load_cache_timeout_ms         = 5000;
+    int64_t  max_rpc_timeout_ms            = 2 * 3600 * 1000;  // 2h default
+    int64_t  worker_port_offset            = 0;
+    bool     decode_linear_tail_only       = false;
 
     std::string to_string() const;
 };
@@ -727,7 +758,9 @@ struct GrpcMapsConfig {
 
 struct GrpcConfig: GrpcMapsConfig {
     /// If > 0, passed to gRPC sync server as ``MAX_POLLERS`` (per completion queue).
-    int max_server_pollers = 0;
+    int max_server_pollers        = 0;
+    int grpc_keepalive_time_ms    = RpcKeepaliveConfig{}.time_ms;
+    int grpc_keepalive_timeout_ms = RpcKeepaliveConfig{}.timeout_ms;
     GrpcConfig() {};
     GrpcConfig(const std::string& json_str);
     std::string to_string() const;
@@ -743,16 +776,16 @@ struct DashScGrpcConfig: GrpcMapsConfig {
 };
 
 struct LinearAttentionConfig {
-    int         linear_conv_kernel_dim = 0;
-    int         linear_key_head_dim    = 0;
-    int         linear_num_key_heads   = 0;
-    int         linear_num_value_heads = 0;
-    int         linear_value_head_dim  = 0;
-    DataType    ssm_state_dtype        = DataType::TYPE_BF16;
-    DataType    conv_state_dtype       = DataType::TYPE_BF16;
+    int      linear_conv_kernel_dim = 0;
+    int      linear_key_head_dim    = 0;
+    int      linear_num_key_heads   = 0;
+    int      linear_num_value_heads = 0;
+    int      linear_value_head_dim  = 0;
+    DataType ssm_state_dtype        = DataType::TYPE_BF16;
+    DataType conv_state_dtype       = DataType::TYPE_BF16;
     // Execution accepts null historical checkpoint slots. Active and speculative
     // rollback state slots must still be retained by the cache manager.
-    bool        supports_history_state_reclaim = false;
+    bool supports_history_state_reclaim = false;
     // The gate is per key channel for some LINEAR implementations and scalar
     // per value head for others. Replay uses this model property, not a model name.
     bool        replay_vector_gate = false;

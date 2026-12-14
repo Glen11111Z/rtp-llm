@@ -4,6 +4,7 @@ py_test(
     deps = [
         "//rtp_llm/access_logger:access_logger",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -16,4 +17,5 @@ py_test(
         "//rtp_llm:testlib",
         "//rtp_llm/access_logger:access_logger",
     ],
+    env = {"GPU_COUNT": "0"},
 )

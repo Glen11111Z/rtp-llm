@@ -175,13 +175,13 @@ cc_library(
         "//:rtp_compute_ops",
         "@xgrammar//:xgrammar",
     ] + torch_deps() + select({
+        # Neither CUDA nor ROCm libth_transformer.so embeds its own copy of
+        # globalRuntime() or GPU ops; those symbols are resolved at load-time
+        # from librtp_compute_ops.so.
         "//:using_cuda": [
-            "//rtp_llm/models_py/bindings/cuda/ops:gpu_base",
+            "//rtp_llm/models_py/bindings/core:exec_ops_hdr",
             "//rtp_llm/cpp/cuda_graph:cuda_graph_impl",
         ],
-        # libth_transformer.so does NOT contain its own copy of
-        # globalRuntime().  Those symbols are resolved at load-time
-        # from librtp_compute_ops.so.
         "@//:using_rocm": [
             "//rtp_llm/models_py/bindings/core:exec_ctx_ops",
             "//rtp_llm/models_py/bindings/core:exec_ops_hdr",

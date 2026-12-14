@@ -88,10 +88,10 @@ GroupBase::chunkCacheBlockCount(int prompt_tokens, int chunk_tokens, bool reuse_
 }
 
 size_t CacheTopology::blockSizeBytesForGroup(std::string_view group_tag) const {
-    const auto& cache_group            = group(group_tag);
-    const auto  kv_block_stride_bytes  = cache_group.kvBlockStrideBytes();
-    const auto  kv_scale_stride_bytes  = cache_group.kvScaleStrideBytes();
-    const auto  layer_count            = layerIdsForGroup(group_tag).size();
+    const auto& cache_group           = group(group_tag);
+    const auto  kv_block_stride_bytes = cache_group.kvBlockStrideBytes();
+    const auto  kv_scale_stride_bytes = cache_group.kvScaleStrideBytes();
+    const auto  layer_count           = layerIdsForGroup(group_tag).size();
     RTP_LLM_CHECK_WITH_INFO(kv_scale_stride_bytes <= std::numeric_limits<size_t>::max() - kv_block_stride_bytes,
                             "CacheTopology tag=%s stride overflow",
                             cache_group.tag.c_str());
@@ -102,9 +102,8 @@ size_t CacheTopology::blockSizeBytesForGroup(std::string_view group_tag) const {
     return layer_count * stride;
 }
 
-std::shared_ptr<const CacheTopology> CacheTopology::create(std::vector<GroupBase> groups,
-                                                           std::vector<LayerBase> layers) {
-    return std::shared_ptr<const CacheTopology>(new CacheTopology(std::move(groups), std::move(layers)));
+std::shared_ptr<CacheTopology> CacheTopology::create(std::vector<GroupBase> groups, std::vector<LayerBase> layers) {
+    return std::shared_ptr<CacheTopology>(new CacheTopology(std::move(groups), std::move(layers)));
 }
 
 CacheTopology::CacheTopology(std::vector<GroupBase> groups, std::vector<LayerBase> layers):
@@ -123,9 +122,8 @@ void CacheTopology::validateAndBuildIndex() {
         const auto& group = groups_[group_id];
         RTP_LLM_CHECK_WITH_INFO(!group.tag.empty(), "CacheTopology group_id=%zu has empty tag", group_id);
         RTP_LLM_CHECK_WITH_INFO(group.spec != nullptr, "CacheTopology tag=%s has null spec", group.tag.c_str());
-        RTP_LLM_CHECK_WITH_INFO(group.spec->tag == group.tag,
-                                "CacheTopology tag=%s does not match spec tag=%s",
-                                group.tag.c_str(),
+        RTP_LLM_CHECK_WITH_INFO(!group.spec->tag.empty() && spec_to_group_id_.emplace(group.spec->tag, group_id).second,
+                                "Invalid or duplicate module spec tag=%s",
                                 group.spec->tag.c_str());
         RTP_LLM_CHECK_WITH_INFO(tag_to_group_id_.emplace(group.tag, group_id).second,
                                 "CacheTopology has duplicate tag=%s",
@@ -166,21 +164,18 @@ void CacheTopology::validateAndBuildIndex() {
     }
 }
 
-size_t CacheTopology::groupIdForTag(std::string_view tag) const {
-    const std::string value(tag);
-    const auto        it = tag_to_group_id_.find(value);
-    RTP_LLM_CHECK_WITH_INFO(it != tag_to_group_id_.end(), "CacheTopology missing tag=%s", value.c_str());
-    return it->second;
+const GroupBase& CacheTopology::groupForSpec(std::string_view spec_tag) const {
+    const std::string value(spec_tag);
+    const auto        it = spec_to_group_id_.find(value);
+    RTP_LLM_CHECK_WITH_INFO(it != spec_to_group_id_.end(), "CacheTopology missing spec tag=%s", value.c_str());
+    return groups_[it->second];
 }
 
 const GroupBase& CacheTopology::group(std::string_view tag) const {
-    return groupById(groupIdForTag(tag));
-}
-
-const GroupBase& CacheTopology::groupById(size_t group_id) const {
-    RTP_LLM_CHECK_WITH_INFO(
-        group_id < groups_.size(), "CacheTopology invalid group_id=%zu size=%zu", group_id, groups_.size());
-    return groups_[group_id];
+    const std::string value(tag);
+    const auto        it = tag_to_group_id_.find(value);
+    RTP_LLM_CHECK_WITH_INFO(it != tag_to_group_id_.end(), "CacheTopology missing tag=%s", value.c_str());
+    return groups_[it->second];
 }
 
 const LayerBase& CacheTopology::layer(int layer_id) const {

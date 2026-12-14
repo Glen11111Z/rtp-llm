@@ -20,6 +20,7 @@ import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.master.WorkerStatusResponse;
 import org.flexlb.dao.route.RoleType;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.mockito.Mockito;
 
 import java.util.List;
@@ -53,7 +54,7 @@ final class StrategyTestSupport {
     private StrategyTestSupport() {}
 
     static FlexlbConfig config() {
-        FlexlbConfig config = new FlexlbConfig();
+        FlexlbConfig config = PriorityQueueFixture.create();
         config.getRequestLifecycle().getRequest().setTimeoutMs(60_000L);
         config.getRequestLifecycle().getDecision().setLifetime(2.0);
         return config;

@@ -2,18 +2,22 @@ package org.flexlb.cache.match.theory;
 
 import org.flexlb.config.ConfigService;
 import org.flexlb.config.FlexlbConfig;
+import org.flexlb.dao.master.CacheStatus;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.master.WorkerStatusProvider;
+import org.flexlb.dao.master.WorkerStatusResponse;
 import org.flexlb.dao.route.RoleType;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -41,7 +45,9 @@ class TheoryCacheKeyHistoryTest {
     @Test
     void should_wait_for_prefill_capacity_before_recording_history() {
         ConfigService configService = mock(ConfigService.class);
-        when(configService.loadBalanceConfig()).thenReturn(new FlexlbConfig());
+        FlexlbConfig config = new FlexlbConfig();
+        config.getObservability().getCacheHit().getRecentKeyWindow().setMaxKeyOccurrences(100L);
+        when(configService.loadBalanceConfig()).thenReturn(config);
         WorkerStatusProvider provider = mock(WorkerStatusProvider.class);
         when(provider.getWorkerStatuses(RoleType.PREFILL, null)).thenReturn(List.of());
         TheoryCacheKeyHistory window = new TheoryCacheKeyHistory(configService, provider);
@@ -165,6 +171,48 @@ class TheoryCacheKeyHistoryTest {
         window.setAccessible(true);
         window.set(history, new RecentCacheKeyWindow(durationMs, maxKeys, clock));
         return history;
+    }
+
+    @Test
+    void initializesCapacityOnPdfusionCluster() {
+        ConfigService configService = mock(ConfigService.class);
+        when(configService.loadBalanceConfig()).thenReturn(new FlexlbConfig());
+
+        WorkerStatus pdfusion =
+                WorkerStatus.createDiscovered(
+                        RoleType.PDFUSION, "default", "10.0.0.1", 8080, 9090, "site");
+        WorkerStatusResponse resp = new WorkerStatusResponse();
+        resp.setRole(RoleType.PDFUSION);
+        resp.setAlive(true);
+        resp.setStatusVersion(1L);
+        resp.setLatestFinishedVersion(0L);
+        resp.setTotalKvCacheTokens(65_536L);
+        resp.setAvailableKvCacheTokens(65_536L);
+        CacheStatus cs = new CacheStatus();
+        cs.setBlockSize(64L);
+        resp.setCacheStatus(cs);
+        resp.setRunningTaskInfo(Map.of());
+        resp.setFinishedTaskInfo(Map.of());
+        pdfusion.lock.lock();
+        try {
+            var obs = pdfusion.freezeStatusResponse(resp);
+            pdfusion.publishPreparedStatus(pdfusion.prepareNewStatus(obs));
+            pdfusion.recordSuccessfulPoll(true);
+            pdfusion.recordStatusApplied(System.nanoTime() / 1_000L);
+        } finally {
+            pdfusion.lock.unlock();
+        }
+
+        WorkerStatusProvider workers = mock(WorkerStatusProvider.class);
+        when(workers.getWorkerStatuses(RoleType.PREFILL, null)).thenReturn(List.of());
+        when(workers.getWorkerStatuses(RoleType.PDFUSION, null)).thenReturn(List.of(pdfusion));
+
+        TheoryCacheKeyHistory history = new TheoryCacheKeyHistory(configService, workers);
+        RecentCacheKeyWindow.Snapshot first = history.record(List.of(101L, 102L));
+        assertNotNull(
+                first,
+                "PDFUSION deployments have no PREFILL workers; TheoryCacheKeyHistory must estimate capacity from PDFUSION workers");
+        assertEquals(2, history.prefixMatchBlocks(List.of(101L, 102L), null));
     }
 
     private static WorkerStatusProvider prefillCapacity(long totalKvCacheTokens, long blockSize) {

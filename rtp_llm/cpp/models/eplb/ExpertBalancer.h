@@ -17,7 +17,7 @@ public:
     __attribute__((visibility("default"))) ExpertBalancer(const std::optional<MoeConfigs>& moe,
                                                           const GptModelInitParams&        params);
     ~ExpertBalancer();
-    void initialize(const py::object& model);
+    __attribute__((visibility("default"))) void initialize(const py::object& model);
     // Forward completed on the current GPU stream. Warmup discards counts;
     // Real steps sample/migrate before the monitor records and clears counts.
     void step(bool warmup = false, bool is_prompt = false);

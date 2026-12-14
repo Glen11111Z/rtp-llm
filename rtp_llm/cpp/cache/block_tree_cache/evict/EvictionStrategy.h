@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -48,12 +49,20 @@ public:
         return next_evict_group_set_id_;
     }
 
-    size_t evictionBatchSize(const GroupSet& group_set, size_t required) const;
-
+    using Clock = std::chrono::steady_clock;
+    size_t                           evictionBatchSize(size_t required) const;
+    void                             recordAdmission(const GroupSet& group_set, size_t count);
+    std::optional<Clock::time_point> nextAdmissionTime() const;
     size_t computeWatermarkEvictCount(const GroupSet&                                group_set,
                                       const std::unordered_map<IBlockPool*, size_t>& pending_release_counts);
+    size_t watermarkDeviceMember(size_t group_set_id) const {
+        return watermark_rounds_[group_set_id].device_member;
+    }
     bool   finishBatchDrop(const GroupSet& group_set, const EvictionBatchResult& result);
     bool   startWatermark(size_t group_set_id, std::optional<TierWatermark> watermark);
+    bool   waitingForBandwidth(size_t group_set_id) const {
+        return watermark_rounds_[group_set_id].waiting_for_bandwidth;
+    }
     void   stopWatermark(size_t group_set_id);
     size_t transferBatchSize(const GroupSet& group_set, size_t required, bool& waiting_for_budget);
     size_t transferBatchSizeAfterDrop(const GroupSet&            group_set,
@@ -62,19 +71,19 @@ public:
                                       bool                       waiting_for_budget);
     void   finishTransferBatchScheduling(const GroupSet& group_set, size_t scheduled_count);
     void   finishTransferRound(const GroupSet& group_set);
-
-    void updatePending(const GroupSet& group_set, bool reserve);
+    void updatePending(const GroupSet& group_set, size_t descriptor_count, bool reserve);
 
 private:
     struct WatermarkEvictionRound {
         std::optional<TierWatermark> watermark;
         size_t                       required_count{0};
+        size_t                       device_member{0};
         size_t                       scheduled_count{0};
         size_t                       pending_count{0};
         bool                         freed_blocks_while_waiting{false};
+        bool                         waiting_for_bandwidth{false};
     };
 
-    size_t batchSizeWithoutPending(size_t block_bytes) const;
     void   finishWatermarkRound(const GroupSet& group_set);
 
     const BlockTreeCacheMetricsReporter& metrics_;
@@ -83,7 +92,8 @@ private:
     EvictionBatchLimits                 limits_;
     std::vector<WatermarkEvictionRound> watermark_rounds_;
 
-    size_t pending_bytes_{0};
+    unsigned __int128 pending_bytes_{0};
+    Clock::time_point next_admission_{};
 
     size_t            next_evict_group_set_id_{0};
     std::vector<bool> watermark_triggered_;

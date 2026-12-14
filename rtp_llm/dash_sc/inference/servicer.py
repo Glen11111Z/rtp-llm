@@ -105,6 +105,8 @@ from rtp_llm.frontend.frontend_request_metrics import FrontendRequestMetrics
 from rtp_llm.frontend.request_id_generator import generate_request_id
 from rtp_llm.metrics import AccMetrics, kmonitor
 from rtp_llm.server.request_headers import (
+    EXPECTED_MAX_TTL_HEADER,
+    REQUEST_READY_TIME_HEADER,
     extract_correlation_request_id,
     extract_request_headers,
     extract_trace_id,
@@ -118,6 +120,7 @@ from rtp_llm.utils.base_model_datatypes import (
     FrontendMetricFrame,
     GenerateInput,
     GenerateOutputs,
+    MMUrlType,
     RequestInfo,
 )
 from rtp_llm.utils.util import AtomicCounter
@@ -151,6 +154,55 @@ _DASH_SERVER_ATTRIBUTES = {
     "rpc.system": "grpc",
     "rpc.method": _DASH_RPC_METHOD,
 }
+
+
+@dataclass(frozen=True)
+class ImagePlaceholderMapping:
+    """Map a wire-format image marker to the engine's one-token image slot."""
+
+    source_ids: tuple[int, ...]
+    target_id: int
+
+    def normalize(self, input_ids: list[int], image_count: int) -> list[int]:
+        target_count = input_ids.count(self.target_id)
+        if target_count == image_count:
+            return input_ids
+        if target_count:
+            raise FtRuntimeException(
+                ExceptionType.MM_WRONG_FORMAT_ERROR,
+                f"Expected {image_count} image placeholders, found {target_count} "
+                "engine image slots",
+            )
+
+        source_ids = list(self.source_ids)
+        source_length = len(source_ids)
+        offsets: list[int] = []
+        search_from = 0
+        while True:
+            try:
+                offset = input_ids.index(source_ids[0], search_from)
+            except ValueError:
+                break
+            end = offset + source_length
+            if input_ids[offset:end] == source_ids:
+                offsets.append(offset)
+                search_from = end
+            else:
+                search_from = offset + 1
+        if len(offsets) != image_count:
+            raise FtRuntimeException(
+                ExceptionType.MM_WRONG_FORMAT_ERROR,
+                f"Expected {image_count} image placeholders, found {len(offsets)}",
+            )
+
+        normalized: list[int] = []
+        end = 0
+        for offset in offsets:
+            normalized.extend(input_ids[end:offset])
+            normalized.append(self.target_id)
+            end = offset + source_length
+        normalized.extend(input_ids[end:])
+        return normalized
 
 
 def _build_mm_inputs_from_request(
@@ -748,6 +800,7 @@ def _prepare_v41_image_request(request, input_ids, processor_config, images=None
         prepare_vl_inputs_from_token_ids,
     )
     from rtp_llm.multimodal.multimodal_util import _get_http_heads, request_get
+    from rtp_llm.utils.media_download_metrics import record_http_payload
 
     # Cache bytes only for this request; a URL may change between requests.
     downloaded = {}
@@ -793,6 +846,7 @@ def _prepare_v41_image_request(request, input_ids, processor_config, images=None
                                 raise ValueError("Multimodal file size is too large")
                             chunks.append(chunk)
                         downloaded[url] = b"".join(chunks)
+                        record_http_payload(size, response)
                     break
                 except Exception as error:
                     # Exception strings and URL query parameters can contain credentials.
@@ -1073,6 +1127,7 @@ async def iter_real_model_stream_infer(
     yield_access_stats: bool = False,
     mm_inputs: Optional[list] = None,
     input_ids_tensor: Optional[torch.Tensor] = None,
+    image_placeholder_mapping: ImagePlaceholderMapping | None = None,
     v41_inputs=None,
     v41_processor_config=None,
     max_seq_len: Optional[int] = None,
@@ -1123,6 +1178,24 @@ async def iter_real_model_stream_infer(
     stream: object | None = None
     phase2_stream: object | None = None
     try:
+        if image_placeholder_mapping is not None and mm_inputs:
+            if any(
+                item.mm_type not in (MMUrlType.DEFAULT, MMUrlType.IMAGE)
+                for item in mm_inputs
+            ):
+                raise FtRuntimeException(
+                    ExceptionType.MM_WRONG_FORMAT_ERROR,
+                    "Image placeholder mapping requires image inputs",
+                )
+            mapping_ids = (
+                input_ids_list if type(input_ids_list) is list else list(input_ids_list)
+            )
+            normalized_ids = image_placeholder_mapping.normalize(
+                mapping_ids, len(mm_inputs)
+            )
+            if normalized_ids is not mapping_ids:
+                input_ids_list = normalized_ids
+                input_ids_tensor = None
         if (
             v41_inputs is None
             and v41_processor_config is not None
@@ -1183,10 +1256,19 @@ async def iter_real_model_stream_infer(
         # them available even when this request disables thinking.
         if begin_think_tokens:
             generate_config.begin_think_token_ids = begin_think_tokens
+        has_external_think_prefix = (
+            generate_config.structural_tag is not None
+            and sampling.structural_tag_has_think_prefix
+        )
         reasoning_format = None
-        if generate_env_config is not None and configured_thinking_mode in (
-            ThinkingMode.ENABLED,
-            ThinkingMode.ADAPTIVE,
+        if (
+            not has_external_think_prefix
+            and generate_env_config is not None
+            and configured_thinking_mode
+            in (
+                ThinkingMode.ENABLED,
+                ThinkingMode.ADAPTIVE,
+            )
         ):
             reasoning_format = _dash_sc_reasoning_format(
                 generate_env_config,
@@ -1209,8 +1291,10 @@ async def iter_real_model_stream_infer(
                 # any future engine-side mutation request-local; inner lists are
                 # shared (snapshot is read-only by contract).
                 generate_config.stop_words_list = list(extra_stop_word_ids)
-        if generate_env_config is None:
-            final_constraint = generate_config.finalize_response_format()
+        if generate_env_config is None or has_external_think_prefix:
+            final_constraint = generate_config.finalize_response_format(
+                skip_reasoning_envelope=has_external_think_prefix
+            )
         else:
             final_constraint = generate_config.add_thinking_params(
                 _hf_tokenizer(tokenizer),
@@ -1222,8 +1306,16 @@ async def iter_real_model_stream_infer(
                 ),
                 reasoning_format=reasoning_format,
             )
-        if runtime.eos_tokens and not generate_config.end_think_token_ids:
-            generate_config.end_think_token_ids = list(runtime.eos_tokens)
+        if not generate_config.end_think_token_ids:
+            if runtime.eos_tokens:
+                generate_config.end_think_token_ids = list(runtime.eos_tokens)
+            elif (
+                generate_env_config is not None
+                and generate_env_config.think_end_token_id != -1
+            ):
+                generate_config.end_think_token_ids = [
+                    generate_env_config.think_end_token_id
+                ]
         # All these are pre-resolved at servicer init via ``build_think_runtime``;
         # reading them here is O(1) and avoids per-request tokenizer.encode.
         eos_id = runtime.eos_token_id
@@ -1234,11 +1326,15 @@ async def iter_real_model_stream_infer(
         # ``runtime.phase2_enabled`` is the init-time gate (model_type + empty_tokens
         # availability). ``in_think_mode`` is per-request — ``add_thinking_params``
         # sets it from generate_config and a request can override it.
-        phase2_enabled = runtime.phase2_enabled and (
-            configured_thinking_mode == ThinkingMode.ENABLED
+        phase2_enabled = (
+            not has_external_think_prefix
+            and runtime.phase2_enabled
+            and (configured_thinking_mode == ThinkingMode.ENABLED)
         )
-        adaptive_phase2_pending = runtime.phase2_enabled and (
-            configured_thinking_mode == ThinkingMode.ADAPTIVE
+        adaptive_phase2_pending = (
+            not has_external_think_prefix
+            and runtime.phase2_enabled
+            and (configured_thinking_mode == ThinkingMode.ADAPTIVE)
         )
         cumulative_sent_ids: list[int] = []
         generate_think_token_num: Optional[int] = None
@@ -1422,6 +1518,7 @@ async def iter_real_model_stream_infer(
                         ),
                         stream_finished=not will_do_phase2,
                         token_ids=list(runtime.eos_tokens),
+                        emit_logprobs=False,
                     )
                     eos_finished = not will_do_phase2
                     eos_finish_reason = (
@@ -1601,6 +1698,8 @@ async def iter_real_model_stream_infer(
                     access_agg,
                 ),
             )
+            phase2_generate_input.headers.pop(EXPECTED_MAX_TTL_HEADER, None)
+            phase2_generate_input.headers.pop(REQUEST_READY_TIME_HEADER, None)
             logging.debug(
                 "[DashScGrpc] [%s] phase-2 generate_input: %s",
                 phase2_tag,
@@ -1779,10 +1878,12 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         rank_id: Optional[int] = None,
         repetition_monitor_config: Optional[RequestRepetitionMonitorConfig] = None,
         grammar_validator: Optional[GrammarValidator] = None,
+        image_placeholder_mapping: ImagePlaceholderMapping | None = None,
         v41_processor_config=None,
         max_seq_len: Optional[int] = None,
         monitor_interval_s: Optional[float] = None,
         request_metrics: Optional[FrontendRequestMetrics] = None,
+        frontend_metrics_enable: bool = False,
     ):
         if backend_visitor is None:
             raise ValueError("backend_visitor is required for DashScInferenceServicer")
@@ -1824,16 +1925,18 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         # Optional admission-time grammar check. ``None`` keeps the legacy behaviour
         # (invalid grammars surface as an engine-side error mid-stream).
         self._grammar_validator = grammar_validator
+        self._image_placeholder_mapping = image_placeholder_mapping
         self._v41_processor_config = v41_processor_config
         self._max_seq_len = max_seq_len
         self._request_metrics = request_metrics or FrontendRequestMetrics(
-            concurrency_report_interval_s=monitor_interval_s
+            concurrency_report_interval_s=monitor_interval_s,
+            enabled=frontend_metrics_enable,
         )
 
     async def _validate_request_grammar(
         self, sampling: SamplingParams, request_id: str
-    ) -> Optional[tuple[DashErrorSpec, str]]:
-        """Trial-compile the current branch's grammar fields before enqueue.
+    ) -> tuple[Optional[tuple[DashErrorSpec, str]], SamplingParams]:
+        """Normalize and trial-compile grammar fields before enqueue.
 
         A structured-output request whose grammar cannot compile must fail as a 400 at
         admission; letting it reach the engine turns it into a mid-stream abort that the
@@ -1841,22 +1944,26 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         """
         validator = self._grammar_validator
         if validator is None:
-            return None
+            return None, sampling
 
         try:
             if sampling.structural_tag is not None:
-                ok = await asyncio.to_thread(
-                    validator.validate_structural_tag,
+                ok, normalized = await asyncio.to_thread(
+                    validator.validate_and_norm_structural_tag,
                     sampling.structural_tag,
                     request_id,
                 )
-                field_name = "tool_call_structural_tag"
+                if normalized is not None:
+                    sampling = replace(sampling, structural_tag=normalized)
+                field_name = sampling.structural_tag_field_name
             elif sampling.response_format is not None:
-                ok = await asyncio.to_thread(
-                    validator.validate_response_format,
+                ok, normalized = await asyncio.to_thread(
+                    validator.validate_and_norm_response_format,
                     sampling.response_format,
                     request_id,
                 )
+                if normalized is not None:
+                    sampling = replace(sampling, response_format=normalized)
                 field_name = "response_format"
             elif sampling.json_format:
                 ok = await asyncio.to_thread(
@@ -1866,21 +1973,27 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                 )
                 field_name = "json_format"
             else:
-                return None
+                return None, sampling
         except GrammarCompilationError as e:
-            return DASH_ERROR_BAD_REQUEST, str(e)
+            return (DASH_ERROR_BAD_REQUEST, str(e)), sampling
         except GrammarCheckOverloaded:
-            return DASH_ERROR_ADMISSION_OVERLOADED, "Too many requests."
+            return (DASH_ERROR_ADMISSION_OVERLOADED, "Too many requests."), sampling
         except GrammarCheckTimeout as e:
-            return DASH_ERROR_TIMEOUT, f"grammar validation timed out: {e}"
+            return (DASH_ERROR_TIMEOUT, f"grammar validation timed out: {e}"), sampling
         except GrammarCheckUnavailable as e:
-            return DASH_ERROR_CAPACITY, f"grammar validation unavailable: {e}"
+            return (
+                DASH_ERROR_CAPACITY,
+                f"grammar validation unavailable: {e}",
+            ), sampling
 
         if ok:
-            return None
+            return None, sampling
         return (
-            DASH_ERROR_BAD_REQUEST,
-            f"invalid {field_name}: grammar validation or compilation failed",
+            (
+                DASH_ERROR_BAD_REQUEST,
+                f"invalid {field_name}: grammar validation or compilation failed",
+            ),
+            sampling,
         )
 
     def start_metrics(self) -> None:
@@ -1895,6 +2008,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
             "protocol": "dash_sc_grpc",
             "priority": priority,
         }
+
     def _record_and_report_chunk(
         self,
         record: GrpcAccessRecord,
@@ -2225,7 +2339,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                     yield resp
                     return
 
-                invalid_grammar = await self._validate_request_grammar(
+                invalid_grammar, sampling = await self._validate_request_grammar(
                     sampling, str(request.id)
                 )
                 if invalid_grammar is not None:
@@ -2262,6 +2376,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                     phase2_request_id_factory=self._next_rtp_llm_request_id,
                     access_agg=record,
                     input_ids_tensor=parsed_input_ids.tensor,
+                    image_placeholder_mapping=self._image_placeholder_mapping,
                     v41_processor_config=self._v41_processor_config,
                     max_seq_len=self._max_seq_len,
                     yield_access_stats=True,

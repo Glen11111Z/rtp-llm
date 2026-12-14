@@ -10,6 +10,7 @@ py_test(
     deps = [
         "//rtp_llm:telemetry",
     ] + telemetry_test_deps(),
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -17,6 +18,7 @@ py_test(
     srcs = ["test_trace_config.py"],
     data = ["trace_config_cases.json"],
     deps = ["//rtp_llm:telemetry"] + telemetry_test_deps(),
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -26,4 +28,5 @@ py_test(
         "//rtp_llm:telemetry",
         "//rtp_llm/cpp/telemetry:TraceAttributes.h",
     ],
+    env = {"GPU_COUNT": "0"},
 )

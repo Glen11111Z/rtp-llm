@@ -5,6 +5,7 @@ import concurrent.futures
 import contextvars
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -30,6 +31,10 @@ from rtp_llm.utils.base_model_datatypes import MMUrlType
 from rtp_llm.utils.cuda_graph_gate import cuda_graph_gate
 from rtp_llm.utils.grpc_util import trans_from_tensor, trans_tensor
 from rtp_llm.utils.lru_dict import LruDict
+from rtp_llm.utils.media_download_metrics import (
+    record_http_payload,
+    record_http_response,
+)
 
 download_executor = concurrent.futures.ThreadPoolExecutor()
 
@@ -92,10 +97,48 @@ def configure_oss_internal_endpoint_rewrite(enabled: bool) -> None:
         )
 
 
-def _default_request_get(url, headers, timeout=10):
+DEFAULT_HTTP_TIMEOUT = 10
+
+
+def _default_request_get(url, headers, timeout=DEFAULT_HTTP_TIMEOUT):
     import requests
 
     return requests.get(url, stream=True, headers=headers, timeout=timeout)
+
+
+def _resolve_request_timeout(
+    timeout: float | tuple[float, float] | None,
+    deadline: float | None,
+) -> float | tuple[float, float]:
+    base_timeout: float | tuple[float, float] = (
+        DEFAULT_HTTP_TIMEOUT if timeout is None else timeout
+    )
+    if deadline is None:
+        return base_timeout
+    remaining = max(0.001, deadline - time.monotonic())
+    try:
+        connect_timeout, read_timeout = base_timeout  # type: ignore[misc]
+    except TypeError:
+        return min(float(base_timeout), remaining)  # type: ignore[arg-type]
+    return (min(connect_timeout, remaining), min(read_timeout, remaining))
+
+
+def _resolve_oss_timeout(
+    timeout: float | tuple[float, float] | None,
+    deadline: float | None,
+) -> Optional[float]:
+    connect_timeout: Optional[float] = None
+    if timeout is not None:
+        try:
+            connect_timeout, _ = timeout  # type: ignore[misc]
+        except TypeError:
+            connect_timeout = float(timeout)  # type: ignore[arg-type]
+    if deadline is not None:
+        remaining = max(0.001, deadline - time.monotonic())
+        if connect_timeout is None:
+            return remaining
+        return min(connect_timeout, remaining)
+    return connect_timeout
 
 
 def _check_download(deadline, cancellation_event):
@@ -120,15 +163,8 @@ def request_get(url, headers, timeout=None, *, deadline=None, cancellation_event
     for retry_count in range(CONNECT_TIMEOUT_RETRIES + 1):
         _check_download(deadline, cancellation_event)
         try:
-            if deadline is not None:
-                return REQUEST_GET(
-                    url,
-                    headers,
-                    timeout=max(0.001, min(10, deadline - time.monotonic())),
-                )
-            if timeout is not None:
-                return REQUEST_GET(url, headers, timeout=timeout)
-            return REQUEST_GET(url, headers)
+            request_timeout = _resolve_request_timeout(timeout, deadline)
+            response = REQUEST_GET(url, headers, timeout=request_timeout)
         except requests.exceptions.ConnectTimeout:
             if retry_count == CONNECT_TIMEOUT_RETRIES:
                 raise
@@ -137,6 +173,9 @@ def request_get(url, headers, timeout=None, *, deadline=None, cancellation_event
                 retry_count + 1,
                 CONNECT_TIMEOUT_RETRIES,
             )
+        else:
+            record_http_response(response)
+            return response
 
 
 def _get_http_heads(download_headers: str = ""):
@@ -319,6 +358,7 @@ def _download_http_content(
     headers: dict,
     max_file_size_kb: Optional[int],
     *,
+    timeout=None,
     deadline=None,
     cancellation_event=None,
 ) -> BytesIO:
@@ -327,11 +367,15 @@ def _download_http_content(
 
     response = None
     try:
-        if deadline is None and cancellation_event is None:
+        if timeout is None and deadline is None and cancellation_event is None:
             response = request_get(url, headers)
         else:
             response = request_get(
-                url, headers, deadline=deadline, cancellation_event=cancellation_event
+                url,
+                headers,
+                timeout=timeout,
+                deadline=deadline,
+                cancellation_event=cancellation_event,
             )
         if response.status_code != 200:
             raise_mm(MMErr.DL_FAILED, ExceptionType.MM_DOWNLOAD_FAILED)
@@ -357,6 +401,7 @@ def _download_http_content(
             content.write(chunk)
         _check_download(deadline, cancellation_event)
         content.seek(0)
+        record_http_payload(downloaded_bytes, response)
         return content
     except FtRuntimeException:
         raise
@@ -384,11 +429,41 @@ def _download_http_content(
             response.close()
 
 
+def _load_oss_content(
+    url: str,
+    max_file_size_kb: Optional[int],
+    *,
+    timeout=None,
+    deadline=None,
+) -> BytesIO:
+    from rtp_llm.utils.oss_util import (
+        OssObjectTooLargeError,
+        get_bytes_io_from_oss_path,
+    )
+
+    oss_max_bytes = (
+        max_file_size_kb * 1024
+        if max_file_size_kb is not None and max_file_size_kb > 0
+        else None
+    )
+    oss_timeout = _resolve_oss_timeout(timeout, deadline)
+    try:
+        return get_bytes_io_from_oss_path(
+            url,
+            os.getenv("OSS_ENDPOINT", ""),
+            max_bytes=oss_max_bytes,
+            connect_timeout=oss_timeout,
+        )
+    except OssObjectTooLargeError:
+        raise_mm(MMErr.FILE_TOO_LARGE)
+
+
 def get_bytes_io_from_url(
     url: str,
     download_headers: str = "",
     max_file_size_kb: Optional[int] = VitConfig.DEFAULT_MM_IMAGE_MAX_FILE_SIZE_KB,
     *,
+    timeout=None,
     deadline=None,
     cancellation_event=None,
 ):
@@ -408,20 +483,24 @@ def get_bytes_io_from_url(
         load_start = time.monotonic()
         try:
             if url.startswith("http") or url.startswith("https"):
-                if deadline is None and cancellation_event is None:
+                if timeout is None and deadline is None and cancellation_event is None:
                     res = _download_http_content(url, headers, max_file_size_kb)
                 else:
                     res = _download_http_content(
                         url,
                         headers,
                         max_file_size_kb,
+                        timeout=timeout,
                         deadline=deadline,
                         cancellation_event=cancellation_event,
                     )
             elif url.startswith("oss"):
-                from rtp_llm.utils.oss_util import get_bytes_io_from_oss_path
-
-                res = get_bytes_io_from_oss_path(url)
+                res = _load_oss_content(
+                    url,
+                    max_file_size_kb,
+                    timeout=timeout,
+                    deadline=deadline,
+                )
             elif get_base64_prefix(url) > 0:
                 res = BytesIO(base64.b64decode(url[get_base64_prefix(url) :]))
             else:

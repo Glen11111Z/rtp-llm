@@ -121,6 +121,557 @@
                 "iter_count": 10,
                 "finished": true
             }
+        },
+        {
+            "query": {
+                "prompt": "$prompt:s5",
+                "generate_config": {
+                    "max_new_tokens": 10,
+                    "top_k": 1,
+                    "top_p": 0,
+                    "return_softmax_probs": true
+                },
+                "yield_generator": false
+            },
+            "result": {
+                "response": " Flask is a lightweight web framework for Python, and",
+                "response_alternatives": null,
+                "hidden_states": null,
+                "logits": null,
+                "loss": null,
+                "input_ids": null,
+                "output_ids": null,
+                "aux_info": {
+                    "input_len": 13,
+                    "prefix_len": 0,
+                    "reuse_len": 0,
+                    "local_reuse_len": 0,
+                    "remote_reuse_len": 0,
+                    "memory_reuse_len": 0,
+                    "prefill_total_reuse_len": 0,
+                    "prefill_local_reuse_len": 0,
+                    "prefill_remote_reuse_len": 0,
+                    "prefill_memory_reuse_len": 0,
+                    "decode_total_reuse_len": 0,
+                    "decode_local_reuse_len": 0,
+                    "decode_remote_reuse_len": 0,
+                    "decode_memory_reuse_len": 0,
+                    "output_len": 10,
+                    "step_output_len": 10,
+                    "iter_count": 10,
+                    "cum_log_probs": [],
+                    "beam_responses": [],
+                    "pd_sep": false,
+                    "softmax_probs": [
+                        0.19312472641468048,
+                        0.2185598760843277,
+                        0.7176850438117981,
+                        0.28491923213005066,
+                        0.38049623370170593,
+                        0.9759673476219177,
+                        0.4265383780002594,
+                        0.8182097673416138,
+                        0.34402593970298767,
+                        0.18101073801517487
+                    ]
+                }
+            }
+        },
+        {
+            "query": {
+                "prompt_batch": [
+                    "$prompt:s5",
+                    "$prompt:s3"
+                ],
+                "generate_config": {
+                    "max_new_tokens": 9,
+                    "top_k": 1,
+                    "top_p": 0,
+                    "return_softmax_probs": true
+                },
+                "yield_generator": false
+            },
+            "result": {
+                "response_batch": [
+                    {
+                        "response": " Flask is a lightweight web framework for Python,",
+                        "response_alternatives": null,
+                        "hidden_states": null,
+                        "logits": null,
+                        "loss": null,
+                        "input_ids": null,
+                        "output_ids": null,
+                        "aux_info": {
+                            "input_len": 13,
+                            "prefix_len": 0,
+                            "reuse_len": 0,
+                            "local_reuse_len": 0,
+                            "remote_reuse_len": 0,
+                            "memory_reuse_len": 0,
+                            "prefill_total_reuse_len": 0,
+                            "prefill_local_reuse_len": 0,
+                            "prefill_remote_reuse_len": 0,
+                            "prefill_memory_reuse_len": 0,
+                            "decode_total_reuse_len": 0,
+                            "decode_local_reuse_len": 0,
+                            "decode_remote_reuse_len": 0,
+                            "decode_memory_reuse_len": 0,
+                            "output_len": 9,
+                            "step_output_len": 9,
+                            "iter_count": 9,
+                            "cum_log_probs": [],
+                            "beam_responses": [],
+                            "pd_sep": false,
+                            "softmax_probs": [
+                                0.19466036558151245,
+                                0.21835559606552124,
+                                0.7167497873306274,
+                                0.28535041213035583,
+                                0.37723371386528015,
+                                0.9759908318519592,
+                                0.42285969853401184,
+                                0.8191636800765991,
+                                0.3441835343837738
+                            ]
+                        }
+                    },
+                    {
+                        "response": "\n\nI am trying to use the screen\\_",
+                        "response_alternatives": null,
+                        "hidden_states": null,
+                        "logits": null,
+                        "loss": null,
+                        "input_ids": null,
+                        "output_ids": null,
+                        "aux_info": {
+                            "input_len": 12,
+                            "prefix_len": 0,
+                            "reuse_len": 0,
+                            "local_reuse_len": 0,
+                            "remote_reuse_len": 0,
+                            "memory_reuse_len": 0,
+                            "prefill_total_reuse_len": 0,
+                            "prefill_local_reuse_len": 0,
+                            "prefill_remote_reuse_len": 0,
+                            "prefill_memory_reuse_len": 0,
+                            "decode_total_reuse_len": 0,
+                            "decode_local_reuse_len": 0,
+                            "decode_remote_reuse_len": 0,
+                            "decode_memory_reuse_len": 0,
+                            "output_len": 9,
+                            "step_output_len": 9,
+                            "iter_count": 9,
+                            "cum_log_probs": [],
+                            "beam_responses": [],
+                            "pd_sep": false,
+                            "softmax_probs": [
+                                0.4730912446975708,
+                                0.245347797870636,
+                                0.32783398032188416,
+                                0.4153047204017639,
+                                0.9849086999893188,
+                                0.18394814431667328,
+                                0.2795454263687134,
+                                0.2366538643836975,
+                                0.4118333160877228
+                            ]
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "query": {
+                "prompt_batch": [
+                    "$prompt:s5",
+                    "$prompt:s5"
+                ],
+                "generate_config": {
+                    "max_new_tokens": 10,
+                    "top_k": 100,
+                    "random_seed": 46
+                }
+            },
+            "result": {
+                "response_batch": [
+                    {
+                        "response": " In Python's Flask framework, Django North and its"
+                    },
+                    {
+                        "response": " In Python's Flask framework, Django North and its"
+                    }
+                ]
+            }
+        },
+        {
+            "query": {
+                "prompt": "$prompt:s5",
+                "generate_config": {
+                    "num_return_sequences": 2,
+                    "max_new_tokens": 10,
+                    "top_k": 100,
+                    "random_seed": 46
+                },
+                "yield_generator": true
+            },
+            "result": {
+                "response": [
+                    " In Flask, consider the `request`, `session",
+                    " Flask has its own backend, so no external database"
+                ],
+                "iter_count": 10,
+                "finished": true
+            }
+        },
+        {
+            "endpoint": "/v1/chat/completions",
+            "query": {
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "You are a concise assistant."
+                    },
+                    {
+                        "role": "user",
+                        "content": "What is the capital of France? Answer with only the city name."
+                    }
+                ],
+                "max_tokens": 16,
+                "temperature": 0.0,
+                "extra_configs": {
+                    "top_k": 1
+                }
+            },
+            "result": {
+                "id": "chat-",
+                "object": "chat.completion",
+                "created": 1795498711,
+                "model": "",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Paris",
+                            "partial": false
+                        },
+                        "finish_reason": "stop"
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 33,
+                    "total_tokens": 35,
+                    "completion_tokens": 2
+                }
+            }
+        },
+        {
+            "endpoint": "/v1/messages",
+            "query": {
+                "model": "qwen2.5-0.5b",
+                "system": [
+                    {
+                        "type": "text",
+                        "text": "You are a concise assistant.",
+                        "cache_control": {
+                            "type": "ephemeral"
+                        }
+                    }
+                ],
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "What is the capital of France? Answer with only the city name."
+                    }
+                ],
+                "max_tokens": 16,
+                "top_k": 1
+            },
+            "result": {
+                "id": "msg_smoke",
+                "type": "message",
+                "role": "assistant",
+                "model": "qwen2.5-0.5b",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Paris"
+                    }
+                ],
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": {
+                    "input_tokens": 33,
+                    "output_tokens": 2,
+                    "cache_read_input_tokens": 0
+                }
+            }
+        },
+        {
+            "endpoint": "/v1/messages",
+            "query": {
+                "model": "qwen2.5-0.5b",
+                "system": "You are a concise assistant.",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "What is 2 + 2? Answer with only the number."
+                            }
+                        ]
+                    }
+                ],
+                "max_tokens": 16,
+                "top_k": 1,
+                "stream": true
+            },
+            "result": {
+                "id": "msg_smoke",
+                "type": "message",
+                "role": "assistant",
+                "model": "qwen2.5-0.5b",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "4"
+                    }
+                ],
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": {
+                    "input_tokens": 33,
+                    "output_tokens": 2,
+                    "cache_read_input_tokens": 0
+                }
+            }
+        },
+        {
+            "endpoint": "/v1/messages/count_tokens",
+            "query": {
+                "model": "qwen2.5-0.5b",
+                "system": "You are a concise assistant.",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "What is the capital of France? Answer with only the city name."
+                    }
+                ]
+            },
+            "result": {
+                "input_tokens": 33
+            }
+        },
+        {
+            "endpoint": "/v1/messages",
+            "query": {
+                "model": "qwen2.5-0.5b",
+                "system": "You are a concise assistant.",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "What is the capital of France? Answer with only the city name."
+                    }
+                ],
+                "max_tokens": 1,
+                "top_k": 1
+            },
+            "result": {
+                "id": "msg_smoke",
+                "type": "message",
+                "role": "assistant",
+                "model": "qwen2.5-0.5b",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Paris"
+                    }
+                ],
+                "stop_reason": "max_tokens",
+                "stop_sequence": null,
+                "usage": {
+                    "input_tokens": 33,
+                    "output_tokens": 1,
+                    "cache_read_input_tokens": 0
+                }
+            }
+        },
+        {
+            "endpoint": "/v1/messages",
+            "query": {
+                "model": "qwen2.5-0.5b",
+                "system": "You are a concise assistant.",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Count from 1 to 5 separated by commas: 1, 2, 3, 4, 5."
+                    }
+                ],
+                "max_tokens": 32,
+                "top_k": 1,
+                "stop_sequences": [
+                    ","
+                ],
+                "stream": true
+            },
+            "result": {
+                "id": "msg_smoke",
+                "type": "message",
+                "role": "assistant",
+                "model": "qwen2.5-0.5b",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "1"
+                    }
+                ],
+                "stop_reason": "stop_sequence",
+                "stop_sequence": ",",
+                "usage": {
+                    "input_tokens": 45,
+                    "output_tokens": 2,
+                    "cache_read_input_tokens": 0
+                }
+            }
+        },
+        {
+            "endpoint": "/v1/messages",
+            "expected_status_code": 400,
+            "query": {
+                "model": "qwen2.5-0.5b",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Weather?"
+                    }
+                ],
+                "tools": [
+                    {
+                        "name": "get_weather",
+                        "description": "Get weather",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {
+                                "city": {
+                                    "type": "string"
+                                }
+                            }
+                        }
+                    }
+                ],
+                "tool_choice": {
+                    "type": "any"
+                },
+                "max_tokens": 16
+            },
+            "result": {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "tool_choice='required' is not supported by QwenRenderer"
+                }
+            }
+        },
+        {
+            "query": {
+                "prompt": "$prompt:s5",
+                "generate_config": {
+                    "return_prompt_logits": true,
+                    "prompt_logits_top_k": 8,
+                    "max_new_tokens": 1,
+                    "return_target_logprob": true,
+                    "top_k": 1,
+                    "top_p": 0
+                },
+                "yield_generator": true
+            },
+            "result": {
+                "response": " Flask",
+                "finished": true,
+                "prompt_logprobs": {
+                    "start_pos": 0,
+                    "end_pos": 13,
+                    "topk_logprobs_head": [
+                        [
+                            -1.7699909210205078,
+                            -2.43300724029541,
+                            -3.6145381927490234,
+                            -3.6678409576416016,
+                            -3.692096710205078,
+                            -3.750326156616211,
+                            -3.7601823806762695,
+                            -3.857457160949707
+                        ],
+                        [
+                            -3.6284866333007812,
+                            -3.629500389099121,
+                            -3.6743574142456055,
+                            -3.8845577239990234,
+                            -4.110245704650879,
+                            -4.14312744140625,
+                            -4.193239212036133,
+                            -4.279075622558594
+                        ],
+                        [
+                            -2.180936813354492,
+                            -2.2983779907226562,
+                            -2.3330535888671875,
+                            -2.627375602722168,
+                            -2.8122692108154297,
+                            -3.097079277038574,
+                            -3.8352432250976562,
+                            -3.972665786743164
+                        ]
+                    ],
+                    "topk_token_ids_head": [
+                        [
+                            11414,
+                            315,
+                            16953,
+                            220,
+                            2188,
+                            5944,
+                            943,
+                            5114
+                        ],
+                        [
+                            1714,
+                            12378,
+                            3162,
+                            3308,
+                            6467,
+                            14830,
+                            5486,
+                            13980
+                        ],
+                        [
+                            8894,
+                            906,
+                            3766,
+                            11291,
+                            6021,
+                            19721,
+                            29058,
+                            729
+                        ]
+                    ],
+                    "target_logprobs": [
+                        -10.525883674621582,
+                        -11.38813304901123,
+                        -8.0916748046875,
+                        -1.9510135650634766,
+                        -3.5514163970947266,
+                        -4.11253547668457,
+                        -0.11636161804199219,
+                        -3.278944969177246,
+                        -13.333319664001465,
+                        -3.1493425369262695,
+                        -7.600179672241211,
+                        -1.5499629974365234
+                    ]
+                }
+            }
         }
     ]
 }

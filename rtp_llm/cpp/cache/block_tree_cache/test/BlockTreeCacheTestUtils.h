@@ -144,6 +144,9 @@ private:
     std::atomic<size_t>              submit_count_{0};
 };
 
+bool advanceFrozenTaskToDeadline(BlockTreeReclaimer& owner, const std::string& trace, std::chrono::milliseconds timeout);
+bool workerTaskIsInactive(const BlockTreeReclaimer& worker, const std::string& trace);
+
 struct RecoveryTestOptions {
     int     rank{0};
     int64_t interval_ms{0};
@@ -157,7 +160,8 @@ makeBlockTreeCacheForTest(std::vector<GroupSetPtr>                   group_sets,
                           std::shared_ptr<StorageBackend>            storage_backend   = nullptr,
                           std::shared_ptr<BroadcastManager>          broadcast_manager = nullptr,
                           std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter  = nullptr,
-                          RecoveryTestOptions                        recovery          = {});
+                          RecoveryTestOptions                        recovery          = {},
+                          const CacheConfig*                         storage_config    = nullptr);
 
 bool insertGroupSetResources(BlockTreeCache&                                   cache,
                              const CacheKeysType&                              cache_keys,

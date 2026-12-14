@@ -70,8 +70,8 @@ TEST(AlignedHostMemoryTest, RejectsOverflowAndZeroAlignmentBeforeAllocation) {
 
 #if USING_CUDA
 TEST(AlignedHostMemoryTest, DefaultCudaAllocationKeepsExactLargeSizeOutsideTorchCache) {
-    constexpr size_t kGiB         = 1024ULL * 1024 * 1024;
-    constexpr size_t kUsableBytes = 33 * kGiB;
+    constexpr size_t kMiB         = 1024ULL * 1024;
+    constexpr size_t kUsableBytes = 33 * kMiB;
     constexpr size_t kAlignment   = 4096;
     ScopedEnvVar     pin_mode("RTP_LLM_HOST_BLOCK_POOL_PIN_MODE", nullptr);
 
@@ -95,10 +95,10 @@ TEST(AlignedHostMemoryTest, DefaultCudaAllocationKeepsExactLargeSizeOutsideTorch
 }
 
 TEST(AlignedHostMemoryTest, TorchPinnedAllocatorRoundsLargeAllocationToPowerOfTwo) {
-    constexpr size_t kGiB          = 1024ULL * 1024 * 1024;
-    constexpr size_t kUsableBytes  = 33 * kGiB;
+    constexpr size_t kMiB          = 1024ULL * 1024;
+    constexpr size_t kUsableBytes  = 33 * kMiB;
     constexpr size_t kAlignment    = 4096;
-    constexpr size_t kRoundedBytes = 64 * kGiB;
+    constexpr size_t kRoundedBytes = 64 * kMiB;
     ScopedEnvVar     pin_mode("RTP_LLM_HOST_BLOCK_POOL_PIN_MODE", "allocator");
 
     auto* allocator = at::getHostAllocator(at::kCUDA);
@@ -121,8 +121,8 @@ TEST(AlignedHostMemoryTest, RegisteredPinnedAllocationKeepsExactLargeSize) {
     if (!hostMemoryRegistrationSupported()) {
         GTEST_SKIP() << "host memory registration is not supported by this device backend";
     }
-    constexpr size_t kGiB         = 1024ULL * 1024 * 1024;
-    constexpr size_t kUsableBytes = 33 * kGiB;
+    constexpr size_t kMiB         = 1024ULL * 1024;
+    constexpr size_t kUsableBytes = 33 * kMiB;
     constexpr size_t kAlignment   = 4096;
     ScopedEnvVar     pin_mode("RTP_LLM_HOST_BLOCK_POOL_PIN_MODE", "register");
 

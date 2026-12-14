@@ -69,6 +69,26 @@ _skip_rocm_context_parallel = unittest.skipIf(
 )
 PyModelInputs = _extension.PyModelInputs
 PyModelOutputs = _extension.PyModelOutputs
+
+
+def _load_models_py_module(
+    rel_path: str, module_name: str, module_patches: Optional[dict[str, Any]] = None
+):
+    root = Path(__file__).parents[3] / "models_py"
+    spec = importlib.util.spec_from_file_location(module_name, root / rel_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    if module_patches is not None:
+        with patch.dict(sys.modules, module_patches):
+            spec.loader.exec_module(module)
+    else:
+        spec.loader.exec_module(module)
+    return module
+
+
+_POST_LAYERS = _load_models_py_module(
+    "model_desc/post_layers.py", "_pywrapped_test_post_layers"
+)
 run_generation_prefill_capture_scenario = (
     _extension.run_generation_prefill_capture_scenario
 )
@@ -76,6 +96,7 @@ run_dirty_generation_prefill_capture_scenario = (
     _extension.run_dirty_generation_prefill_capture_scenario
 )
 run_scenario = _extension.run_scenario
+run_pp_warmup_input_tensors = _extension.run_pp_warmup_input_tensors
 clear_comm_ops = _extension.clear_comm_ops
 close_capture_publisher_without_gil = _extension.close_capture_publisher_without_gil
 destroy_cpu_tp_broadcaster = _extension.destroy_cpu_tp_broadcaster
@@ -568,7 +589,277 @@ def _register_identity_allreduce(*, submit_frames=None) -> None:
 
 
 
-class CacheStoreForwardModel:
+class _PostLayersTestMixin:
+    """Test mixin delegating post-layers to shared ``post_layers`` helpers."""
+
+    custom_output_handler: Any = None
+    _test_custom_output_dtype: Optional[torch.dtype] = None
+    _test_lm_head_kernel: Optional[torch.Tensor] = None
+    _test_lm_head_scales: Optional[torch.Tensor] = None
+    _test_tp_size: int = 1
+    _test_tp_rank: int = 0
+    _test_output_vocab_size: int = 0
+    _test_output_vocab_padded_size: int = 0
+
+    def _post_process_local_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        return logits
+
+    def forward_post_layers(
+        self, last_hidden: torch.Tensor, output: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        assert self._test_lm_head_kernel is not None
+        logits = _POST_LAYERS.project_lm_head(
+            last_hidden,
+            self._test_lm_head_kernel,
+            self._test_lm_head_scales,
+            tp_size=self._test_tp_size,
+            output_vocab_size=self._test_output_vocab_size,
+            output_vocab_padded_size=self._test_output_vocab_padded_size,
+            output=output,
+        )
+        logits = self._post_process_local_logits(logits)
+        all_gather_fn = (
+            (
+                lambda tensor: _extension.exec_all_gather(
+                    tensor, self._test_tp_size, self._test_tp_rank
+                )
+            )
+            if self._test_tp_size > 1
+            else None
+        )
+        return _POST_LAYERS.finalize_logits(
+            logits,
+            tp_size=self._test_tp_size,
+            output_vocab_size=self._test_output_vocab_size,
+            output_vocab_padded_size=self._test_output_vocab_padded_size,
+            all_gather_fn=all_gather_fn,
+        )
+
+    def run_post_layers(
+        self,
+        hidden: torch.Tensor,
+        lm_output_indexes: Optional[torch.Tensor] = None,
+        need_all_logits: bool = False,
+        custom_output_indexes: Optional[torch.Tensor] = None,
+        check_nan: bool = False,
+        proposal_output: Optional[torch.Tensor] = None,
+    ):
+        return _POST_LAYERS.execute_post_layers(
+            hidden,
+            self.forward_post_layers,
+            lm_output_indexes=lm_output_indexes,
+            need_all_logits=need_all_logits,
+            custom_output_handler=self.custom_output_handler,
+            custom_output_indexes=custom_output_indexes,
+            custom_output_dtype=self._test_custom_output_dtype,
+            check_nan=check_nan,
+            proposal_output=proposal_output,
+        )
+
+
+def _run_tp_sync_cache_rows_pending_rank(tp_rank: int, base_path: str, ready) -> None:
+    check = unittest.TestCase()
+
+    def broadcast(tensors, root, mode):
+        check.assertEqual((root, mode), (0, 0))
+        for tensor in tensors:
+            # CPU control data must use the real UDS broadcaster. GPU payload
+            # transport is outside this scheduling probe; initialize its receive
+            # buffer without copying any device data back to the host.
+            check.assertTrue(tensor.is_cuda)
+            if tp_rank != 0:
+                tensor.zero_()
+
+    def unexpected(*_args):
+        check.fail("cache input synchronization must only broadcast")
+
+    event = None
+    register_comm_ops(broadcast, unexpected, unexpected, unexpected, unexpected)
+    try:
+        init_cpu_tp_broadcaster(tp_rank, 2, base_path)
+        blocks = torch.arange(12, device="cuda", dtype=torch.int32).reshape(2, 2, 3)
+        types = torch.arange(2, device="cuda", dtype=torch.int32)
+        # Warm allocation and transport before queuing the probe. Both ranks
+        # must be ready, so process/CUDA startup cannot consume the sleep window.
+        _extension.run_tp_sync_cache_rows(tp_rank, ["a", "z"], blocks, blocks, types)
+        torch.cuda.synchronize()
+        ready.wait(timeout=30)
+        if tp_rank == 0:
+            event = torch.cuda.Event()
+            torch.cuda._sleep(2_000_000_000)
+            event.record()
+            check.assertFalse(
+                event.query(),
+                "pending-work probe completed before TP sync",
+            )
+        _extension.run_tp_sync_cache_rows(tp_rank, ["a", "z"], blocks, blocks, types)
+        if event is not None:
+            check.assertFalse(
+                event.query(),
+                "canonical cache metadata waited for queued GPU work",
+            )
+    finally:
+        try:
+            if event is not None:
+                event.synchronize()
+        finally:
+            try:
+                destroy_cpu_tp_broadcaster()
+            finally:
+                clear_comm_ops()
+
+
+class TpSyncCacheRowsTest(unittest.TestCase):
+    def _round_trip(self, tags, blocks, kernel, group_types):
+        # Producers supply canonical rows. Replay only transport; production
+        # tpSyncModelInputs must preserve the tensors without any row remap.
+        self.assertEqual(tags, sorted(tags))
+        frames = {"cpu": [], "cuda": []}
+        positions = {"cpu": 0, "cuda": 0}
+        receiving = False
+
+        def broadcast(tensors, root, _mode):
+            self.assertEqual(root, 0)
+            for tensor in tensors:
+                kind = "cuda" if tensor.is_cuda else "cpu"
+                if receiving:
+                    tensor.copy_(frames[kind][positions[kind]])
+                    positions[kind] += 1
+                else:
+                    frames[kind].append(tensor.clone())
+
+        def unexpected(*_args):
+            self.fail("cache input synchronization must only broadcast")
+
+        _extension.register_comm_ops(
+            broadcast, unexpected, unexpected, unexpected, unexpected
+        )
+        try:
+            with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CPU]
+            ) as profile:
+                root_result = _extension.run_tp_sync_cache_rows(
+                    0, tags, blocks, kernel, group_types
+                )
+            self.assertNotIn(
+                "aten::index_select", [event.name for event in profile.events()]
+            )
+            self.assertEqual(root_result["blocks"].data_ptr(), blocks.data_ptr())
+            self.assertEqual(root_result["kernel"].data_ptr(), kernel.data_ptr())
+            self.assertEqual(root_result["types"].data_ptr(), group_types.data_ptr())
+            receiving = True
+            positions = {"cpu": 0, "cuda": 0}
+            result = _extension.run_tp_sync_cache_rows(
+                1, tags, blocks, kernel, group_types
+            )
+            self.assertEqual(result["tags"], tags)
+            for key, source in (
+                ("blocks", blocks),
+                ("kernel", kernel),
+                ("types", group_types),
+            ):
+                if source.numel() == 0:
+                    self.assertTrue(result[key] is None or result[key].numel() == 0)
+                    continue
+                self.assertEqual(result[key].device, source.device)
+                torch.testing.assert_close(
+                    result[key].cpu(), source.cpu(), rtol=0, atol=0
+                )
+                if source.is_pinned():
+                    self.assertTrue(result[key].is_pinned())
+            self.assertEqual(
+                positions, {key: len(value) for key, value in frames.items()}
+            )
+        finally:
+            _extension.clear_comm_ops()
+
+    def test_cuda_group_order_and_noncontiguous_tables(self):
+        for groups, noncontiguous in ((2, False), (2, True), (65, False)):
+            with self.subTest(groups=groups, noncontiguous=noncontiguous):
+                tags = [f"g{i:03d}" for i in range(groups)]
+                blocks = torch.arange(groups * 2 * 3, device="cuda", dtype=torch.int32)
+                blocks = blocks.reshape(groups, 2, 3)
+                kernel = blocks + 1000
+                if noncontiguous:
+                    blocks = blocks.transpose(1, 2)
+                    kernel = kernel.transpose(1, 2)
+                types = torch.arange(groups, device="cuda", dtype=torch.int32)
+                self._round_trip(tags, blocks, kernel, types)
+
+    def test_identity_empty_and_pinned_cpu_tables(self):
+        for device, empty in (("cuda", False), ("cuda", True), ("cpu", False)):
+            with self.subTest(device=device, empty=empty):
+                tags = ["a", "z"]
+                width = 0 if empty else 3
+                blocks = torch.arange(2 * 2 * width, device=device, dtype=torch.int32)
+                blocks = blocks.reshape(2, 2, width)
+                kernel = blocks + 1000
+                types = torch.arange(2, device=device, dtype=torch.int32)
+                if device == "cpu":
+                    blocks = blocks.transpose(1, 2)
+                    kernel = kernel.transpose(1, 2)
+                    blocks, kernel, types = (
+                        value.pin_memory() for value in (blocks, kernel, types)
+                    )
+                self._round_trip(tags, blocks, kernel, types)
+
+    def test_identity_still_validates_group_shapes(self):
+        def unexpected(*_args):
+            self.fail("invalid cache group metadata must fail before broadcasting")
+
+        _extension.register_comm_ops(
+            unexpected, unexpected, unexpected, unexpected, unexpected
+        )
+        try:
+            types = torch.arange(2, device="cuda", dtype=torch.int32)
+            for shape, tags in (
+                ((3, 2, 1), ["a", "z"]),
+                ((2, 3), ["a", "z"]),
+                ((2, 2, 1), ["a", "a"]),
+            ):
+                with self.subTest(shape=shape, tags=tags):
+                    blocks = torch.zeros(shape, device="cuda", dtype=torch.int32)
+                    with self.assertRaises(RuntimeError):
+                        _extension.run_tp_sync_cache_rows(
+                            0, tags, blocks, blocks, types
+                        )
+        finally:
+            _extension.clear_comm_ops()
+
+    @unittest.skipIf(torch.version.hip is not None, "CUDA pending-work probe")
+    def test_canonical_cuda_metadata_does_not_wait_for_queued_gpu_work(self):
+        # Spawn avoids inheriting CUDA state. Real CPU TP transport keeps the
+        # fallback's deliberate device synchronization outside this probe.
+        context = multiprocessing.get_context("spawn")
+        ready = context.Barrier(2)
+        with tempfile.TemporaryDirectory(prefix="tp_cache_pending_") as directory:
+            processes = [
+                context.Process(
+                    target=_run_tp_sync_cache_rows_pending_rank,
+                    args=(tp_rank, os.path.join(directory, "broadcast"), ready),
+                )
+                for tp_rank in range(2)
+            ]
+            started = []
+            try:
+                for process in processes:
+                    process.start()
+                    started.append(process)
+                for tp_rank, process in enumerate(processes):
+                    process.join(timeout=30)
+                    self.assertFalse(process.is_alive(), f"TP rank {tp_rank} timed out")
+                    self.assertEqual(process.exitcode, 0, f"TP rank {tp_rank} failed")
+            finally:
+                for process in started:
+                    if process.is_alive():
+                        process.terminate()
+                    process.join(timeout=5)
+                    if process.is_alive():
+                        process.kill()
+                        process.join(timeout=5)
+
+
+class CacheStoreForwardModel(_PostLayersTestMixin):
     """Test model that replaces attention math but keeps the real cache-store call."""
 
     supports_hidden_state_capture = True
@@ -684,17 +975,20 @@ class CloseAwareCacheStoreForwardModel(CacheStoreForwardModel):
         self.closed = True
 
 
-class MixedDeviceMetadataModel(CacheStoreForwardModel):
-    def __init__(self):
+class DeviceMetadataModel(CacheStoreForwardModel):
+    def __init__(self, *, prefix_is_cuda=False):
         super().__init__()
+        self.prefix_is_cuda = prefix_is_cuda
         self.metadata = []
+        self.kv_token_counts = []
 
     def _forward_one(self, inputs):
         attn = inputs.attention_inputs
         if isinstance(attn, dict):
             attn = next(iter(attn.values()))
         assert attn.input_lengths.is_cuda
-        assert not attn.prefix_lengths.is_cuda
+        assert attn.prefix_lengths.is_cuda == self.prefix_is_cuda
+        self.kv_token_counts.append(attn.context_total_kv_length)
         self.metadata.append(
             (
                 attn.cu_seqlens_device.cpu().tolist(),
@@ -704,7 +998,175 @@ class MixedDeviceMetadataModel(CacheStoreForwardModel):
         return super()._forward_one(inputs)
 
 
-class DirtyGenerationPrefillCaptureModel:
+class K3RequestPaddingTest(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        _register_no_collectives(lambda tensor, op, mode, dest: tensor)
+        self.addCleanup(clear_comm_ops)
+
+    def test_request_padding_keeps_complete_rows_and_null_cache(self):
+        import math
+
+        for tp in (4, 8):
+            for batch in (1, 2, 3, 7, 8, 31, 32, 63, 64):
+                for width, prefill, update in (
+                    (1, False, False),
+                    (4, False, False),
+                    (4, False, True),
+                    (3, True, False),
+                ):
+                    for grouped in (False, True):
+                        with self.subTest(
+                            tp=tp,
+                            batch=batch,
+                            width=width,
+                            prefill=prefill,
+                            update=update,
+                            grouped=grouped,
+                        ):
+                            result = run_scenario(
+                                CacheStoreForwardModel(),
+                                f"request_padding {tp} {batch} {width} {int(prefill)} {int(grouped)} {int(update)}",
+                            )
+                            logical_tokens = batch * width + int(prefill)
+                            unit = tp // math.gcd(tp, width)
+                            physical_batch = (batch + unit - 1) // unit * unit
+                            physical_tokens = physical_batch * width
+                            if prefill:
+                                physical_tokens = (logical_tokens + tp - 1) // tp * tp
+                                physical_batch = batch + int(
+                                    physical_tokens > logical_tokens
+                                )
+                            self.assertEqual(result["tokens"].numel(), physical_tokens)
+                            self.assertEqual(
+                                result["input_lengths"].numel(), physical_batch
+                            )
+                            self.assertEqual(
+                                result["hidden"].shape, (physical_tokens, 2)
+                            )
+                            torch.testing.assert_close(
+                                result["tokens"][:logical_tokens].cpu(),
+                                torch.arange(logical_tokens, dtype=torch.int32),
+                                rtol=0,
+                                atol=0,
+                            )
+                            torch.testing.assert_close(
+                                result["positions"][:logical_tokens].cpu(),
+                                torch.arange(logical_tokens, dtype=torch.int32),
+                                rtol=0,
+                                atol=0,
+                            )
+                            self.assertFalse(
+                                result["tokens"][logical_tokens:].count_nonzero()
+                            )
+                            self.assertFalse(
+                                result["hidden"][logical_tokens:].count_nonzero()
+                            )
+                            self.assertFalse(
+                                result["positions"][logical_tokens:].count_nonzero()
+                            )
+                            self.assertEqual(result["output_indexes"].numel(), batch)
+                            torch.testing.assert_close(
+                                result["output_indexes"].cpu(),
+                                torch.arange(batch, dtype=torch.int32) * width
+                                + width
+                                - 1
+                                + int(prefill),
+                                rtol=0,
+                                atol=0,
+                            )
+                            torch.testing.assert_close(
+                                result["hidden"][:logical_tokens].cpu(),
+                                torch.arange(
+                                    logical_tokens * 2, dtype=torch.float32
+                                ).reshape(logical_tokens, 2),
+                                rtol=0,
+                                atol=0,
+                            )
+                            self.assertTrue((result["mask"] == 1).all())
+                            lengths = torch.full(
+                                (physical_batch,), width, dtype=torch.int32
+                            )
+                            if prefill:
+                                lengths[0] += 1
+                                if physical_batch > batch:
+                                    lengths[-1] = physical_tokens - logical_tokens
+                            torch.testing.assert_close(
+                                result["input_lengths"].cpu(), lengths, rtol=0, atol=0
+                            )
+                            for key, present in (
+                                ("prefix_lengths", prefill or width > 1),
+                                ("sequence_lengths", not prefill and width == 1),
+                            ):
+                                expected = (
+                                    torch.cat(
+                                        (
+                                            torch.full(
+                                                (batch,), 65535, dtype=torch.int32
+                                            ),
+                                            torch.zeros(
+                                                physical_batch - batch,
+                                                dtype=torch.int32,
+                                            ),
+                                        )
+                                    )
+                                    if present
+                                    else torch.empty(0, dtype=torch.int32)
+                                )
+                                torch.testing.assert_close(
+                                    result[key].cpu(), expected, rtol=0, atol=0
+                                )
+                            torch.testing.assert_close(
+                                result["sequence_lengths_plus_1"].cpu(),
+                                torch.cat(
+                                    (
+                                        torch.full((batch,), 65536, dtype=torch.int32),
+                                        torch.ones(
+                                            physical_batch - batch, dtype=torch.int32
+                                        ),
+                                    )
+                                ),
+                                rtol=0,
+                                atol=0,
+                            )
+                            for key in ("physical_table", "kernel_table"):
+                                table = result[key]
+                                self.assertEqual(table.shape[-2], physical_batch)
+                                self.assertFalse(
+                                    table.narrow(
+                                        table.ndim - 2, batch, physical_batch - batch
+                                    ).count_nonzero()
+                                )
+                            if not prefill:
+                                self.assertTrue(
+                                    (result["input_lengths"] == width).all()
+                                )
+                                if batch == 32 and width == 4:
+                                    self.assertEqual(physical_batch, 32)
+
+    def test_request_padding_preserves_multifactor_position_ids(self):
+        # M-RoPE / multi-factor position_ids have length tokens * pos_factor.
+        # tp=4, batch=1, width=3 => physical_batch=4, physical_tokens=12.
+        result = run_scenario(
+            CacheStoreForwardModel(),
+            "request_padding 4 1 3 0 0 0 3",
+        )
+        logical_tokens = 3
+        physical_tokens = 12
+        pos_factor = 3
+        self.assertEqual(result["positions"].numel(), physical_tokens * pos_factor)
+        torch.testing.assert_close(
+            result["positions"][: logical_tokens * pos_factor].cpu(),
+            torch.arange(logical_tokens * pos_factor, dtype=torch.int32),
+            rtol=0,
+            atol=0,
+        )
+        self.assertFalse(
+            result["positions"][logical_tokens * pos_factor :].count_nonzero()
+        )
+
+
+class DirtyGenerationPrefillCaptureModel(_PostLayersTestMixin):
     """Fail on the graph-capture body after all eager generation-prefill warmups."""
 
     def __init__(self) -> None:
@@ -859,26 +1321,17 @@ class FinalNormParityModel(CacheStoreForwardModel):
 def _load_capture_context(return_module=False):
     # Execute the production helper and profiler, but reuse this fixture's native
     # output binding: importing compute_ops would register the types a second time.
-    root = Path(__file__).parents[3] / "models_py"
-    profiler_spec = importlib.util.spec_from_file_location(
-        "rtp_llm.models_py.utils.profiler", root / "utils/profiler.py"
+    profiler = _load_models_py_module(
+        "utils/profiler.py", "rtp_llm.models_py.utils.profiler"
     )
-    assert profiler_spec is not None and profiler_spec.loader is not None
-    profiler = importlib.util.module_from_spec(profiler_spec)
-    profiler_spec.loader.exec_module(profiler)
-    capture_spec = importlib.util.spec_from_file_location(
-        "_pywrapped_test_hidden_state_capture", root / "model_desc/hidden_state_capture.py"
-    )
-    assert capture_spec is not None and capture_spec.loader is not None
-    capture = importlib.util.module_from_spec(capture_spec)
-    with patch.dict(
-        sys.modules,
+    capture = _load_models_py_module(
+        "model_desc/hidden_state_capture.py",
+        "_pywrapped_test_hidden_state_capture",
         {
             "rtp_llm.models_py.utils.profiler": profiler,
             "rtp_llm.ops.compute_ops": _extension,
         },
-    ):
-        capture_spec.loader.exec_module(capture)
+    )
     return capture if return_module else capture.CaptureContext
 
 
@@ -1030,7 +1483,10 @@ def _check_capture_submit_oom(rank: int, size: int, scenario: str) -> None:
         if scenario == "capture_with_lm_head":
             case.assertIsNotNone(logits)
             # The test gather leaves peer columns uninitialized; compare this rank's real LM-head result.
-            torch.testing.assert_close(logits[:, 2 * rank:2 * rank + 2], torch.tensor([[32., 32.], [35., 35.]]))
+            torch.testing.assert_close(
+                logits[:, 2 * rank : 2 * rank + 2],
+                torch.tensor([[32.0, 32.0], [35.0, 35.0]]),
+            )
         else:
             case.assertIsNone(logits)
     if scenario == "capture_bf16":
@@ -1458,6 +1914,8 @@ class AttentionInputMetadataTest(unittest.TestCase):
                 self.assertFalse(result.is_prefill)
                 self.assertEqual(result.total_tokens, 0)
                 self.assertEqual(result.context_total_kv_length, 0)
+                self.assertFalse(result.decode_cu_seqlens.is_cuda)
+                self.assertEqual(result.decode_cu_seqlens.tolist(), [0, 1, 2])
                 self.assertEqual(
                     result.decode_cu_seqlens_device.cpu().tolist(), [0, 1, 2]
                 )
@@ -1521,7 +1979,7 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
                     if custom_stream
                     else torch.cuda.default_stream()
                 )
-                model = MixedDeviceMetadataModel()
+                model = DeviceMetadataModel()
                 with torch.cuda.stream(stream):
                     result = run_scenario(model, "cuda_lengths_host_prefix")
                 stream.synchronize()
@@ -1545,6 +2003,20 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
         self.assertTrue(publisher.poll())
         self.assertEqual(publisher.inflight_samples, 0)
         self.assertEqual(publisher.inflight_bytes, 0)
+
+    @unittest.skipIf(
+        os.environ.get("TEST_USING_DEVICE") == "ROCM", "Requires CUDA device metadata"
+    )
+    def test_spec_decode_device_metadata_computes_eager_host_kv_count(self):
+        query_offsets = [4 * i for i in range(10)]
+        kv_offsets = [sum(range(20, 20 + i)) for i in range(10)]
+        with torch.cuda.stream(torch.cuda.Stream()):
+            for phase in ("verify", "update", "context"):
+                with self.subTest(phase=phase):
+                    model = DeviceMetadataModel(prefix_is_cuda=True)
+                    run_scenario(model, f"cuda_spec_decode_{phase}")
+                    self.assertEqual(model.metadata, [(query_offsets, kv_offsets)])
+                    self.assertEqual(model.kv_token_counts, [kv_offsets[-1]])
 
     def test_successful_generation_prefill_capture_does_not_reserve_request_blocks(
         self,
@@ -1845,7 +2317,296 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
             model.engram_windows.cpu(),
             torch.arange(rows * 2, dtype=torch.int32).reshape(rows, 2),
         )
-        self.assertTrue(result["records"])
+        # Stage 1 starts after two target layers. Its local layer 0 publishes global layer 2.
+        blocks = _blocks_by_key(result)
+        self.assertTrue(blocks)
+        for key in blocks:
+            self.assertIn("_layer_id_2_tag_", key)
+
+    def test_sp_pp_boundary_preserves_rank_local_intermediates_and_mtp_features(
+        self,
+    ) -> None:
+        class SpBoundaryModel(CacheStoreForwardModel):
+            def _forward_one(self, inputs: PyModelInputs) -> PyModelOutputs:
+                super()._forward_one(inputs)
+                attn = (
+                    next(iter(inputs.attention_inputs.values()))
+                    if type(inputs.attention_inputs) is dict
+                    else inputs.attention_inputs
+                )
+                self.boundaries = inputs.pp_intermediates
+                self.engram_windows = inputs.engram_token_windows
+                self.valid_token_count = attn.valid_token_count
+                self.valid_token_mask = (
+                    None
+                    if attn.valid_token_mask is None
+                    else attn.valid_token_mask.detach().cpu().tolist()
+                )
+                self.physical_tokens = inputs.input_ids.numel()
+                # Non-tail stage preserves rank-local SP shards (3 rows = 6 / 2).
+                self.local_mtp = torch.full(
+                    (3, 2), 19.0, dtype=torch.float16, device=inputs.input_ids.device
+                )
+                output = PyModelOutputs()
+                output.pp_intermediates = self.boundaries
+                output.mtp_target_hidden_states = self.local_mtp
+                return output
+
+        model = SpBoundaryModel()
+        result = run_scenario(model, "sp_pp_boundary")
+
+        self.assertEqual(model.physical_tokens, 6)
+        self.assertEqual(model.valid_token_count, 5)
+        self.assertEqual(model.valid_token_mask, [True, True, True, True, True, False])
+        self.assertFalse(result["logits_defined"])
+        self.assertEqual(result["forward_hidden_states"], [None])
+        # Non-tail SP stage must NOT narrow rank-local mtp_target_hidden_states to global 5 rows.
+        torch.testing.assert_close(
+            result["mtp_target_hidden_states"],
+            torch.full((3, 2), 19.0, dtype=torch.float16, device="cuda"),
+        )
+        self.assertNotEqual(
+            result["mtp_target_hidden_states"].data_ptr(), model.local_mtp.data_ptr()
+        )
+        hidden = torch.arange(3, dtype=torch.float16, device="cuda").reshape(3, 1)
+        expected = {
+            "hidden_states": hidden,
+            "residual": hidden + 10,
+            "mtp_aux_hidden_states": torch.cat((hidden + 20, hidden + 30), dim=-1),
+        }
+        self.assertEqual(set(result["pp_intermediates"]), set(expected))
+        for name, tensor in expected.items():
+            actual = result["pp_intermediates"][name]
+            torch.testing.assert_close(actual, tensor)
+            self.assertEqual(actual.data_ptr(), model.boundaries[name].data_ptr())
+        # engram_token_windows pads tail token with -1 while keeping logical prefix intact.
+        expected_engram = torch.cat(
+            (
+                torch.arange(10, dtype=torch.int32).reshape(5, 2),
+                torch.full((1, 2), -1, dtype=torch.int32),
+            ),
+            dim=0,
+        )
+        torch.testing.assert_close(model.engram_windows.cpu(), expected_engram)
+        # CacheStore publication retains only the 2 logical requests (no dummy request).
+        self.assertEqual([r["request_id"] for r in result["records"]], ["501", "502"])
+
+    def test_sp_pp_tail_stage_narrows_gathered_outputs_to_logical_tokens(self) -> None:
+        class SpTailModel(CacheStoreForwardModel):
+            def _forward_one(self, inputs: PyModelInputs) -> PyModelOutputs:
+                super()._forward_one(inputs)
+                self.boundaries = inputs.pp_intermediates
+                tokens = inputs.input_ids.numel()
+                hidden = torch.arange(
+                    tokens, dtype=torch.float16, device=inputs.input_ids.device
+                ).reshape(tokens, 1)
+                mtp = torch.arange(
+                    tokens * 2, dtype=torch.float16, device=inputs.input_ids.device
+                ).reshape(tokens, 2)
+                return PyModelOutputs(hidden, mtp)
+
+        model = SpTailModel()
+        result = run_scenario(model, "sp_pp_tail")
+
+        self.assertEqual(result["pp_intermediates"], {})
+        self.assertEqual(model.boundaries["hidden_states"].shape, (3, 1))
+        self.assertEqual(result["forward_hidden_states"][0].shape, (5, 1))
+        torch.testing.assert_close(
+            result["forward_hidden_states"][0],
+            torch.arange(5, dtype=torch.float16).reshape(5, 1),
+        )
+        torch.testing.assert_close(
+            result["mtp_target_hidden_states"].cpu(),
+            torch.arange(10, dtype=torch.float16).reshape(5, 2),
+        )
+
+    def test_sp_pp_boundary_aligned_and_mismatch_validation(self) -> None:
+        class SpAlignedBoundaryModel(CacheStoreForwardModel):
+            def _forward_one(self, inputs: PyModelInputs) -> PyModelOutputs:
+                super()._forward_one(inputs)
+                attn = (
+                    next(iter(inputs.attention_inputs.values()))
+                    if type(inputs.attention_inputs) is dict
+                    else inputs.attention_inputs
+                )
+                self.valid_token_count = attn.valid_token_count
+                self.valid_token_mask = attn.valid_token_mask
+                output = PyModelOutputs()
+                output.pp_intermediates = inputs.pp_intermediates
+                return output
+
+        model = SpAlignedBoundaryModel()
+        result = run_scenario(model, "sp_pp_boundary_aligned")
+        self.assertEqual(model.valid_token_count, 4)
+        self.assertIsNone(model.valid_token_mask)
+        self.assertEqual(result["pp_intermediates"]["hidden_states"].shape, (2, 1))
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"expected 3 rank-local rows \(padded_tokens=6, tp_size=2\), got 5",
+        ):
+            run_scenario(SpAlignedBoundaryModel(), "sp_pp_boundary_mismatch")
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"expected 2 rank-local rows \(padded_tokens=4, tp_size=2\), got 4",
+        ):
+            run_scenario(SpAlignedBoundaryModel(), "sp_pp_boundary_aligned_mismatch")
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"expected 3 rank-local rows \(padded_tokens=6, tp_size=2\), got -1",
+        ):
+            run_scenario(SpAlignedBoundaryModel(), "sp_pp_boundary_0d_mismatch")
+
+    def test_sp_pp_target_verify_and_decode_boundaries(self) -> None:
+        class SpNonPrefillBoundaryModel(CacheStoreForwardModel):
+            def __init__(self, tail: bool = False) -> None:
+                super().__init__()
+                self.tail = tail
+
+            def _forward_one(self, inputs: PyModelInputs) -> PyModelOutputs:
+                super()._forward_one(inputs)
+                attn = (
+                    next(iter(inputs.attention_inputs.values()))
+                    if type(inputs.attention_inputs) is dict
+                    else inputs.attention_inputs
+                )
+                self.boundaries = inputs.pp_intermediates
+                self.valid_token_count = attn.valid_token_count
+                self.valid_token_mask = (
+                    None
+                    if attn.valid_token_mask is None
+                    else attn.valid_token_mask.detach().cpu().tolist()
+                )
+                self.physical_tokens = inputs.input_ids.numel()
+                if self.tail:
+                    hidden = torch.arange(
+                        self.physical_tokens,
+                        dtype=torch.float16,
+                        device=inputs.input_ids.device,
+                    ).reshape(self.physical_tokens, 1)
+                    mtp = torch.arange(
+                        self.physical_tokens * 2,
+                        dtype=torch.float16,
+                        device=inputs.input_ids.device,
+                    ).reshape(self.physical_tokens, 2)
+                    return PyModelOutputs(hidden, mtp)
+                local_rows = inputs.pp_intermediates["hidden_states"].shape[0]
+                self.local_mtp = torch.full(
+                    (local_rows, 2),
+                    23.0,
+                    dtype=torch.float16,
+                    device=inputs.input_ids.device,
+                )
+                output = PyModelOutputs()
+                output.pp_intermediates = self.boundaries
+                output.mtp_target_hidden_states = self.local_mtp
+                return output
+
+        verify_model = SpNonPrefillBoundaryModel(tail=False)
+        verify_result = run_scenario(verify_model, "sp_pp_target_verify_boundary")
+        self.assertEqual(verify_model.physical_tokens, 12)
+        self.assertEqual(verify_model.valid_token_count, 9)
+        self.assertEqual(verify_model.valid_token_mask, [True] * 9 + [False] * 3)
+        self.assertEqual(
+            verify_result["pp_intermediates"]["hidden_states"].shape, (6, 1)
+        )
+        torch.testing.assert_close(
+            verify_result["mtp_target_hidden_states"],
+            torch.full((6, 2), 23.0, dtype=torch.float16, device="cuda"),
+        )
+
+        verify_tail_model = SpNonPrefillBoundaryModel(tail=True)
+        verify_tail_result = run_scenario(verify_tail_model, "sp_pp_target_verify_tail")
+        self.assertEqual(verify_tail_result["pp_intermediates"], {})
+        self.assertEqual(verify_tail_result["forward_hidden_states"][0].shape, (9, 1))
+        torch.testing.assert_close(
+            verify_tail_result["mtp_target_hidden_states"].cpu(),
+            torch.arange(18, dtype=torch.float16).reshape(9, 2),
+        )
+
+        decode_model = SpNonPrefillBoundaryModel(tail=False)
+        decode_result = run_scenario(decode_model, "sp_pp_decode_boundary")
+        self.assertEqual(decode_model.physical_tokens, 4)
+        self.assertEqual(decode_model.valid_token_count, 3)
+        self.assertEqual(decode_model.valid_token_mask, [True, True, True, False])
+        self.assertEqual(
+            decode_result["pp_intermediates"]["hidden_states"].shape, (1, 1)
+        )
+        torch.testing.assert_close(
+            decode_result["mtp_target_hidden_states"],
+            torch.full((1, 2), 23.0, dtype=torch.float16, device="cuda"),
+        )
+
+    def test_sp_pp_warmup_input_tensors_uses_rank_local_padded_rows(self) -> None:
+        class WarmupModel:
+            requires_sequence_parallel_padding = True
+
+            def initialize(self, _resources) -> bool:
+                return True
+
+            def forward(self, _inputs, _fmha_impl=None):
+                return PyModelOutputs()
+
+            def make_empty_intermediate_tensors(self, hidden_template):
+                return {
+                    "hidden_states": hidden_template,
+                    "residual": torch.zeros_like(hidden_template),
+                }
+
+        cases = [
+            # Prefill unaligned: 5 tokens, tp=4 -> padded 8 -> local 2
+            (4, [2, 3], False, False, False, False, 2),
+            # Prefill aligned: 4 tokens, tp=2 -> padded 4 -> local 2
+            (2, [4], False, False, False, False, 2),
+            # Decode unaligned: 3 requests x 1, tp=4 -> padded 4 -> local 1
+            (4, [1, 1, 1], True, False, False, False, 1),
+            # Target verify unaligned: 3 requests x 3 = 9, tp=4 -> padded 12 -> local 3
+            (4, [3, 3, 3], False, True, False, False, 3),
+            # Target verify on a Query-CP Prefill worker still uses SP layout, not CP zigzag
+            (4, [3, 3, 3], False, True, False, True, 3),
+            # Draft extend unaligned: 3 requests x 2 = 6, tp=4 -> padded 8 -> local 2
+            (4, [2, 2, 2], False, False, True, False, 2),
+            # Draft extend on Query-CP Prefill still uses SP layout, not CP zigzag
+            (4, [2, 2, 2], False, False, True, True, 2),
+            # CP prefill keeps zigzag per-rank token count: 6 pads to 8 (2*tp) -> local 4 (vs SP 3)
+            (2, [6], False, False, False, True, 4),
+        ]
+        for (
+            tp_size,
+            lengths,
+            is_decode,
+            is_target_verify,
+            is_draft_extend,
+            enable_cp,
+            expected_local_rows,
+        ) in cases:
+            with self.subTest(
+                tp_size=tp_size,
+                lengths=lengths,
+                is_decode=is_decode,
+                is_target_verify=is_target_verify,
+                is_draft_extend=is_draft_extend,
+                enable_cp=enable_cp,
+            ):
+                result = run_pp_warmup_input_tensors(
+                    WarmupModel(),
+                    tp_size,
+                    lengths,
+                    is_decode=is_decode,
+                    is_target_verify=is_target_verify,
+                    is_draft_extend=is_draft_extend,
+                    enable_cp=enable_cp,
+                )
+                intermediates = result["pp_intermediates"]
+                self.assertEqual(set(intermediates), {"hidden_states", "residual"})
+                self.assertEqual(
+                    intermediates["hidden_states"].shape, (expected_local_rows, 4)
+                )
+                self.assertEqual(
+                    intermediates["residual"].shape, (expected_local_rows, 4)
+                )
 
     def test_capture_layout_failure_preserves_mtp_features(self) -> None:
         class MtpFeatureModel(MalformedCaptureLayoutModel):
@@ -1883,10 +2644,25 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
         torch.testing.assert_close(
             result["mtp_target_hidden_states"], torch.full_like(model.features, 37.0)
         )
-        self.assertEqual(
+        self.assertNotEqual(
             result["mtp_target_hidden_states"].data_ptr(), model.features.data_ptr()
         )
+        model.features.fill_(99.0)
+        torch.testing.assert_close(
+            result["mtp_target_hidden_states"], torch.full_like(model.features, 37.0)
+        )
         self.assertEqual(_FakeEagleMooncakeStore.instances[-1].puts, [])
+
+    def test_capture_with_sp_padding_publishes_logical_rows(self) -> None:
+        _register_no_collectives(lambda tensor, op, mode, dest: tensor)
+        self.addCleanup(clear_comm_ops)
+        model = CacheStoreForwardModel()
+        result = run_scenario(model, "capture_bf16_sp_padding")
+        self.assertEqual(model.capture_flags, [True])
+        self.assertEqual(result["capture_diagnostics"], [""])
+        self.assertEqual(result["forward_capture_error_codes"], [0])
+        self.assertEqual(result["capture_failure_count"], 0)
+        self.assertTrue(_FakeEagleMooncakeStore.instances[-1].puts)
 
     def test_mtp_placeholders_preserve_model_tag_set_with_extra_payload_rows(self):
         for scenario in ("mtp_placeholders", "mtp_placeholders_extra_payload"):
@@ -1912,7 +2688,7 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
     def test_missing_mtp_placeholder_is_rejected_before_forward(self):
         model = CacheStoreForwardModel()
         with self.assertRaisesRegex(
-            RuntimeError, "missing model cache group tag=unused"
+            RuntimeError, r"missing pool tag=mtp\.1\.unused"
         ):
             run_scenario(model, "mtp_missing_placeholder")
         self.assertEqual(model.forward_calls, 0)
@@ -1941,6 +2717,7 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
                 attention_inputs = inputs.attention_inputs
                 assert not isinstance(attention_inputs, dict)
                 assert attention_inputs.is_prefill
+                assert attention_inputs.is_warmup
                 assert not attention_inputs.is_target_verify
                 assert attention_inputs.kv_cache_block_id is None
                 assert attention_inputs.kv_cache_block_id_device is None
@@ -2148,6 +2925,25 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
                     block_id * stride,
                 )
 
+    def test_equal_count_reordered_payload_projects_linear_replay_by_pool(self) -> None:
+        class ReplayModel(CacheStoreForwardModel):
+            def _forward_one(self, inputs: PyModelInputs) -> PyModelOutputs:
+                replay = inputs.attention_inputs["linear"].linear_replay
+                self.replay_blocks = {
+                    tag: (read, write)
+                    for tag, [read], [write] in zip(
+                        replay.pool_tags,
+                        replay.state_read_block_ids.cpu().tolist(),
+                        replay.active_block_ids.cpu().tolist(),
+                    )
+                }
+                return super()._forward_one(inputs)
+
+        model = ReplayModel()
+        run_scenario(model, "reordered_linear_replay")
+        self.assertEqual(model.seen_kernel_tables["linear"], [[3, 4, 5, 6]])
+        self.assertEqual(model.replay_blocks, {"full": (11, 12), "linear": (31, 32)})
+
     def test_invalid_payload_identity_is_rejected_before_forward(self) -> None:
         for scenario in (
             "duplicate_tags",
@@ -2244,7 +3040,7 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
         )
         self.assertEqual({block["length"] for block in record["blocks"]}, {32})
         self.assertTrue(
-            all("model_id_7_" in block["key"] for block in record["blocks"])
+            all("model_id_1_" in block["key"] for block in record["blocks"])
         )
         self.assertTrue(all("_tag_draft" in block["key"] for block in record["blocks"]))
 
@@ -3534,9 +4330,13 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
                     except Exception as error:
                         failures.append(str(error))
 
-                with patch.object(_FakeEagleMooncakeStore, "put_batch", pending_put), \
-                     patch.object(_FakeEagleMooncakeStore, "flush", pending_flush), \
-                     patch.object(_FakeEagleMooncakeStore, "take_async_errors", completion_errors):
+                with (
+                    patch.object(_FakeEagleMooncakeStore, "put_batch", pending_put),
+                    patch.object(_FakeEagleMooncakeStore, "flush", pending_flush),
+                    patch.object(
+                        _FakeEagleMooncakeStore, "take_async_errors", completion_errors
+                    ),
+                ):
                     try:
                         reservation = publisher.reserve(1, 1).reservation
                         self.assertIsNotNone(reservation)
@@ -4172,32 +4972,77 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
         reservation = publisher.reserve(42, 2).reservation
         self.assertIsNotNone(reservation)
         producer = torch.cuda.Stream()
-        with torch.cuda.stream(producer):
+        store = _FakeEagleMooncakeStore.instances[-1]
+        put = store.put_batch
+        caller_released = threading.Event()
+        consumed_on = []
+        live_at_put = []
+
+        def observe_put(**kwargs):
+            if not caller_released.wait(10):
+                raise RuntimeError("caller did not release capture sources")
+            live_at_put.extend(not torch.UntypedStorage._expired(ref) for ref in source_refs)
+            consumed_on.append(torch.cuda.current_stream())
+            return put(**kwargs)
+
+        with patch.object(store, "put_batch", observe_put), torch.cuda.stream(producer):
             # Real GPU work and a D2H copy precede the publisher's producer event.
             packed = torch.arange(6, dtype=torch.float16, device="cuda").reshape(2, 3)
             lengths = torch.empty(1, dtype=torch.int32, pin_memory=True)
             lengths.copy_(
                 torch.tensor([2], dtype=torch.int32, device="cuda"), non_blocking=True
             )
+            ids = torch.tensor([7, 8], dtype=torch.int32, device="cuda")
+            source_refs = [t.untyped_storage()._weak_ref() for t in (packed, ids, lengths)]
+            for ref in source_refs:
+                self.addCleanup(torch.UntypedStorage._free_weak_ref, ref)
             self.assertTrue(
                 publisher.submit(
                     packed,
-                    torch.tensor([7, 8]),
+                    ids,
                     lengths,
                     torch.tensor([42]),
                     2,
                     "async lengths",
                 )
             )
-        del packed, lengths
-        gc.collect()
-        self.assertTrue(publisher.drain())
-        store = _FakeEagleMooncakeStore.instances[-1]
+            del packed, ids, lengths
+            caller_released.set()
+            self.assertTrue(publisher.drain())
+        self.assertEqual(live_at_put, [True, True, True])
+        self.assertTrue(all(torch.UntypedStorage._expired(ref) for ref in source_refs))
+        self.assertEqual(len(consumed_on), 1)
+        self.assertNotEqual(consumed_on[0], producer)
         self.assertEqual(len(store.puts), 1)
         self.assertEqual(store.puts[0]["hidden_states"].tolist(), [[0, 1], [3, 4]])
         self.assertEqual(store.puts[0]["last_hidden_states"].tolist(), [[2], [5]])
         self.assertEqual(store.puts[0]["input_ids"].tolist(), [7, 8])
         self.assertEqual(publisher.inflight_samples, 1)
+        self.consumeCapture(publisher)
+
+    def test_capture_cpu_payload_waits_for_async_pinned_lengths(self) -> None:
+        publisher = self.capturePublisher()
+        self.addCleanup(publisher.close)
+        reservation = publisher.reserve(42, 2).reservation
+        self.assertIsNotNone(reservation)
+        packed = torch.arange(6, dtype=torch.float16).reshape(2, 3)
+        ids = torch.tensor([7, 8])
+        requests = torch.tensor([42])
+        lengths = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        # The CPU payload carries no device index; the test publisher is configured for device 0.
+        device = 1 if torch.cuda.device_count() > 1 else 0
+        with torch.cuda.device(device):
+            copy_stream, submit_stream = torch.cuda.Stream(), torch.cuda.Stream()
+            with torch.cuda.stream(copy_stream):
+                source = torch.full((1,), 2, dtype=torch.int32, device="cuda")
+                torch.cuda._sleep(100_000_000)
+                lengths.copy_(source, non_blocking=True)
+            with torch.cuda.stream(submit_stream):
+                submit_stream.wait_stream(copy_stream)
+                self.assertTrue(publisher.submit(packed, ids, lengths, requests, 2, "CPU payload"))
+        self.assertTrue(publisher.drain())
+        puts = _FakeEagleMooncakeStore.instances[-1].puts
+        self.assertEqual([item["input_ids"].tolist() for item in puts], [[7, 8]])
         self.consumeCapture(publisher)
 
     def test_capture_error_field_keeps_canonical_lm_head_response(self) -> None:
@@ -4472,7 +5317,7 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
 
         class UnformattableDistError(torch.distributed.DistError):
             def __str__(self):
-                fatal_before_format.append(publisher.fatal)
+                fatal_before_format.append(publisher.fatal_state)
                 raise ValueError("diagnostic formatting failed")
 
         original_flush = _FakeEagleMooncakeStore.flush
@@ -4490,6 +5335,7 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
         self.addCleanup(torch.UntypedStorage._free_weak_ref, storage_ref)
         with patch.object(_FakeEagleMooncakeStore, "flush", fatal_completion):
             try:
+                self.assertEqual(publisher.fatal_state, (False, ""))
                 reservation = publisher.reserve(1, 1).reservation
                 self.assertIsNotNone(reservation)
                 self.assertTrue(
@@ -4504,8 +5350,9 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
                 )
                 del packed
                 self.assertTrue(publisher.drain())
-                self.assertTrue(publisher.fatal)
-                self.assertEqual(fatal_before_format, [True])
+                final_state = (True, "unable to format asynchronous publisher error")
+                self.assertEqual(fatal_before_format, [(True, "capture failed")])
+                self.assertEqual(publisher.fatal_state, final_state)
                 self.assertIn("unable to format asynchronous publisher error", publisher.diagnostic)
                 diagnostic = publisher.diagnostic
                 self.assertEqual(store.put_attempts, 1)
@@ -4518,7 +5365,7 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
                 self.assertEqual(publisher.inflight_bytes, 48)
             finally:
                 publisher.close()
-        self.assertTrue(publisher.fatal)
+        self.assertEqual(publisher.fatal_state, final_state)
         self.assertEqual(publisher.diagnostic, diagnostic)
         self.assertEqual(store.call_sequence, calls)
         self.assertEqual(store.keys, keys)
@@ -4628,6 +5475,51 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
                     failure=1,
                     store_failure=1,
                 )
+
+    def test_capture_task_tls_finalizer_can_read_quota(self) -> None:
+        # A self-deadlock in the C++ mutex holds the GIL, so a Python thread
+        # timeout inside the same interpreter cannot bound this regression.
+        child_flag = "RTP_TEST_CAPTURE_TLS_FINALIZER_CHILD"
+        if child_flag not in os.environ:
+            child = subprocess.run(
+                [sys.executable, os.path.abspath(__file__), f"{type(self).__name__}.{self._testMethodName}"],
+                env={**os.environ, child_flag: "1", "PYTHONPATH": os.pathsep.join(sys.path)},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+            return
+
+        from torch.overrides import TorchFunctionMode
+
+        for during_close in (False, True):
+            with self.subTest(during_close=during_close):
+                publisher = self.capturePublisher(poll_interval_ms=60000)
+                self.addCleanup(publisher.close)
+                observed = []
+
+                class InspectQuota(TorchFunctionMode):
+                    def __torch_function__(self, func, types, args=(), kwargs=None):
+                        return func(*args, **(kwargs or {}))
+
+                    def __del__(self):
+                        observed.append((publisher.inflight_samples, publisher.inflight_bytes))
+
+                with InspectQuota():
+                    self.submitCapture(publisher)
+                # Only the published task's captured TLS still owns the object.
+                self.assertEqual(observed, [])
+                self.assertEqual(publisher.inflight_samples, 1)
+                if during_close:
+                    # Make keys disappear only in the post-join flush so it is
+                    # the shutdown thread, not the last worker poll, that retires them.
+                    store = _FakeEagleMooncakeStore.instances[-1]
+                    with patch.object(store, "flush", side_effect=store.consume):
+                        publisher.close()
+                else:
+                    self.consumeCapture(publisher)
+                self.assertEqual(observed, [(0, 0)])
 
     def test_capture_concurrent_close_does_not_hold_gil_while_joining(self) -> None:
         entered = threading.Event()
@@ -6093,29 +6985,45 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
         }
         child_case = os.environ.get(child_case_env)
         if child_case is None:
+            cmd = [
+                sys.executable,
+                os.path.abspath(__file__),
+                f"{type(self).__name__}.test_capture_publisher_layout",
+            ]
+            pythonpath = os.pathsep.join(sys.path)
+            procs = []
             for name in cases:
-                with self.subTest(layout=name):
-                    env = os.environ.copy()
-                    env[child_case_env] = name
-                    # Preserve the Bazel launcher's runfiles import paths.
-                    env["PYTHONPATH"] = os.pathsep.join(sys.path)
-                    child = subprocess.run(
-                        [
-                            sys.executable,
-                            os.path.abspath(__file__),
-                            f"{type(self).__name__}.test_capture_publisher_layout",
-                        ],
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
+                env = os.environ.copy()
+                env[child_case_env] = name
+                # Preserve the Bazel launcher's runfiles import paths.
+                env["PYTHONPATH"] = pythonpath
+                procs.append(
+                    (
+                        name,
+                        subprocess.Popen(
+                            cmd,
+                            env=env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                        ),
                     )
-                    self.assertEqual(
-                        child.returncode,
-                        0,
-                        f"layout={name}, exit={child.returncode} (negative means signal)\n"
-                        f"stdout:\n{child.stdout}\nstderr:\n{child.stderr}",
-                    )
+                )
+            try:
+                for name, proc in procs:
+                    with self.subTest(layout=name):
+                        stdout, stderr = proc.communicate(timeout=30)
+                        self.assertEqual(
+                            proc.returncode,
+                            0,
+                            f"layout={name}, exit={proc.returncode} (negative means signal)\n"
+                            f"stdout:\n{stdout}\nstderr:\n{stderr}",
+                        )
+            finally:
+                for _, proc in procs:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
             return
 
         # A regression may abort this child, but must not write a large core file.
@@ -6880,7 +7788,11 @@ class CustomOutputPostLayersTest(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA/ROCm")
 class NativeLogitsBoundaryTest(unittest.TestCase):
-    def test_python_logits_hook_is_not_consulted(self):
+    def test_python_post_layers_contract_and_custom_hook(self):
+        class HookedForwardModel(ForwardModel):
+            def _post_process_local_logits(self, logits: torch.Tensor) -> torch.Tensor:
+                return logits + 1.0
+
         for compact, graph in ((False, False), (False, True), (True, False)):
             with self.subTest(compact=compact, graph=graph):
 
@@ -6898,7 +7810,7 @@ class NativeLogitsBoundaryTest(unittest.TestCase):
 
                 def forbidden(_):
                     raise AssertionError(
-                        "native post-layers delegated LM head ownership to Python"
+                        "legacy compute_logits hook must not be consulted"
                     )
 
                 model.compute_logits = forbidden
@@ -6906,10 +7818,167 @@ class NativeLogitsBoundaryTest(unittest.TestCase):
                 torch.testing.assert_close(
                     result["logits"], baseline["logits"], rtol=0, atol=0
                 )
+                hooked = run(HookedForwardModel())
+                torch.testing.assert_close(
+                    hooked["logits"], baseline["logits"] + 1.0, rtol=0, atol=0
+                )
                 if graph:
                     torch.testing.assert_close(
                         result["next_logits"], baseline["next_logits"], rtol=0, atol=0
                     )
+                    torch.testing.assert_close(
+                        hooked["next_logits"],
+                        baseline["next_logits"] + 1.0,
+                        rtol=0,
+                        atol=0,
+                    )
+
+
+class MtpDecodeForwardModel(SuccessfulGenerationPrefillCaptureModel):
+    def __init__(self, inspect_padding=False, inspect_metadata=False):
+        super().__init__()
+        self.forward_calls = 0
+        self.inspect_padding = inspect_padding
+        self.inspect_metadata = inspect_metadata
+        self.fail_next_prepare = False
+        if inspect_padding:
+            # The C++ constructor must capture SP geometry before creating
+            # its graph runner; toggling its test peer afterward is too late.
+            self.requires_sequence_parallel_padding = True
+
+    def prepare_fmha_impl(
+        self, inputs, is_cuda_graph=False, cuda_graph_selection_mode=None
+    ):
+        super().prepare_fmha_impl(inputs, is_cuda_graph, cuda_graph_selection_mode)
+        return self if self.inspect_metadata else None
+
+    def prepare_cuda_graph(self, _inputs):
+        if self.fail_next_prepare:
+            self.fail_next_prepare = False
+            raise RuntimeError("injected Q1 prepare failure")
+
+    def forward(self, inputs, fmha_impl=None):
+        self.forward_calls += 1
+        hidden = (
+            inputs.input_ids.unsqueeze(1) * 4 + torch.arange(4, device="cuda") + 1
+        ).to(torch.bfloat16)
+        if self.inspect_padding:
+            hidden = hidden + inputs.input_ids[-1].to(hidden.dtype)
+            if inputs.input_hiddens is not None and inputs.input_hiddens.numel():
+                hidden = hidden + inputs.input_hiddens
+                # A stale nonzero dummy row changes live outputs too. The test
+                # primes that row before the first unaligned replay.
+                hidden = hidden + inputs.input_hiddens[-1].sum()
+        return PyModelOutputs(rms_norm(hidden), hidden + 100)
+
+
+@unittest.skipUnless(torch.cuda.is_available() and torch.version.cuda, "requires CUDA")
+class MtpDecodeForwardIntegrationTest(unittest.TestCase):
+    def run_case(self, scenario):
+        tagged_q1 = scenario == "multi_tag_q1_prepare"
+        sp_unaligned = tagged_q1 or scenario in (
+            "sp_unaligned",
+            "sp_unaligned_inline_prepare",
+        )
+        if sp_unaligned:
+            _register_no_collectives(lambda tensor, op, mode, dest: tensor)
+            self.addCleanup(clear_comm_ops)
+        result = _extension.run_mtp_decode_forward(
+            MtpDecodeForwardModel(
+                inspect_padding=sp_unaligned, inspect_metadata=tagged_q1
+            ),
+            scenario,
+        )
+        # Both user forwards must replay graphs, without invoking Python again.
+        self.assertEqual(
+            result["python_calls_before"], result["python_calls_after_first"]
+        )
+        self.assertEqual(
+            result["python_calls_before"], result["python_calls_after_second"]
+        )
+        self.assertTrue(result["normal_snapshots_distinct"])
+        self.assertTrue(result["recurrent_snapshots_distinct"])
+        rows = 6 if scenario == "context" else 1 if sp_unaligned else 2
+        for prefix, first_token in (("first_", 1), ("next_", 4)):
+            tokens = torch.arange(first_token, first_token + rows, device="cuda")
+            hidden = (tokens.unsqueeze(1) * 4 + torch.arange(4, device="cuda") + 1).to(
+                torch.bfloat16
+            )
+            if sp_unaligned:
+                expected_input = torch.arange(
+                    10, 14, device="cuda", dtype=torch.bfloat16
+                ).reshape(1, 4)
+                if prefix == "next_":
+                    expected_input = expected_input + 5
+                torch.testing.assert_close(
+                    result[prefix + "input_hiddens"], expected_input, rtol=0, atol=0
+                )
+                hidden = hidden + expected_input
+            # Inspect after the second replay: first-round tensors must still
+            # contain their own normalized and recurrent values.
+            torch.testing.assert_close(
+                result[prefix + "normalized"], rms_norm(hidden), rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                result[prefix + "recurrent"], hidden + 100, rtol=0, atol=0
+            )
+        return result
+
+    def test_unaligned_sp_padding_zeroes_old_token_and_hidden_tail(self):
+        result = self.run_case("sp_unaligned")
+        self.assertIsNone(result["first_logits"])
+
+    def test_q1_inline_prepare_replays_graph_without_external_prepare(self):
+        # The fixture omits both prepareAttentionInputs and updateKVCacheKernelBlockId
+        # before the two B=1 forwards, matching the real Q1 executor entry.
+        result = self.run_case("sp_unaligned_inline_prepare")
+        self.assertIsNone(result["first_logits"])
+
+    def test_multitag_q1_metadata_is_published_and_recovers_after_prepare_failure(self):
+        result = self.run_case("multi_tag_q1_prepare")
+        self.assertFalse(result["published_after_failure"])
+        for prefix, length in (("first_", 4), ("next_", 7)):
+            metadata = result[prefix + "tag_metadata"]
+            self.assertEqual(set(metadata), {"full", "aux"})
+            for tag_inputs in metadata.values():
+                self.assertEqual(
+                    tag_inputs["sequence_lengths_plus_1"].tolist(), [length]
+                )
+                self.assertEqual(tag_inputs["decode_cu_seqlens"].tolist(), [0, 1])
+                self.assertEqual(tag_inputs["valid_token_count"], 1)
+                self.assertIsNone(tag_inputs["valid_token_mask"])
+        hidden = (
+            4 * 4
+            + torch.arange(4, device="cuda")
+            + 1
+            + torch.arange(15, 19, device="cuda")
+        ).to(torch.bfloat16)
+        torch.testing.assert_close(
+            result["fallback_normalized"], rms_norm(hidden.repeat(3, 1)), rtol=0, atol=0
+        )
+        metadata = result["fallback_tag_metadata"]
+        self.assertEqual(set(metadata), {"common", "full", "aux"})
+        for tag_inputs in metadata.values():
+            self.assertEqual(
+                tag_inputs["sequence_lengths_plus_1"].tolist(), [7, 7, 7, 1]
+            )
+            self.assertEqual(tag_inputs["decode_cu_seqlens"].tolist(), [0, 1, 2, 3, 4])
+            self.assertEqual(tag_inputs["valid_token_count"], 3)
+            self.assertEqual(
+                tag_inputs["valid_token_mask"].tolist(), [True, True, True, False]
+            )
+
+    def test_ordinary_all_logits_debug_and_context_keep_dense_logits(self):
+        for scenario in ("default", "all_logits", "check_nan", "context"):
+            with self.subTest(scenario=scenario):
+                result = self.run_case(scenario)
+                for prefix in ("first_", "next_"):
+                    logits = result[prefix + "logits"]
+                    self.assertEqual(tuple(logits.shape), (2, 4))
+                    expected = result[prefix + "normalized"].float()
+                    if scenario == "context":
+                        expected = expected[[2, 5]]
+                    torch.testing.assert_close(logits, expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

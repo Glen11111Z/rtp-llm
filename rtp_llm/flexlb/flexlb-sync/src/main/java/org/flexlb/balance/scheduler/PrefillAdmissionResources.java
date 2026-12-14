@@ -20,17 +20,40 @@ import java.util.Objects;
  * post-commit cleanup state machine.</p>
  */
 final class PrefillAdmissionResources {
-    private static final RouteProjection.AdmissionBlockSemantics DECODE_BLOCK =
+    static final RouteProjection.AdmissionBlockSemantics DECODE_BLOCK =
             new RouteProjection.AdmissionBlockSemantics(
                     "DELIVERY_CAPACITY_DECODE_ENGINE",
-                    RouteProjection.AfterProbeAdmission.UNAVAILABLE,
-                    "DECODE_CAPACITY_SCOPE_UNKNOWN",
+                    RouteProjection.AfterProbeAdmission.INDEPENDENT,
+                    "",
                     RoleType.DECODE);
 
     private PrefillAdmissionResources() {}
 
-    static CapacityBoundary.Attempt<Member> prepareMember(ScheduledRequest item) {
+    static CapacityBoundary.Attempt<Member> prepareMember(
+            ScheduledRequest item) {
         ScheduledRequest.DecodeBinding binding = item.decodeBinding();
+        if (binding.isDeferred()) {
+            var control = item.pendingDecodePreemption();
+            if (control != null) {
+                return rejected(CapacityBoundary.unavailable(control, DECODE_BLOCK));
+            }
+            var attempt = binding.decodeSelector().tryDispatch(binding, binding.decodeGroup(), item.allowsDecodeEnginePreemption());
+            if (!attempt.accepted()) {
+                CapacityBoundary boundary = attempt.boundary();
+                if (boundary == CapacityBoundary.RETRY_PLACEMENT) {
+                    return rejected(boundary);
+                }
+                return rejected(boundary.unavailable()
+                        ? CapacityBoundary.unavailable(boundary.availability(), DECODE_BLOCK) : boundary);
+            }
+            var dispatch = attempt.value();
+            try {
+                var selected = binding.bind(dispatch.status(), dispatch.endpoint(), dispatch.reservation());
+                return accepted(new Member(item, dispatch.permit(), selected));
+            } catch (Throwable failure) {
+                return failed(rollbackDispatch(dispatch.permit(), dispatch.endpoint(), dispatch.reservation(), failure));
+            }
+        }
         if (binding.isAbsent()) {
             // The committed topology has no independent Decode resource.
             // Its Prefill/PDFUSION reservation still follows the same handoff.
@@ -49,13 +72,12 @@ final class PrefillAdmissionResources {
         return switch (acquisition.status()) {
             case ACQUIRED, ALREADY_ACCEPTED -> captureMember(item, acquisition.permit());
             case CAPACITY_FULL -> decodeCapacityFull(item);
-            case NOT_OWNED, NOT_QUEUED -> rejected(CapacityBoundary.OWNERSHIP_LOST);
+            case NOT_OWNED, NOT_QUEUED -> rejected(
+                    CapacityBoundary.OWNERSHIP_LOST);
             case ENDPOINT_RETIRED -> failed(retired("Decode", item));
-            case ALREADY_ACQUIRED ->
-                    failed(
-                            new IllegalStateException(
-                                    "Decode dispatch permit already acquired: request_id="
-                                            + item.requestId()));
+            case ALREADY_ACQUIRED -> failed(new IllegalStateException(
+                    "Decode dispatch permit already acquired: request_id="
+                            + item.requestId()));
         };
     }
 
@@ -81,7 +103,7 @@ final class PrefillAdmissionResources {
             PrefillState.CapacityStatus status,
             CapacityBoundary capacityFull) {
         return switch (status) {
-            case CAPACITY_FULL -> rejected(capacityFull);
+            case CAPACITY_FULL, STATUS_STALE -> rejected(capacityFull);
             case REQUEST_NOT_ACTIVE -> rejected(CapacityBoundary.OWNERSHIP_LOST);
             case ENDPOINT_RETIRED -> failed(retired("Prefill", item));
             case REQUEST_ALREADY_RESERVED, BATCH_ID_ALREADY_RESERVED ->
@@ -114,11 +136,16 @@ final class PrefillAdmissionResources {
         return priorFailure;
     }
 
-    static Throwable rollbackMember(Member member, Throwable priorFailure) {
-        if (member == null || member.ownership != MemberOwnership.ADMISSION_OWNED) {
+    static Throwable rollbackMember(
+            Member member,
+            Throwable priorFailure) {
+        if (member == null
+                || member.ownership != MemberOwnership.ADMISSION_OWNED) {
             return priorFailure;
         }
-        Throwable failure = rollbackPermit(member.decode, priorFailure);
+        ScheduledRequest.DecodeBinding selected = member.selectedDecode;
+        Throwable failure = selected == null ? rollbackPermit(member.decode, priorFailure)
+                : rollbackDispatch(member.decode, selected.endpoint(), selected.reservation(), priorFailure);
         member.ownership = MemberOwnership.OWNERSHIP_LOST;
         return failure;
     }
@@ -228,11 +255,21 @@ final class PrefillAdmissionResources {
         final DecodeEndpoint.EngineDispatchPermit decode;
         MemberOwnership ownership = MemberOwnership.ADMISSION_OWNED;
 
-        Member(ScheduledRequest item, DecodeEndpoint.EngineDispatchPermit permit) {
+        Member(
+                ScheduledRequest item,
+                DecodeEndpoint.EngineDispatchPermit permit) {
+            this(item, permit, null);
+        }
+    
+Member(ScheduledRequest item, DecodeEndpoint.EngineDispatchPermit permit,
+               ScheduledRequest.DecodeBinding selectedDecode) {
+            this.selectedDecode = selectedDecode;
             this.item = Objects.requireNonNull(item, "item");
             this.decode = permit;
         }
-    }
+
+final ScheduledRequest.DecodeBinding selectedDecode;
+}
 
     /**
      * Fully allocated before the ledger crosses its canonical commit point.
@@ -263,27 +300,36 @@ final class PrefillAdmissionResources {
             }
         }
 
-        public synchronized boolean transferToEndpoint(ScheduledRequest exactItem) {
+        public synchronized boolean transferToEndpoint(
+                ScheduledRequest exactItem) {
             if (closed) {
-                throw new IllegalStateException("committed admission is closed");
+                throw new IllegalStateException(
+                        "committed admission is closed");
             }
             if (!bound) {
-                throw new IllegalStateException("committed admission is not bound");
+                throw new IllegalStateException(
+                        "committed admission is not bound");
             }
             Member member = membersByIdentity.get(exactItem);
             if (member == null) {
-                throw new IllegalArgumentException("item does not belong to committed admission");
+                throw new IllegalArgumentException(
+                        "item does not belong to committed admission");
             }
             if (member.ownership != MemberOwnership.ADMISSION_OWNED) {
-                throw new IllegalStateException("committed item was already transferred");
+                throw new IllegalStateException(
+                        "committed item was already transferred");
             }
             if (member.decode == null) {
                 member.ownership = MemberOwnership.ENDPOINT_OWNED;
                 return true;
             }
-            DecodeEndpoint.EngineDispatchPermitTransferStatus transfer = member.decode.dispatch();
+            DecodeEndpoint.EngineDispatchPermitTransferStatus transfer =
+                    member.decode.dispatch();
             return switch (transfer) {
                 case TRANSFERRED -> {
+                    if (member.selectedDecode != null) {
+                        exactItem.commitDecodeBinding(member.selectedDecode);
+                    }
                     member.ownership = MemberOwnership.ENDPOINT_OWNED;
                     yield true;
                 }
@@ -360,5 +406,19 @@ final class PrefillAdmissionResources {
             binding.endpoint().removeEngineDispatchCapacityListener(listener);
             subscribedListener = null;
         }
+    
+@Override
+        public RoleType exhaustedRole() { return RoleType.DECODE; }
+}
+
+private static Throwable rollbackDispatch(DecodeEndpoint.EngineDispatchPermit permit, DecodeEndpoint endpoint,
+                                              DecodeEndpoint.ReservationHandle reservation, Throwable priorFailure) {
+        Throwable failure = rollbackPermit(permit, priorFailure);
+        try {
+            endpoint.release(reservation, DecodeEndpoint.ReleaseReason.LOCAL_ROLLBACK);
+        } catch (Throwable releaseFailure) {
+            failure = combine(failure, releaseFailure);
+        }
+        return failure;
     }
 }

@@ -94,19 +94,18 @@ class TorchSymmMemTest(TestCase):
             return None
 
     def _test_all_reduce_correctness(
-        self, group: ProcessGroup, rank: int, world_size: int
+        self,
+        comm: TorchSymmMemCommunicator,
+        group: ProcessGroup,
+        rank: int,
+        world_size: int,
+        device_obj: torch.device,
     ):
         """Test that all_reduce correctly sums tensors across ranks."""
-        device_obj = torch.device(f"cuda:{rank % torch.cuda.device_count()}")
-        comm = self._create_communicator(group, device_obj)
-
-        if comm is None:
-            self.skipTest("TorchSymmMemCommunicator is not available")
-
         # Create test tensor
         seq_len, hidden_size = 256, 2048
         tensor_size = seq_len * hidden_size
-        inp = torch.randn(
+        inp = torch.empty(
             (seq_len, hidden_size), dtype=torch.bfloat16, device=device_obj
         )
 
@@ -148,73 +147,10 @@ class TorchSymmMemTest(TestCase):
                 )
 
     @staticmethod
-    def _run_all_reduce_correctness_test(
+    def _run_all_reduce_tests(
         rank: int, world_size: int, master_addr: str, master_port: str
     ):
-        """Worker function for all_reduce correctness test."""
-        try:
-            group, rank, world_size = init_distributed_for_test(
-                rank, world_size, master_addr, master_port
-            )
-            if group is None:
-                return
-
-            # Create test instance
-            test = TorchSymmMemTest()
-            test.setUp()
-
-            try:
-                test._test_all_reduce_correctness(group, rank, world_size)
-                if dist.is_initialized():
-                    dist.barrier(group)
-            finally:
-                test.tearDown()
-                cleanup_distributed()
-        except Exception as e:
-            logging.error(f"Rank {rank} failed: {e}")
-            import traceback
-
-            traceback.print_exc()
-            raise
-
-    def test_all_reduce_correctness(self):
-        """Test all_reduce correctness using multiprocessing spawn."""
-        if not torch.cuda.is_available():
-            raise SkipTest("CUDA is not available")
-
-        # Get TP_SIZE from environment or use default
-        tp_size = int(os.environ.get("TP_SIZE", "2"))
-        if tp_size < 2:
-            self.skipTest(f"TP_SIZE={tp_size} is too small, need at least 2")
-
-        # Limit to available GPUs
-        num_gpus = torch.cuda.device_count()
-        if tp_size > num_gpus:
-            logging.warning(
-                f"TP_SIZE={tp_size} > available GPUs={num_gpus}, using {num_gpus}"
-            )
-            tp_size = num_gpus
-
-        with PortsContext(None, 1) as ports:
-            master_port = str(ports[0])
-            master_addr = "127.0.0.1"
-
-            try:
-                mp.spawn(
-                    TorchSymmMemTest._run_all_reduce_correctness_test,
-                    args=(tp_size, master_addr, master_port),
-                    nprocs=tp_size,
-                    join=True,
-                )
-            except Exception as e:
-                logging.error(f"Test failed: {e}")
-                raise
-
-    @staticmethod
-    def _run_all_reduce_different_sizes_test(
-        rank: int, world_size: int, master_addr: str, master_port: str
-    ):
-        """Worker function for all_reduce with different sizes test."""
+        """Worker running both correctness and multi-size all_reduce checks in one spawn."""
         try:
             group, rank, world_size = init_distributed_for_test(
                 rank, world_size, master_addr, master_port
@@ -223,8 +159,6 @@ class TorchSymmMemTest(TestCase):
                 return
 
             device_obj = torch.device(f"cuda:{rank % torch.cuda.device_count()}")
-
-            # Create test instance
             test = TorchSymmMemTest()
             test.setUp()
 
@@ -233,9 +167,17 @@ class TorchSymmMemTest(TestCase):
                 if comm is None:
                     return
 
+                test._test_all_reduce_correctness(
+                    comm, group, rank, world_size, device_obj
+                )
+                if dist.is_initialized():
+                    dist.barrier(group)
+
                 for seq_len, hidden_size in test.TENSOR_SIZES:
-                    inp = torch.randn(
-                        (seq_len, hidden_size), dtype=torch.bfloat16, device=device_obj
+                    inp = torch.empty(
+                        (seq_len, hidden_size),
+                        dtype=torch.bfloat16,
+                        device=device_obj,
                     )
 
                     if not comm.should_torch_symm_mem_allreduce(inp):
@@ -263,15 +205,17 @@ class TorchSymmMemTest(TestCase):
             traceback.print_exc()
             raise
 
-    def test_all_reduce_with_different_sizes(self):
-        """Test all_reduce with different tensor sizes using multiprocessing spawn."""
+    def test_all_reduce_correctness_and_sizes(self):
+        """Test all_reduce correctness and multiple tensor sizes in a single spawn."""
         if not torch.cuda.is_available():
             raise SkipTest("CUDA is not available")
 
+        # Get TP_SIZE from environment or use default
         tp_size = int(os.environ.get("TP_SIZE", "2"))
         if tp_size < 2:
             self.skipTest(f"TP_SIZE={tp_size} is too small, need at least 2")
 
+        # Limit to available GPUs
         num_gpus = torch.cuda.device_count()
         if tp_size > num_gpus:
             logging.warning(
@@ -285,7 +229,7 @@ class TorchSymmMemTest(TestCase):
 
             try:
                 mp.spawn(
-                    TorchSymmMemTest._run_all_reduce_different_sizes_test,
+                    TorchSymmMemTest._run_all_reduce_tests,
                     args=(tp_size, master_addr, master_port),
                     nprocs=tp_size,
                     join=True,

@@ -228,82 +228,56 @@ def create_reference_output(
     head_dim,
     q_len_per_req,
 ):
-    """Create reference output using flashinfer decode API"""
+    """Create reference output using PyTorch scaled_dot_product_attention (zero JIT)."""
     batch_size = page_table.shape[0]
     num_qo_heads = q.shape[1]
 
     # Use ref_kv_cache for reference if available (for fp8), otherwise use kv_cache
     kv_for_ref = ref_kv_cache if ref_kv_cache is not None else kv_cache
+    seq_lens_list = seq_lens.tolist()
 
-    # Prepare workspace buffer
-    workspace_buffer = torch.empty(
-        256 * 1024 * 1024, dtype=torch.int8, device=GPU_DEVICE
-    )
-
-    # Calculate page_per_seq
-    page_per_seq = (seq_lens + page_size - 1) // page_size
-
-    # Create indices and last_page_len
-    kv_indptr = torch.cat(
-        [
-            torch.tensor([0], dtype=torch.int32, device=GPU_DEVICE),
-            torch.cumsum(page_per_seq, dim=0, dtype=torch.int32),
-        ]
-    )
-
-    all_page_ids = page_table.reshape(-1)
-    valid_page_count = kv_indptr[-1].item()
-    all_page_ids = all_page_ids[:valid_page_count]
-
-    last_page_len = seq_lens % page_size
-    last_page_len = torch.where(last_page_len == 0, page_size, last_page_len)
-
-    # Use flashinfer BatchDecodeWithPagedKVCacheWrapper
-    if q_len_per_req == 1:
-        wrapper = flashinfer.decode.BatchDecodeWithPagedKVCacheWrapper(
-            workspace_buffer, "HND", use_tensor_cores=True
+    outputs = []
+    for b in range(batch_size):
+        kv_len = int(seq_lens_list[b])
+        num_pages = (kv_len + page_size - 1) // page_size
+        page_ids = page_table[b, :num_pages].long()
+        # kv_for_ref shape: [num_pages_total, 2, num_kv_heads, page_size, head_dim]
+        pages = kv_for_ref[page_ids]
+        k_seq = (
+            pages[:, 0]
+            .transpose(0, 1)
+            .reshape(num_kv_heads, num_pages * page_size, head_dim)[:, :kv_len, :]
         )
-        wrapper.plan(
-            indptr=kv_indptr,
-            indices=all_page_ids,
-            last_page_len=last_page_len.to(GPU_DEVICE),
-            num_qo_heads=num_qo_heads,
-            num_kv_heads=num_kv_heads,
-            head_dim=head_dim,
-            page_size=page_size,
-            pos_encoding_mode="NONE",
-            kv_data_type=kv_for_ref.dtype,
-            q_data_type=q.dtype,
-            window_left=-1,
+        v_seq = (
+            pages[:, 1]
+            .transpose(0, 1)
+            .reshape(num_kv_heads, num_pages * page_size, head_dim)[:, :kv_len, :]
         )
-        # q shape: [total_tokens, num_heads, head_dim]
-        output_ref = wrapper.run(q, kv_for_ref)
-    else:
-        # speculative decoding: use prefill wrapper
-        wrapper = flashinfer.prefill.BatchPrefillWithPagedKVCacheWrapper(
-            workspace_buffer, "HND"
+        q_seq = (
+            q[b * q_len_per_req : (b + 1) * q_len_per_req]
+            .transpose(0, 1)
+            .unsqueeze(0)
+            .float()
         )
-        q_indptr = generate_cumsum_lens(
-            torch.full((batch_size,), q_len_per_req, dtype=torch.int32)
+        k_seq = k_seq.unsqueeze(0).float()
+        v_seq = v_seq.unsqueeze(0).float()
+        if q_len_per_req > 1:
+            prefix_len = kv_len - q_len_per_req
+            q_pos = prefix_len + torch.arange(q_len_per_req, device=q.device)[:, None]
+            k_pos = torch.arange(kv_len, device=q.device)[None, :]
+            attn_mask = k_pos <= q_pos
+        else:
+            attn_mask = None
+        out_b = torch.nn.functional.scaled_dot_product_attention(
+            q_seq,
+            k_seq,
+            v_seq,
+            attn_mask=attn_mask,
+            enable_gqa=(num_qo_heads != num_kv_heads),
         )
+        outputs.append(out_b.squeeze(0).transpose(0, 1).to(q.dtype))
 
-        wrapper.plan(
-            qo_indptr=q_indptr,
-            paged_kv_indptr=kv_indptr,
-            paged_kv_indices=all_page_ids,
-            paged_kv_last_page_len=last_page_len.to(GPU_DEVICE),
-            num_qo_heads=num_qo_heads,
-            num_kv_heads=num_kv_heads,
-            head_dim_qk=head_dim,
-            page_size=page_size,
-            causal=True,
-            logits_soft_cap=0.0,
-            q_data_type=q.dtype,
-            kv_data_type=kv_for_ref.dtype,
-        )
-        output_ref = wrapper.run(q, kv_for_ref)
-
-    return output_ref
+    return torch.cat(outputs, dim=0)
 
 
 class TestXQABatchDecode(unittest.TestCase):

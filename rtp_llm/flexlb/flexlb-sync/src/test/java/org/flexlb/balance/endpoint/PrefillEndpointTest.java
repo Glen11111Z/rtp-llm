@@ -6,7 +6,6 @@ import org.flexlb.balance.prediction.PrefillTimePredictor;
 import org.flexlb.balance.projection.WorkSnapshot;
 import org.flexlb.balance.scheduler.RequestSlot.DeliveryClaim;
 import org.flexlb.balance.scheduler.ScheduledRequest;
-import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.RoutingConfig;
 import org.flexlb.dao.BalanceContext;
@@ -21,6 +20,8 @@ import org.flexlb.dao.route.RoleType;
 import org.flexlb.enums.PriorityPreemptionProgress;
 import org.flexlb.enums.TaskPhase;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
+import org.flexlb.testfixture.BatchSchedulingFixture;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -31,6 +32,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -92,7 +94,7 @@ class PrefillEndpointTest {
     @Test
     void nonBatchPublishOwnsOneExactQueuedIdentityUntilRemoval() {
         FlexlbConfig routeConfig = org.flexlb.balance.scheduler.SchedulingTestConfig.newConfig();
-        routeConfig.setDispatcher(DispatcherConfig.nonBatch());
+        routeConfig.setDispatcher(PriorityQueueFixture.smoothCostOrderedNonBatch());
         PrefillEndpoint routeEndpoint = routeEndpoint(routeConfig, "127.0.0.4");
         try {
             assertEquals(0, routeEndpoint.queuedRequestCount());
@@ -218,28 +220,31 @@ class PrefillEndpointTest {
     void invalidRepackPredictionUsesDefaultFormula(String formula) {
         PrefillEndpoint invalidPredictorEndpoint = newEndpointWithFormula(formula);
         try {
-            ScheduledRequest survivor =
-                    createScheduledRequest(invalidPredictorEndpoint, 1L, 500L, 200L);
-            ScheduledRequest failed =
-                    createScheduledRequest(invalidPredictorEndpoint, 2L, 300L, 100L);
-            registerBatch(invalidPredictorEndpoint, 1L, 100L, List.of(survivor, failed));
+            ScheduledRequest survivor = createScheduledRequest(
+                    invalidPredictorEndpoint, 1L, 500L, 200L);
+            ScheduledRequest failed = createScheduledRequest(
+                    invalidPredictorEndpoint, 2L, 300L, 100L);
+            registerBatch(
+                    invalidPredictorEndpoint,
+                    1L,
+                    100L,
+                    List.of(survivor, failed));
 
-            assertDoesNotThrow(() -> reportRejectedBatchMember(invalidPredictorEndpoint, 1L, 2L));
+            assertDoesNotThrow(() -> reportRejectedBatchMember(
+                    invalidPredictorEndpoint, 1L, 2L));
 
-            WorkSnapshot snapshot = invalidPredictorEndpoint.captureRouteProjectionInputs().work();
-            assertEquals(
-                    1,
-                    invalidPredictorEndpoint.observedRequestCount(),
+            WorkSnapshot snapshot = invalidPredictorEndpoint
+                    .captureRouteProjectionInputs().work();
+            assertEquals(1, invalidPredictorEndpoint.observedRequestCount(),
                     "membership settlement must not depend on prediction");
             assertEquals(List.of("1"), snapshot.batches().getFirst().requestIds());
-            assertEquals(360L, snapshot.batches().getFirst().remainingWorkMs().orElseThrow());
+            assertEquals(304L, snapshot.batches().getFirst().remainingWorkMs().orElseThrow());
             assertFalse(snapshot.hasUnknownWork());
-            assertEquals(360L, invalidPredictorEndpoint.getLoadMetric().orElseThrow());
+            assertEquals(304L, invalidPredictorEndpoint.getLoadMetric().orElseThrow());
 
-            reportSuccessfulBatchMember(invalidPredictorEndpoint, 1L, 1L, 40L);
-            assertEquals(
-                    0,
-                    invalidPredictorEndpoint.getInflightBatchCount(),
+            reportSuccessfulBatchMember(
+                    invalidPredictorEndpoint, 1L, 1L, 40L);
+            assertEquals(0, invalidPredictorEndpoint.getInflightBatchCount(),
                     "fallback prediction must not block later lifecycle settlement");
             assertEquals(0, invalidPredictorEndpoint.observedRequestCount());
         } finally {
@@ -261,7 +266,7 @@ class PrefillEndpointTest {
 
         assertDoesNotThrow(() -> reportRejectedBatchMember(endpoint, 1L, 2L));
         assertEquals(
-                360L,
+                304L,
                 endpoint.captureRouteProjectionInputs()
                         .work()
                         .totalRemainingWorkMs()
@@ -1216,7 +1221,7 @@ class PrefillEndpointTest {
         FlexlbConfig retirementConfig =
                 org.flexlb.balance.scheduler.SchedulingTestConfig.newConfig();
         configureBatch(retirementConfig, 1, 0, null);
-        retirementConfig.setDispatcher(DispatcherConfig.nonBatch());
+        retirementConfig.setDispatcher(PriorityQueueFixture.smoothCostOrderedNonBatch());
 
         WorkerStatus status =
                 EndpointTestSupport.workerStatus(RoleType.PREFILL, "127.0.0.5", 8080, 8090);
@@ -1264,12 +1269,7 @@ class PrefillEndpointTest {
 
             assertEquals(
                     PrefillState.CapacityStatus.ENDPOINT_RETIRED,
-                    retirementEndpoint
-                            .reserveRouteOwnership(
-                                    createScheduledRequest(
-                                            retirementEndpoint, retirementConfig, 8_102L, 128, 0),
-                                    0L)
-                            .status());
+                    retirementEndpoint.tryBeginRouteCommitAdmission().status());
         } finally {
             retirementEndpoint.close();
             executor.shutdownNow();
@@ -1281,7 +1281,7 @@ class PrefillEndpointTest {
         FlexlbConfig retirementConfig =
                 org.flexlb.balance.scheduler.SchedulingTestConfig.newConfig();
         configureBatch(retirementConfig, 1, 0, null);
-        retirementConfig.setDispatcher(DispatcherConfig.nonBatch());
+        retirementConfig.setDispatcher(PriorityQueueFixture.smoothCostOrderedNonBatch());
         setFormula(retirementConfig, "1");
 
         WorkerStatus status =
@@ -1354,7 +1354,7 @@ class PrefillEndpointTest {
     void zeroCompletionPredictionDoesNotBlockDelivery() throws Exception {
         FlexlbConfig routeConfig = org.flexlb.balance.scheduler.SchedulingTestConfig.newConfig();
         configureBatch(routeConfig, 1, 0, null);
-        routeConfig.setDispatcher(DispatcherConfig.nonBatch());
+        routeConfig.setDispatcher(PriorityQueueFixture.smoothCostOrderedNonBatch());
         setFormula(routeConfig, "0");
         CountDownLatch firstPreparation = new CountDownLatch(1);
         CountDownLatch delivered = new CountDownLatch(1);
@@ -1409,40 +1409,29 @@ class PrefillEndpointTest {
     void unknownCompletionTimeDoesNotBlockDelivery() throws Exception {
         FlexlbConfig routeConfig = org.flexlb.balance.scheduler.SchedulingTestConfig.newConfig();
         configureBatch(routeConfig, 1, 0, null);
-        routeConfig.setDispatcher(DispatcherConfig.nonBatch());
+        routeConfig.setDispatcher(PriorityQueueFixture.smoothCostOrderedNonBatch());
         setFormula(routeConfig, "100");
         CountDownLatch firstPreparation = new CountDownLatch(1);
         CountDownLatch delivered = new CountDownLatch(1);
         AtomicInteger preparationCount = new AtomicInteger();
-        EndpointTestSupport.TestRequestRuntime runtime =
-                new EndpointTestSupport.TestRequestRuntime() {
-                    @Override
-                    void onCompleted(DeliveryClaim claim, DeliveryResult completion) {
-                        delivered.countDown();
-                    }
-                };
-        DeliveryStrategy strategy =
-                org.mockito.Mockito.spy(EndpointTestSupport.liveRouteStrategy(runtime));
-        org.mockito.Mockito.doAnswer(
-                        invocation -> {
-                            Object transaction = invocation.callRealMethod();
-                            preparationCount.incrementAndGet();
-                            firstPreparation.countDown();
-                            return transaction;
-                        })
-                .when(strategy)
-                .prepare(
-                        org.mockito.Mockito.anyList(),
-                        org.mockito.Mockito.any(),
-                        org.mockito.Mockito.any());
-        PrefillEndpoint routeEndpoint =
-                new PrefillEndpoint(
-                        EndpointTestSupport.workerStatus(
-                                RoleType.PREFILL, "127.0.0.11", 8080, 8090),
-                        routeConfig,
-                        strategy,
-                        runtime.events(),
-                        endpointReporter);
+        EndpointTestSupport.TestRequestRuntime runtime = new EndpointTestSupport.TestRequestRuntime() {
+            @Override
+            void onCompleted(DeliveryClaim claim, DeliveryResult completion) {
+                delivered.countDown();
+            }
+        };
+        DeliveryStrategy strategy = org.mockito.Mockito.spy(
+                EndpointTestSupport.liveRouteStrategy(runtime));
+        org.mockito.Mockito.doAnswer(invocation -> {
+            Object transaction = invocation.callRealMethod();
+            preparationCount.incrementAndGet();
+            firstPreparation.countDown();
+            return transaction;
+        }).when(strategy).prepare(org.mockito.Mockito.anyList(),
+                org.mockito.Mockito.any(), org.mockito.Mockito.any());
+        PrefillEndpoint routeEndpoint = new PrefillEndpoint(
+                EndpointTestSupport.workerStatus(RoleType.PREFILL, "127.0.0.11", 8080, 8090),
+                routeConfig, strategy, runtime.events(), endpointReporter);
         routeEndpoint.startGeneration();
         try {
             TaskInfo unknown = taskInfo(8_402L, -1L, TaskPhase.RUNNING, 0, -1L);
@@ -1451,24 +1440,19 @@ class PrefillEndpointTest {
             status.setRunningTaskInfo(Map.of("8402", unknown));
             status.setRunningQueryLen(1L);
             EndpointTestSupport.applyStatus(routeEndpoint, status).run();
-            ScheduledRequest waiting =
-                    createScheduledRequest(routeEndpoint, routeConfig, 8_401L, 128, 0);
+            ScheduledRequest waiting = createScheduledRequest(routeEndpoint, routeConfig, 8_401L, 128, 0);
             assertTrue(EndpointTestSupport.offer(routeEndpoint, waiting));
             assertTrue(firstPreparation.await(2, TimeUnit.SECONDS));
-            assertTrue(
-                    delivered.await(2, TimeUnit.SECONDS),
+            assertTrue(delivered.await(2, TimeUnit.SECONDS),
                     "unknown preceding execution time must not become an admission gate");
             assertEquals(0, routeEndpoint.queuedRequestCount());
-            assertEquals(
-                    2,
-                    routeEndpoint.observedRequestCount(),
+            assertEquals(2, routeEndpoint.observedRequestCount(),
                     "Engine work and the delivered route retain separate identities");
 
             for (int repeat = 0; repeat < 20; repeat++) {
-                applyHeartbeat(routeEndpoint, status);
+                EndpointTestSupport.applyHeartbeat(routeEndpoint, status);
             }
-            assertEquals(
-                    1, preparationCount.get(), "identical heartbeats must not redeliver the route");
+            assertEquals(1, preparationCount.get(), "identical heartbeats must not redeliver the route");
             assertEquals(0, routeEndpoint.queuedRequestCount());
         } finally {
             routeEndpoint.close();
@@ -1784,5 +1768,56 @@ class PrefillEndpointTest {
 
     private static void registerDirect(PrefillEndpoint target, long requestId, long predictedMs) {
         EndpointTestSupport.commitUnqueued(target, requestId, predictedMs);
+    }
+
+@Test
+    void coldRequestsUseFreeSlotsAndQueuedRequestsCompeteByCostAtDispatch() throws Exception {
+        FlexlbConfig config = org.flexlb.balance.scheduler.SchedulingTestConfig.newConfig();
+        config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
+        org.flexlb.balance.scheduler.SchedulingTestConfig.usePrefillCostOrder(config);
+        config.getDispatcher().setMaxInflightPerPrefillWorker(2);
+        var deliveries = new java.util.concurrent.LinkedBlockingQueue<DeliveryResult>();
+        // Start the next dispatch decision only after both contenders are in the queue.
+        var dispatchBacklog = new CompletableFuture<Void>();
+        var runtime = new EndpointTestSupport.TestRequestRuntime() {
+            private int completedRoutes;
+
+            @Override
+            void onCompleted(DeliveryClaim claim, DeliveryResult result) {
+                deliveries.add(result);
+                if (++completedRoutes == 2) {
+                    dispatchBacklog.join();
+                }
+            }
+        };
+        var worker = new PrefillEndpoint(EndpointTestSupport.workerStatus(RoleType.PREFILL, "127.0.0.4", 8080, 8090),
+                config, EndpointTestSupport.liveRouteStrategy(runtime), runtime.events(), endpointReporter);
+        worker.startGeneration();
+        try {
+            var first = createScheduledRequest(worker, config, 1L, 1024L, 0L);
+            var cold = createScheduledRequest(worker, config, 2L, 1024L, 0L);
+            var queuedCold = createScheduledRequest(worker, config, 3L, 1024L, 0L);
+            var hot = createScheduledRequest(worker, config, 4L, 1024L, 960L);
+            assertTrue(EndpointTestSupport.offer(worker, first));
+            assertEquals(DeliveryResult.delivered(), deliveries.poll(2, TimeUnit.SECONDS));
+            assertTrue(EndpointTestSupport.offer(worker, cold));
+            assertEquals(DeliveryResult.delivered(), deliveries.poll(2, TimeUnit.SECONDS));
+            assertFalse(worker.routeAdmissionAvailability().isAvailable());
+            assertTrue(EndpointTestSupport.offer(worker, queuedCold));
+            assertTrue(EndpointTestSupport.offer(worker, hot));
+            assertEquals(List.of(hot, queuedCold), worker.captureQueueSnapshot().items());
+
+            assertTrue(worker.releaseCommittedItem(first));
+            dispatchBacklog.complete(null);
+            assertEquals(DeliveryResult.delivered(), deliveries.poll(2, TimeUnit.SECONDS));
+            assertEquals(List.of(queuedCold), worker.captureQueueSnapshot().items());
+            assertTrue(worker.releaseCommittedItem(hot));
+            assertEquals(DeliveryResult.delivered(), deliveries.poll(2, TimeUnit.SECONDS));
+            assertTrue(worker.releaseCommittedItem(queuedCold));
+            assertTrue(worker.releaseCommittedItem(cold));
+        } finally {
+            dispatchBacklog.complete(null);
+            worker.close();
+        }
     }
 }

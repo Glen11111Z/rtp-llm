@@ -114,7 +114,7 @@ public:
                                        bool                            pause_enabled   = true,
                                        size_t                          throw_on_submit = 0):
         PerRankBlockTransferEngine(
-            block_tree_cache_test::workLoopTestGroups(groups), enable_disk_cache, 128, 8, 4, 10000, nullptr, 0, 4),
+            block_tree_cache_test::workLoopTestGroups(groups), enable_disk_cache, 8, 4, 10000, nullptr, 0, 4),
         pause_enabled_(pause_enabled),
         throw_on_submit_(throw_on_submit),
         succeed_(succeed) {}
@@ -754,7 +754,7 @@ TEST_F(BlockTreeCacheIntegrationTest, HostDiskOnlyLifecycle) {
     auto full     = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pool}, host_pool, disk_pool);
     auto topology = block_transfer_engine_test::makeTestTopology(
         {block_transfer_engine_test::makeTestGroupBase(defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, 256)});
-    full->initialize(0, topology, topology->groupTags(), {}, 0);
+    full->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, topology->groupTags()), {}, std::nullopt);
     const BlockIdxType host_block = allocateBlockForTest(*full, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_NE(host_block, NULL_BLOCK_IDX);
     std::vector<GroupSetPtr> groups = {full};
@@ -979,7 +979,7 @@ TEST_F(BlockTreeCacheIntegrationTest, CacheShutdownWaitsForSubmitReturnedEvictio
         auto full = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pool}, host_pool, nullptr);
         auto topology = block_transfer_engine_test::makeTestTopology({block_transfer_engine_test::makeTestGroupBase(
             defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, kBlockBytes)});
-        full->initialize(0, topology, topology->groupTags(), {}, 0);
+        full->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, topology->groupTags()), {}, std::nullopt);
 
         BlockTreeCacheConfig config;
         config.enable_device_cache  = true;
@@ -1055,7 +1055,7 @@ TEST_F(BlockTreeCacheIntegrationTest, CacheShutdownWaitsForSubmitReturnedLoadCon
         auto full = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pool}, host_pool, disk_pool);
         auto topology = block_transfer_engine_test::makeTestTopology({block_transfer_engine_test::makeTestGroupBase(
             defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, kBlockBytes)});
-        full->initialize(0, topology, topology->groupTags(), {}, 0);
+        full->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, topology->groupTags()), {}, std::nullopt);
         std::vector<GroupSetPtr> groups = {full};
         BlockTreeCacheConfig     config;
         config.enable_device_cache = true;
@@ -2060,7 +2060,6 @@ TEST_F(BlockTreeCacheIntegrationTest, WorkLoopEvictLoadRetainsBusinessReferences
         auto group = block_transfer_engine_test::makeTestGroupSet(0, topology, {"group0"}, {device}, host, disk, true);
         BlockTreeCacheConfig config;
         config.enable_host_cache = config.enable_disk_cache = true;
-        config.device_disk_staging_block_count              = 4;
         config.max_descriptors_per_transfer_batch           = 2;
         auto       cache                                    = makeBlockTreeCacheForTest({group}, config);
         const auto request_sources                          = allocateDeviceBlocksForTest(*group, 1);

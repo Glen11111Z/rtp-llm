@@ -3,17 +3,23 @@ import functools
 import json
 import logging
 import os
+import uuid
 from abc import ABC
-from typing import List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from jinja2 import BaseLoader, Environment
 from typing_extensions import override
 
+from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.frontend.tokenizer_factory.tokenizers import BaseTokenizer
 from rtp_llm.openai.api_datatype import (
     ChatCompletionRequest,
+    ChatMessage,
+    ContentPartTypeEnum,
     DeltaMessage,
     FinisheReason,
+    FunctionCall,
     GPTToolDefinition,
     RoleEnum,
     ToolCall,
@@ -961,3 +967,596 @@ class ReasoningToolBaseRenderer(CustomChatRenderer, ABC):
     def _clean_stop_words(self, text: str) -> str:
         """Clean stop words from text (default: no cleaning)."""
         return text
+
+    def _load_chat_template_from_dirs(
+        self,
+        template_file_name: str = "chat_template.jinja",
+        *,
+        include_ckpt_path: bool = False,
+    ) -> None:
+        try:
+            self.chat_template = self.tokenizer.chat_template
+        except AttributeError:
+            self.chat_template = None
+        if self.chat_template:
+            return
+        dirs: List[str] = []
+        try:
+            if self.tokenizer.path:
+                dirs.append(self.tokenizer.path)
+        except AttributeError:
+            pass
+        if include_ckpt_path and self.ckpt_path:
+            dirs.append(self.ckpt_path)
+        for directory in dirs:
+            template_path = os.path.join(directory, template_file_name)
+            if os.path.exists(directory) and os.path.exists(template_path):
+                with open(template_path, "r") as handle:
+                    self.chat_template = handle.read()
+                return
+
+    def _render_jinja_or_fallback(
+        self,
+        context: Dict[str, Any],
+        fallback_fn: Callable[[Dict[str, Any]], str],
+        label: str,
+    ) -> str:
+        if not self.chat_template:
+            return fallback_fn(context)
+        env = Environment(
+            loader=BaseLoader(),
+            trim_blocks=True,
+            lstrip_blocks=True,
+            extensions=["jinja2.ext.do", "jinja2.ext.loopcontrols"],
+        )
+        self._customize_jinja_env(env)
+        try:
+            return env.from_string(self.chat_template).render(**context)
+        except FtRuntimeException:
+            raise
+        except Exception as exc:
+            logging.error(f"Failed to render {label} chat template: {exc}")
+            raise ValueError(f"Error rendering {label} prompt template: {exc}") from exc
+
+    def _encode_rendered_inputs(self, prompt: str, mm_input: Any) -> RenderedInputs:
+        try:
+            input_ids = self.tokenizer.encode(prompt, add_special_tokens=False)
+        except TypeError:
+            input_ids = self.tokenizer.encode(prompt)
+        return RenderedInputs(
+            input_ids=list(input_ids),
+            input_urls=mm_input.urls,
+            input_urls_type=mm_input.mm_types,
+            preprocess_configs=mm_input.preprocess_configs,
+            rendered_prompt=prompt,
+        )
+
+    def _decode_trailing_logprobs_pending(
+        self, status: StreamStatus, is_streaming: bool
+    ) -> str:
+        pending, status.delta_output_string = status.delta_output_string, ""
+        if (
+            status.request.logprobs
+            and not pending
+            and len(status.output_ids) > len(status.last_output_ids)
+        ):
+            decoded_string, _ = self._prepare_decoded_string_for_emit(
+                status,
+                self.tokenizer.decode(status.tokens_to_decode),
+                is_streaming,
+                is_final=True,
+            )
+            pending = decoded_string[len(self.tokenizer.decode(status.prev_token_id)) :]
+            if status.compact_logprobs and pending:
+                status.reasoning_logprob_text += pending
+        return pending
+
+
+def longest_suffix_prefix_len(text: str, markers: Sequence[str]) -> int:
+    """Return length of longest non-empty suffix of ``text`` matching a strict prefix of any marker."""
+    best, text_len = 0, len(text)
+    for marker in markers:
+        for k in range(min(len(marker) - 1, text_len), best, -1):
+            if text.endswith(marker[:k]):
+                best = k
+                break
+    return best
+
+
+def opt(mapping: Any, key: str, default: Any = None) -> Any:
+    return mapping[key] if key in mapping else default
+
+
+def request_tool_dicts(request: ChatCompletionRequest) -> List[Dict[str, Any]]:
+    if request.tools:
+        return [t.model_dump(mode="json", exclude_none=True) for t in request.tools]
+    if request.functions:
+        return [
+            {
+                "type": "function",
+                "function": f.model_dump(mode="json", exclude_none=True),
+            }
+            for f in request.functions
+        ]
+    return []
+
+
+def reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Unsupported JSON constant: {token!r}")
+
+
+def parse_json_dict(raw: Any) -> Dict[str, Any]:
+    if type(raw) is dict:
+        return raw
+    if type(raw) is str:
+        try:
+            parsed = json.loads(raw)
+            if type(parsed) is dict:
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
+def preprocess_tool_call_messages(
+    messages: List[dict], *, fill_tool_name: bool = False
+) -> List[dict]:
+    processed: List[dict] = []
+    for msg in messages:
+        item = msg.copy()
+        if (
+            fill_tool_name
+            and ("role" in item and item["role"] == "tool")
+            and ("name" not in item or item["name"] is None)
+        ):
+            item["name"] = ""
+        if "tool_calls" in item and item["tool_calls"]:
+            new_tcs = []
+            for tc in item["tool_calls"]:
+                tc_copy = tc.copy()
+                fn = opt(tc_copy, "function")
+                if type(fn) is dict:
+                    fn_copy = fn.copy()
+                    fn_copy["arguments"] = parse_json_dict(opt(fn_copy, "arguments"))
+                    tc_copy["function"] = fn_copy
+                new_tcs.append(tc_copy)
+            item["tool_calls"] = new_tcs
+        processed.append(item)
+    return processed
+
+
+def collect_mm_messages(
+    messages: Sequence[ChatMessage], *, forbid_system_media: bool = False
+) -> Tuple[List[dict], Any]:
+    from rtp_llm.openai.renderers.basic_renderer import PromptWithMMInput
+    from rtp_llm.openai.renderers.llava_renderer import get_preprocess_config
+    from rtp_llm.ops import MMPreprocessConfig
+    from rtp_llm.utils.base_model_datatypes import MMUrlType
+
+    urls: List[str] = []
+    mm_types: List[MMUrlType] = []
+    preprocess_configs: List[MMPreprocessConfig] = []
+    rewritten: List[dict] = []
+    for msg in messages:
+        msg_dict = msg.model_dump(exclude_none=True, mode="json")
+        if type(msg.content) is list:
+            is_system = msg.role.value == "system"
+            new_parts: List[dict] = []
+            for part in msg.content:
+                if part.type == ContentPartTypeEnum.text:
+                    new_parts.append({"type": "text", "text": part.text or ""})
+                elif part.type in (
+                    ContentPartTypeEnum.image_url,
+                    ContentPartTypeEnum.video_url,
+                ):
+                    is_img = part.type == ContentPartTypeEnum.image_url
+                    if forbid_system_media and is_system:
+                        raise FtRuntimeException(
+                            ExceptionType.INVALID_PARAMS,
+                            f"System message cannot contain {'images' if is_img else 'videos'}.",
+                        )
+                    media, key = (
+                        (part.image_url, "image_url")
+                        if is_img
+                        else (part.video_url, "video_url")
+                    )
+                    if media is None:
+                        raise FtRuntimeException(
+                            ExceptionType.INVALID_PARAMS,
+                            f"Missing {key} in content part.",
+                        )
+                    urls.append(media.url)
+                    mm_types.append(MMUrlType.IMAGE if is_img else MMUrlType.VIDEO)
+                    preprocess_configs.append(
+                        get_preprocess_config(part.preprocess_config)
+                        if part.preprocess_config is not None
+                        else MMPreprocessConfig()
+                    )
+                    new_parts.append({"type": key, key: {"url": ""}})
+                else:
+                    new_parts.append({"type": part.type.value})
+            msg_dict["content"] = new_parts
+        rewritten.append(msg_dict)
+    return rewritten, PromptWithMMInput(
+        prompt="", urls=urls, mm_types=mm_types, preprocess_configs=preprocess_configs
+    )
+
+
+def flatten_mm_fallback_content(
+    content: Any, img_placeholder: str, video_placeholder: str
+) -> str:
+    if content is None or type(content) is str:
+        return content or ""
+    if type(content) is not list:
+        return str(content)
+    chunks: List[str] = []
+    for part in content:
+        if type(part) is str:
+            chunks.append(part)
+        elif type(part) is dict:
+            ptype = opt(part, "type")
+            if ptype == "text":
+                chunks.append(opt(part, "text", "") or "")
+            elif ptype == "image_url" or "image_url" in part:
+                chunks.append(img_placeholder)
+            elif ptype == "video_url" or "video_url" in part:
+                chunks.append(video_placeholder)
+    return "".join(chunks)
+
+
+def merge_stream_events(events: List[Any]) -> List[Any]:
+    merged: List[Any] = []
+    for event in events:
+        if (
+            merged
+            and event.kind in ("reasoning", "content")
+            and merged[-1].kind == event.kind
+        ):
+            prev = merged.pop()
+            event = type(event)(kind=event.kind, text=prev.text + event.text)
+        merged.append(event)
+    return merged
+
+
+class PreparedPromptMixin:
+    """Tokenizes the ``(prompt, mm_input)`` pair returned by ``_prepare_prompt_and_mm``."""
+
+    def _build_prompt(self, request: ChatCompletionRequest) -> str:
+        return self._prepare_prompt_and_mm(request)[0]
+
+    def render_chat(self, request: ChatCompletionRequest) -> RenderedInputs:
+        prompt, mm_input = self._prepare_prompt_and_mm(request)
+        return self._encode_rendered_inputs(prompt, mm_input)
+
+
+class ThinkXmlToolRenderer(PreparedPromptMixin, ReasoningToolBaseRenderer, ABC):
+    """Shared plumbing for XML tool-call renderers with a ``<think>`` parser (Hy4-Flash, LongCat)."""
+
+    _stop_word: str
+    _think_start: str
+    _rstrip_think: bool
+    _forbid_system_media: bool
+    _fill_tool_name: bool
+    _include_ckpt_path: bool
+    _template_label: str
+    _detector_cls: Callable[[], BaseFormatDetector]
+    _parser_cls: Callable[..., ReasoningParser]
+
+    def _has_tools(self, request: ChatCompletionRequest) -> bool:
+        raise NotImplementedError
+
+    def _fallback_render_prompt(self, context: Dict[str, Any]) -> str:
+        raise NotImplementedError
+
+    def _init_template_context(
+        self, request: ChatCompletionRequest, context: Dict[str, Any]
+    ) -> None:
+        """Hook run before messages are rewritten."""
+
+    def _finish_template_context(
+        self, request: ChatCompletionRequest, context: Dict[str, Any]
+    ) -> None:
+        """Hook run after chat_template_kwargs are merged."""
+
+    @override
+    def _setup_stop_words(self) -> None:
+        self.add_extra_stop_words([self._stop_word])
+
+    @override
+    def _setup_chat_template(
+        self, template_file_name: str = "chat_template.jinja"
+    ) -> None:
+        self._load_chat_template_from_dirs(
+            template_file_name, include_ckpt_path=self._include_ckpt_path
+        )
+
+    @override
+    def _clean_stop_words(self, text: str) -> str:
+        return text.replace(self._stop_word, "").strip() if text else text
+
+    @override
+    def _preprocess_messages(self, messages: List[dict]) -> List[dict]:
+        return preprocess_tool_call_messages(
+            messages, fill_tool_name=self._fill_tool_name
+        )
+
+    def _prompt_ends_with_think_start(
+        self, request: ChatCompletionRequest, caller: str
+    ) -> bool:
+        try:
+            prompt = self._build_prompt(request)
+            return (prompt.rstrip() if self._rstrip_think else prompt).endswith(
+                self._think_start
+            )
+        except Exception as exc:
+            logging.error(f"Failed to build prompt in {caller}: {exc}")
+            return False
+
+    @override
+    def _create_detector(
+        self, request: ChatCompletionRequest
+    ) -> Optional[BaseFormatDetector]:
+        return self._detector_cls() if self._has_tools(request) else None
+
+    @override
+    def _create_reasoning_parser(
+        self, request: ChatCompletionRequest
+    ) -> Optional[ReasoningParser]:
+        if not self.in_think_mode(request):
+            return None
+        return self._parser_cls(
+            stream_reasoning=True,
+            force_reasoning=self._prompt_ends_with_think_start(
+                request, "_create_reasoning_parser"
+            ),
+        )
+
+    @override
+    async def _create_status_list(
+        self, n: int, request: ChatCompletionRequest
+    ) -> List[StreamStatus]:
+        in_think = self.in_think_mode(request)
+        has_tools = self._has_tools(request)
+        if not has_tools and not in_think:
+            return [StreamStatus(request) for _ in range(n)]
+        force_r = in_think and self._prompt_ends_with_think_start(
+            request, "_create_status_list"
+        )
+        return [
+            ReasoningToolStreamStatus(
+                request,
+                self._detector_cls() if has_tools else None,
+                (
+                    self._parser_cls(stream_reasoning=True, force_reasoning=force_r)
+                    if in_think
+                    else None
+                ),
+            )
+            for _ in range(n)
+        ]
+
+    def _prepare_prompt_and_mm(
+        self, request: ChatCompletionRequest
+    ) -> Tuple[str, Any]:
+        context = request.model_dump(
+            exclude={"messages"}, exclude_none=True, mode="json"
+        )
+        context["add_generation_prompt"] = True
+        self._init_template_context(request, context)
+        rewritten, mm_input = collect_mm_messages(
+            request.messages, forbid_system_media=self._forbid_system_media
+        )
+        context["messages"] = self._preprocess_messages(rewritten)
+        if request.chat_template_kwargs is not None:
+            context.update(request.chat_template_kwargs)
+        if (
+            request.extra_configs is not None
+            and type(request.extra_configs.chat_template_kwargs) is dict
+        ):
+            context.update(request.extra_configs.chat_template_kwargs)
+        self._finish_template_context(request, context)
+        return (
+            self._render_jinja_or_fallback(
+                context, self._fallback_render_prompt, self._template_label
+            ),
+            mm_input,
+        )
+
+
+@dataclass(frozen=True)
+class StreamEvent:
+    kind: str
+    text: str = ""
+    tool_index: int = -1
+    tool_name: Optional[str] = None
+    tool_arguments: Optional[str] = None
+
+
+class EventStreamStatus(StreamStatus):
+    def __init__(self, request: ChatCompletionRequest, parser: Any) -> None:
+        super().__init__(request)
+        self.call_prefix = uuid.uuid4().hex[:16]
+        self.parser = parser
+
+
+class EventStreamReasoningToolRenderer(ReasoningToolBaseRenderer, ABC):
+    """Shared streaming/flush/token-counting base for event-parser renderers (Inkling-2, ERNIE-5.5)."""
+
+    def _count_text_tokens(self, text: str) -> int:
+        if not text:
+            return 0
+        try:
+            return len(self.tokenizer.tokenize(text))
+        except AttributeError:
+            try:
+                return len(self.tokenizer.encode(text, add_special_tokens=False))
+            except TypeError:
+                return len(self.tokenizer.encode(text))
+
+    @override
+    def _split_reasoning_text_and_content(
+        self, item: OutputDelta, think_status: Any
+    ) -> DeltaMessage:
+        if type(item.output_str) is not DeltaMessage:
+            return DeltaMessage(content=item.output_str or None)
+        msg = item.output_str
+        if think_status.enable_think_mode and msg.reasoning_content:
+            if (
+                think_status.is_streaming
+                and not msg.content
+                and not msg.tool_calls
+                and item.output_length > 0
+            ):
+                think_status.think_tokens = max(
+                    think_status.think_tokens, item.output_length
+                )
+            else:
+                updated = think_status.think_tokens + self._count_text_tokens(
+                    msg.reasoning_content
+                )
+                if item.output_length > 0:
+                    updated = min(item.output_length, updated)
+                think_status.think_tokens = (
+                    max(think_status.think_tokens, updated)
+                    if think_status.is_streaming
+                    else updated
+                )
+        return msg
+
+    @staticmethod
+    def _events_to_delta_message(status: Any, events: List[Any]) -> DeltaMessage:
+        content_parts, reasoning_parts, tool_calls = [], [], []
+        for ev in events:
+            if ev.kind == "content":
+                content_parts.append(ev.text)
+            elif ev.kind == "reasoning":
+                reasoning_parts.append(ev.text)
+            elif ev.kind == "tool_call":
+                tool_calls.append(
+                    ToolCall(
+                        index=ev.tool_index,
+                        id=f"call_{status.call_prefix}_{ev.tool_index}",
+                        type="function",
+                        function=FunctionCall(
+                            name=ev.tool_name, arguments=ev.tool_arguments or "{}"
+                        ),
+                    )
+                )
+        return DeltaMessage(
+            content="".join(content_parts) or None,
+            reasoning_content="".join(reasoning_parts) or None,
+            tool_calls=tool_calls or None,
+        )
+
+    @override
+    async def _process_single_token_delta(
+        self,
+        status: Any,
+        delta_text: str,
+        output: GenerateOutput,
+        stop_words_str: List[str],
+        stop_word_slice_list: List[str],
+        is_streaming: bool,
+    ) -> Optional[OutputDelta]:
+        if status.compact_logprobs:
+            status.reasoning_logprob_text += delta_text
+        raw_text = status.delta_output_string + delta_text
+        original_len = len(raw_text)
+        text, should_buffer = self._process_stop_words(
+            raw_text, stop_words_str, stop_word_slice_list, is_streaming, status
+        )
+        if status.compact_logprobs and len(text) < original_len:
+            status.reasoning_logprob_text = status.reasoning_logprob_text[
+                : -(original_len - len(text))
+            ]
+            status.reasoning_logprob_stopped = True
+        if should_buffer:
+            status.delta_output_string = text
+            return None
+        status.delta_output_string = ""
+        events = status.parser.feed(text)
+        if status.parser.stopped and status.finish_reason is None:
+            status.finish_reason = FinisheReason.stop
+        if not events:
+            return None
+        if status.compact_logprobs:
+            status.reasoning_logprob_ready_text = status.reasoning_logprob_text
+        aux = output.aux_info
+        return OutputDelta(
+            output_str=self._events_to_delta_message(status, events),
+            logprobs=(
+                None
+                if status.compact_logprobs
+                else await self._generate_log_probs(status, output)
+            ),
+            input_length=aux.input_len,
+            output_length=aux.output_len,
+            reuse_length=aux.reuse_len,
+            multimodal_lengths=aux.multimodal_lengths,
+        )
+
+    @override
+    async def _flush_buffer(
+        self,
+        buffer_list: List[Any],
+        stop_words_str: List[str],
+        is_streaming: bool,
+        think_status_list: List[Any],
+    ):
+        items: List[OutputDelta] = []
+        for status in buffer_list:
+            if status.output is None:
+                raise RuntimeError("last output should not be None")
+            pending = self._decode_trailing_logprobs_pending(status, is_streaming)
+            if pending:
+                raw_len = len(pending)
+                pending, _ = self._process_stop_words(
+                    pending, stop_words_str, [], False, status
+                )
+                if status.compact_logprobs and len(pending) < raw_len:
+                    status.reasoning_logprob_text = status.reasoning_logprob_text[
+                        : -(raw_len - len(pending))
+                    ]
+            events = status.parser.feed(pending) + status.parser.finish()
+            if status.parser.stopped and status.finish_reason is None:
+                status.finish_reason = FinisheReason.stop
+            has_any = bool(events)
+            if status.compact_logprobs:
+                if has_any and status.reasoning_logprob_text:
+                    status.reasoning_logprob_ready_text = status.reasoning_logprob_text
+                logprobs = (
+                    self._take_reasoning_compact_logprobs(status) if has_any else None
+                )
+            else:
+                logprobs = (
+                    await self._generate_log_probs(status, status.output)
+                    if has_any
+                    else None
+                )
+            aux = status.output.aux_info
+            items.append(
+                OutputDelta(
+                    output_str=self._events_to_delta_message(status, events),
+                    logprobs=logprobs,
+                    input_length=aux.input_len,
+                    output_length=aux.output_len,
+                    reuse_length=aux.reuse_len,
+                    multimodal_lengths=aux.multimodal_lengths,
+                )
+            )
+        return await self._generate_stream_response(items, think_status_list)
+
+    @override
+    async def _generate_final(
+        self,
+        buffer_list: List[Any],
+        request: ChatCompletionRequest,
+        think_status_list: List[Any],
+    ):
+        for status in buffer_list:
+            if status.parser.has_tool_calls and status.finish_reason in (
+                None,
+                FinisheReason.stop,
+            ):
+                status.finish_reason = FinisheReason.tool_calls
+        return await super()._generate_final(buffer_list, request, think_status_list)

@@ -3,20 +3,24 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "rtp_llm/cpp/config/ConfigModules.h"
+
 namespace rtp_llm {
 namespace transfer {
 
 struct TransferBackendConfig {
+    int     cache_store_tcp_client_queue_limit      = CacheStoreConfig::kDefaultTcpClientQueueLimit;
     bool    cache_store_rdma_mode               = false;
     int     messager_io_thread_count            = 2;
     int     messager_worker_thread_count        = 16;
     int     rdma_max_block_pairs_per_connection = 0;
     int64_t cache_store_listen_port             = 0;
+    int64_t cache_store_rdma_listen_port        = 0;
     int     cache_store_tcp_anet_rpc_thread_num = 3;
-    int     cache_store_tcp_anet_rpc_queue_num  = 100;
-    int     cache_store_tcp_worker_queue_size   = 500;
+    int     cache_store_tcp_anet_rpc_queue_num  = 4096;
+    int     cache_store_tcp_worker_queue_size   = 5000;
     int     rdma_transfer_worker_thread_count   = 16;
-    int     rdma_transfer_worker_queue_size     = 100;
+    int     rdma_transfer_worker_queue_size     = 4096;
     bool    p2p_rdma_enable_h2d_copy            = false;
     int64_t p2p_rdma_staging_total_bytes        = 0;
     // Derived from CacheConfig::block_size_bytes, not exposed as a user configuration.
@@ -26,7 +30,7 @@ struct TransferBackendConfig {
     int64_t tcp_channel_idle_ttl_ms = 0;
     /// 0: 关闭每 N 次 getChannel 的全表清扫，仅 miss 时清扫；大于 0 为间隔
     int64_t tcp_channel_sweep_interval_calls = 0;
-    /// Tcp/Rdma TransferService::waitCheckProc 轮询间隔（微秒）；<=0 时实现侧按 1000（1ms）处理
+    /// Legacy polling interval. TCP and RDMA now match on arrival and registration.
     int64_t transfer_wait_check_interval_us = 1000;
 };
 

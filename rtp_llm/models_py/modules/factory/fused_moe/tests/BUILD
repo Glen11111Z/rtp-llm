@@ -49,12 +49,14 @@ py_test(
     # exclude this target and it runs there while being dispatched to an H20
     # worker -- leaking sm8x work onto the pool smoke needs. Keeping upstream's
     # H20 choice, just making the routing agree with it.
-    tags = ["H20_CU13"],
-    exec_properties = {"gpu": "H20_CU13"},
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
 )
 
 dsv4_py_test(
     name = "test_strategy_select",
+    gpu_count = 0,
+    cpu_pool = True,
     deps = [
         "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",

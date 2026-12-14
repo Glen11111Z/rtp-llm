@@ -7,12 +7,12 @@ from types import SimpleNamespace
 from typing import List, Optional, Tuple
 
 import torch
-from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+import torch.nn.functional as F
 
+from rtp_llm.models_py.modules.factory.attention.cuda_headwise_impl import headwise_fp8
 from rtp_llm.models_py.modules.factory.attention.cuda_headwise_impl.headwise import (
     HeadWisePrefillAttnOp,
 )
-from rtp_llm.models_py.modules.factory.attention.cuda_headwise_impl import headwise_fp8
 from rtp_llm.models_py.modules.factory.attention.cuda_headwise_impl.headwise_fp8 import (
     HeadWiseFP8PrefillAttnOp,
 )
@@ -44,26 +44,30 @@ class TestHeadwisePrefillOp(unittest.TestCase):
         def __init__(self, kv_cache_base: torch.Tensor):
             self.kv_cache_base = kv_cache_base
 
-    # -----------------------------
-    # setUp & tearDown (unittest的生命周期方法)
-    # -----------------------------
+    @classmethod
+    def setUpClass(cls):
+        cls.device = torch.device("cuda:0")
+        cls.dtype = torch.bfloat16
+        cls.index_dtype = torch.int32
+        cls.sink_token_num = 4
+        cls.swa_token_num = 8192
+        cls.seqlen_threshold = 16384
+        # Cache the HeadWisePrefillAttnOp instance across test methods to avoid
+        # repeatedly allocating 512MB workspaces.
+        cls._cached_op_key: Optional[Tuple[int, int, int, int]] = None
+        cls._op: Optional[HeadWisePrefillAttnOp] = None
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._op = None
+        cls._cached_op_key = None
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     def setUp(self):
         """在每个测试方法运行前执行"""
-        self.device = torch.device("cuda:0")
-        self.dtype = torch.bfloat16
-        self.index_dtype = torch.int32
-        self.sink_token_num = 4
-        self.swa_token_num = 8192
-        self.seqlen_threshold = 16384
-
         torch.manual_seed(0)
         torch.cuda.manual_seed_all(0)
-
-        # cache op/config
-        self._cached_op_key: Optional[Tuple[int, int, int, int]] = None
-        self._op: Optional[HeadWisePrefillAttnOp] = None
-
-        self.compiled_flex_attention = torch.compile(flex_attention, dynamic=True)
 
     def _build_headwise_config(self, case: Case) -> dict:
         return {
@@ -88,15 +92,16 @@ class TestHeadwisePrefillOp(unittest.TestCase):
         return pcfg
 
     def _get_or_create_op(self, case: Case) -> HeadWisePrefillAttnOp:
+        cls = type(self)
         key = (case.num_qo_heads, case.num_kv_heads, case.head_dim, case.page_size)
-        if self._op is None or self._cached_op_key != key:
+        if cls._op is None or cls._cached_op_key != key:
             with self.subTest(msg=f"Rebuilding op for case: {case}"):
                 attn_cfg = self._build_attention_config(case)
                 par_cfg = self._build_parallelism_config()
                 hw_cfg = self._build_headwise_config(case)
-                self._op = HeadWisePrefillAttnOp(attn_cfg, par_cfg, hw_cfg)
-                self._cached_op_key = key
-        return self._op
+                cls._op = HeadWisePrefillAttnOp(attn_cfg, par_cfg, hw_cfg)
+                cls._cached_op_key = key
+        return cls._op
 
     def _make_attn_inputs(self, case: Case) -> PyAttentionInputs:
         attn_inputs = PyAttentionInputs()
@@ -138,29 +143,57 @@ class TestHeadwisePrefillOp(unittest.TestCase):
             dim=1,
         )
 
-    def _make_flex_mask(self, s_q: int, s_k: int, window_left: int) -> torch.Tensor:
-        ret_len = s_k - s_q
-
-        def _sink_mask(b, h, q_idx, kv_idx):
-            causal_window = q_idx + ret_len >= kv_idx
-            sliding_window = q_idx + ret_len - kv_idx <= window_left
-            sink_window = kv_idx < self.sink_token_num
-            return (sliding_window | sink_window) & causal_window
-
-        return create_block_mask(
-            _sink_mask, None, None, s_q, s_k, device=self.device, _compile=False
-        )
-
     def forward_flex(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, case: Case
     ) -> torch.Tensor:
+        """Exact chunked FP32 reference for causal + sink + sliding-window attention."""
         B, S_q, S_k = case.batch_size, case.qo_len, case.kv_len
         H_q, H_k, D = case.num_qo_heads, case.num_kv_heads, case.head_dim
-        q_ = q.view(B, S_q, H_q, D).transpose(1, 2).contiguous()
-        k_ = k.view(B, S_k, H_k, D).transpose(1, 2).contiguous()
-        v_ = v.view(B, S_k, H_k, D).transpose(1, 2).contiguous()
-        mask = self._make_flex_mask(S_q, S_k, case.window_left)
-        out = self.compiled_flex_attention(q_, k_, v_, block_mask=mask, enable_gqa=True)
+        ret_len = S_k - S_q
+        sink = self.sink_token_num
+        window_left = case.window_left
+        q_ = q.view(B, S_q, H_q, D).transpose(1, 2).float()
+        k_ = k.view(B, S_k, H_k, D).transpose(1, 2).float()
+        v_ = v.view(B, S_k, H_k, D).transpose(1, 2).float()
+        if H_q != H_k:
+            repeat = H_q // H_k
+            k_ = k_.repeat_interleave(repeat, dim=1)
+            v_ = v_.repeat_interleave(repeat, dim=1)
+
+        out = torch.empty_like(q_, dtype=q.dtype)
+        block_q = 256
+        for qs in range(0, S_q, block_q):
+            qe = min(qs + block_q, S_q)
+            win_end = qe + ret_len
+            sink_end = min(sink, win_end)
+            win_start = max(sink_end, qs + ret_len - window_left)
+            if win_start <= sink_end:
+                k_act = k_[:, :, :win_end, :]
+                v_act = v_[:, :, :win_end, :]
+                kv_pos = torch.arange(0, win_end, device=self.device)
+            else:
+                k_act = torch.cat(
+                    (k_[:, :, :sink_end, :], k_[:, :, win_start:win_end, :]), dim=2
+                )
+                v_act = torch.cat(
+                    (v_[:, :, :sink_end, :], v_[:, :, win_start:win_end, :]), dim=2
+                )
+                kv_pos = torch.cat(
+                    (
+                        torch.arange(0, sink_end, device=self.device),
+                        torch.arange(win_start, win_end, device=self.device),
+                    )
+                )
+            q_pos = torch.arange(qs, qe, device=self.device)[:, None] + ret_len
+            attn_mask = (
+                ((q_pos - kv_pos[None, :]) <= window_left) | (kv_pos[None, :] < sink)
+            ) & (q_pos >= kv_pos[None, :])
+            out[:, :, qs:qe, :] = F.scaled_dot_product_attention(
+                q_[:, :, qs:qe, :],
+                k_act,
+                v_act,
+                attn_mask=attn_mask,
+            ).to(q.dtype)
         return out.transpose(1, 2).reshape(B * S_q, H_q, D)
 
     def forward_headwise_op(
@@ -172,7 +205,9 @@ class TestHeadwisePrefillOp(unittest.TestCase):
     ) -> torch.Tensor:
         op = self._get_or_create_op(case)
         if not op.support(attn_inputs):
-            self.skipTest("HeadWisePrefillAttnOp not supported (missing flashinfer/rtp_kernel)")
+            self.skipTest(
+                "HeadWisePrefillAttnOp not supported (missing flashinfer/rtp_kernel)"
+            )
         op.prepare(attn_inputs)
         op._get_headwise_config(0)
         return op.forward(qkv, cache, None)
@@ -235,17 +270,19 @@ class TestHeadwisePrefillOp(unittest.TestCase):
         self._run_correctness_check(case)
 
     def test_long_context_prefill(self):
-        """Tests prefill with long context lengths (32k, 65k)."""
+        """Tests prefill with multi-batch and long context lengths above seqlen_threshold."""
         logging.info("\n=== Testing Long Context Prefill ===")
 
-        kv_lens = [32768, 65536]
-        qo_lens = [32768, 65536]
+        cases = [
+            (2, 16384, 16384),
+            (1, 32768, 32768),
+        ]
 
-        for i in range(len(kv_lens)):
+        for batch_size, kv_len, qo_len in cases:
             case = self.Case(
-                batch_size=2,
-                kv_len=kv_lens[i],
-                qo_len=qo_lens[i],
+                batch_size=batch_size,
+                kv_len=kv_len,
+                qo_len=qo_len,
                 window_left=8192,
                 num_kv_heads=1,
                 num_qo_heads=8,
@@ -257,15 +294,15 @@ class TestHeadwisePrefillOp(unittest.TestCase):
                 self._run_correctness_check(case)
 
     def test_various_page_sizes(self):
-        """Tests different page sizes for memory layout."""
+        """Tests different page sizes for memory layout (128 covered by long_context_prefill)."""
         logging.info("\n=== Testing Various Page Sizes ===")
 
-        page_sizes = [128, 256, 512]
+        page_sizes = [256, 512]
         for ps in page_sizes:
             case = self.Case(
-                batch_size=2,
-                kv_len=32768,
-                qo_len=32768,
+                batch_size=1,
+                kv_len=16384,
+                qo_len=16384,
                 window_left=8192,
                 num_kv_heads=1,
                 num_qo_heads=8,
@@ -276,16 +313,16 @@ class TestHeadwisePrefillOp(unittest.TestCase):
                 self._run_correctness_check(case)
 
     def test_various_head(self):
-        """Tests different page sizes for memory layout."""
-        logging.info("\n=== Testing Various Page Sizes ===")
+        """Tests different GQA head ratios (8:1 covered by long_context_prefill)."""
+        logging.info("\n=== Testing Various Head Ratios ===")
 
-        qo_head = [8, 8, 8]
-        kv_head = [1, 4, 8]
+        qo_head = [8, 8]
+        kv_head = [4, 8]
         for i in range(len(qo_head)):
             case = self.Case(
-                batch_size=2,
-                kv_len=32768,
-                qo_len=32768,
+                batch_size=1,
+                kv_len=16384,
+                qo_len=16384,
                 window_left=8192,
                 num_kv_heads=kv_head[i],
                 num_qo_heads=qo_head[i],
@@ -313,20 +350,38 @@ class TestHeadwiseFP8Chunk(unittest.TestCase):
         op = HeadWiseFP8PrefillAttnOp(
             config,
             parallel,
-            {"sink_token_num": 4, "swa_token_num": 64, "seqlen_threshold": 64, "0": [1]},
+            {
+                "sink_token_num": 4,
+                "swa_token_num": 64,
+                "seqlen_threshold": 64,
+                "0": [1],
+            },
         )
         inputs = PyAttentionInputs()
-        inputs.input_lengths = torch.tensor([chunk_len], device="cuda", dtype=torch.int32)
-        inputs.prefix_lengths = torch.tensor([prefix_len], device="cuda", dtype=torch.int32)
-        inputs.kv_cache_block_id_device = torch.tensor([[0, 1]], device="cuda", dtype=torch.int32)
+        inputs.input_lengths = torch.tensor(
+            [chunk_len], device="cuda", dtype=torch.int32
+        )
+        inputs.prefix_lengths = torch.tensor(
+            [prefix_len], device="cuda", dtype=torch.int32
+        )
+        inputs.kv_cache_block_id_device = torch.tensor(
+            [[0, 1]], device="cuda", dtype=torch.int32
+        )
         op.prepare(inputs)
         op._get_headwise_config(0)
         self.assertFalse(op.batch_items[0].use_headwise)
 
-        q = torch.randn((chunk_len, 1, head_dim), device="cuda", dtype=torch.bfloat16) / 4
-        k = (torch.randn((kv_len, 1, head_dim), device="cuda", dtype=torch.bfloat16) / 4).to(torch.float8_e4m3fn)
+        q = (
+            torch.randn((chunk_len, 1, head_dim), device="cuda", dtype=torch.bfloat16)
+            / 4
+        )
+        k = (
+            torch.randn((kv_len, 1, head_dim), device="cuda", dtype=torch.bfloat16) / 4
+        ).to(torch.float8_e4m3fn)
         v = (torch.randn_like(k.float()) / 4).to(torch.float8_e4m3fn)
-        cache = torch.zeros((2, 2, 1, page_size, head_dim), device="cuda", dtype=torch.float8_e4m3fn)
+        cache = torch.zeros(
+            (2, 2, 1, page_size, head_dim), device="cuda", dtype=torch.float8_e4m3fn
+        )
         for page in range(2):
             start, end = page * page_size, min((page + 1) * page_size, kv_len)
             cache[page, 0, 0, : end - start] = k[start:end, 0]
@@ -337,12 +392,16 @@ class TestHeadwiseFP8Chunk(unittest.TestCase):
         mask = torch.arange(kv_len, device="cuda")[None, :] <= (
             prefix_len + torch.arange(chunk_len, device="cuda")[:, None]
         )
-        reference = torch.nn.functional.scaled_dot_product_attention(
-            q.to(torch.float8_e4m3fn).float().transpose(0, 1),
-            k.float().transpose(0, 1),
-            v.float().transpose(0, 1),
-            attn_mask=mask,
-        ).transpose(0, 1).flatten(1)
+        reference = (
+            torch.nn.functional.scaled_dot_product_attention(
+                q.to(torch.float8_e4m3fn).float().transpose(0, 1),
+                k.float().transpose(0, 1),
+                v.float().transpose(0, 1),
+                attn_mask=mask,
+            )
+            .transpose(0, 1)
+            .flatten(1)
+        )
         torch.testing.assert_close(output.float(), reference, rtol=0.1, atol=0.05)
 
 

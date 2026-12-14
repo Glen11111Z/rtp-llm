@@ -23,11 +23,12 @@ from rtp_llm.config.grammar_tokenizer_info import (
     build_model_grammar_tokenizer_info_json,
 )
 from rtp_llm.config.log_config import get_log_path
-from rtp_llm.config.py_config_modules import PyEnvConfigs
+from rtp_llm.config.py_config_modules import PyEnvConfigs, active_draft_tokens_per_cycle
 from rtp_llm.config.response_format import normalize_think_tag
 from rtp_llm.dash_sc.inference.grammar_validator import GrammarValidator
 from rtp_llm.dash_sc.inference.servicer import (
     DashScInferenceServicer,
+    ImagePlaceholderMapping,
     build_think_runtime,
 )
 from rtp_llm.dash_sc.proxy.servicer import DashScProxyServicer
@@ -144,6 +145,33 @@ def _abort_bind_barrier(bind_barrier) -> None:
         bind_barrier.abort()
     except Exception as e:
         logging.warning("[DashScApp] failed to abort gRPC bind barrier: %s", e)
+
+
+def _image_placeholder_mapping(
+    model_config: ModelConfig, tokenizer: BaseTokenizer
+) -> ImagePlaceholderMapping | None:
+    mm_config = model_config.mm_model_config
+    if not mm_config.is_multimodal:
+        return None
+    mm_params = model_config.mm_related_params
+    special_tokens = mm_params.special_tokens
+    special_token_ids = mm_params.special_token_ids
+    if (
+        "image_placeholder" not in special_tokens
+        or "image_token_index" not in special_token_ids
+    ):
+        return None
+    source = special_tokens["image_placeholder"]
+    target = special_token_ids["image_token_index"]
+    if not source or target is None or mm_config.mm_sep_tokens != [[target]]:
+        return None
+
+    source_ids = tuple(tokenizer.encode(source))
+    if source_ids == (target,):
+        return None
+    if not source_ids or target in source_ids:
+        raise ValueError("Invalid tokenizer IDs for the upstream image placeholder")
+    return ImagePlaceholderMapping(source_ids=source_ids, target_id=target)
 
 
 def _v41_image_processor_config(model_config):
@@ -681,6 +709,9 @@ class DashScApp:
                 model_config = ModelFactory.create_model_config(
                     model_args=self.py_env_configs.model_args,
                     lora_config=self.py_env_configs.lora_config,
+                    gen_num_per_cycle=active_draft_tokens_per_cycle(
+                        self.py_env_configs.sp_config
+                    ),
                     kv_cache_config=self.py_env_configs.kv_cache_config,
                     profiling_debug_logging_config=self.py_env_configs.profiling_debug_logging_config,
                     generate_env_config=self.py_env_configs.generate_env_config,
@@ -723,8 +754,7 @@ class DashScApp:
                 # is gone).  Other task types leave the validator off and the engine
                 # keeps its old mid-stream rejection behaviour.
                 grammar_config = self.py_env_configs.grammar_config
-                # Engine setup normally resolves this first, but the sandbox consumes
-                # the same fanout and must not depend on that side effect.
+                # Automatic sandbox sizing also accounts for the engine compiler threads.
                 derive_grammar_compile_threads(
                     grammar_config, self.py_env_configs.parallelism_config
                 )
@@ -798,8 +828,12 @@ class DashScApp:
                     rank_id=self.server_config.rank_id,
                     repetition_monitor_config=repetition_monitor_config,
                     grammar_validator=grammar_validator,
+                    image_placeholder_mapping=_image_placeholder_mapping(
+                        model_config, base_tok
+                    ),
                     v41_processor_config=v41_processor_config,
                     max_seq_len=model_config.max_seq_len,
+                    frontend_metrics_enable=self.server_config.frontend_metrics_enable,
                     monitor_interval_s=max(
                         float(self.server_config.monitor_interval or 1),
                         0.1,

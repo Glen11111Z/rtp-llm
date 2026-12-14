@@ -30,8 +30,6 @@ public class AppStateHookServer {
     private final ApplicationLifecycle applicationLifecycle;
     private final GracefulLifecycleReporter lifecycleReporter;
 
-    private volatile boolean processReady = false;
-
     private volatile InetAddress localAddress;
 
     public AppStateHookServer(
@@ -39,16 +37,24 @@ public class AppStateHookServer {
             GracefulLifecycleReporter lifecycleReporter) {
         this.applicationLifecycle = applicationLifecycle;
         this.lifecycleReporter = lifecycleReporter;
+        this.localAddress = resolveLocalAddress();
     }
 
     @EventListener(ApplicationReadyEvent.class)
     public void onApplicationReady() {
+        InetAddress resolved = resolveLocalAddress();
+        if (resolved != null) {
+            localAddress = resolved;
+        }
+    }
+
+    private static InetAddress resolveLocalAddress() {
         try {
-            localAddress = InetAddress.getLocalHost();
+            return InetAddress.getLocalHost();
         } catch (Exception e) {
             log.warn("Failed to get local host address", e);
+            return null;
         }
-        processReady = true;
     }
 
     @Bean
@@ -64,7 +70,7 @@ public class AppStateHookServer {
         if (isNonLocalRequest(request)) {
             return buildErrorResponse("handleProcessOk");
         }
-        if (processReady) {
+        if (applicationLifecycle.isProcessReady()) {
             log.info("handleProcessOk success.");
             lifecycleReporter.reportProcessOk();
             return ServerResponse.ok().body(Mono.just("ok"), String.class);
@@ -140,7 +146,14 @@ public class AppStateHookServer {
         if (remoteAddress.isLoopbackAddress()) {
             return false;
         }
-        return !remoteAddress.equals(localAddress);
+        InetAddress allowed = localAddress;
+        if (allowed == null) {
+            allowed = resolveLocalAddress();
+            if (allowed != null) {
+                localAddress = allowed;
+            }
+        }
+        return !remoteAddress.equals(allowed);
     }
 
     private static Mono<ServerResponse> buildErrorResponse(String handler) {

@@ -38,7 +38,10 @@ cc_test(
     ],
     data = [],
     copts = test_copts,
-    deps = test_deps + ["//rtp_llm/cpp/distribute:cpu_tp_broadcaster"],
+    deps = test_deps + [
+        "//rtp_llm/cpp/cache/test:cache_config_test_utils",
+        "//rtp_llm/cpp/distribute:cpu_tp_broadcaster",
+    ],
     env = {
         "TEST_USING_DEVICE": "CUDA",
     },
@@ -57,6 +60,42 @@ cc_test(
     ] + torch_deps(),
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
+)
+
+cc_test(
+    name = "sequence_parallel_pad_cuda_test",
+    srcs = ["SequenceParallelPadTest.cc"],
+    copts = copts(),
+    deps = [
+        "//rtp_llm/models_py/bindings/cuda/kernels:sequence_parallel_pad",
+        "@com_google_googletest//:gtest_main",
+        "@local_config_cuda//cuda:cudart",
+        "@local_config_cuda//cuda:cuda_headers",
+    ],
+    target_compatible_with = select({
+        "@//:using_cuda": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+)
+
+cc_test(
+    name = "sequence_parallel_pad_rocm_test",
+    srcs = ["SequenceParallelPadTest.cc"],
+    copts = copts(),
+    deps = [
+        "//rtp_llm/models_py/bindings/cuda/kernels:sequence_parallel_pad",
+        "@com_google_googletest//:gtest_main",
+        "@local_config_rocm//rocm:hip",
+        "@local_config_rocm//rocm:rocm_headers",
+    ],
+    target_compatible_with = select({
+        "@//:using_rocm": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    tags = ["rocm"],
+    exec_properties = {"gpu": "MI308X-ROCM7"},
 )
 
 py_test(
@@ -106,6 +145,7 @@ cc_binary(
 pywrapped_model_test_data = [
     ":th_pywrapped_model_cache_store_integration_test",
     "//rtp_llm/models_py:hidden_state_capture_sources",
+    "//rtp_llm/models_py:post_layers_sources",
 ]
 
 pywrapped_model_test_deps = [
@@ -122,7 +162,10 @@ py_test(
         "pywrapped_model_cache_store_integration_test.py",
     ],
     main = "native_lm_head_test.py",
-    data = [":th_pywrapped_model_cache_store_integration_test"],
+    data = [
+        ":th_pywrapped_model_cache_store_integration_test",
+        "//rtp_llm/models_py:post_layers_sources",
+    ],
     deps = pywrapped_model_test_deps,
     env = {"TEST_USING_DEVICE": "CUDA"},
     exec_properties = {"gpu": "RTX_5000_PRO_CU13"},
@@ -137,7 +180,10 @@ py_test(
     ],
     main = "native_lm_head_test.py",
     args = ["NativeLmHeadTpTest"],
-    data = [":th_pywrapped_model_cache_store_integration_test"],
+    data = [
+        ":th_pywrapped_model_cache_store_integration_test",
+        "//rtp_llm/models_py:post_layers_sources",
+    ],
     deps = pywrapped_model_test_deps,
     env = {"TEST_USING_DEVICE": "CUDA", "GPU_COUNT": "2"},
     exec_properties = {"gpu": "RTX_5000_PRO_CU13", "gpu_count": "2"},
@@ -182,8 +228,8 @@ py_test(
         "RTP_LLM_RUN_PYWRAPPED_DIRTY_CAPTURE_TEST": "1",
         "TEST_USING_DEVICE": "CUDA",
     },
-    tags = ["H20_CU13"],
-    exec_properties = {"gpu": "H20_CU13"},
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
 )
 
 py_test(

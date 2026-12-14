@@ -33,8 +33,24 @@ import triton.language as tl
 
 _BLOCK_H_TILE = 16
 _NUM_FP8_K_BLOCKS = 5
+_POW2_SCALE_MIN = 2.0**-40
 
 _FP8_SCALE_MIN: dict[torch.device, torch.Tensor] = {}
+
+
+@triton.jit
+def _round_up_pow2_f32(val):
+    """Round positive finite float32 up to the nearest exact power of two.
+
+    Matches UE8M0 ``exp2(ceil(log2(val)))`` without transcendentals so SM10x
+    ``flash_mla_with_kvcache(is_fp8_kvcache=True)`` (which floors float32
+    scales via ``2^floor(log2(s))``) applies the stored scale exactly.
+    """
+    bits = val.to(tl.int32, bitcast=True)
+    mantissa_nz = (bits & 0x7FFFFF) != 0
+    exp_field = (bits >> 23) & 0xFF
+    exp_field = tl.minimum(exp_field + tl.where(mantissa_nz, 1, 0), 254)
+    return (exp_field << 23).to(tl.float32, bitcast=True)
 
 
 def _get_fp8_scale_min(device: torch.device) -> torch.Tensor:
@@ -197,6 +213,8 @@ def _fused_qk_rope_cat_cache_mla_fp8_kernel(
     BLOCK_H_TILE: tl.constexpr,
     H_TILES: tl.constexpr,
     NUM_K_BLOCKS: tl.constexpr,
+    POW2_SCALE: tl.constexpr = False,
+    POW2_SCALE_MIN: tl.constexpr = 2.0**-40,
 ):
     t = tl.program_id(0).to(tl.int64)
     h_blk = tl.program_id(1)
@@ -263,8 +281,14 @@ def _fused_qk_rope_cat_cache_mla_fp8_kernel(
         elem_off = tl.arange(0, QUANT_BLOCK)
         ck_tile = tl.load(COMPRESSED_KV + ck_base + tile_off + elem_off).to(tl.float32)
         max_abs = tl.max(tl.abs(ck_tile))
-        tile_scale = tl.maximum(max_abs / 448.0, scale_min)
-        fp8_vals = (ck_tile / tile_scale).to(tl.float8e4nv)
+        if POW2_SCALE:
+            tile_scale = _round_up_pow2_f32(tl.maximum(max_abs / 448.0, POW2_SCALE_MIN))
+            fp8_vals = tl.minimum(tl.maximum(ck_tile / tile_scale, -448.0), 448.0).to(
+                tl.float8e4nv
+            )
+        else:
+            tile_scale = tl.maximum(max_abs / 448.0, scale_min)
+            fp8_vals = (ck_tile / tile_scale).to(tl.float8e4nv)
         tl.store(KV_CACHE_FP8 + kvc_base + tile_off + elem_off, fp8_vals)
         tl.store(KV_CACHE_FP32 + scale_base + tile_id, tile_scale)
 
@@ -318,6 +342,123 @@ def _fused_qk_rope_cat_cache_mla_fp8_kernel(
             )
 
 
+@triton.jit
+def _cat_cache_mla_fp8_pow2_kernel(
+    COMPRESSED_KV,
+    K_PE,
+    KV_CACHE_FP8,
+    KV_CACHE_FP32,
+    KV_CACHE_ROPE,
+    SLOT_MAPPING,
+    stride_ck_t,
+    stride_kpe_t,
+    stride_kvc_u8_page,
+    stride_kvc_u8_slot,
+    stride_kvc_fp32_page,
+    stride_kvc_fp32_slot,
+    stride_kvc_rope_page,
+    stride_kvc_rope_slot,
+    BLOCK_SIZE: tl.constexpr,
+    KV_LORA: tl.constexpr,
+    ROPE: tl.constexpr,
+    QUANT_BLOCK: tl.constexpr,
+    NUM_QUANT_TILES: tl.constexpr,
+    POW2_SCALE_MIN: tl.constexpr = 2.0**-40,
+):
+    t = tl.program_id(0).to(tl.int64)
+    blk = tl.program_id(1)
+    slot = tl.load(SLOT_MAPPING + t).to(tl.int64)
+    if slot < 0:
+        return
+
+    page_idx = slot // BLOCK_SIZE
+    slot_offset = slot % BLOCK_SIZE
+
+    if blk < NUM_QUANT_TILES:
+        kvc_base = page_idx * stride_kvc_u8_page + slot_offset * stride_kvc_u8_slot
+        scale_base = (
+            page_idx * stride_kvc_fp32_page
+            + slot_offset * stride_kvc_fp32_slot
+            + (KV_LORA // 4)
+        )
+        tile_off = blk * QUANT_BLOCK
+        elem_off = tl.arange(0, QUANT_BLOCK)
+        ck_tile = tl.load(COMPRESSED_KV + t * stride_ck_t + tile_off + elem_off).to(
+            tl.float32
+        )
+        max_abs = tl.max(tl.abs(ck_tile))
+        tile_scale = _round_up_pow2_f32(tl.maximum(max_abs / 448.0, POW2_SCALE_MIN))
+        fp8_vals = tl.minimum(tl.maximum(ck_tile / tile_scale, -448.0), 448.0).to(
+            tl.float8e4nv
+        )
+        tl.store(KV_CACHE_FP8 + kvc_base + tile_off + elem_off, fp8_vals)
+        tl.store(KV_CACHE_FP32 + scale_base + blk, tile_scale)
+    else:
+        rope_base = (
+            page_idx * stride_kvc_rope_page
+            + slot_offset * stride_kvc_rope_slot
+            + (KV_LORA // 2)
+            + (4 * 4 // 2)
+        )
+        r = tl.arange(0, ROPE)
+        k_pe_vals = tl.load(K_PE + t * stride_kpe_t + r)
+        tl.store(KV_CACHE_ROPE + rope_base + r, k_pe_vals)
+
+
+def cat_cache_mla_fp8_pow2(
+    compressed_kv: torch.Tensor,
+    k_pe: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    """Write ``fp8_ds_mla`` paged KV cache with UE8M0 power-of-two float32 scales."""
+    assert compressed_kv.dim() == 2 and compressed_kv.element_size() == 2
+    assert k_pe.dim() == 2 and k_pe.dtype == compressed_kv.dtype
+    assert kv_cache.dim() == 3
+    num_tokens = slot_mapping.size(0)
+    kv_lora_rank = compressed_kv.size(1)
+    rope_head_dim = k_pe.size(1)
+    assert kv_lora_rank == 512 and rope_head_dim == 64
+    assert compressed_kv.size(0) >= num_tokens and k_pe.size(0) >= num_tokens
+    slot_bytes = kv_cache.size(2) * kv_cache.element_size()
+    assert (
+        slot_bytes == 656
+    ), f"fp8_ds_mla requires 656 bytes per slot, got {slot_bytes}"
+    if num_tokens == 0:
+        return
+    if compressed_kv.stride(1) != 1:
+        compressed_kv = compressed_kv.contiguous()
+    if k_pe.stride(1) != 1:
+        k_pe = k_pe.contiguous()
+    kvc_fp8 = kv_cache.view(torch.float8_e4m3fn)
+    kvc_fp32 = kv_cache.view(torch.float32)
+    kvc_rope = kv_cache.view(k_pe.dtype)
+    _cat_cache_mla_fp8_pow2_kernel[(num_tokens, _NUM_FP8_K_BLOCKS)](
+        compressed_kv,
+        k_pe,
+        kvc_fp8,
+        kvc_fp32,
+        kvc_rope,
+        slot_mapping,
+        compressed_kv.stride(0),
+        k_pe.stride(0),
+        kvc_fp8.stride(0),
+        kvc_fp8.stride(1),
+        kvc_fp32.stride(0),
+        kvc_fp32.stride(1),
+        kvc_rope.stride(0),
+        kvc_rope.stride(1),
+        BLOCK_SIZE=kv_cache.size(1),
+        KV_LORA=kv_lora_rank,
+        ROPE=rope_head_dim,
+        QUANT_BLOCK=128,
+        NUM_QUANT_TILES=4,
+        POW2_SCALE_MIN=_POW2_SCALE_MIN,
+        num_warps=2,
+        num_stages=2,
+    )
+
+
 def fused_qk_rope_cat_cache_mla(
     q: torch.Tensor,
     compressed_kv: torch.Tensor,
@@ -330,6 +471,7 @@ def fused_qk_rope_cat_cache_mla(
     rope_head_dim: int,
     is_neox_style: bool,
     kv_cache_type: str = "auto",
+    pow2_scale: bool = False,
 ) -> None:
     """Fused RoPE + paged KV cache write for sparse MLA.
 
@@ -442,6 +584,8 @@ def fused_qk_rope_cat_cache_mla(
             BLOCK_H_TILE=_BLOCK_H_TILE,
             H_TILES=h_tiles,
             NUM_K_BLOCKS=_NUM_FP8_K_BLOCKS,
+            POW2_SCALE=pow2_scale,
+            POW2_SCALE_MIN=_POW2_SCALE_MIN,
             num_warps=2,
             num_stages=2,
         )

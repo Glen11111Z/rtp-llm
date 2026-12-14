@@ -19,15 +19,15 @@ public:
     RtpLLMOp();
     ~RtpLLMOp();
 
-    void init(py::object model,
-              py::object engine_config,
-              py::object vit_config,
-              py::object propose_model,
-              py::object mm_process_engine,
-              py::object trace_config = py::none());
+    __attribute__((visibility("default"))) void init(py::object model,
+                                                     py::object engine_config,
+                                                     py::object vit_config,
+                                                     py::object propose_model,
+                                                     py::object mm_process_engine,
+                                                     py::object trace_config = py::none());
     std::vector<torch::Tensor> gpuCacheTensors() const;
     void startRPCServer();
-    void updateRuntimeEndpoints(py::object runtime_config);
+    __attribute__((visibility("default"))) void updateRuntimeEndpoints(py::object runtime_config);
     void pause();
     void restart();
     void stop();
@@ -35,8 +35,7 @@ public:
 
 private:
     EngineInitParams initModel(py::object model, py::object engine_config, py::object vit_config);
-    std::unique_ptr<ProposeModelEngineInitParams> initProposeModel(py::object              propose_model,
-                                                                   const EngineInitParams& base_params);
+    std::unique_ptr<ProposeModelEngineInitParams> initProposeModel(py::object propose_model, EngineInitParams& base_params);
     void prepareRPCService(const EngineInitParams&                       maga_init_params,
                            py::object                                    mm_process_engine,
                            std::unique_ptr<ProposeModelEngineInitParams> propose_params);
@@ -51,9 +50,8 @@ private:
     telemetry::TelemetryConfig       trace_config_;
     std::mutex                      stop_mutex_;
     bool                            services_started_ = false;
-    size_t                          model_id_ = 0;
 };
 
-void registerRtpLLMOp(const py::module& m);
+__attribute__((visibility("default"))) void registerRtpLLMOp(const py::module& m);
 
 }  // namespace rtp_llm

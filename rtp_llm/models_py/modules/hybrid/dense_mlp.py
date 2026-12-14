@@ -1,6 +1,6 @@
 """Unified dense MLP implementation supporting multiple activation types."""
 
-from typing import Dict, Optional, Type
+from typing import Callable, Dict, Optional, Type
 
 import torch
 from torch import nn
@@ -41,6 +41,11 @@ class DenseMLP(nn.Module):
     - For SiGLU (Swiglu): Uses gate_up_proj + fused silu_and_mul + down_proj
     - For GELU (Gelu): Uses intermediate_proj + GELU activation + output_proj
     """
+
+    def set_before_routed_moe_hook(
+        self, hook: Optional[Callable[[], None]]
+    ) -> None:
+        pass
 
     def __init__(
         self,

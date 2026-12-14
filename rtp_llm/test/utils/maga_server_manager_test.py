@@ -5,6 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from unittest.mock import Mock, mock_open, patch
 
+import psutil
+
 from rtp_llm.test.utils.maga_server_manager import MagaServerManager
 
 
@@ -228,6 +230,38 @@ class MagaServerManagerStartTest(unittest.TestCase):
         self.assertEqual(self.manager.exit_code, -signal.SIGTERM)
         self.assertIsNone(self.manager.server_pid)
         self.log_open.return_value.close.assert_called_once_with()
+
+    def test_stop_sends_sigint_to_backend_manager_and_survives_exited_child(self):
+        self.assertTrue(self.manager.start_server(wait_ready=False))
+        exited = Mock()
+        exited.cmdline.return_value = ["python", "frontend"]
+        exited.name.return_value = "python"
+        exited.terminate.side_effect = psutil.NoSuchProcess(111)
+
+        backend_mgr = Mock()
+        backend_mgr.cmdline.return_value = ["rtp_llm_backend_server"]
+        backend_mgr.name.return_value = "rtp_llm_backend"
+
+        rank = Mock()
+        rank.cmdline.return_value = ["rtp_llm_rank-0"]
+        rank.name.return_value = "rtp_llm_rank-0"
+
+        self.process_identity.children.return_value = [exited, backend_mgr, rank]
+        self.process.poll.side_effect = [None, 0]
+        self.process.wait.return_value = 0
+
+        with patch(
+            "rtp_llm.test.utils.maga_server_manager.psutil.wait_procs",
+            return_value=([exited, backend_mgr, rank], []),
+        ) as wait_procs:
+            self.assertTrue(self.manager.stop_server())
+
+        backend_mgr.send_signal.assert_called_once_with(signal.SIGINT)
+        backend_mgr.terminate.assert_not_called()
+        rank.terminate.assert_called_once_with()
+        rank.send_signal.assert_not_called()
+        wait_procs.assert_called_once_with([exited, backend_mgr, rank], timeout=15)
+        self.process_identity.terminate.assert_called_once_with()
 
 
 if __name__ == "__main__":

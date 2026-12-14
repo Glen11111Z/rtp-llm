@@ -87,9 +87,9 @@ protected:
                                              pd_sep_config,
                                              /*layer_all_num=*/2,
                                              /*llm_kv_block_size_bytes=*/0);
-        config_.scheduler_config.topology =
-            test::makeTestCacheTopology(/*group_num=*/2, /*layer_num=*/2, {{0}, {1}});
-        config_.worker_config.topology    = config_.scheduler_config.topology;
+        config_.scheduler_config.cache_config =
+            test::cacheConfigForModule(*test::makeTestCacheTopology(/*group_num=*/2, /*layer_num=*/2, {{0}, {1}}));
+        config_.worker_config.cache_config = config_.scheduler_config.cache_config;
 
         mock_layer_block_converter_ = std::make_shared<MockLayerBlockConverter>();
 
@@ -110,7 +110,8 @@ protected:
         for (int i = 0; i < num_layers; ++i) {
             layer_group_ids.push_back({i});
         }
-        resource->initGroups(test::makeTestCacheTopology(num_layers, num_layers, layer_group_ids));
+        resource->initGroups(
+            *test::cacheConfigForModule(*test::makeTestCacheTopology(num_layers, num_layers, layer_group_ids)));
 
         for (int layer_id = 0; layer_id < num_layers; ++layer_id) {
             for (int i = 0; i < blocks_per_layer; ++i) {
@@ -225,7 +226,7 @@ TEST(P2PConnectorRegistrationTest, RegistersLayerStorageWithPhysicalBlockAlignme
     const auto              buffers = converter.getAllBuffers();
     ASSERT_EQ(buffers.size(), 2u);
 
-    const auto& group = config.topology().groups().front();
+    const auto& group = config.groups().front().get();
     for (const auto& [buffer, alignment] : buffers) {
         EXPECT_EQ(alignment, group.kvBlockStrideBytes());
         EXPECT_EQ(buffer.size_bytes, alignment * group.block_num);
@@ -595,11 +596,11 @@ TEST_F(P2PConnectorTest, StartLoadUsesDecodeTpPlanWithMultiplePipelineStages) {
                 stage->add_worker_indices((layout.stages_size() - 1) * tp_size + rank);
             }
             const auto shards = ShardLayoutFactory::fromTopology(
-                *config.topology, config.parallelism_config, role, config.cache_key_tokens_per_block);
+                config.cache_config->moduleTopology(0), config.parallelism_config, role, config.cache_config->seq_size_per_block);
             encodeP2PShardLayout(shards, stage->mutable_main_shards());
             for (int layer = 0; layer < layer_count; ++layer) {
                 auto* metadata = stage->add_layers();
-                for (const auto& tag : config.topology->layer(layer_index++).group_tags) {
+                for (const auto& tag : config.cache_config->moduleTopology(0).layer(layer_index++).group_tags) {
                     metadata->add_tags(tag);
                 }
             }
@@ -773,14 +774,17 @@ TEST_F(P2PConnectorTest, HandleRead_PrefillFailureInterruptsPendingWorkerRead) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     EXPECT_GT(tp_broadcast_servers_[0]->service()->getP2PRequestCallCount(P2PConnectorBroadcastType::HANDLE_READ), 0);
+    const ErrorInfo cause(ErrorCode::MM_PROCESS_ERROR, "failed to read multimodal output over RDMA");
     connector_->streamStore()->markTerminal(
-        key, stream->deadlineMs(), P2PConnectorResourceStore::TerminalReason::FAILED);
+        key, stream->deadlineMs(), P2PConnectorResourceStore::TerminalReason::FAILED, cause);
     const auto status = pending.wait_for(std::chrono::seconds(1));
     EXPECT_EQ(status, std::future_status::ready);
     if (status != std::future_status::ready) {
         connector_->streamStore()->markCancelled(key, stream->deadlineMs());
     }
-    EXPECT_NE(pending.get().error_code(), ErrorCodePB::NONE_ERROR);
+    const auto response = pending.get();
+    EXPECT_EQ(response.error_code(), ErrorCodePB::MM_PROCESS_ERROR);
+    EXPECT_EQ(response.error_message(), cause.ToString());
 }
 
 TEST_F(P2PConnectorTest, HandleRead_ReturnInternal_WhenWaitSideChannelTimeout) {
@@ -910,7 +914,7 @@ TEST_F(P2PConnectorTest, ExecuteFunction_ReturnsError_WhenReadRequestHasInvalidB
     group.tag                       = "full";
     group.spec                      = std::move(spec);
     auto topology   = CacheTopology::create({std::move(group)}, {{0, {"full"}}});
-    config.worker_config.topology = topology;
+    config.worker_config.cache_config    = test::cacheConfigForModule(*topology);
     auto connector = std::make_unique<P2PConnector>(config, mock_layer_block_converter_, nullptr);
     ASSERT_TRUE(connector->init());
 
@@ -946,7 +950,8 @@ TEST_F(P2PConnectorTest, ExecuteFunction_RejectsMismatchedRouteTagBeforeWorkerLo
         group.spec = std::move(spec);
         groups.push_back(std::move(group));
     }
-    config.worker_config.topology = CacheTopology::create(std::move(groups), {{0, {"full", "other"}}});
+    config.worker_config.cache_config =
+        test::cacheConfigForModule(*CacheTopology::create(std::move(groups), {{0, {"full", "other"}}}));
     auto connector = std::make_unique<P2PConnector>(config, mock_layer_block_converter_, nullptr);
     ASSERT_TRUE(connector->init());
     for (const std::string route_tag : {"other", "missing", ""}) {
@@ -984,7 +989,7 @@ TEST_F(P2PConnectorTest, ExecuteFunction_ReturnsError_WhenReadRequestRepeatsLaye
     group.tag                       = "full";
     group.spec                      = std::move(spec);
     auto topology                   = CacheTopology::create({std::move(group)}, {{0, {"full"}}});
-    config.worker_config.topology   = topology;
+    config.worker_config.cache_config    = test::cacheConfigForModule(*topology);
     auto connector = std::make_unique<P2PConnector>(config, mock_layer_block_converter_, nullptr);
     ASSERT_TRUE(connector->init());
 

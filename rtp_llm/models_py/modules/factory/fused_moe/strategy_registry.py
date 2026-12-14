@@ -28,6 +28,26 @@ def _supports_quant_method(strategy: MoeStrategy, quant_method: str | None) -> b
     return quant_method != "FP8_FP4" or not isinstance(strategy, MoeStrategy)
 
 
+def _matches_strategy_name(strategy: MoeStrategy, requested: str) -> bool:
+    try:
+        matcher = strategy.matches_strategy_name
+    except AttributeError:
+        matcher = None
+    if matcher is not None:
+        try:
+            matched = matcher(requested)
+        except TypeError:
+            matched = None
+        if matched is True:
+            return True
+        if matched is False:
+            return False
+    try:
+        return strategy.strategy_name == requested
+    except AttributeError:
+        return False
+
+
 def _requested_strategy_context(config: MoEConfigAdapter) -> str:
     requested = getattr(config, "moe_strategy", "auto") or "auto"
     model_config = getattr(config, "model_config", None)
@@ -107,7 +127,7 @@ class StrategyRegistry:
             strategies = [
                 strategy
                 for strategy in strategies
-                if getattr(strategy, "strategy_name", None) == requested
+                if _matches_strategy_name(strategy, requested)
             ]
         candidates = [
             strategy for strategy in strategies if strategy.can_handle(config)

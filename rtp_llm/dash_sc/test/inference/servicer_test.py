@@ -10,9 +10,12 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
+import multiprocessing
 import struct
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -23,7 +26,13 @@ from rtp_llm.config.exceptions import (
     ExceptionType,
     FtRuntimeException,
 )
-from rtp_llm.config.generate_config import GenerateConfig, RoleAddr, ThinkingMode
+from rtp_llm.config.generate_config import (
+    GenerateConfig,
+    ReturnAllProbsMode,
+    RoleAddr,
+    ThinkingMode,
+)
+from rtp_llm.config.py_config_modules import GrammarAdmissionConfig
 from rtp_llm.dash_sc import grpc_metrics
 from rtp_llm.dash_sc.access_log import DASH_SC_GRPC_ACCESS_LOGGER_NAME
 from rtp_llm.dash_sc.access_record import (
@@ -52,9 +61,12 @@ from rtp_llm.dash_sc.inference.grammar_validator import (
     GrammarCheckTimeout,
     GrammarCheckUnavailable,
     GrammarCompilationError,
+    GrammarValidator,
+    _WorkerStatus,
 )
 from rtp_llm.dash_sc.inference.servicer import (
     DashScInferenceServicer,
+    ImagePlaceholderMapping,
     _build_mm_inputs_from_request,
     _dash_error_mapping_for_ft_exception,
     _dash_error_spec_for_ft_exception,
@@ -69,7 +81,7 @@ from rtp_llm.dash_sc.inference.servicer import (
 from rtp_llm.dash_sc.proto import predict_v2_pb2
 from rtp_llm.frontend.frontend_request_metrics import FrontendRequestMetrics
 from rtp_llm.metrics import AccMetrics, GaugeMetrics
-from rtp_llm.ops import RoleType
+from rtp_llm.ops import GrammarConfig, RoleType
 from rtp_llm.server.master_client import MasterClient
 from rtp_llm.telemetry import tracing
 from rtp_llm.utils.base_model_datatypes import (
@@ -1622,6 +1634,8 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
                     output_ids=torch.tensor([10, 11, 1, 99], dtype=torch.int32),
                     finished=False,
                     aux_info=AuxInfo(input_len=4, reuse_len=0),
+                    logprobs_offset=4,
+                    logprobs_count=0,
                 )
             ]
         )
@@ -1631,6 +1645,13 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
                     output_ids=torch.tensor([20, 21, 22], dtype=torch.int32),
                     finished=True,
                     aux_info=AuxInfo(input_len=4, reuse_len=0),
+                    token_logprobs=torch.zeros(3),
+                    top_logprob_token_ids=torch.tensor(
+                        [[20], [21], [22]], dtype=torch.int32
+                    ),
+                    top_logprobs=torch.zeros(3, 1),
+                    logprobs_offset=0,
+                    logprobs_count=3,
                 )
             ]
         )
@@ -1667,6 +1688,8 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
                 [7, 8, 128821],
                 SamplingParams(
                     response_format=json.dumps({"type": "json_object"}),
+                    logprobs=True,
+                    top_logprobs=1,
                 ),
                 DashScRequestControls(enable_thinking=True),
                 visitor,
@@ -1686,6 +1709,9 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(visitor.generate_inputs[0].mm_inputs, mm_inputs)
         self.assertEqual(visitor.generate_inputs[1].mm_inputs, mm_inputs)
         self.assertTrue(visitor.generate_inputs[0].generate_config.in_think_mode)
+        for generate_input in visitor.generate_inputs:
+            self.assertTrue(generate_input.generate_config.return_logprobs)
+            self.assertEqual(generate_input.generate_config.top_logprobs, 1)
         self.assertEqual(
             visitor.generate_inputs[0].generate_config.begin_think_token_ids,
             [128821, 198],
@@ -1697,6 +1723,15 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_gen_ids(chunks[0]), [128821, 10, 11])
         self.assertEqual(_gen_ids(chunks[1]), [128822, 271])
         self.assertEqual(_gen_ids(chunks[2]), [20, 21, 22])
+        self.assertEqual(
+            json.loads(chunks[0].infer_response.parameters["logprobs"].string_param),
+            [{"128821": None}, {"10": None}, {"11": None}],
+        )
+        self.assertNotIn("logprobs", chunks[1].infer_response.parameters)
+        self.assertEqual(
+            json.loads(chunks[2].infer_response.parameters["logprobs"].string_param),
+            [{"20": 0.0}, {"21": 0.0}, {"22": 0.0}],
+        )
         self.assertEqual(chunks[2].infer_response.id, "trace-real-2")
         # phase-2 trace_id mirrors phase-1 (no -2 suffix) so dashscope log search
         # finds both halves under a single trace.
@@ -1707,6 +1742,8 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(phase2_input_ids, [7, 8, 128821, 271, 128822, 271])
         phase1_config = visitor.generate_inputs[0].generate_config
         phase2_config = visitor.generate_inputs[1].generate_config
+        self.assertEqual(phase1_config.return_all_probs, ReturnAllProbsMode.NONE)
+        self.assertEqual(phase2_config.return_all_probs, ReturnAllProbsMode.NONE)
         self.assertIsNone(phase1_config.response_format)
         self.assertIsNotNone(phase1_config.structural_tag)
         self.assertIsNone(phase2_config.response_format)
@@ -2834,6 +2871,79 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
         await uninitialized_servicer.close()
         await uninitialized_servicer.close()
 
+    async def test_compiler_runtime_error_returns_400_and_reuses_worker(self) -> None:
+        backend = MagicMock()
+        diagnostic = "unsupported constraint"
+        backend.compile_json_schema.side_effect = [RuntimeError(diagnostic), None]
+        admission_config = GrammarAdmissionConfig()
+        admission_config.sandbox_pool_size = 1
+        admission_config.sandbox_process_memory_limit_mb = 0
+        admission_config.result_cache_max_entries = 8
+        with (
+            patch.object(GrammarValidator, "_build_backend", return_value=backend),
+            patch.object(GrammarValidator, "_ensure_pool"),
+            patch.object(GrammarValidator, "_xgrammar", return_value=None),
+        ):
+            validator = GrammarValidator("{}", GrammarConfig(), admission_config)
+            parent_conn, worker_conn = multiprocessing.Pipe()
+            validator._worker_fault_file = io.BytesIO()
+            worker = threading.Thread(
+                target=validator._worker_loop, args=(worker_conn,), daemon=True
+            )
+            process = MagicMock()
+            process.is_alive.side_effect = worker.is_alive
+            validator._retire = MagicMock()
+            worker.start()
+            try:
+                self.assertTrue(parent_conn.poll(5))
+                self.assertEqual(parent_conn.recv(), ("__ready__", True))
+                validator._idle.put(
+                    (process, parent_conn, validator._worker_fault_file)
+                )
+                visitor = self._terminal_visitor()
+                servicer = DashScInferenceServicer(
+                    backend_visitor=visitor, grammar_validator=validator
+                )
+                request = self._valid_infer_request()
+                request.parameters["response_format"].string_param = json.dumps(
+                    {"type": "json_object"}
+                )
+                for _ in range(2):
+                    responses = await _drain(
+                        servicer.ModelStreamInfer(
+                            _areq_iter([request]), _FakeGrpcContext()
+                        )
+                    )
+                    self.assertEqual(len(responses), 1)
+                    _assert_parameter_error_response(self, responses[0], diagnostic)
+                    self.assertEqual(_gen_ids(responses[0]), [])
+                    self.assertEqual(visitor.enqueue_called, 0)
+                backend.compile_json_schema.assert_called_once()
+
+                # A different grammar must still compile on the same worker and enqueue.
+                request.parameters["response_format"].string_param = json.dumps(
+                    {
+                        "type": "json_schema",
+                        "json_schema": {"schema": {"type": "object"}},
+                    }
+                )
+                responses = await _drain(
+                    servicer.ModelStreamInfer(_areq_iter([request]), _FakeGrpcContext())
+                )
+                self.assertEqual(len(responses), 1)
+                self.assertEqual(_gen_ids(responses[0]), [9])
+                self.assertEqual(visitor.enqueue_called, 1)
+                self.assertEqual(backend.compile_json_schema.call_count, 2)
+                validator._retire.assert_not_called()
+                self.assertTrue(worker.is_alive())
+                self.assertEqual(validator._idle.qsize(), 1)
+            finally:
+                parent_conn.close()
+                worker.join(timeout=5)
+                worker_conn.close()
+                validator._worker_fault_file.close()
+            self.assertFalse(worker.is_alive())
+
     async def test_grammar_failures_map_to_typed_admission_statuses(self) -> None:
         cases = (
             (GrammarCompilationError("invalid"), DASH_ERROR_BAD_REQUEST),
@@ -2844,26 +2954,176 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
         for error, expected_status in cases:
             with self.subTest(error=type(error).__name__):
                 validator = MagicMock()
-                validator.validate_response_format.side_effect = error
+                validator.validate_and_norm_response_format.side_effect = error
                 servicer = DashScInferenceServicer(
                     backend_visitor=self._terminal_visitor(),
                     grammar_validator=validator,
                 )
-                sampling = MagicMock(
-                    structural_tag=None,
-                    response_format={"type": "json_object"},
-                    json_format=False,
+                sampling = SamplingParams(response_format='{"type":"json_object"}')
+
+                error_info, returned_sampling = (
+                    await servicer._validate_request_grammar(
+                        sampling, "grammar-status-test"
+                    )
                 )
 
-                status, message = await servicer._validate_request_grammar(
-                    sampling, "grammar-status-test"
-                )
-
+                self.assertIs(returned_sampling, sampling)
+                status, message = error_info
                 self.assertEqual(status, expected_status)
                 if isinstance(error, GrammarCheckOverloaded):
                     self.assertEqual("Too many requests.", message)
                 else:
                     self.assertIn(str(error), message)
+
+    async def test_normalized_grammar_preserves_other_sampling_fields(self) -> None:
+        for field in ("response_format", "structural_tag"):
+            with self.subTest(field=field):
+                validator = MagicMock()
+                validate = getattr(validator, "validate_and_norm_" + field)
+                validate.return_value = (True, '{"normalized":true}')
+                servicer = DashScInferenceServicer(
+                    backend_visitor=self._terminal_visitor(),
+                    grammar_validator=validator,
+                )
+                sampling = SamplingParams(
+                    max_new_tokens=17, temperature=0.25, **{field: '{"original":true}'}
+                )
+
+                error_info, normalized = await servicer._validate_request_grammar(
+                    sampling, "normalize-request"
+                )
+
+                self.assertIsNone(error_info)
+                self.assertIsNot(normalized, sampling)
+                self.assertEqual(getattr(normalized, field), '{"normalized":true}')
+                self.assertEqual(getattr(sampling, field), '{"original":true}')
+                self.assertEqual(normalized.max_new_tokens, 17)
+                self.assertEqual(normalized.temperature, 0.25)
+                validate.assert_called_once_with(
+                    '{"original":true}', "normalize-request"
+                )
+
+    async def test_normalized_grammar_reaches_backend(self) -> None:
+        schema = {"type": "string", "minLength": 1, "maxLength": 256}
+        normalized_schema = {"type": "string"}
+        cases = (
+            (
+                "response_format",
+                "response_format",
+                {
+                    "type": "json_schema",
+                    "json_schema": {"name": "value", "schema": schema},
+                },
+                {
+                    "type": "json_schema",
+                    "json_schema": {"name": "value", "schema": normalized_schema},
+                },
+            ),
+            (
+                "tool_call_structural_tag",
+                "structural_tag",
+                {
+                    "type": "structural_tag",
+                    "format": {"type": "json_schema", "json_schema": schema},
+                },
+                {
+                    "type": "structural_tag",
+                    "format": {"type": "json_schema", "json_schema": normalized_schema},
+                },
+            ),
+        )
+        for parameter, field, original, normalized in cases:
+            with self.subTest(field=field):
+                validator = MagicMock()
+                getattr(validator, "validate_and_norm_" + field).return_value = (
+                    True,
+                    json.dumps(normalized),
+                )
+                visitor = self._terminal_visitor()
+                servicer = DashScInferenceServicer(
+                    backend_visitor=visitor, grammar_validator=validator
+                )
+                request = self._valid_infer_request()
+                request.parameters[parameter].string_param = json.dumps(original)
+                _add_input_tensor(
+                    request, "max_new_tokens", "INT32", [1], struct.pack("<i", 17)
+                )
+
+                await _drain(
+                    servicer.ModelStreamInfer(_areq_iter([request]), _FakeGrpcContext())
+                )
+
+                self.assertEqual(visitor.enqueue_called, 1)
+                config = visitor.last_generate_input.generate_config
+                self.assertIsNone(config.response_format)
+                if field == "response_format":
+                    self.assertEqual(config.json_schema, normalized_schema)
+                    self.assertIsNone(config.structural_tag)
+                else:
+                    self.assertEqual(config.structural_tag, normalized)
+                    self.assertIsNone(config.json_schema)
+                self.assertEqual(config.max_new_tokens, 17)
+
+    async def test_normalized_structural_response_format_keeps_backend_envelope(
+        self,
+    ) -> None:
+        tag = {
+            "type": "structural_tag",
+            "format": {
+                "type": "json_schema",
+                "json_schema": {"type": "string", "minLength": 1},
+            },
+        }
+        normalized_tag = {
+            "type": "structural_tag",
+            "format": {"type": "json_schema", "json_schema": {"type": "string"}},
+        }
+        validator = GrammarValidator.__new__(GrammarValidator)
+        validator._check_grammar = MagicMock(
+            return_value=(True, json.dumps(normalized_tag))
+        )
+        servicer = DashScInferenceServicer(
+            backend_visitor=self._terminal_visitor(), grammar_validator=validator
+        )
+        original = json.dumps({"type": "structural_tag", "structural_tag": tag})
+        sampling = SamplingParams(
+            max_new_tokens=17, temperature=0.25, response_format=original
+        )
+
+        error_info, normalized = await servicer._validate_request_grammar(
+            sampling, "structural-envelope"
+        )
+
+        self.assertIsNone(error_info)
+        config = normalized.to_generate_config()
+        self.assertEqual(config.response_format.type, "structural_tag")
+        self.assertEqual(config.response_format.structural_tag, normalized_tag)
+        self.assertEqual(config.max_new_tokens, 17)
+        self.assertEqual(config.temperature, 0.25)
+        self.assertEqual(sampling.response_format, original)
+
+    async def test_grammar_without_normalization_preserves_sampling(self) -> None:
+        sampling = SamplingParams(response_format='{"type":"json_object"}')
+        for validator in (None, MagicMock()):
+            with self.subTest(validation_enabled=validator is not None):
+                if validator is not None:
+                    validator.validate_and_norm_response_format.return_value = (
+                        True,
+                        None,
+                    )
+                servicer = DashScInferenceServicer(
+                    backend_visitor=self._terminal_visitor(),
+                    grammar_validator=validator,
+                )
+
+                error_info, returned_sampling = (
+                    await servicer._validate_request_grammar(
+                        sampling, "unchanged-request"
+                    )
+                )
+
+                self.assertIsNone(error_info)
+                self.assertIs(returned_sampling, sampling)
 
     async def test_model_stream_infer_passes_multimodal_payload_to_backend(
         self,
@@ -2900,6 +3160,75 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mm_inputs[0].url, "http://example/image.png")
         self.assertEqual(mm_inputs[0].mm_preprocess_config.min_pixels, 128)
         self.assertEqual(mm_inputs[0].mm_preprocess_config.max_pixels, 4096)
+
+    async def test_image_placeholder_mapping_reaches_backend_tensor(self) -> None:
+        source = (27, 91, 74, 30223, 11947, 114136, 91, 29)
+        target = 163605
+        mapping = ImagePlaceholderMapping(source_ids=source, target_id=target)
+        cases = (
+            (
+                "legacy",
+                [1, *source, 2, *source, 3],
+                2,
+                mapping,
+                [1, target, 2, target, 3],
+            ),
+            ("canonical", [target, *source, 3], 1, mapping, [target, *source, 3]),
+            ("text_only", [1, *source, 3], 0, mapping, [1, *source, 3]),
+            ("no_mapping", [1, *source, 3], 1, None, [1, *source, 3]),
+            ("too_few", [1, *source, 3], 2, mapping, None),
+            ("mixed", [target, *source], 2, mapping, None),
+        )
+        for name, input_ids, image_count, rule, expected in cases:
+            with self.subTest(name=name):
+                request = predict_v2_pb2.ModelInferRequest(
+                    id="srv-1", model_name="default"
+                )
+                _add_input_tensor(
+                    request,
+                    "input_ids",
+                    "INT32",
+                    [len(input_ids)],
+                    struct.pack(f"<{len(input_ids)}i", *input_ids),
+                )
+                if image_count:
+                    request.parameters["payload"].string_param = json.dumps(
+                        {
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "content": [
+                                        {"image": f"http://example/{i}.png"}
+                                        for i in range(image_count)
+                                    ],
+                                }
+                            ]
+                        }
+                    )
+                visitor = self._terminal_visitor()
+                servicer = DashScInferenceServicer(
+                    backend_visitor=visitor, image_placeholder_mapping=rule
+                )
+
+                responses = await _drain(
+                    servicer.ModelStreamInfer(_areq_iter([request]), _FakeGrpcContext())
+                )
+
+                self.assertEqual(len(responses), 1)
+                if expected is None:
+                    self.assertEqual(visitor.enqueue_called, 0)
+                    self.assertEqual(
+                        _finish_reason(responses[0]),
+                        DASH_ERROR_BAD_REQUEST.finish_reason,
+                    )
+                else:
+                    self.assertEqual(visitor.enqueue_called, 1)
+                    generate_input = visitor.last_generate_input
+                    self.assertEqual(generate_input.token_ids.tolist(), expected)
+                    self.assertEqual(
+                        [item.url for item in generate_input.mm_inputs],
+                        [f"http://example/{i}.png" for i in range(image_count)],
+                    )
 
     async def test_access_log_records_input_and_generated_ids(self) -> None:
         # Frontend struct path: the emitted access line carries the real token
@@ -4069,6 +4398,314 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(elements[1], {"type": "const_string", "value": "\n\n"})
         self.assertEqual(elements[2], tag["format"])
 
+    async def test_dash_generation_unified_structural_tag_with_think_prefix_skips_local_envelope(
+        self,
+    ) -> None:
+        unified_tag = {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [
+                    {
+                        "type": "sequence",
+                        "elements": [
+                            {
+                                "type": "any_tokens",
+                                "exclude_tokens": ["<|open|>", "<|close|>", "[EOS]"],
+                            },
+                            {"type": "token", "token": "<|close|>"},
+                            {"type": "const_string", "value": "think"},
+                            {"type": "token", "token": "<|sep|>"},
+                        ],
+                    },
+                    {
+                        "type": "sequence",
+                        "elements": [
+                            {"type": "token", "token": "<|open|>"},
+                            {"type": "const_string", "value": "response"},
+                            {"type": "token", "token": "<|sep|>"},
+                            {
+                                "type": "any_tokens",
+                                "exclude_tokens": ["<|open|>", "<|close|>"],
+                            },
+                            {"type": "token", "token": "<|close|>"},
+                            {"type": "const_string", "value": "message"},
+                            {"type": "token", "token": "<|sep|>"},
+                        ],
+                    },
+                ],
+            },
+        }
+        tok = _dsv4_tokenizer()
+        for think_mode in ("enabled", "adaptive"):
+            with self.subTest(think_mode=think_mode):
+                visitor = _FakeVisitor(_FakeAsyncStream([]))
+                env_cfg = _GenerateEnvCfg()
+                env_cfg.think_mode = think_mode
+                servicer = DashScInferenceServicer(
+                    backend_visitor=visitor,
+                    tokenizer=tok,
+                    generate_env_config=env_cfg,
+                    think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+                )
+                req = self._valid_infer_request()
+                req.parameters["unified_structural_tag"].string_param = json.dumps(
+                    [json.dumps(unified_tag, ensure_ascii=False)], ensure_ascii=False
+                )
+                req.parameters["structural_tag_has_think_prefix"].string_param = (
+                    "[true]"
+                )
+
+                await _drain(servicer.ModelStreamInfer(_areq_iter([req]), MagicMock()))
+
+                self.assertEqual(visitor.enqueue_called, 1)
+                config = visitor.last_generate_input.generate_config
+                self.assertIsNone(config.response_format)
+                self.assertEqual(config.structural_tag, unified_tag)
+                self.assertEqual(config.end_think_token_ids, [128822, 271])
+                if think_mode == "enabled":
+                    self.assertTrue(config.in_think_mode)
+                # Repeated finalization stays idempotent and never double-wraps.
+                config.finalize_response_format()
+                self.assertEqual(config.structural_tag, unified_tag)
+
+    async def test_dash_generation_unified_structural_tag_without_think_prefix_preserves_envelope_behavior(
+        self,
+    ) -> None:
+        unified_no_think = {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [
+                    {"type": "any_tokens", "exclude_tokens": ["<|open|>", "<|close|>"]},
+                    {"type": "token", "token": "<|close|>"},
+                    {"type": "const_string", "value": "message"},
+                    {"type": "token", "token": "<|sep|>"},
+                ],
+            },
+        }
+        tok = _dsv4_tokenizer()
+        env_cfg = _GenerateEnvCfg()
+        env_cfg.think_mode = "enabled"
+
+        # enable_thinking=True + structural_tag_has_think_prefix=[false] -> wraps locally
+        visitor = _FakeVisitor(_FakeAsyncStream([]))
+        servicer = DashScInferenceServicer(
+            backend_visitor=visitor,
+            tokenizer=tok,
+            generate_env_config=env_cfg,
+            think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+        )
+        req = self._valid_infer_request()
+        req.parameters["enable_thinking"].bool_param = True
+        req.parameters["unified_structural_tag"].string_param = json.dumps(
+            unified_no_think, ensure_ascii=False
+        )
+        req.parameters["structural_tag_has_think_prefix"].string_param = "[false]"
+        await _drain(servicer.ModelStreamInfer(_areq_iter([req]), MagicMock()))
+        elements = visitor.last_generate_input.generate_config.structural_tag["format"][
+            "elements"
+        ]
+        self.assertEqual(elements[0]["end"], {"type": "token", "token": 128822})
+        self.assertEqual(elements[2], unified_no_think["format"])
+
+        # enable_thinking=False + structural_tag_has_think_prefix=[false] -> installs directly
+        visitor_no_think = _FakeVisitor(_FakeAsyncStream([]))
+        servicer_no_think = DashScInferenceServicer(
+            backend_visitor=visitor_no_think,
+            tokenizer=tok,
+            generate_env_config=env_cfg,
+            think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+        )
+        req_no_think = self._valid_infer_request()
+        req_no_think.parameters["enable_thinking"].bool_param = False
+        req_no_think.parameters["unified_structural_tag"].string_param = json.dumps(
+            unified_no_think, ensure_ascii=False
+        )
+        req_no_think.parameters["structural_tag_has_think_prefix"].string_param = (
+            "[false]"
+        )
+        await _drain(
+            servicer_no_think.ModelStreamInfer(_areq_iter([req_no_think]), MagicMock())
+        )
+        self.assertEqual(
+            visitor_no_think.last_generate_input.generate_config.structural_tag,
+            unified_no_think,
+        )
+
+    async def test_dash_generation_unified_structural_tag_skips_empty_think_phase2(
+        self,
+    ) -> None:
+        unified_tag = {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [{"type": "const_string", "value": "done"}],
+            },
+        }
+        tok = _dsv4_tokenizer()
+        env_cfg = _GenerateEnvCfg()
+        env_cfg.think_mode = "enabled"
+        out = GenerateOutputs(
+            generate_outputs=[
+                GenerateOutput(
+                    output_ids=torch.tensor([1], dtype=torch.int32),
+                    finished=True,
+                    aux_info=AuxInfo(input_len=1, reuse_len=0),
+                )
+            ]
+        )
+        visitor = _FakeVisitor(_FakeAsyncStream([out]))
+        servicer = DashScInferenceServicer(
+            backend_visitor=visitor,
+            tokenizer=tok,
+            generate_env_config=env_cfg,
+            think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+        )
+        req = self._valid_infer_request()
+        req.parameters["unified_structural_tag"].string_param = json.dumps(unified_tag)
+        req.parameters["structural_tag_has_think_prefix"].string_param = "[true]"
+        await _drain(servicer.ModelStreamInfer(_areq_iter([req]), MagicMock()))
+        # Token 1 must NOT trigger phase-2 re-enqueue when unified_structural_tag owns think prefix.
+        self.assertEqual(visitor.enqueue_called, 1)
+
+    async def test_dash_generation_unified_structural_tag_admission_error_names_field(
+        self,
+    ) -> None:
+        unified_tag = {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [{"type": "const_string", "value": "bad"}],
+            },
+        }
+        validator = MagicMock()
+        validator.validate_and_norm_structural_tag.return_value = (False, None)
+        visitor = _FakeVisitor(_FakeAsyncStream([]))
+        servicer = DashScInferenceServicer(
+            backend_visitor=visitor, grammar_validator=validator
+        )
+        req = self._valid_infer_request()
+        req.parameters["unified_structural_tag"].string_param = json.dumps(unified_tag)
+        req.parameters["structural_tag_has_think_prefix"].string_param = "[true]"
+
+        responses = await _drain(
+            servicer.ModelStreamInfer(_areq_iter([req]), MagicMock())
+        )
+        self.assertEqual(visitor.enqueue_called, 0)
+        self.assertEqual(len(responses), 1)
+        self.assertIn("unified_structural_tag", str(responses[0]))
+
+    async def test_dash_generation_unified_structural_tag_edge_branches(
+        self,
+    ) -> None:
+        unified_tag = {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [{"type": "const_string", "value": "ok"}],
+            },
+        }
+        tok = _dsv4_tokenizer()
+
+        # 1) generate_env_config=None + enable_thinking=True + has_think_prefix=True
+        visitor_no_env = _FakeVisitor(_FakeAsyncStream([]))
+        servicer_no_env = DashScInferenceServicer(backend_visitor=visitor_no_env)
+        req_no_env = self._valid_infer_request()
+        req_no_env.parameters["enable_thinking"].bool_param = True
+        req_no_env.parameters["unified_structural_tag"].string_param = json.dumps(
+            unified_tag
+        )
+        req_no_env.parameters["structural_tag_has_think_prefix"].string_param = "[true]"
+        await _drain(
+            servicer_no_env.ModelStreamInfer(_areq_iter([req_no_env]), MagicMock())
+        )
+        self.assertEqual(
+            visitor_no_env.last_generate_input.generate_config.structural_tag,
+            unified_tag,
+        )
+
+        # 2) ADAPTIVE mode + token 1 must NOT trigger adaptive_phase2_pending
+        out = GenerateOutputs(
+            generate_outputs=[
+                GenerateOutput(
+                    output_ids=torch.tensor([1], dtype=torch.int32),
+                    finished=True,
+                    aux_info=AuxInfo(input_len=1, reuse_len=0),
+                )
+            ]
+        )
+        visitor_adaptive = _FakeVisitor(_FakeAsyncStream([out]))
+        env_adaptive = _GenerateEnvCfg()
+        env_adaptive.think_mode = "adaptive"
+        servicer_adaptive = DashScInferenceServicer(
+            backend_visitor=visitor_adaptive,
+            tokenizer=tok,
+            generate_env_config=env_adaptive,
+            think_runtime=build_think_runtime(tok, env_adaptive, "deepseek_v4"),
+        )
+        req_adaptive = self._valid_infer_request()
+        req_adaptive.parameters["unified_structural_tag"].string_param = json.dumps(
+            unified_tag
+        )
+        req_adaptive.parameters["structural_tag_has_think_prefix"].string_param = (
+            "[true]"
+        )
+        await _drain(
+            servicer_adaptive.ModelStreamInfer(_areq_iter([req_adaptive]), MagicMock())
+        )
+        self.assertEqual(visitor_adaptive.enqueue_called, 1)
+
+        # 3) Legacy tool_call_structural_tag overridden by response_format must NOT
+        # skip reasoning envelope even if structural_tag_has_think_prefix=[true].
+        visitor_rf = _FakeVisitor(_FakeAsyncStream([]))
+        env_enabled = _GenerateEnvCfg()
+        env_enabled.think_mode = "enabled"
+        servicer_rf = DashScInferenceServicer(
+            backend_visitor=visitor_rf,
+            tokenizer=tok,
+            generate_env_config=env_enabled,
+            think_runtime=build_think_runtime(tok, env_enabled, "deepseek_v4"),
+        )
+        req_rf = self._valid_infer_request()
+        req_rf.parameters["enable_thinking"].bool_param = True
+        req_rf.parameters["tool_call_structural_tag"].string_param = json.dumps(
+            unified_tag
+        )
+        req_rf.parameters["response_format"].string_param = json.dumps(
+            {"type": "json_object"}
+        )
+        req_rf.parameters["structural_tag_has_think_prefix"].string_param = "[true]"
+        await _drain(servicer_rf.ModelStreamInfer(_areq_iter([req_rf]), MagicMock()))
+        rf_elements = visitor_rf.last_generate_input.generate_config.structural_tag[
+            "format"
+        ]["elements"]
+        self.assertEqual(rf_elements[0]["end"], {"type": "token", "token": 128822})
+        self.assertEqual(rf_elements[2]["type"], "json_schema")
+
+        # 4) Empty runtime.eos_tokens falls back to generate_env_config.think_end_token_id
+        visitor_tid = _FakeVisitor(_FakeAsyncStream([]))
+        env_tid = _GenerateEnvCfg()
+        env_tid.think_mode = "enabled"
+        env_tid.think_end_token_id = 128822
+        env_tid.think_end_tag = ""
+        servicer_tid = DashScInferenceServicer(
+            backend_visitor=visitor_tid,
+            tokenizer=tok,
+            generate_env_config=env_tid,
+            think_runtime=build_think_runtime(None, None, None),
+        )
+        req_tid = self._valid_infer_request()
+        req_tid.parameters["unified_structural_tag"].string_param = json.dumps(
+            unified_tag
+        )
+        req_tid.parameters["structural_tag_has_think_prefix"].string_param = "[true]"
+        await _drain(servicer_tid.ModelStreamInfer(_areq_iter([req_tid]), MagicMock()))
+        self.assertEqual(
+            visitor_tid.last_generate_input.generate_config.end_think_token_ids,
+            [128822],
+        )
+
     async def test_dash_generation_budget_aliases_without_enable_thinking_are_enabled(
         self,
     ) -> None:
@@ -4353,6 +4990,92 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
             MasterClient._extract_priority(visitor.last_generate_input), 77
         )
 
+    async def test_expected_max_ttl_and_request_ready_time_propagated_and_cleared_on_phase2(
+        self,
+    ) -> None:
+        visitor = _FakeVisitor(_FakeAsyncStream([]))
+        servicer = DashScInferenceServicer(backend_visitor=visitor)
+        context = MagicMock()
+        context.invocation_metadata.return_value = (
+            ("x-dashscope-inner-expected-max-ttl", "12000"),
+        )
+        request = self._valid_infer_request()
+        request.parameters["ds_header_attributes"].string_param = json.dumps(
+            {
+                "x-dashscope-inner-expected-max-ttl": "20000",
+                "x-dashscope-inner-requestreadytime": 1700000000123,
+            }
+        )
+
+        await _drain(servicer.ModelStreamInfer(_areq_iter([request]), context))
+
+        self.assertIsNotNone(visitor.last_generate_input)
+        # invocation_metadata overrides ds_header_attributes, mirroring _make_generate_input.
+        self.assertEqual(
+            visitor.last_generate_input.headers.get("x-dashscope-inner-expected-max-ttl"),
+            "12000",
+        )
+        self.assertEqual(
+            visitor.last_generate_input.headers.get("x-dashscope-inner-requestreadytime"),
+            "1700000000123",
+        )
+
+        # Phase 2 must clear expected-max-ttl / requestreadytime headers so thinking
+        # continuation after admission does not fail mid-stream.
+        tok = _dsv4_tokenizer()
+        env_cfg = _GenerateEnvCfg()
+        phase1 = GenerateOutputs(
+            generate_outputs=[
+                GenerateOutput(
+                    output_ids=torch.tensor([10, 1], dtype=torch.int32),
+                    finished=False,
+                )
+            ]
+        )
+        phase2 = GenerateOutputs(
+            generate_outputs=[
+                GenerateOutput(
+                    output_ids=torch.tensor([20, 21], dtype=torch.int32),
+                    finished=True,
+                )
+            ]
+        )
+        phase2_visitor = _MultiStreamVisitor(
+            [_FakeAsyncStream([phase1]), _FakeAsyncStream([phase2])]
+        )
+        req = predict_v2_pb2.ModelInferRequest(id="trace-ttl-phase2", model_name="m")
+        await _drain(
+            iter_real_model_stream_infer(
+                req,
+                [7, 8, 128821],
+                SamplingParams(),
+                DashScRequestControls(
+                    enable_thinking=True,
+                    request_headers={
+                        "x-dashscope-inner-expected-max-ttl": "15000",
+                        "x-dashscope-inner-requestreadytime": "1700000000500",
+                    },
+                ),
+                phase2_visitor,
+                rtp_llm_request_id=101,
+                echo_prefix_ids=[128821, 198],
+                tokenizer=tok,
+                generate_env_config=env_cfg,
+                think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+                phase2_request_id_factory=lambda: 202,
+            )
+        )
+        self.assertEqual(phase2_visitor.enqueue_called, 2)
+        p1, p2 = phase2_visitor.generate_inputs
+        self.assertEqual(
+            p1.headers.get("x-dashscope-inner-expected-max-ttl"), "15000"
+        )
+        self.assertEqual(
+            p1.headers.get("x-dashscope-inner-requestreadytime"), "1700000000500"
+        )
+        self.assertNotIn("x-dashscope-inner-expected-max-ttl", p2.headers)
+        self.assertNotIn("x-dashscope-inner-requestreadytime", p2.headers)
+
     async def test_extract_priority_fallback_to_qos_priority(self) -> None:
         """When GenerateInput.headers is empty (e.g. after IPC),
         _extract_priority must fall back to generate_config.qos_priority."""
@@ -4514,6 +5237,64 @@ class DashScInferenceTracingTest(unittest.IsolatedAsyncioTestCase):
             if handle is not None:
                 handle.finish()
             return self._stream_factory()
+
+    async def test_xgrammar_compile_spans_for_cold_requests_only(self) -> None:
+        connection = MagicMock()
+        connection.recv.side_effect = [
+            (_WorkerStatus.VALID, False, ""),
+            (_WorkerStatus.INVALID, False, "unsupported grammar"),
+        ]
+        with patch.object(GrammarValidator, "_build_backend"), patch.object(
+            GrammarValidator, "_ensure_pool"
+        ):
+            validator = GrammarValidator(
+                "{}",
+                GrammarConfig(),
+                GrammarAdmissionConfig(result_cache_max_entries=2),
+            )
+            validator._idle.put((MagicMock(), connection, None))
+            self.addCleanup(validator.close)
+            servicer = DashScInferenceServicer(
+                backend_visitor=self._ClientSpanVisitor(self._terminal_stream),
+                grammar_validator=validator,
+            )
+            for request_id, value in (
+                ("cold", '{"type":"json_object"}'),
+                ("cached", '{"type":"json_object"}'),
+                ("invalid", '{"type":"regex","pattern":"abc"}'),
+            ):
+                request = self._request(request_id)
+                request.parameters["response_format"].string_param = value
+                responses = await _drain(
+                    servicer.ModelStreamInfer(
+                        _areq_iter([request]), _FakeGrpcContext(())
+                    )
+                )
+                if request_id == "invalid":
+                    self.assertEqual(
+                        responses[-1]
+                        .infer_response.parameters["status_code"]
+                        .int64_param,
+                        400,
+                    )
+                else:
+                    self.assertEqual(_gen_ids(responses[-1]), [9])
+
+        self.assertEqual(connection.send.call_count, 2)
+        spans = self._finished_spans()
+        cold, cached, invalid = [s for s in spans if s.kind.name == "SERVER"]
+        success, failure = [
+            s for s in spans if s.name == "rtp_llm.frontend.xgrammar_compile"
+        ]
+        for child, parent, kind, status in (
+            (success, cold, "json", "OK"),
+            (failure, invalid, "regex", "ERROR"),
+        ):
+            self.assertEqual(child.kind.name, "INTERNAL")
+            self.assertEqual(child.parent.span_id, parent.context.span_id)
+            self.assertEqual(child.attributes["grammar_kind"], kind)
+            self.assertEqual(child.status.status_code.name, status)
+            self.assertNotEqual(child.context.trace_id, cached.context.trace_id)
 
     async def test_upstream_parent_server_client_and_attributes(self) -> None:
         metadata_trace_id_hex = "11111111111111111111111111111111"

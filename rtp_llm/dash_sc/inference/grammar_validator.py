@@ -16,6 +16,8 @@ pool failures are raised and never cached.
 
 from __future__ import annotations
 
+import copy
+import errno
 import faulthandler
 import functools
 import json
@@ -30,28 +32,52 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import Future
+from contextlib import contextmanager
 from enum import Enum
 from multiprocessing.reduction import DupFd
 from typing import Any, BinaryIO, NamedTuple
 
 from jsonschema import Draft7Validator
 
+from rtp_llm.config.grammar_constraint import (
+    SCHEMA_MAP_KEYWORDS,
+    SCHEMA_VALUE_KEYWORDS,
+    without_string_patterns,
+)
 from rtp_llm.config.py_config_modules import GrammarAdmissionConfig
 from rtp_llm.dash_sc.inference.core_dump_control import (
     _configure_xgrammar_sandbox_core_dump_for_current_process,
 )
 from rtp_llm.ops import GrammarConfig
+from rtp_llm.telemetry import start_internal_span
 
 logger = logging.getLogger(__name__)
 
 _MAX_COMPILE_ERROR_MESSAGE_LENGTH = 4096
 _MAX_WORKER_FAULT_TRACE_BYTES = 16 * 1024
 _MAX_AUTO_SANDBOX_POOL_SIZE = 8
+_SANDBOX_COMPILE_THREADS = 8
 _CRASH_CIRCUIT_MAX_ENTRIES = 256
 _CRASH_CIRCUIT_TTL_S = 10.0
 _REPLACEMENT_BACKOFF_INITIAL_S = 0.1
 _REPLACEMENT_BACKOFF_MAX_S = 2.0
 _JSON_OBJECT_RESPONSE_SCHEMA = {"anyOf": [{"type": "object"}, {"type": "array"}]}
+
+
+@contextmanager
+def _trace_sandbox_compile(kind: str):
+    span = start_internal_span("rtp_llm.frontend.xgrammar_compile")
+    if span is not None:
+        span.set_attribute("grammar_kind", kind)
+    try:
+        yield span
+    except BaseException as error:
+        if span is not None:
+            span.finish(error=error)
+        raise
+    else:
+        if span is not None:
+            span.finish()
 
 
 class _WorkerStatus(Enum):
@@ -65,6 +91,7 @@ class _GrammarCheckResult(NamedTuple):
     ok: bool
     compile_error: str = ""
     cacheable: bool = False
+    normalized_spec: str | None = None
 
 
 def _rebuild_dup_fd(dup_fd: Any) -> Any:
@@ -113,58 +140,18 @@ def _is_resource_exhaustion(error: BaseException) -> bool:
     )
 
 
-# Keep this list synchronized with isExplicitGrammarParseError() in
-# rtp_llm/cpp/engine_base/grammar/XGrammarBackend.cc.
-_DETERMINISTIC_GRAMMAR_ERROR_MARKERS = (
-    "invalid json",
-    "json parse",
-    "json parsing error",
-    "failed to parse json",
-    "json syntax error",
-    "json lexer error",
-    "invalid regex",
-    "regex parse",
-    "regex parsing error",
-    "failed to parse regex",
-    "regex syntax error",
-    "regex lexer error",
-    "invalid ebnf",
-    "ebnf parse",
-    "ebnf parsing error",
-    "ebnf lexer error",
-    "failed to parse ebnf",
-    "ebnf syntax error",
-    "invalid grammar",
-    "grammar parse",
-    "grammar parsing error",
-    "grammar lexer error",
-    "grammar syntax error",
-    "invalid structural tag",
-    "structural tag parse",
-    "structural tag parsing error",
-    "structural tag syntax error",
-    "structural tag lexer error",
-)
-
-
-def _is_deterministic_grammar_error(error: BaseException) -> bool:
-    if isinstance(error, (json.JSONDecodeError, ValueError, TypeError)):
-        return True
-    error_name = type(error).__name__.lower()
-    message = str(error).lower()
-    if "invalid" in error_name and any(
-        subject in error_name for subject in ("json", "regex", "grammar", "structural")
-    ):
-        return True
-    return any(marker in message for marker in _DETERMINISTIC_GRAMMAR_ERROR_MARKERS)
-
-
 def _compile_exception_reply(error: Exception) -> tuple[_WorkerStatus, bool, str]:
     """Classify a caught worker compile failure without poisoning invalid caches."""
     message = (str(error) or type(error).__name__)[:_MAX_COMPILE_ERROR_MESSAGE_LENGTH]
-    if _is_resource_exhaustion(error):
+    # tvm-ffi may expose pthread_create's EAGAIN as a plain RuntimeError.
+    if (
+        isinstance(error, BlockingIOError)
+        or (isinstance(error, RuntimeError) and message == os.strerror(errno.EAGAIN))
+        or _is_resource_exhaustion(error)
+    ):
         return _WorkerStatus.OVERLOADED, True, message
-    if _is_deterministic_grammar_error(error):
+    # xgrammar also raises plain RuntimeError for unsupported grammar constructs.
+    if isinstance(error, (RuntimeError, ValueError, TypeError)):
         return _WorkerStatus.INVALID, False, message
     # Ordinary runtime/transport failures are not evidence that the grammar is bad.
     return _WorkerStatus.UNAVAILABLE, True, message
@@ -250,6 +237,67 @@ def _enable_worker_faulthandler(fault_file: BinaryIO) -> None:
     faulthandler.enable(file=fault_file, all_threads=True)
 
 
+def _strip_xgrammar_string_length_bounds(node: Any, *, in_json_schema: bool) -> bool:
+    """Remove string bounds only from schemas, preserving instance-valued keywords."""
+    normalized = False
+    if isinstance(node, list):
+        for value in node:
+            normalized = (
+                _strip_xgrammar_string_length_bounds(
+                    value, in_json_schema=in_json_schema
+                )
+                or normalized
+            )
+        return normalized
+    if not isinstance(node, dict):
+        return False
+
+    if in_json_schema:
+        node_type = node.get("type")
+        if node_type == "string" or (
+            isinstance(node_type, list) and "string" in node_type
+        ):
+            for length_key in ("minLength", "maxLength"):
+                if length_key in node:
+                    # Draft 7 does not inspect newer schema positions such as
+                    # $defs/prefixItems. Check each bound before deleting it.
+                    Draft7Validator.check_schema({length_key: node[length_key]})
+                    del node[length_key]
+                    normalized = True
+
+        for key, value in node.items():
+            if key in SCHEMA_MAP_KEYWORDS:
+                if isinstance(value, dict):
+                    for schema in value.values():
+                        normalized = (
+                            _strip_xgrammar_string_length_bounds(
+                                schema, in_json_schema=True
+                            )
+                            or normalized
+                        )
+            elif key in SCHEMA_VALUE_KEYWORDS:
+                normalized = (
+                    _strip_xgrammar_string_length_bounds(value, in_json_schema=True)
+                    or normalized
+                )
+        return normalized
+
+    legacy_schema_item = "schema" in node and "begin" in node and "end" in node
+    for key, value in node.items():
+        child_is_schema = key == "json_schema" or (
+            legacy_schema_item and key == "schema" and value is not None
+        )
+        if child_is_schema:
+            # Validate the original schema before removing bounds: an invalid
+            # negative/fractional bound must not become a valid grammar.
+            Draft7Validator.check_schema(value)
+        normalized = (
+            _strip_xgrammar_string_length_bounds(value, in_json_schema=child_is_schema)
+            or normalized
+        )
+    return normalized
+
+
 class GrammarCheckUnavailable(RuntimeError):
     """The grammar check could not get an answer for transient infrastructure reasons.
     Callers may reject the request, but this result must not be cached as invalid."""
@@ -315,9 +363,11 @@ class GrammarValidator:
             self._pool_target = configured_pool_size
         else:
             cores = len(os.sched_getaffinity(0))
+            # Preserve the engine's CPU reservation and account for the sandbox's own fanout.
+            threads_per_slot = max(_SANDBOX_COMPILE_THREADS, grammar_config.num_workers)
             self._pool_target = max(
                 1,
-                min(_MAX_AUTO_SANDBOX_POOL_SIZE, cores // (2 * self._compile_threads)),
+                min(_MAX_AUTO_SANDBOX_POOL_SIZE, cores // (2 * threads_per_slot)),
             )
 
         # Persistent pool of N spawned workers, each compiling one spec at a time, so
@@ -349,58 +399,158 @@ class GrammarValidator:
         self._idle = queue.Queue()
         self._ensure_pool()  # warm N workers in the background; never blocks init
 
-        worker_limit_mb = max(0, self._worker_memory_limit_bytes // 1024 // 1024)
-        msg = f"GrammarValidator mode=sandbox compile_backend=on queue_timeout_s={self._queue_timeout_s:g} compile_timeout_s={self._compile_timeout_s:g} compiler_threads={self._compile_threads} compiler_cache_bytes={self._cache_limit_bytes} result_cache_max_entries={self._result_cache_max_entries} pool={self._pool_target} worker_memory_limit_mb={worker_limit_mb}"
-        logger.debug(msg)
+        logger.debug(
+            "GrammarValidator mode=sandbox compile_backend=on queue_timeout_s=%g "
+            "compile_timeout_s=%g worker_compile_threads=%d worker_compiler_cache_budget_bytes=%d "
+            "result_cache_max_entries=%d pool=%d worker_address_space_headroom_mb=%d",
+            self._queue_timeout_s,
+            self._compile_timeout_s,
+            _SANDBOX_COMPILE_THREADS,
+            self._cache_limit_bytes,
+            self._result_cache_max_entries,
+            self._pool_target,
+            self._worker_memory_limit_bytes // (1024 * 1024),
+        )
 
     # -- public entry points (shape checks first, then maybe compile) ------- #
 
     def validate_json(self, schema: str | dict, request_id: str = "") -> bool:
+        return self.validate_and_norm_json(schema, request_id)[0]
+
+    def validate_and_norm_json(
+        self, schema: str | dict, request_id: str = ""
+    ) -> tuple[bool, str | None]:
         _req_ctx.rid = request_id
         return self._check_grammar("json", schema)
 
     def validate_structural_tag(
         self, payload: str | dict, request_id: str = ""
     ) -> bool:
+        return self.validate_and_norm_structural_tag(payload, request_id)[0]
+
+    def validate_and_norm_structural_tag(
+        self, payload: str | dict, request_id: str = ""
+    ) -> tuple[bool, str | None]:
         _req_ctx.rid = request_id
         return self._check_grammar("structural_tag", payload)
 
     def validate_response_format(
         self, response_format: str | dict, request_id: str = ""
     ) -> bool:
+        return self.validate_and_norm_response_format(response_format, request_id)[0]
+
+    def validate_and_norm_response_format(
+        self, response_format: str | dict, request_id: str = ""
+    ) -> tuple[bool, str | None]:
         """Validate and trial-compile one OpenAI-style response_format envelope."""
         _req_ctx.rid = request_id
         payload = self._as_nonempty_dict(response_format)
         if payload is None:
-            return False
+            return False, None
 
         fmt_type = payload.get("type")
         if fmt_type == "text":
-            return True
+            return True, None
         if fmt_type == "json_object":
             return self._check_grammar("json", _JSON_OBJECT_RESPONSE_SCHEMA)
         if fmt_type == "json_schema":
-            schema = payload.get("json_schema")
-            if isinstance(schema, dict) and "schema" in schema:
-                schema = schema["schema"]
-            return self._check_grammar("json", schema)
+            inner = payload.get("json_schema")
+            schema = (
+                inner["schema"]
+                if isinstance(inner, dict) and "schema" in inner
+                else inner
+            )
+            ok, normalized = self._check_grammar("json", schema)
+            if normalized is None:
+                return ok, None
+            normalized_schema = json.loads(normalized)
+            if isinstance(inner, dict) and "schema" in inner:
+                normalized_schema = {**inner, "schema": normalized_schema}
+            return ok, json.dumps({**payload, "json_schema": normalized_schema})
         if fmt_type == "regex":
             pattern = payload.get("pattern")
             if not isinstance(pattern, str) or not pattern.strip():
-                return False
+                return False, None
             return self._check_grammar("regex", pattern)
         if fmt_type == "ebnf":
             grammar = payload.get("grammar")
             if not isinstance(grammar, str) or not grammar.strip():
-                return False
+                return False, None
             return self._check_grammar("ebnf", grammar)
         if fmt_type == "structural_tag":
-            return self._check_grammar("structural_tag", payload.get("structural_tag"))
-        return False
+            ok, normalized = self._check_grammar(
+                "structural_tag", payload.get("structural_tag")
+            )
+            if normalized is None:
+                return ok, None
+            return ok, json.dumps({**payload, "structural_tag": json.loads(normalized)})
+        return False, None
+
+    @staticmethod
+    def normalize_json_for_xgrammar(
+        schema: str | dict,
+    ) -> tuple[str | None, str | None]:
+        payload = GrammarValidator._as_nonempty_dict(schema)
+        if payload is None:
+            return None, "invalid JSON schema"
+        if isinstance(schema, dict):
+            payload = copy.deepcopy(payload)
+        try:
+            Draft7Validator.check_schema(payload)
+            normalized = _strip_xgrammar_string_length_bounds(
+                payload, in_json_schema=True
+            )
+            schema = without_string_patterns("json_schema", payload)
+        except Exception:
+            return None, "invalid Draft 7 JSON schema"
+        return (
+            json.dumps(schema) if normalized or schema is not payload else None
+        ), None
+
+    @staticmethod
+    def normalize_structural_tag_for_xgrammar(
+        structural_tag: str | dict,
+    ) -> tuple[str | None, str | None]:
+        payload = GrammarValidator._as_nonempty_dict(structural_tag)
+        if payload is None:
+            return None, "invalid structural tag"
+        if isinstance(structural_tag, dict):
+            payload = copy.deepcopy(payload)
+        try:
+            normalized = _strip_xgrammar_string_length_bounds(
+                payload, in_json_schema=False
+            )
+            tag = without_string_patterns("structural_tag", payload)
+        except Exception:
+            return None, "invalid Draft 7 JSON schema"
+        return (json.dumps(tag) if normalized or tag is not payload else None), None
+
+    @staticmethod
+    def normalize_response_format_for_xgrammar(
+        response_format: str | dict,
+    ) -> tuple[str | None, str | None]:
+        payload = GrammarValidator._as_nonempty_dict(response_format)
+        if payload is None:
+            return None, "invalid response_format"
+        if payload.get("type") != "json_schema":
+            return None, None
+
+        inner = payload.get("json_schema")
+        schema = (
+            inner["schema"] if isinstance(inner, dict) and "schema" in inner else inner
+        )
+        normalized, error = GrammarValidator.normalize_json_for_xgrammar(schema)
+        if error is not None or normalized is None:
+            return None, error
+
+        normalized_schema = json.loads(normalized)
+        if isinstance(inner, dict) and "schema" in inner:
+            normalized_schema = {**inner, "schema": normalized_schema}
+        return json.dumps({**payload, "json_schema": normalized_schema}), None
 
     # -- grammar admission check ------------------------------------------- #
 
-    def _check_grammar(self, kind: str, spec: Any) -> bool:
+    def _check_grammar(self, kind: str, spec: Any) -> tuple[bool, str | None]:
         """Memoized full admission result for ``spec``. Once grammar validation is enabled, an
         unavailable check rejects the request instead of letting a risky grammar reach the engine.
         """
@@ -428,7 +578,7 @@ class GrammarValidator:
             result = self._check_grammar_singleflight(kind, spec_str)
             if result.compile_error:
                 raise GrammarCompilationError(result.compile_error)
-            return result.ok
+            return result.ok, result.normalized_spec
         except GrammarCompilationError:
             raise
         except GrammarCheckUnavailable as e:
@@ -552,28 +702,44 @@ class GrammarValidator:
         result: _GrammarCheckResult | None = None
         try:
             if kind == "json":
-                if not self.validate_json_schema(spec_str):
+                normalized_spec, error = self.normalize_json_for_xgrammar(spec_str)
+                if error is not None:
                     result = _GrammarCheckResult(False)
                     return result
             elif kind == "structural_tag":
-                if not self.check_structural_tag(spec_str):
+                normalized_spec, error = self.normalize_structural_tag_for_xgrammar(
+                    spec_str
+                )
+                if error is not None:
+                    result = _GrammarCheckResult(False)
+                    return result
+                if not self.check_structural_tag(normalized_spec or spec_str):
                     result = _GrammarCheckResult(False)
                     return result
             elif kind in ("regex", "ebnf"):
                 if not spec_str.strip():
                     result = _GrammarCheckResult(False)
                     return result
+                normalized_spec = None
             else:
                 raise ValueError(f"unsupported grammar kind {kind!r}")
 
+            compile_spec = normalized_spec or spec_str
             try:
                 result = _GrammarCheckResult(
-                    self._compile_in_worker(kind, spec_str), cacheable=True
+                    self._compile_in_worker(kind, compile_spec),
+                    cacheable=True,
+                    normalized_spec=normalized_spec,
                 )
             except GrammarCompilationError as e:
                 # GrammarCompilationError is raised only for an explicit INVALID reply
                 # from a healthy worker, so this deterministic verdict is cacheable.
-                result = _GrammarCheckResult(False, str(e), cacheable=True)
+                result = _GrammarCheckResult(
+                    ok=False,
+                    compile_error=str(e),
+                    cacheable=True,
+                    normalized_spec=normalized_spec,
+                )
             return result
         finally:
             if result is None:
@@ -598,9 +764,7 @@ class GrammarValidator:
         self._disable_any_whitespace = bool(
             grammar_config.constrained_json_disable_any_whitespace
         )
-        self._compile_threads = max(1, int(grammar_config.num_workers))
-        config_cache_bytes = int(admission_config.compiler_cache_bytes)
-        self._cache_limit_bytes = config_cache_bytes if config_cache_bytes > 0 else -1
+        self._cache_limit_bytes = max(0, int(admission_config.compiler_cache_bytes))
         self._tokenizer_info_json = str(tokenizer_info_json)
         # Fail service startup if the configured xgrammar/tokenizer pair is unusable.
         # Spawned workers independently build the same backend before announcing ready.
@@ -655,14 +819,8 @@ class GrammarValidator:
             )
             return xgr.GrammarCompiler(
                 tokenizer_info,
-                # xgrammar 0.2.8's multi-thread GrammarCompiler was observed
-                # hanging in sandbox compile workers on loaded CI hosts, so
-                # the sandbox compiles serially; the engine's own compiler
-                # fan-out is unchanged. A serial 248k-vocab structural tag
-                # compile costs a few CPU-seconds, well inside the 30s
-                # admission deadline.
-                max_threads=1,
-                cache_enabled=True,
+                max_threads=_SANDBOX_COMPILE_THREADS,
+                cache_enabled=self._cache_limit_bytes > 0,
                 cache_limit_bytes=self._cache_limit_bytes,
             )
         except Exception as e:
@@ -688,6 +846,7 @@ class GrammarValidator:
         queue_wait_s = 0.0
         last_error: Exception | None = None
         owned_worker: tuple[Any, Any, BinaryIO] | None = None
+        reuse_worker = False
         self._ensure_pool()
 
         def checkout_failure(message: str) -> GrammarCheckUnavailable:
@@ -769,93 +928,96 @@ class GrammarValidator:
 
                 # Queue time is no longer relevant after checkout: this worker gets a full
                 # compile budget even if checkout completed on the queue-timeout boundary.
-                compile_started = time.monotonic()
-                try:
-                    conn.send((kind, spec_str))
-                except (EOFError, OSError, BrokenPipeError, ValueError) as e:
-                    last_error = e
-                    retire_owned()  # the spec never landed, so this is infrastructure-only
-                    continue
+                with _trace_sandbox_compile(kind) as span:
+                    compile_started = time.monotonic()
+                    try:
+                        conn.send((kind, spec_str))
+                    except (EOFError, OSError, BrokenPipeError, ValueError) as e:
+                        last_error = e
+                        if span is not None:
+                            span.finish(error=e)
+                        retire_owned()  # the spec never landed, so this is infrastructure-only
+                        continue
 
-                if not conn.poll(self._compile_timeout_s):
-                    logger.warning(
-                        _with_request_id(
-                            f"GrammarValidator: sandbox compile timed out after {self._compile_timeout_s:g}s; retiring the worker"
-                        )
-                    )
-                    retire_owned()
-                    raise GrammarCheckTimeout("sandbox grammar compile timed out")
-
-                try:
-                    reply = conn.recv()
-                except (EOFError, OSError, BrokenPipeError, ValueError) as e:
-                    exit_detail = _describe_worker_exit(proc)
-                    native_crash = _worker_died_from_signal(proc)
-                    fault_trace = _read_worker_fault_trace(fault_file)
-                    if native_crash:
-                        self._record_native_crash(key)
-                    retire_owned()
-                    logger.warning(
-                        _with_worker_fault_trace(
+                    if not conn.poll(self._compile_timeout_s):
+                        # A partial thread-pool startup in xgrammar 0.2.9 can hang at
+                        # RLIMIT_AS. Inspect the worker before retiring its process.
+                        if self._sandbox_address_space_exhausted(proc.pid):
+                            raise GrammarCheckOverloaded(
+                                "sandbox grammar compiler exhausted its address space"
+                            )
+                        logger.warning(
                             _with_request_id(
-                                "GrammarValidator: sandbox worker died or disconnected while "
-                                f"compiling this spec ({exit_detail}; transport_error={e}); "
-                                "treating the result as transient"
-                            ),
-                            fault_trace,
+                                f"GrammarValidator: sandbox compile timed out after {self._compile_timeout_s:g}s; retiring the worker"
+                            )
+                        )
+                        raise GrammarCheckTimeout("sandbox grammar compile timed out")
+
+                    try:
+                        reply = conn.recv()
+                    except (EOFError, OSError, BrokenPipeError, ValueError) as e:
+                        exit_detail = _describe_worker_exit(proc)
+                        native_crash = _worker_died_from_signal(proc)
+                        fault_trace = _read_worker_fault_trace(fault_file)
+                        if native_crash:
+                            self._record_native_crash(key)
+                        logger.warning(
+                            _with_worker_fault_trace(
+                                _with_request_id(
+                                    "GrammarValidator: sandbox worker died or disconnected while "
+                                    f"compiling this spec ({exit_detail}; transport_error={e}); "
+                                    "treating the result as transient"
+                                ),
+                                fault_trace,
+                            )
+                        )
+                        raise GrammarCheckUnavailable(
+                            f"sandbox worker unavailable while compiling grammar ({exit_detail})"
+                        ) from e
+
+                    if (
+                        not isinstance(reply, tuple)
+                        or len(reply) != 3
+                        or not isinstance(reply[0], _WorkerStatus)
+                        or not isinstance(reply[1], bool)
+                        or not isinstance(reply[2], str)
+                    ):
+                        raise GrammarCheckUnavailable(
+                            f"invalid sandbox worker reply: {reply!r}"
+                        )
+
+                    status, retire_after_reply, compile_error = reply
+                    compile_ms = (time.monotonic() - compile_started) * 1000.0
+                    error_log = f" error={compile_error}" if compile_error else ""
+                    logger.debug(
+                        _with_request_id(
+                            "GrammarValidator sandbox compile finished "
+                            f"kind={kind} result={status.value} "
+                            f"queue_ms={queue_wait_s * 1000.0:.3f} "
+                            f"compile_ms={compile_ms:.3f}{error_log}"
                         )
                     )
-                    raise GrammarCheckUnavailable(
-                        f"sandbox worker unavailable while compiling grammar ({exit_detail})"
-                    ) from e
-
-                if (
-                    not isinstance(reply, tuple)
-                    or len(reply) != 3
-                    or not isinstance(reply[0], _WorkerStatus)
-                    or not isinstance(reply[1], bool)
-                    or not isinstance(reply[2], str)
-                ):
-                    retire_owned()
-                    raise GrammarCheckUnavailable(
-                        f"invalid sandbox worker reply: {reply!r}"
-                    )
-
-                status, retire_after_reply, compile_error = reply
-                compile_ms = (time.monotonic() - compile_started) * 1000.0
-                error_log = f" error={compile_error}" if compile_error else ""
-                logger.debug(
-                    _with_request_id(
-                        "GrammarValidator sandbox compile finished "
-                        f"kind={kind} result={status.value} "
-                        f"queue_ms={queue_wait_s * 1000.0:.3f} "
-                        f"compile_ms={compile_ms:.3f}{error_log}"
-                    )
-                )
-                if status is _WorkerStatus.OVERLOADED:
-                    retire_owned()
-                    detail = compile_error or "worker resources exhausted"
-                    raise GrammarCheckOverloaded(
-                        f"sandbox grammar compiler overloaded: {detail}"
-                    )
-                if status is _WorkerStatus.UNAVAILABLE:
-                    retire_owned()
-                    detail = compile_error or "worker runtime failure"
-                    raise GrammarCheckUnavailable(
-                        f"sandbox grammar compiler unavailable: {detail}"
-                    )
-                if retire_after_reply:
-                    retire_owned()
-                else:
-                    release_owned()
-                if status is _WorkerStatus.INVALID:
-                    raise GrammarCompilationError(
-                        compile_error or "sandbox compiler rejected the grammar"
-                    )
-                return status is _WorkerStatus.VALID
+                    if status is _WorkerStatus.OVERLOADED:
+                        detail = compile_error or "worker resources exhausted"
+                        raise GrammarCheckOverloaded(
+                            f"sandbox grammar compiler overloaded: {detail}"
+                        )
+                    if status is _WorkerStatus.UNAVAILABLE:
+                        detail = compile_error or "worker runtime failure"
+                        raise GrammarCheckUnavailable(
+                            f"sandbox grammar compiler unavailable: {detail}"
+                        )
+                    reuse_worker = not retire_after_reply
+                    if status is _WorkerStatus.INVALID:
+                        raise GrammarCompilationError(
+                            compile_error or "sandbox compiler rejected the grammar"
+                        )
+                    return status is _WorkerStatus.VALID
         finally:
             # Covers future early returns/exceptions: checkout ownership must never vanish.
-            if owned_worker is not None:
+            if reuse_worker:
+                release_owned()
+            elif owned_worker is not None:
                 retire_owned()
 
     def close(self) -> None:
@@ -1067,17 +1229,10 @@ class GrammarValidator:
         A bad-case compile may SIGSEGV this process. The parent always treats process
         death as transient infrastructure failure and never caches it as a rejection.
         """
-        if self._worker_memory_limit_bytes > 0:
-            # RLIMIT_AS is absolute, so add the configured headroom to the spawned
-            # worker's initialized Python/xgrammar/compiler address-space baseline.
-            try:
-                cap = self._current_vsz_bytes() + self._worker_memory_limit_bytes
-                resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
-            except Exception as e:
-                logger.warning(
-                    f"GrammarValidator: failed to set sandbox worker memory limit ({e}); continuing without this cap"
-                )
         backend_ready = self._backend is not None
+        # A deliberately small inherited or configured limit may still fit the request.
+        # Only preempt compilation when a worker has lost headroom since it became ready.
+        had_headroom_at_start = not self._sandbox_address_space_exhausted()
         try:
             conn.send(("__ready__", backend_ready))
         except (EOFError, OSError):
@@ -1102,10 +1257,21 @@ class GrammarValidator:
             except (OSError, ValueError):
                 pass
             try:
+                if had_headroom_at_start and self._sandbox_address_space_exhausted():
+                    raise MemoryError("sandbox worker address space exhausted")
                 self._compile(kind, spec_str)
                 status = _WorkerStatus.VALID
             except Exception as e:
                 status, exit_after_reply, compile_error = _compile_exception_reply(e)
+                if not exit_after_reply and self._sandbox_address_space_exhausted():
+                    # This worker is at its RLIMIT_AS cap: every later compile of any
+                    # grammar fails the same way, so retire it instead of returning a
+                    # verdict that would keep a spent worker in the pool.
+                    status = _WorkerStatus.OVERLOADED
+                    exit_after_reply = True
+                    compile_error = (
+                        f"{compile_error} (sandbox worker address space exhausted)"
+                    )
             try:
                 conn.send((status, exit_after_reply, compile_error))
             except (EOFError, OSError):
@@ -1116,10 +1282,53 @@ class GrammarValidator:
     # -- helpers ------------------------------------------------------------ #
 
     @staticmethod
-    def _current_vsz_bytes() -> int:
-        """Return this process's current virtual address space (VmSize)."""
-        with open("/proc/self/statm") as f:
+    def _current_vsz_bytes(pid: int = 0) -> int:
+        """Return the current virtual address space (VmSize) of a worker."""
+        with open(f"/proc/{pid or 'self'}/statm") as f:
             return int(f.read().split()[0]) * resource.getpagesize()
+
+    @staticmethod
+    def _address_space_soft_limit(pid: int = 0) -> int:
+        """Read RLIMIT_AS in bytes, or RLIM_INFINITY. A zero PID means self."""
+        if pid == 0:
+            return resource.getrlimit(resource.RLIMIT_AS)[0]
+
+        label = "Max address space"
+        with open(f"/proc/{pid}/limits") as limits:
+            for line in limits:
+                if line.startswith(label):
+                    soft = line[len(label) :].split()[0]
+                    return resource.RLIM_INFINITY if soft == "unlimited" else int(soft)
+        raise ValueError(f"Missing {label} in /proc/{pid}/limits")
+
+    @classmethod
+    def _set_worker_memory_limit(cls, headroom_bytes: int) -> None:
+        """Cap this initialized worker without relaxing an inherited address-space limit."""
+        if headroom_bytes > 0:
+            cap = cls._current_vsz_bytes() + headroom_bytes
+            inherited = cls._address_space_soft_limit()
+            if inherited != resource.RLIM_INFINITY:
+                cap = min(cap, inherited)
+            resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+
+    # A worker this close to its RLIMIT_AS cap cannot complete a meaningful compile,
+    # and stays unusable for every later grammar, so it must be replaced rather than
+    # kept in the pool.
+    _ADDRESS_SPACE_RETIRE_MARGIN_BYTES = 64 * 1024 * 1024
+
+    def _sandbox_address_space_exhausted(self, pid: int = 0) -> bool:
+        """Return whether this worker is close enough to its RLIMIT_AS cap to be spent."""
+        try:
+            soft = self._address_space_soft_limit(pid)
+            if soft == resource.RLIM_INFINITY:
+                return False
+            return (
+                self._current_vsz_bytes(pid) + self._ADDRESS_SPACE_RETIRE_MARGIN_BYTES
+                >= soft
+            )
+        except (OSError, ValueError, IndexError, MemoryError):
+            # A worker may exit during inspection or lack memory for the probe itself.
+            return False
 
     @staticmethod
     @functools.lru_cache(maxsize=1)
@@ -1306,7 +1515,7 @@ def _spawned_sandbox_worker(
         validator._initialize_compiler(
             tokenizer_info_json, grammar_config, admission_config
         )
-        validator._worker_memory_limit_bytes = worker_memory_limit_bytes
+        validator._set_worker_memory_limit(worker_memory_limit_bytes)
         validator._worker_fault_file = fault_file
     except BaseException as e:
         try:

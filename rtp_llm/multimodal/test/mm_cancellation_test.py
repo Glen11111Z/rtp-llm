@@ -212,13 +212,13 @@ class MMCancellationTest(TestCase):
 
     def test_greennet_stages_share_one_deadline(self):
         engine = self._make_engine()
-        engine._greennet_timeout_s = 0.3
+        engine._greennet_timeout_s = 0.15
 
         class Provider(helpers._StubGreenNetProvider):
             async def preprocess_and_submit(self, request, inputs):
-                await asyncio.sleep(0.15)
+                await asyncio.sleep(0.07)
                 return helpers._StubGreenNetHandle(
-                    inputs, GreenNetVerdict(passed=True), delay=0.2
+                    inputs, GreenNetVerdict(passed=True), delay=0.12
                 )
 
         engine._greennet_provider = Provider(GreenNetVerdict(passed=True))
@@ -270,7 +270,7 @@ class MMCancellationTest(TestCase):
                     )
                     call = rpc.future(
                         MultimodalInputsPB(request_id=2),
-                        timeout=0.3 if outcome == "deadline" else 2,
+                        timeout=0.15 if outcome == "deadline" else 2,
                     )
                     self.assertTrue(registered.wait(2))
                     if outcome == "cancel":

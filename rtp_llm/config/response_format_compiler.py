@@ -3,7 +3,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
-from rtp_llm.config.grammar_constraint import GRAMMAR_FIELD_NAMES, GrammarConstraint
+from rtp_llm.config.grammar_constraint import (
+    GRAMMAR_FIELD_NAMES,
+    GrammarConstraint,
+    without_string_patterns,
+)
 from rtp_llm.config.response_format import ResponseFormat, normalize_think_tag
 
 if TYPE_CHECKING:
@@ -143,13 +147,24 @@ class ResponseFormatPlan:
         cls,
         config: Any,
         reasoning_format: Optional[ReasoningFormat] = None,
+        *,
+        skip_reasoning_envelope: bool = False,
     ) -> "ResponseFormatPlan":
         from rtp_llm.config.generate_config import ThinkingMode
 
         final_constraint = _resolve_final_constraint(config)
+        if final_constraint is not None:
+            value = without_string_patterns(
+                final_constraint.name, final_constraint.value
+            )
+            if value is not final_constraint.value:
+                final_constraint = GrammarConstraint(final_constraint.name, value)
         thinking_mode = _resolved_thinking_mode(config)
 
-        if thinking_mode in (ThinkingMode.ENABLED, ThinkingMode.ADAPTIVE):
+        if not skip_reasoning_envelope and thinking_mode in (
+            ThinkingMode.ENABLED,
+            ThinkingMode.ADAPTIVE,
+        ):
             if config.has_num_beams() or config.num_return_sequences > 1:
                 raise FtRuntimeException(
                     ExceptionType.ERROR_INPUT_FORMAT_ERROR,
@@ -331,6 +346,8 @@ def _adaptive_reasoning_envelope(
 def prepare_response_format(
     config: Any,
     reasoning_format: Optional[ReasoningFormat] = None,
+    *,
+    skip_reasoning_envelope: bool = False,
 ) -> Optional[GrammarConstraint]:
     """Compile and install the engine constraint at request entry."""
 
@@ -342,7 +359,11 @@ def prepare_response_format(
         restore_final_constraint(config, final_constraint)
         return final_constraint
 
-    plan = ResponseFormatPlan.compile(config, reasoning_format=reasoning_format)
+    plan = ResponseFormatPlan.compile(
+        config,
+        reasoning_format=reasoning_format,
+        skip_reasoning_envelope=skip_reasoning_envelope,
+    )
     plan.apply_to_config(config)
     if _uses_reasoning_envelope(config):
         config._reasoning_envelope_applied = True

@@ -1,5 +1,10 @@
 package org.flexlb.dao.pv;
 
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.SpanContext;
+import io.opentelemetry.api.trace.TraceFlags;
+import io.opentelemetry.api.trace.TraceState;
+import io.opentelemetry.context.Context;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.loadbalance.Request;
 import org.flexlb.dao.loadbalance.Response;
@@ -7,6 +12,8 @@ import org.flexlb.dao.route.RequestPhase;
 import org.flexlb.dao.route.RoleType;
 import org.flexlb.util.JsonUtils;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.Map;
@@ -21,6 +28,31 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Checks request log data construction and serialized fields.
  */
 class PvLogDataTest {
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void correlatesPvWithSavedTraceWithoutAnActiveSpan(boolean sampled) throws Exception {
+        BalanceContext context = new BalanceContext();
+        SpanContext span =
+                SpanContext.create(
+                        "11111111111111111111111111111111",
+                        "2222222222222222",
+                        sampled ? TraceFlags.getSampled() : TraceFlags.getDefault(),
+                        TraceState.getDefault());
+        context.setTraceContext(Context.root().with(Span.wrap(span)));
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        try (var ignored = Context.root().makeCurrent()) {
+            var json = mapper.readTree(JsonUtils.toStringOrEmpty(new PvLogData(context)));
+            assertEquals(span.getTraceId(), json.path("traceId").asText());
+            assertEquals(span.getSpanId(), json.path("spanId").asText());
+            assertEquals(sampled, json.get("traceSampled").asBoolean());
+        }
+        context.setTraceContext(Context.root());
+        var untraced = mapper.readTree(JsonUtils.toStringOrEmpty(new PvLogData(context)));
+        assertFalse(untraced.has("traceId"));
+        assertFalse(untraced.has("spanId"));
+        assertFalse(untraced.has("traceSampled"));
+    }
 
     @Test
     void keepsCacheSelectionWhenSelectedCandidateHasNoEndpoint() {
@@ -82,6 +114,27 @@ class PvLogDataTest {
         var knownMiss = mapper.readTree(JsonUtils.toStringOrEmpty(new PvLogData(context)));
         assertTrue(knownMiss.has("encoderCacheHitLen"));
         assertEquals(0L, knownMiss.path("encoderCacheHitLen").asLong());
+    }
+
+    @Test
+    void includesExpectedMaxTtlAndRequestReadyTimeOnlyWhenPositive() throws Exception {
+        BalanceContext context = new BalanceContext();
+        Request request = new Request();
+        request.setRequestId("ttl-pv");
+        context.setRequest(request);
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+
+        var omitted = mapper.readTree(JsonUtils.toStringOrEmpty(new PvLogData(context)));
+        assertFalse(omitted.has("expectedMaxTtlMs"));
+        assertFalse(omitted.has("requestReadyTimeMs"));
+
+        request.setExpectedMaxTtlMs(15_000L);
+        request.setRequestReadyTimeMs(1_700_000_000_000L);
+        var present = mapper.readTree(JsonUtils.toStringOrEmpty(new PvLogData(context)));
+        assertTrue(present.has("expectedMaxTtlMs"));
+        assertTrue(present.has("requestReadyTimeMs"));
+        assertEquals(15_000L, present.path("expectedMaxTtlMs").asLong());
+        assertEquals(1_700_000_000_000L, present.path("requestReadyTimeMs").asLong());
     }
 
     @Test
@@ -464,5 +517,24 @@ class PvLogDataTest {
                 () -> context.recordSelectionReason(RoleType.PREFILL, null));
         assertEquals(
                 "BEST_ONLY", new PvLogData(context).getSelectionReasons().get(RoleType.PREFILL));
+    }
+
+    @Test
+    void includesVitRouteOnlyOnlyWhenTrue() throws Exception {
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        Request pdRequest = new Request();
+        pdRequest.setRequestId("pd-req");
+        BalanceContext pdContext = new BalanceContext();
+        pdContext.setRequest(pdRequest);
+        var pdJson = mapper.readTree(JsonUtils.toStringOrEmpty(new PvLogData(pdContext)));
+        assertFalse(pdJson.has("vitRouteOnly"));
+
+        Request vitRequest = new Request();
+        vitRequest.setRequestId("vit-req");
+        vitRequest.setVitRouteOnly(true);
+        BalanceContext vitContext = new BalanceContext();
+        vitContext.setRequest(vitRequest);
+        var vitJson = mapper.readTree(JsonUtils.toStringOrEmpty(new PvLogData(vitContext)));
+        assertTrue(vitJson.get("vitRouteOnly").asBoolean());
     }
 }

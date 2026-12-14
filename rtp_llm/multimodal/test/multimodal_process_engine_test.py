@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import functools
 import io
 import json
 import os
@@ -66,14 +67,17 @@ from rtp_llm.ops import MMPreprocessConfig, MultimodalInput
 from rtp_llm.utils.base_model_datatypes import MMUrlType
 
 
+@functools.lru_cache(maxsize=1)
+def _cached_qwen2_vl_image_processor() -> Qwen2VLImageProcessor:
+    return Qwen2VLImageProcessor.from_pretrained(
+        "./rtp_llm/multimodal/test/testdata/qwen2_vl/"
+    )
+
+
 class FakeMultiModalEmbeddingInterface(Qwen2_VLImageEmbedding):
     def __init__(self, config: ModelConfig = ModelConfig()):
         self.data_type = config.compute_dtype
-        self.image_processor: Qwen2VLImageProcessor = (
-            Qwen2VLImageProcessor.from_pretrained(
-                "./rtp_llm/multimodal/test/testdata/qwen2_vl/"
-            )
-        )
+        self.image_processor: Qwen2VLImageProcessor = _cached_qwen2_vl_image_processor()
         self.spatial_merge_size = 2
 
     @torch.inference_mode()
@@ -114,7 +118,7 @@ class FakeMultiModalEmbeddingInterfaceSlow(FakeMultiModalEmbeddingInterface):
     def preprocess_input(
         mm_inputs: List[MultimodalInput], vit_config: VitConfig, **kwargs
     ):
-        time.sleep(5)
+        time.sleep(0.5)
         return mm_inputs, kwargs
 
     def get_preprocess_params(self):
@@ -183,6 +187,8 @@ class MMProcessEngineTest(TestCase):
         vit_config = VitConfig()
         # Construct one lightweight engine per running test. Direct VitConfig
         # construction does not apply the Bazel test's cache environment vars.
+        vit_config.use_local_preprocess = True
+        vit_config.disable_access_log = True
         vit_config.mm_cache_gpu_max_bytes = 0
         vit_config.mm_cache_cpu_max_bytes = 0
         vit_config.mm_hash_key_cache_max_bytes = 0
@@ -301,6 +307,7 @@ class MMProcessEngineTest(TestCase):
         model = FakeModel(FakeEmbeddingLengthInterface())
         vit_config = VitConfig()
         vit_config.use_local_preprocess = True
+        vit_config.disable_access_log = True
         vit_config.gpu_batch_wait_ms = 100
         vit_config.mm_cache_item_num = 0
         vit_config.mm_cache_cpu_max_bytes = 0
@@ -341,6 +348,8 @@ class MMProcessEngineTest(TestCase):
     def test_timeout(self):
         model = FakeModel(FakeMultiModalEmbeddingInterfaceSlow())
         vit_config = VitConfig()
+        vit_config.mm_preprocess_max_workers = 1
+        vit_config.disable_access_log = True
         vit_config.mm_cache_item_num = 0
         vit_config.mm_cache_cpu_max_bytes = 0
         vit_config.mm_cache_gpu_max_bytes = 0
@@ -350,20 +359,24 @@ class MMProcessEngineTest(TestCase):
             vit_config,
             ProfilingDebugLoggingConfig(),
         )
-        with self.assertRaises(TimeoutError):
-            engine.mm_embedding_cpp(
-                ["./rtp_llm/multimodal/test/testdata/qwen2_vl/1.jpg"],
-                [MMUrlType.IMAGE],
-                [torch.empty(0)],
-                [
-                    [-1, -1, -1, -1, -1, -1, -1, [], 1],
-                ],
-            )
-        engine.stop()
+        try:
+            with self.assertRaises(TimeoutError):
+                engine.mm_embedding_cpp(
+                    ["./rtp_llm/multimodal/test/testdata/qwen2_vl/1.jpg"],
+                    [MMUrlType.IMAGE],
+                    [torch.empty(0)],
+                    [
+                        [-1, -1, -1, -1, -1, -1, -1, [], 1],
+                    ],
+                )
+        finally:
+            engine.stop()
 
     def test_preprocess(self):
         model = FakeModel(FakeMultiModalEmbeddingInterfacePreprocessException())
         vit_config = VitConfig()
+        vit_config.mm_preprocess_max_workers = 1
+        vit_config.disable_access_log = True
         vit_config.mm_cache_item_num = 0
         vit_config.mm_cache_cpu_max_bytes = 0
         vit_config.mm_cache_gpu_max_bytes = 0
@@ -384,12 +397,15 @@ class MMProcessEngineTest(TestCase):
             )
         except PreprcoesException as e:
             self.assertEqual(str(e), "{'test': 'hello'}")
+        finally:
+            mm_process_engine.stop()
 
     @patch("rtp_llm.multimodal.mm_process_engine.kmonitor.report")
     def test_error_qps_is_reported_for_preprocess_failure(self, report):
         model = FakeModel(FakeMultiModalEmbeddingInterfacePreprocessException())
         vit_config = VitConfig()
         vit_config.use_local_preprocess = True
+        vit_config.disable_access_log = True
         vit_config.mm_cache_item_num = 0
         vit_config.mm_cache_cpu_max_bytes = 0
         vit_config.mm_cache_gpu_max_bytes = 0
@@ -422,6 +438,7 @@ class MMProcessEngineTest(TestCase):
         model = FakeModel(FakeMultiModalEmbeddingInterface())
         vit_config = VitConfig()
         vit_config.use_local_preprocess = True
+        vit_config.disable_access_log = True
         vit_config.mm_cache_item_num = 0
         vit_config.mm_cache_cpu_max_bytes = 0
         vit_config.mm_cache_gpu_max_bytes = 0
@@ -490,6 +507,7 @@ class MMProcessEngineTest(TestCase):
         model = FakeModel(FakeMultiModalEmbeddingInterfaceSlowEmbedding())
         vit_config = VitConfig()
         vit_config.use_local_preprocess = True  # fast preprocess; isolate embedding
+        vit_config.disable_access_log = True
         vit_config.mm_cache_item_num = 0  # no cache hit to short-circuit the forward
         engine = MMProcessEngine(
             model.mm_part,
@@ -513,6 +531,7 @@ class MMProcessEngineTest(TestCase):
         model = FakeModel(FakeMultiModalEmbeddingInterfaceBadCount())
         vit_config = VitConfig()
         vit_config.use_local_preprocess = True  # local preprocess, serial scheduler
+        vit_config.disable_access_log = True
         engine = MMProcessEngine(
             model.mm_part,
             model.model_config,
@@ -555,6 +574,8 @@ class MMProcessEngineTest(TestCase):
         """Pool rebuilds after worker process crash and subsequent requests succeed."""
         model = FakeModel(FakeMultiModalEmbeddingInterfaceProcessCrash())
         vit_config = VitConfig()
+        vit_config.mm_preprocess_max_workers = 1
+        vit_config.disable_access_log = True
         vit_config.mm_cache_item_num = 0
         vit_config.mm_cache_cpu_max_bytes = 0
         vit_config.mm_cache_gpu_max_bytes = 0
@@ -597,7 +618,8 @@ class MMProcessEngineTest(TestCase):
 
         model = FakeModel(FakeMultiModalEmbeddingInterfaceSlow())
         vit_config = VitConfig()
-        vit_config.mm_preprocess_max_workers = 2
+        vit_config.mm_preprocess_max_workers = 1
+        vit_config.disable_access_log = True
         vit_config.mm_cache_item_num = 0
         vit_config.mm_cache_cpu_max_bytes = 0
         vit_config.mm_cache_gpu_max_bytes = 0
@@ -688,6 +710,7 @@ class MMProcessEngineGpuBatchTest(TestCase):
         vit_config.gpu_max_batch_size = 8
         # Local preprocess keeps the test in-process and deterministic.
         vit_config.use_local_preprocess = True
+        vit_config.disable_access_log = True
         # Cache off by default; the cache test opts in explicitly.
         vit_config.mm_cache_item_num = 0
         vit_config.mm_cache_cpu_max_bytes = 0
@@ -717,24 +740,36 @@ class MMProcessEngineGpuBatchTest(TestCase):
             MMWorkEstimate,
         )
 
+        inflight_during_preparation = []
+        inflight_during_forward = []
+
         class TypedPart(FakeBatchMMPart):
             def validate_prepared_images(self, images):
                 return images
 
             def estimate_work(self, data, mm_type=None):
+                inflight_during_preparation.append(engine.get_inflight_input_count())
                 return MMWorkEstimate(input_patches=2)
 
             def get_batch_work_budget(self, max_batch_media):
                 return MMWorkEstimate(input_patches=3)
 
             def embedding(self, data, **kwargs):
+                inflight_during_forward.append(engine.get_inflight_input_count())
                 value = torch.tensor([[float(data[0])]])
                 return value, value.clone(), value.flatten()
 
         engine, part = self._make_engine(part=TypedPart())
+        with patch.object(part, "estimate_work", side_effect=RuntimeError("bad input")):
+            with self.assertRaisesRegex(RuntimeError, "bad input"):
+                engine.submit_v41([7, 3])
+        self.assertEqual(engine.get_inflight_input_count(), 0)
+
         result = engine.submit_v41([7, 3])
         self.assertEqual([value.item() for value in result.embeddings], [7, 3])
         self.assertEqual(part.batch_sizes, [1, 1])
+        self.assertEqual(inflight_during_preparation, [2, 2])
+        self.assertEqual(inflight_during_forward, [2, 2])
 
     def test_gpu_batch_order_and_outputs(self):
         """Single multi-image request: emb/pos/extra preserve input order."""
@@ -1517,6 +1552,7 @@ class AsyncSubmitGetEmbeddingTest(TestCase):
         model = FakeModel(mm_part or FakeMultiModalEmbeddingInterface())
         vit_config = VitConfig()
         vit_config.use_local_preprocess = True
+        vit_config.disable_access_log = True
         # These fake embeddings are CPU tensors; do not reserve production GPU pools.
         vit_config.mm_cache_gpu_max_bytes = 0
         vit_config.mm_cache_cpu_max_bytes = 1024 * 1024
@@ -2209,6 +2245,7 @@ class MMProcessEngineGreenNetTest(TestCase):
         model = FakeModel(mm_part or FakeMultiModalEmbeddingInterface())
         vit_config = VitConfig()
         vit_config.use_local_preprocess = True
+        vit_config.disable_access_log = True
         # These fake embeddings are CPU tensors; do not reserve production GPU pools.
         vit_config.mm_cache_gpu_max_bytes = 0
         vit_config.mm_cache_cpu_max_bytes = 1024 * 1024
@@ -2243,6 +2280,7 @@ class MMProcessEngineGreenNetTest(TestCase):
         engine = self._make_engine()
         provider = _StubGreenNetProvider(GreenNetVerdict(passed=True, code=1))
         engine._greennet_provider = provider
+        engine.vit_config.disable_access_log = False
         engine._access_logger = MagicMock(spec=MMAccessLogger)
         request_id = 987654321
 

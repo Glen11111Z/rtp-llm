@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2019-2024, NVIDIA CORPORATION.  All rights reserved.
  * Copyright (c) 2021, NAVER Corp.  Authored by CLOVA.
+ * Copyright contributors to the vLLM project.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,6 +22,7 @@
 #include "no_aux_tc_kernels.h"
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
+#include <limits>
 
 namespace cg = cooperative_groups;
 
@@ -195,7 +197,7 @@ public:
 
         for (int i = 0; i < max_arr_len_; ++i) {
             val_arr_[i] = dummy_;
-            idx_arr_[i] = 0;
+            idx_arr_[i] = std::numeric_limits<idxT>::max();
         }
     }
 
@@ -256,7 +258,10 @@ template<int capacity, bool greater, typename T, typename idxT, bool is_stable>
 class WarpSelect: public WarpSort<capacity, greater, T, idxT, is_stable> {
 public:
     __device__ WarpSelect(idxT k, T dummy):
-        WarpSort<capacity, greater, T, idxT, is_stable>(k, dummy), k_th_(dummy), k_th_lane_((k - 1) % WARP_SIZE) {
+        WarpSort<capacity, greater, T, idxT, is_stable>(k, dummy),
+        k_th_(dummy),
+        k_th_idx_(std::numeric_limits<idxT>::max()),
+        k_th_lane_((k - 1) % WARP_SIZE) {
 
         extern __shared__ char smem_buf[];  // extern __shared__ T smem_buf[];
 
@@ -313,7 +318,7 @@ public:
     __device__ void done() {
         if (smem_buf_len_) {
             T    val = (lane_ < smem_buf_len_) ? val_smem_[lane_] : dummy_;
-            idxT idx = (lane_ < smem_buf_len_) ? idx_smem_[lane_] : 0;
+            idxT idx = (lane_ < smem_buf_len_) ? idx_smem_[lane_] : std::numeric_limits<idxT>::max();
             merge_buf_(val, idx);
         }
 
@@ -531,11 +536,11 @@ __global__ void group_idx_and_topk_idx_kernel(T*            scores,
                     && (count_equalto_topkth_group < num_equalto_topkth_group))) {
                 int32_t offset = i_group * num_experts_per_group;
                 for (int32_t i = lane_id; i < align_num_experts_per_group; i += WARP_SIZE) {
-                    T candidates =
-                        (i < num_experts_per_group) && isfinite(cuda_cast<float, T>(scores_with_bias[offset + i])) ?
-                            scores_with_bias[offset + i] :
-                            cuda::std::numeric_limits<T>::lowest();
-                    queue.add(candidates, offset + i);
+                    const bool valid =
+                        (i < num_experts_per_group) && isfinite(cuda_cast<float, T>(scores_with_bias[offset + i]));
+                    const T candidates = valid ? scores_with_bias[offset + i] : cuda_cast<T, float>(-INFINITY);
+                    const int32_t candidate_idx = valid ? (offset + i) : std::numeric_limits<int32_t>::max();
+                    queue.add(candidates, candidate_idx);
                 }
                 if (group_scores[i_group] == topk_group_value) {
                     count_equalto_topkth_group++;
@@ -557,10 +562,16 @@ __global__ void group_idx_and_topk_idx_kernel(T*            scores,
         for (int i = lane_id; i < warp_topk::round_up_to_multiple_of<WARP_SIZE>(topk); i += WARP_SIZE) {
             T value = cuda_cast<T, float>(0.0f);
             if (i < topk) {
-                value = scores[s_topk_idx[i]];
-                if (!isfinite(cuda_cast<float, T>(value))) {
+                const int32_t idx           = s_topk_idx[i];
+                const int32_t total_experts = n_group * num_experts_per_group;
+                if (idx < 0 || idx >= total_experts) {
                     has_non_finite = true;
-                    value          = cuda_cast<T, float>(0.0f);
+                } else {
+                    value = scores[idx];
+                    if (!isfinite(cuda_cast<float, T>(value))) {
+                        has_non_finite = true;
+                        value          = cuda_cast<T, float>(0.0f);
+                    }
                 }
                 s_topk_value[i] = value;
             }
@@ -591,6 +602,121 @@ __global__ void group_idx_and_topk_idx_kernel(T*            scores,
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
     asm volatile("griddepcontrol.launch_dependents;");
 #endif
+}
+
+// Single-group sigmoid router, adapted from vLLM's 896-expert/top-16 tier.
+template<typename IdxT>
+__global__ void fused_sigmoid_topk_kernel(float const* router_logits,
+                                          float const* correction_bias,
+                                          float*       topk_values,
+                                          IdxT*        topk_indices,
+                                          int64_t      num_experts,
+                                          int64_t      topk,
+                                          bool         renormalize,
+                                          float        routed_scaling_factor) {
+    constexpr int32_t kBlockSize         = 256;
+    constexpr int32_t kNumWarps          = kBlockSize / WARP_SIZE;
+    constexpr int32_t kMaxTopK           = 16;
+    constexpr int32_t kMaxExperts        = 896;
+    constexpr int32_t kExpertsPerWarp    = (kMaxExperts + kNumWarps - 1) / kNumWarps;
+    constexpr int32_t kIntermediateCount = kNumWarps * kMaxTopK;
+
+    int32_t const token        = blockIdx.x;
+    int32_t const warp_id      = threadIdx.x / WARP_SIZE;
+    int32_t const lane_id      = threadIdx.x % WARP_SIZE;
+    float const*  token_logits = router_logits + static_cast<int64_t>(token) * num_experts;
+
+    __shared__ float   unbiased_scores[kMaxExperts];
+    __shared__ float   intermediate_scores[kIntermediateCount];
+    __shared__ int32_t intermediate_indices[kIntermediateCount];
+
+    warp_topk::WarpSelect<WARP_SIZE, true, float, int32_t, true> worker_queue(topk, -INFINITY);
+    int32_t const                                                worker_begin = warp_id * kExpertsPerWarp;
+    int32_t const worker_end   = min(worker_begin + kExpertsPerWarp, static_cast<int32_t>(num_experts));
+    int32_t const worker_count = max(0, worker_end - worker_begin);
+    int32_t const aligned_end  = warp_topk::round_up_to_multiple_of<WARP_SIZE>(worker_count) + worker_begin;
+    for (int32_t expert = worker_begin + lane_id; expert < aligned_end; expert += WARP_SIZE) {
+        float unbiased  = 0.0f;
+        float selection = -INFINITY;
+        bool  valid     = false;
+        if (expert < worker_end) {
+            float const logit = token_logits[expert];
+            float const bias  = correction_bias[expert];
+            if (isfinite(logit) && isfinite(bias)) {
+                // Match torch.sigmoid exactly enough to preserve expert ordering at
+                // the top-k boundary; the tanh identity can differ by one FP32 ULP.
+                unbiased  = 1.0f / (1.0f + expf(-logit));
+                selection = unbiased + bias;
+                selection = selection == 0.0f ? 0.0f : selection;
+                valid     = true;
+            }
+            unbiased_scores[expert] = unbiased;
+        }
+        worker_queue.add(selection, valid ? expert : std::numeric_limits<int32_t>::max());
+    }
+    worker_queue.done();
+    worker_queue.dump(intermediate_scores + warp_id * kMaxTopK, intermediate_indices + warp_id * kMaxTopK);
+    if (lane_id >= topk && lane_id < kMaxTopK) {
+        intermediate_scores[warp_id * kMaxTopK + lane_id]  = -INFINITY;
+        intermediate_indices[warp_id * kMaxTopK + lane_id] = std::numeric_limits<int32_t>::max();
+    }
+    __syncthreads();
+
+    warp_topk::WarpSelect<WARP_SIZE, true, float, int32_t, true> merge_queue(topk, -INFINITY);
+    if (warp_id == 0) {
+        for (int32_t candidate = lane_id; candidate < kIntermediateCount; candidate += WARP_SIZE) {
+            merge_queue.add(intermediate_scores[candidate], intermediate_indices[candidate]);
+        }
+    }
+    merge_queue.done();
+    if (warp_id == 0) {
+        merge_queue.dump(intermediate_scores, intermediate_indices);
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        int32_t const raw_expert = lane_id < topk ? intermediate_indices[lane_id] : -1;
+        int32_t const expert     = (raw_expert >= 0 && raw_expert < num_experts) ? raw_expert : 0;
+        float const   unbiased   = lane_id < topk && expert < num_experts ? unbiased_scores[expert] : 0.0f;
+        cg::thread_block                 block = cg::this_thread_block();
+        cg::thread_block_tile<WARP_SIZE> tile  = cg::tiled_partition<WARP_SIZE>(block);
+        float const                      sum   = cg::reduce(tile, unbiased, cg::plus<float>());
+        if (lane_id < topk) {
+            float scale = routed_scaling_factor;
+            if (renormalize) {
+                scale /= sum + 1e-20f;
+            }
+            topk_values[static_cast<int64_t>(token) * topk + lane_id]  = unbiased * scale;
+            topk_indices[static_cast<int64_t>(token) * topk + lane_id] = static_cast<IdxT>(expert);
+        }
+    }
+}
+
+template<typename IdxT>
+void invokeFusedSigmoidTopk(float const*       router_logits,
+                            float const*       correction_bias,
+                            float*             topk_values,
+                            IdxT*              topk_indices,
+                            int64_t const      num_tokens,
+                            int64_t const      num_experts,
+                            int64_t const      topk,
+                            bool               renormalize,
+                            double const       routed_scaling_factor,
+                            cudaStream_t const stream) {
+    if (num_tokens == 0) {
+        return;
+    }
+    // warp_topk::WarpSelect stages values and int32 indices in dynamic shared
+    // memory: 2 * (256 / 32) * 32 * sizeof(int32_t) = 2048 bytes.
+    fused_sigmoid_topk_kernel<IdxT><<<num_tokens, 256, 2048, stream>>>(router_logits,
+                                                                       correction_bias,
+                                                                       topk_values,
+                                                                       topk_indices,
+                                                                       num_experts,
+                                                                       topk,
+                                                                       renormalize,
+                                                                       static_cast<float>(routed_scaling_factor));
+    check_cuda_error();
 }
 
 template<typename T, typename IdxT>
@@ -664,6 +790,10 @@ void invokeNoAuxTc(T*                 scores,
 
 INSTANTIATE_NOAUX_TC(float, int32_t);
 INSTANTIATE_NOAUX_TC(float, int64_t);
+template void invokeFusedSigmoidTopk<int32_t>(
+    float const*, float const*, float*, int32_t*, int64_t, int64_t, int64_t, bool, double, cudaStream_t);
+template void invokeFusedSigmoidTopk<int64_t>(
+    float const*, float const*, float*, int64_t*, int64_t, int64_t, int64_t, bool, double, cudaStream_t);
 // INSTANTIATE_NOAUX_TC(half, int32_t);
 // #ifdef ENABLE_BF16
 // INSTANTIATE_NOAUX_TC(__nv_bfloat16, int32_t);

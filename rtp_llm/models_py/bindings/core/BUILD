@@ -300,6 +300,7 @@ cc_library(
         "//rtp_llm/cpp/models/models_weight:weights_define",
         "//rtp_llm/cpp/cache:cache_group_type",
         "//rtp_llm/cpp/utils:core_utils",
+        "//rtp_llm/cpp/utils:profiling_scope",
         "//rtp_llm/cpp/pybind:th_utils",
         "//rtp_llm/cpp/disaggregate/cache_store:cache_store_interface",
         "//rtp_llm/models_py/bindings/common/kernels:kernels_sampling",
@@ -318,6 +319,9 @@ cc_library(
             "@local_config_rocm//rocm:rocm",
         ],
         "@//:using_cuda": [
+            "//3rdparty/trt_beam_search:trt_beam_search_impl",
+            "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+            "//rtp_llm/models_py/bindings/common/kernels:kernels_cu",
             "//rtp_llm/models_py/bindings/cuda/kernels/sampling:sampling",
             "//rtp_llm/models_py/bindings/cuda/kernels:kernels_speculative_sampling",
             "//rtp_llm/models_py/bindings/cuda/kernels:speculative_sampling_host",
@@ -344,6 +348,7 @@ cc_library(
         ":common_defines",
         ":op_data",
         "//rtp_llm/cpp/utils:debug_utils",
+        "//rtp_llm/cpp/utils:profiling_scope",
         "//rtp_llm/models_py/bindings/common/kernels:kernels_sampling",
         "//rtp_llm/models_py/bindings/common/kernels:vocab_prune_kernels",
     ] + torch_deps() + select({

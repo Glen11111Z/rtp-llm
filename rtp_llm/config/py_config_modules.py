@@ -29,6 +29,7 @@ from rtp_llm.ops import (
     RoleType,
     RuntimeConfig,
     SpeculativeExecutionConfig,
+    SpeculativeType,
     VitSeparation,
 )
 
@@ -42,11 +43,19 @@ WORKER_INFO_PORT_NUM = MIN_WORKER_INFO_PORT_NUM
 DASH_SC_GRPC_SERVER_PORT_OFFSET = 8
 
 
+def active_draft_tokens_per_cycle(spec: SpeculativeExecutionConfig) -> int:
+    return 0 if spec.type == SpeculativeType.NONE else spec.gen_num_per_cycle
+
+
 class ServerConfig:
     """Port layout: base = start_port + rank_id * worker_info_port_num."""
 
     def __init__(self):
         self.enable_scr: bool = False
+        self.prefill_stall_thresholds: str = ""
+        self.prefill_core_dir: str = "/tmp/rtp_llm_prefill_cores"
+        self.prefill_core_timeout_s: float = 10.0
+        self.prefill_gpu_core: bool = False
         self.frontend_metrics_enable = False
         self.frontend_server_count = 4
         self.vit_server_count = 1
@@ -310,6 +319,15 @@ class ResidentWeightsConfig:
         )
 
 
+@dataclass(slots=True)
+class CkptCacheConfig:
+    """Host-RAM sealed memfd checkpoint shard cache configuration."""
+
+    socket: str = "rtp_llm_ckpt_cache"
+    enable = property(lambda self: bool(self.socket))
+    to_string = lambda self: f"socket: {self.socket}"
+
+
 class LoadConfig:
     def __init__(self):
         self.fastsafetensors_config_json: Optional[str] = None
@@ -318,9 +336,11 @@ class LoadConfig:
         self.force_cpu_load_weights: bool = False
         self.loader_recycle_handles: bool = True
         self.moe_pure_tp_preshard: bool = False
+        self.repeat_layer_weights: bool = False
         self.loader_drop_page_cache: bool = True
         self.loader_drop_page_cache_threshold_mb: int = 2048
         self.resident_weights_config: ResidentWeightsConfig = ResidentWeightsConfig()
+        self.ckpt_cache_config: CkptCacheConfig = CkptCacheConfig()
 
     def to_string(self):
         return (
@@ -328,12 +348,14 @@ class LoadConfig:
             f"force_cpu_load_weights: {self.force_cpu_load_weights}\n"
             f"loader_recycle_handles: {self.loader_recycle_handles}\n"
             f"moe_pure_tp_preshard: {self.moe_pure_tp_preshard}\n"
+            f"repeat_layer_weights: {self.repeat_layer_weights}\n"
             f"loader_drop_page_cache: {self.loader_drop_page_cache}\n"
             f"loader_drop_page_cache_threshold_mb: "
             f"{self.loader_drop_page_cache_threshold_mb}\n"
             f"resident_weights_mode: {self.resident_weights_config.mode}\n"
             f"resident_weights_verify: {self.resident_weights_config.verify}\n"
-            f"resident_weights_role: {self.resident_weights_config.role}"
+            f"resident_weights_role: {self.resident_weights_config.role}\n"
+            f"ckpt_cache_socket: {self.ckpt_cache_config.socket}"
         )
 
 
@@ -768,12 +790,14 @@ class MasterConfig:
 
 class JITConfig:
     def __init__(self):
+        self.local_jit_dir: str = ""
         self.remote_jit_dir: str = ""
         self.jit_cache_setup_timeout_s: int = 180
         self.manage_jit_cache: bool = True
 
     def to_string(self):
         return (
+            f"local_jit_dir: {self.local_jit_dir}\n"
             f"remote_jit_dir: {self.remote_jit_dir}\n"
             f"jit_cache_setup_timeout_s: {self.jit_cache_setup_timeout_s}\n"
             f"manage_jit_cache: {self.manage_jit_cache}"
@@ -845,15 +869,20 @@ class DeepEPConfig:
         )
 
 
+GRAMMAR_ADMISSION_DEFAULT_POOL_SIZE = 1
+GRAMMAR_ADMISSION_DEFAULT_CACHE_BYTES = 1 << 30
+GRAMMAR_ADMISSION_MEMORY_HEADROOM_MB = 10 * 1024
+
+
 @dataclass(slots=True)
 class GrammarAdmissionConfig:
     """Dash-SC admission sandbox policy, separate from engine grammar settings."""
 
     queue_timeout_s: float = 30.0
     compile_timeout_s: float = 30.0
-    sandbox_pool_size: int = 0
-    sandbox_process_memory_limit_mb: int = 1024
-    compiler_cache_bytes: int = 1024 * 1024 * 1024
+    sandbox_pool_size: int = GRAMMAR_ADMISSION_DEFAULT_POOL_SIZE
+    sandbox_process_memory_limit_mb: int = GRAMMAR_ADMISSION_MEMORY_HEADROOM_MB
+    compiler_cache_bytes: int = GRAMMAR_ADMISSION_DEFAULT_CACHE_BYTES
     result_cache_max_entries: int = 2048
 
     def to_string(self):
@@ -1004,4 +1033,26 @@ def resolve_max_generate_batch_size(py_env_configs: PyEnvConfigs) -> int:
                 f"{py_env_configs.max_generate_batch_size_override}"
             )
         cap = py_env_configs.max_generate_batch_size_override
+    spec = py_env_configs.sp_config
+    if (
+        spec.type == SpeculativeType.DSPARK
+        and spec.sp_dspark_confidence_mode == "bounded"
+        and spec.sp_dspark_verify_budget_mode == "fixed"
+        and spec.sp_dspark_verify_mode == "packed"
+        and 0 < spec.sp_dspark_verify_budget < spec.gen_num_per_cycle
+        and not float(spec.sp_dspark_verify_budget).is_integer()
+        and py_env_configs.role_config.role_type == RoleType.DECODE
+        and py_env_configs.py_hw_kernel_config.enable_cuda_graph
+    ):
+        # Use the same cap for the Python model, DeepEP and scheduler before
+        # allocating any of their buffers. Each admitted batch needs a graph.
+        cap = min(cap, py_env_configs.concurrency_config.concurrency_limit)
+        buckets = py_env_configs.py_hw_kernel_config.decode_capture_batch_sizes
+        if buckets:
+            max_bucket = max(buckets)
+            if min(buckets) <= 0 or max_bucket > cap:
+                raise ValueError(
+                    f"Fractional DSpARK decode capture buckets must be in [1, {cap}]"
+                )
+            cap = max_bucket
     return cap

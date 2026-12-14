@@ -1,5 +1,5 @@
 import logging
-from typing import Callable, Dict, List, Optional, Union
+from typing import Callable, Dict, List, Optional, Sequence, Union
 
 from rtp_llm.config.cuda_graph import (
     CudaGraphSelectionMode,
@@ -10,6 +10,7 @@ from rtp_llm.model_loader.model_weight_info import ModelWeights
 from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import (
     FMHAImplBase,
     MlaImplBase,
+    get_mtp_attention_capabilities,
 )
 from rtp_llm.ops import AttentionConfigs, FMHAConfig, ParallelismConfig, RopeStyle
 from rtp_llm.ops.compute_ops import PyAttentionInputs
@@ -100,7 +101,11 @@ def get_mla_impl(
     max_seq_len: int = 0,
     parallelism_config: Optional[ParallelismConfig] = None,
     cuda_graph_selection_mode: Optional[Union[str, CudaGraphSelectionMode]] = None,
+    *,
+    implementations: Optional[Sequence[type[MlaImplBase]]] = None,
+    implementation_kwargs: Optional[dict] = None,
 ) -> MlaImplBase:
+    """Select registered or model-scoped MLA implementations using one contract."""
 
     selection_mode = _normalize_cuda_graph_selection_mode(
         is_cuda_graph, cuda_graph_selection_mode
@@ -119,11 +124,13 @@ def get_mla_impl(
     # Dense MLA keeps the prefill impl for these prefill-shaped inputs.
     use_decode_mla = (is_target_verify or is_draft_extend) and attn_configs.is_sparse
 
-    mla_impls = (
-        PREFILL_MLA_IMPS
-        if (attn_inputs.is_prefill and not use_decode_mla)
-        else DECODE_MLA_IMPS
-    )
+    mla_impls = implementations
+    if mla_impls is None:
+        mla_impls = (
+            PREFILL_MLA_IMPS
+            if (attn_inputs.is_prefill and not use_decode_mla)
+            else DECODE_MLA_IMPS
+        )
     allow_cuda_graph_prefill_absorb = False
     if is_cuda_graph and attn_inputs.is_prefill and not use_decode_mla:
         try:
@@ -156,8 +163,11 @@ def get_mla_impl(
             # The layout and prefix lengths do not depend on the backend. In
             # particular, do the device-to-host max() read only once.
             cos_sin_cache = weight.get_global_weight_or_none(W.rope_cos_sin_cache)
+            # TODO: support fast path for cp prefill
             use_fast_path = bool(
-                attn_inputs.is_prefill
+                implementations is None
+                and attn_inputs.is_prefill
+                and not is_cuda_graph
                 and not use_decode_mla
                 and not (
                     parallelism_config
@@ -193,6 +203,7 @@ def get_mla_impl(
             max_seq_len=max_seq_len,
             is_cuda_graph=is_cuda_graph,
             parallelism_config=parallelism_config,
+            **(implementation_kwargs or {}),
         )
         if selection_mode == CudaGraphSelectionMode.GENERATION_PREFILL_GRAPH:
             if not _matches_cuda_graph_selection_mode(instance, selection_mode):
@@ -490,6 +501,12 @@ class AttnImplFactory(object):
             enable_workspace = getattr(instance, "enable_glm53_prefill_workspace", None)
             if enable_workspace is not None:
                 enable_workspace()
+        if is_cuda_graph:
+            capabilities = get_mtp_attention_capabilities(instance)
+            if capabilities is not None and attn_inputs.is_target_verify:
+                attn_inputs.requires_uniform_verify_lengths = (
+                    capabilities.requires_uniform_verify_lengths
+                )
         logging.debug(f"get fmha impl: {type(instance).__name__}")
         return instance
 

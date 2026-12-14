@@ -220,6 +220,7 @@ public:
     // continues to return the existing per-beam representation to other consumers.
     std::shared_ptr<const BatchedGenerateOutput> batched_output;
     bool                                         frontend_metric_only = false;
+    int64_t                                      decode_first_token_enqueued_us = 0;
     // Internal queue boundary, never serialized or exposed in public AuxInfo.
     bool                                     frontend_metrics_terminal = false;
     std::vector<std::pair<uint64_t, double>> frontend_sp_tpot_samples;

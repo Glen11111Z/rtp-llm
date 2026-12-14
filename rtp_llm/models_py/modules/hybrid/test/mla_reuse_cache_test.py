@@ -1,3 +1,4 @@
+import functools
 import itertools
 import math
 import os
@@ -52,6 +53,7 @@ def generate_kv_from_cache(ckv, kpe, kv_len, batch_size, num_heads):
     return k, v
 
 
+@functools.lru_cache(maxsize=1)
 def create_cos_sin_cache():
     rotary_emb = DeepseekV3YarnRotaryEmbedding(
         64,
@@ -93,8 +95,8 @@ class MLATest(TestCase):
     ):
 
         input_lengths = [num_tokens]
-        mock_page_num = 2048
         page_num = math.ceil((reuse_len + num_tokens + page_size - 1) / page_size)
+        mock_page_num = max(page_num + 2, 64)
         block_list = [i for i in range(1, page_num + 1)]
         # print(f"block_list: {block_list}")
         kvcache_block_id = torch.tensor(
@@ -405,11 +407,11 @@ class MLATest(TestCase):
     @staticmethod
     def _written_mask(shape, segments, block_size):
         """Mask of the cache slots touched by (blocks, start, end) segments."""
-        mask = torch.zeros(shape, dtype=torch.bool, device=device)
+        mask = torch.zeros(shape, dtype=torch.bool, device="cpu")
         for blocks, start, end in segments:
             for pos in range(start, end):
                 mask[blocks[pos // block_size], pos % block_size] = True
-        return mask
+        return mask.to(device)
 
     def _assert_cache_isolation(self, cache, before, reference_cache, written):
         # Slots outside the chunk must stay untouched; written slots must match

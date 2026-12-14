@@ -61,6 +61,20 @@ public class Request {
     @JsonProperty("request_time_ms")
     private long requestTimeMs;
 
+    /**
+     * Upstream expected max TTL in milliseconds (from x-dashscope-inner-expected-max-ttl);
+     * non-positive means unset.
+     */
+    @JsonProperty("expected_max_ttl_ms")
+    private long expectedMaxTtlMs;
+
+    /**
+     * Upstream gateway receive timestamp in Unix epoch milliseconds (from
+     * x-dashscope-inner-requestreadytime); non-positive means unset.
+     */
+    @JsonProperty("request_ready_time_ms")
+    private long requestReadyTimeMs;
+
     @JsonProperty("api_key")
     @JsonAlias({"apikey", "apiKey"})
     @ToString.Exclude

@@ -13,7 +13,17 @@ exports_files([
     "requirements_torch_ppu.txt",
     "requirements_lock_rocm.txt",
     "requirements_rocm.txt",
+    "tools/check_requirements_no_url.py",
 ])
+
+filegroup(
+    name = "requirements_policy_data",
+    srcs = glob([
+        "requirements*.txt",
+        "requirements*.in",
+    ]) + ["http.bzl"],
+    visibility = ["//visibility:public"],
+)
 
 # Closed-model seam: the @internal_impls stub swaps under the closed override.
 py_package(
@@ -129,6 +139,26 @@ sh_test(
         "@arch_config//:arch_select.bzl",
         "@rtp_llm//rtp_llm:BUILD",
     ],
+)
+
+py_test(
+    name = "requirements_policy_test",
+    srcs = ["tools/check_requirements_no_url.py"],
+    main = "tools/check_requirements_no_url.py",
+    args = [
+        "--deps-marker",
+        "$(rlocationpath requirements_base.txt)",
+        "--arch-select-rloc",
+        "$(rlocationpath @arch_config//:arch_select.bzl)",
+    ],
+    data = glob([
+        "requirements*.txt",
+        "requirements*.in",
+    ]) + [
+        "http.bzl",
+        "@arch_config//:arch_select.bzl",
+    ],
+    tags = ["cpu"],
 )
 
 compile_pip_requirements(

@@ -7,6 +7,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
 #include <algorithm>
 #include <numeric>
+#include <set>
 #include <limits>
 #include <stdexcept>
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/CrcCopyExecutor.h"
@@ -36,41 +37,42 @@ std::shared_ptr<TransferAsyncContext> invalidTransferContext(const TransferTask&
 }
 
 TransferWorkLoop::StagingPools makeLoadStaging(const std::vector<GroupSetPtr>& groups,
-                                               const DiskLoadStagingBlockCounts& counts,
-                                               size_t worker_count,
                                                size_t worker_index,
                                                size_t batch_limit,
                                                bool enabled,
                                                int64_t world_rank) {
-    TransferWorkLoop::StagingPools pools{};
+    TransferWorkLoop::StagingPools staging_pools{};
     if (!enabled)
-        return pools;
-    std::map<CacheGroupType, size_t> strides;
+        return staging_pools;
+    std::set<const DiskBlockPool*> disk_pools;
     for (const auto& group : groups) {
         if (!group || !group->diskPool() || group->devicePools().empty()
-            || (!group->crcEnabled() && !isPlainDeviceTransferGroup(*group)))
+            || (!group->usesCopyWorkspace() && !isPlainDeviceTransferGroup(*group)))
             continue;
-        const auto required = std::max(group->storageBytes(), group->diskPool()->strideBytes());
+        disk_pools.insert(group->diskPool().get());
+    }
+    for (const auto* disk_pool : disk_pools) {
         constexpr size_t alignment = HostStagingBlockPool::kAlignment;
+        const size_t     required  = disk_pool->strideBytes();
         if (required > std::numeric_limits<size_t>::max() - (alignment - 1))
             throw std::overflow_error("async disk staging stride overflow");
-        auto& stride = strides[group->groupType()];
-        stride = std::max(stride, ((required + alignment - 1) / alignment) * alignment);
+        const size_t stride = (required + alignment - 1) / alignment * alignment;
+        // One full batch can read from disk while the previous batch still owns its H2D buffers.
+        if (batch_limit > std::numeric_limits<size_t>::max() / 2)
+            throw std::overflow_error("async disk staging capacity overflow");
+        const size_t capacity = 2 * batch_limit;
+        auto staging_pool = std::make_shared<HostStagingBlockPool>(capacity, stride);
+        RTP_LLM_LOG_INFO(
+            "async disk load staging: rank=%ld worker=%zu disk_pool=%s blocks=%zu stride=%zu backing_bytes=%zu",
+            world_rank,
+            worker_index,
+            disk_pool->poolName().c_str(),
+            capacity,
+            stride,
+            staging_pool->backingBytes());
+        staging_pools.emplace(disk_pool, std::move(staging_pool));
     }
-    for (const auto& [type, stride] : strides) {
-        const size_t blocks = counts.forType(type);
-        const size_t capacity = blocks / worker_count + (worker_index < blocks % worker_count ? 1 : 0);
-        if (capacity < batch_limit) {
-            RTP_LLM_LOG_ERROR("async staging pool too small: rank=%ld worker=%zu class=%s capacity=%zu batch_limit=%zu",
-                              world_rank, worker_index, metricCacheGroupTypeName(type), capacity, batch_limit);
-            throw std::invalid_argument("async staging pool capacity must be >= max_descriptors_per_batch");
-        }
-        auto pool = std::make_shared<HostStagingBlockPool>(capacity, stride);
-        RTP_LLM_LOG_INFO("async disk load staging: rank=%ld worker=%zu class=%s blocks=%zu stride=%zu backing_bytes=%zu",
-                         world_rank, worker_index, metricCacheGroupTypeName(type), capacity, stride, pool->backingBytes());
-        pools.emplace(type, std::move(pool));
-    }
-    return pools;
+    return staging_pools;
 }
 
 bool validDescriptor(const TransferDescriptor& descriptor, const GroupSet& group) {
@@ -98,7 +100,6 @@ bool validDescriptor(const TransferDescriptor& descriptor, const GroupSet& group
 
 PerRankBlockTransferEngine::PerRankBlockTransferEngine(std::vector<GroupSetPtr> group_sets,
                                                        bool                     enable_disk_cache,
-                                                       DiskLoadStagingBlockCounts staging_block_counts,
                                                        size_t                   max_descriptors_per_batch,
                                                        size_t                   transfer_worker_count,
                                                        size_t                   transfer_queue_max_size,
@@ -125,7 +126,7 @@ PerRankBlockTransferEngine::PerRankBlockTransferEngine(std::vector<GroupSetPtr> 
 
     std::vector<GroupSetPtr> crc_groups;
     for (const auto& group : group_sets_) {
-        if (group && group->crcEnabled() && !group->devicePools().empty()
+        if (group && group->usesCopyWorkspace() && !group->devicePools().empty()
             && (group->hostPool() || (enable_disk_cache && group->diskPool())))
             crc_groups.push_back(group);
     }
@@ -160,7 +161,7 @@ PerRankBlockTransferEngine::PerRankBlockTransferEngine(std::vector<GroupSetPtr> 
     for (size_t worker = 0; worker < transfer_worker_count; ++worker) {
         const auto queue_capacity = transfer_queue_max_size / transfer_worker_count
                                     + (worker < transfer_queue_max_size % transfer_worker_count ? 1 : 0);
-        auto staging = makeLoadStaging(group_sets_, staging_block_counts, transfer_worker_count, worker,
+        auto staging = makeLoadStaging(group_sets_, worker,
                                        max_descriptors_per_batch_, enable_disk_cache, world_rank);
         load_loops_.push_back(std::make_unique<TransferWorkLoop>(group_sets_,
                                                                  make_crc(CrcCopyDirection::LOAD),
@@ -352,7 +353,7 @@ std::shared_ptr<TransferAsyncContext> PerRankBlockTransferEngine::executeBatch(T
     }
     if ((source == Tier::DISK || target == Tier::DISK) && !enable_disk_cache_)
         return invalidTransferContext(task);
-    if ((source == Tier::DEVICE || target == Tier::DEVICE) && !group_set->crcEnabled()
+    if ((source == Tier::DEVICE || target == Tier::DEVICE) && !group_set->usesCopyWorkspace()
         && !isPlainDeviceTransferGroup(*group_set))
         return invalidTransferContext(task);
     auto&      loops  = isLoadTransfer(source, target) ? load_loops_ : evict_loops_;

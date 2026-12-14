@@ -22,6 +22,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import org.flexlb.balance.endpoint.DecodeEndpoint.PreemptionDecision;
+
 
 /**
  * Executes one Engine-Cancel preemption transaction.
@@ -77,136 +79,8 @@ public final class DecodePreemptionCoordinator {
                         "return_" + begin.name().toLowerCase()));
     }
 
-    CompletableFuture<PreemptionResult> preempt(PreemptionCommand command) {
-        long token = nextToken();
-        List<CancelTarget> targets = new ArrayList<>(command.victims().size());
-        List<DecodeEndpoint.ReservationHandle> victimReservations =
-                new ArrayList<>(command.victims().size());
-        long endpointGenerationId = command.endpoint().getStatus().getGenerationId();
-        for (DecodeRequestView victim : command.victims()) {
-            Optional<CancelTarget> target =
-                    requests.findCancelTarget(victim.requestId(), victim.reservationToken());
-            if (target.isEmpty()) {
-                reportTargetValidationFailure("rpc", "cancel_target_unavailable");
-                return CompletableFuture.completedFuture(
-                        new PreemptionResult(
-                                false, true, "cancel_owner_missing:" + victim.requestId()));
-            }
-            targets.add(target.get());
-            victimReservations.add(
-                    new DecodeEndpoint.ReservationHandle(
-                            endpointGenerationId, victim.requestId(), victim.reservationToken()));
-        }
-
-        AttemptCapability capability = new AttemptCapability(command, requests, token);
-        try {
-            for (int index = 0; index < command.victims().size(); index++) {
-                DecodeRequestView victim = command.victims().get(index);
-                Optional<PreemptionRegistration> claimAttempt =
-                        requests.tryClaim(
-                                victim.requestId(),
-                                victim.reservationToken(),
-                                token,
-                                command.detail());
-                if (claimAttempt.isEmpty()) {
-                    reportTargetValidationFailure("rpc", "request_claim_rejected");
-                    return CompletableFuture.completedFuture(
-                            capability.abort(false, "victim_inflight_gone"));
-                }
-                PreemptionRegistration claim = claimAttempt.get();
-                ClaimedVictim owned = capability.add(victim, targets.get(index), claim);
-                if (!Objects.equals(claim.requestId(), victim.requestId())
-                        || claim.attemptToken() != token) {
-                    return CompletableFuture.completedFuture(
-                            capability.abort(
-                                    true,
-                                    "lifecycle_returned_mismatched_claim:" + owned.requestId()));
-                }
-            }
-
-            DecodeEndpoint.PreemptionBeginResult begin =
-                    command.endpoint()
-                            .beginPreemption(
-                                    token,
-                                    victimReservations,
-                                    command.incomingRequestId(),
-                                    command.incomingKvTokens(),
-                                    command.incomingKvBudgetTokens(),
-                                    command.incomingPriority(),
-                                    command.capacity());
-            if (begin != DecodeEndpoint.PreemptionBeginResult.SUCCESS) {
-                reportTargetValidationResult("rpc", begin);
-                return CompletableFuture.completedFuture(
-                        capability.abort(
-                                begin == DecodeEndpoint.PreemptionBeginResult.ENDPOINT_RETIRED,
-                                "begin_" + begin.name().toLowerCase()));
-            }
-            capability.endpointBegun();
-            if (!command.endpoint()
-                    .updatePreemption(token, DecodeEndpoint.PreemptionUpdate.cancelSending())) {
-                return CompletableFuture.completedFuture(
-                        capability.abort(true, "endpoint_cancel_linearization_failed"));
-            }
-            for (ClaimedVictim owned : capability.claims) {
-                if (!owned.claim().applyPhase(PreemptionCancelPhase.CANCEL_IN_FLIGHT)) {
-                    return CompletableFuture.completedFuture(
-                            capability.abort(
-                                    true,
-                                    "inflight_cancel_linearization_failed:" + owned.requestId()));
-                }
-            }
-            if (!capability.markCancelStarted()) {
-                return CompletableFuture.completedFuture(
-                        capability.abort(true, "attempt_cancel_linearization_failed"));
-            }
-
-            // Capture every terminal capability before the first outbound
-            // side effect. The exact claim remains the only lookup key.
-            for (ClaimedVictim owned : capability.claims) {
-                owned.terminalCompletion =
-                        owned.claim()
-                                .terminalObservation()
-                                .handle(
-                                        (terminal, failure) ->
-                                                failure == null
-                                                        && capability.recordTerminal(
-                                                                owned, terminal))
-                                .toCompletableFuture();
-            }
-
-            List<CompletableFuture<EngineCancelChannel.CancelAck>> acknowledgements =
-                    new ArrayList<>(capability.claims.size());
-            for (ClaimedVictim owned : capability.claims) {
-                if (capability.outboundStarted(owned)) {
-                    acknowledgements.add(cancel(owned, command.cancelAckTimeoutMs()));
-                } else {
-                    acknowledgements.add(
-                            CompletableFuture.completedFuture(
-                                    EngineCancelChannel.CancelAck.FAILED));
-                }
-            }
-
-            CompletableFuture<PreemptionResult> protocol =
-                    CompletableFuture.allOf(acknowledgements.toArray(new CompletableFuture[0]))
-                            .thenCompose(
-                                    ignored ->
-                                            handleAcknowledgements(capability, acknowledgements));
-            return protocol.handle(
-                    (result, failure) -> {
-                        if (failure != null) {
-                            return capability.abort(
-                                    true,
-                                    "coordinator_continuation_failed:" + failureDetail(failure));
-                        }
-                        return result == null
-                                ? capability.abort(true, "coordinator_returned_null_result")
-                                : result;
-                    });
-        } catch (RuntimeException | Error failure) {
-            return CompletableFuture.completedFuture(
-                    capability.abort(true, "coordinator_setup_failed:" + failureDetail(failure)));
-        }
-    }
+    CompletableFuture<PreemptionResult> preempt(PreemptionCommand command) {return preempt(command, PreemptionDecision.COMMIT);
+}
 
     private void reportTargetValidationResult(
             String mode, DecodeEndpoint.PreemptionBeginResult result) {
@@ -539,14 +413,7 @@ public final class DecodePreemptionCoordinator {
 
         private String cleanupFailure;
 
-        private AttemptCapability(PreemptionCommand command, RequestRegistry requests, long token) {
-            if (token <= 0) {
-                throw new IllegalArgumentException("token is required");
-            }
-            this.command = command;
-            this.requests = requests;
-            this.token = token;
-        }
+        
 
         @Override
         public void close() {
@@ -668,16 +535,19 @@ public final class DecodePreemptionCoordinator {
         private PreemptionResult finish(boolean hasNotFound) {
             if (allVictimsTerminal()
                     && command.admissionOpen().getAsBoolean()
-                    && command.endpoint()
-                            .finishPreemption(token, DecodeEndpoint.PreemptionDecision.COMMIT)) {
+                    && command.endpoint().finishPreemption(token, settlement)) {
                 markCommitted();
-                return new PreemptionResult(true, false, "committed");
+                return new PreemptionResult(
+                        true, false, "committed");
             }
-            boolean cleanSingleNotFound =
-                    hasNotFound && claims.size() == 1 && !isTerminal(claims.get(0));
+            boolean cleanSingleNotFound = hasNotFound
+                    && claims.size() == 1
+                    && !isTerminal(claims.get(0));
             return abort(
                     !cleanSingleNotFound,
-                    cleanSingleNotFound ? "cancel_not_found" : "cancel_terminal_unknown");
+                    cleanSingleNotFound
+                            ? "cancel_not_found"
+                            : "cancel_terminal_unknown");
         }
 
         private synchronized boolean allVictimsTerminal() {
@@ -713,5 +583,162 @@ public final class DecodePreemptionCoordinator {
                 cleanupFailure = operation + ":" + failureDetail(failure);
             }
         }
+    
+private AttemptCapability(
+                PreemptionCommand command,
+                RequestRegistry requests,
+                long token, PreemptionDecision settlement) {
+            if (token <= 0) {
+                throw new IllegalArgumentException("token is required");
+            }
+            this.command = command;
+            this.requests = requests;
+            this.token = token;
+            this.settlement = settlement;
+        }
+
+private final PreemptionDecision settlement;
+}
+
+private CompletableFuture<PreemptionResult> preempt(
+            PreemptionCommand command, PreemptionDecision settlement) {
+        long token = nextToken();
+        List<CancelTarget> targets =
+                new ArrayList<>(command.victims().size());
+        List<DecodeEndpoint.ReservationHandle> victimReservations =
+                new ArrayList<>(command.victims().size());
+        long endpointGenerationId =
+                command.endpoint().getStatus().getGenerationId();
+        for (DecodeRequestView victim : command.victims()) {
+            var reservation = new DecodeEndpoint.ReservationHandle(
+                    endpointGenerationId, victim.requestId(), victim.reservationToken());
+            Optional<CancelTarget> target = requests.findCancelTarget(
+                    victim.requestId(), victim.reservationToken());
+            if (target.isEmpty()) {
+                reportTargetValidationFailure("rpc", "cancel_target_unavailable");
+                // Check shadow first: this exact token may become engine-confirmed between the two reads.
+                boolean victimGone = settlement == PreemptionDecision.RELEASE_CAPACITY
+                        && !reservation.equals(command.endpoint().reservationHandle(victim.requestId()))
+                        && !command.endpoint().isAcceptedByEngine(reservation);
+                return CompletableFuture.completedFuture(new PreemptionResult(
+                        false, !victimGone,
+                        (victimGone ? "victim_inflight_gone:" : "cancel_owner_missing:") + victim.requestId()));
+            }
+            targets.add(target.get());
+            victimReservations.add(reservation);
+        }
+
+        AttemptCapability capability = new AttemptCapability(
+                command, requests, token, settlement);
+        try {
+            for (int index = 0; index < command.victims().size(); index++) {
+                DecodeRequestView victim = command.victims().get(index);
+                Optional<PreemptionRegistration> claimAttempt = requests.tryClaim(
+                        victim.requestId(), victim.reservationToken(),
+                        token, command.detail());
+                if (claimAttempt.isEmpty()) {
+                    reportTargetValidationFailure("rpc", "request_claim_rejected");
+                    return CompletableFuture.completedFuture(capability.abort(
+                            false, "victim_inflight_gone"));
+                }
+                PreemptionRegistration claim = claimAttempt.get();
+                ClaimedVictim owned = capability.add(
+                        victim, targets.get(index), claim);
+                if (!Objects.equals(claim.requestId(), victim.requestId())
+                        || claim.attemptToken() != token) {
+                    return CompletableFuture.completedFuture(capability.abort(
+                            true,
+                            "lifecycle_returned_mismatched_claim:" + owned.requestId()));
+                }
+            }
+
+            DecodeEndpoint.PreemptionBeginResult begin =
+                    command.endpoint().beginPreemption(
+                            token,
+                            victimReservations,
+                            command.incomingRequestId(),
+                            command.incomingKvTokens(),
+                            command.incomingKvBudgetTokens(),
+                            command.incomingPriority(),
+                            command.capacity());
+            reportTargetValidationResult("rpc", begin);
+            if (begin != DecodeEndpoint.PreemptionBeginResult.SUCCESS) {
+                return CompletableFuture.completedFuture(capability.abort(
+                        begin == DecodeEndpoint.PreemptionBeginResult.ENDPOINT_RETIRED
+                                && settlement != PreemptionDecision.RELEASE_CAPACITY,
+                        "begin_" + begin.name().toLowerCase()));
+            }
+            capability.endpointBegun();
+            if (settlement == PreemptionDecision.RELEASE_CAPACITY && !command.admissionOpen().getAsBoolean()) {
+                return CompletableFuture.completedFuture(capability.abort(false, "incoming_no_longer_pending"));
+            }
+            if (!command.endpoint().updatePreemption(token, DecodeEndpoint.PreemptionUpdate.cancelSending())) {
+                return CompletableFuture.completedFuture(capability.abort(
+                        true,
+                        "endpoint_cancel_linearization_failed"));
+            }
+            for (ClaimedVictim owned : capability.claims) {
+                if (!owned.claim().applyPhase(PreemptionCancelPhase.CANCEL_IN_FLIGHT)) {
+                    return CompletableFuture.completedFuture(capability.abort(
+                            true,
+                            "inflight_cancel_linearization_failed:"
+                                    + owned.requestId()));
+                }
+            }
+            if (!capability.markCancelStarted()) {
+                return CompletableFuture.completedFuture(capability.abort(
+                        true,
+                        "attempt_cancel_linearization_failed"));
+            }
+
+            // Capture every terminal capability before the first outbound
+            // side effect. The exact claim remains the only lookup key.
+            for (ClaimedVictim owned : capability.claims) {
+                owned.terminalCompletion = owned.claim()
+                        .terminalObservation()
+                        .handle((terminal, failure) -> failure == null
+                                && capability.recordTerminal(owned, terminal))
+                        .toCompletableFuture();
+            }
+
+            List<CompletableFuture<EngineCancelChannel.CancelAck>>
+                    acknowledgements = new ArrayList<>(capability.claims.size());
+            for (ClaimedVictim owned : capability.claims) {
+                if (capability.outboundStarted(owned)) {
+                    acknowledgements.add(cancel(
+                            owned, command.cancelAckTimeoutMs()));
+                } else {
+                    acknowledgements.add(CompletableFuture.completedFuture(
+                            EngineCancelChannel.CancelAck.FAILED));
+                }
+            }
+
+            CompletableFuture<PreemptionResult> protocol =
+                    CompletableFuture.allOf(
+                            acknowledgements.toArray(new CompletableFuture[0]))
+                    .thenCompose(ignored -> handleAcknowledgements(
+                            capability, acknowledgements));
+            return protocol.handle((result, failure) -> {
+                if (failure != null) {
+                    return capability.abort(
+                            true,
+                            "coordinator_continuation_failed:"
+                                    + failureDetail(failure));
+                }
+                return result == null
+                        ? capability.abort(
+                                true,
+                                "coordinator_returned_null_result")
+                        : result;
+            });
+        } catch (RuntimeException | Error failure) {
+            return CompletableFuture.completedFuture(capability.abort(
+                    true,
+                    "coordinator_setup_failed:" + failureDetail(failure)));
+        }
+    }
+
+CompletableFuture<PreemptionResult> preemptForDispatch(PreemptionCommand command) {
+        return preempt(command, PreemptionDecision.RELEASE_CAPACITY);
     }
 }

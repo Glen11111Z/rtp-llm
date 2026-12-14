@@ -6,17 +6,18 @@ import org.flexlb.balance.endpoint.PrefillEndpoint;
 import org.flexlb.balance.endpoint.WorkerEndpoint;
 import org.flexlb.balance.prediction.PrefillTimePredictor;
 import org.flexlb.balance.projection.RouteProjection;
+import org.flexlb.balance.scheduler.PlacementKey;
 import org.flexlb.cache.domain.CacheMatchQuery;
 import org.flexlb.cache.domain.CacheMatchResult;
 import org.flexlb.cache.domain.CacheMatchSource;
 import org.flexlb.cache.match.CacheAwareService;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.RoutingConfig;
-import org.flexlb.config.VictimStage;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.cache.HostCacheMatch;
 import org.flexlb.dao.loadbalance.AdmissionRejectReason;
 import org.flexlb.dao.loadbalance.DebugInfo;
+import org.flexlb.dao.loadbalance.AdmissionRejectReason;
 import org.flexlb.dao.loadbalance.Request;
 import org.flexlb.dao.loadbalance.Response;
 import org.flexlb.dao.loadbalance.ServerStatus;
@@ -37,6 +38,20 @@ import java.util.BitSet;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.LinkedHashSet;
+
+import java.util.LinkedHashMap;
+
+import org.springframework.beans.factory.annotation.Autowired;
+
+import org.flexlb.config.RoutingConfig.HotspotReleaseConfig;
+
+import org.flexlb.balance.scheduler.PrefillQueueShedding;
+
+import org.flexlb.balance.prediction.PrefillPredictionBoundary;
+
+import org.flexlb.balance.AdmissionVersion;
+
 
 /**
  * Captures live Prefill candidates, evaluates execution and cache-affinity costs, then returns the
@@ -50,262 +65,24 @@ public class CostBasedPrefillStrategy {
     private final WorkerDirectory workerDirectory;
     private final CacheAwareService cacheAwareService;
     private final EngineHealthReporter engineHealthReporter;
-    private final EndpointRoundRobin tieRotation = new EndpointRoundRobin();
+    
 
-    public CostBasedPrefillStrategy(
-            WorkerDirectory workerDirectory,
-            CacheAwareService cacheAwareService,
-            EngineHealthReporter engineHealthReporter) {
-        this.workerDirectory = workerDirectory;
-        this.cacheAwareService = cacheAwareService;
-        this.engineHealthReporter = engineHealthReporter;
+    @Autowired
+    public CostBasedPrefillStrategy(WorkerDirectory workerDirectory,
+                                    CacheAwareService cacheAwareService,
+                                    EngineHealthReporter engineHealthReporter) {
+        this(workerDirectory, cacheAwareService, engineHealthReporter,
+                new HotspotRedirectLimiter(), new PrefillHotspots(System::nanoTime));
     }
 
-    public PlacementResult<SelectedRole, RoleType> select(
+    public PlacementResult<SelectedRole, PlacementKey> select(
             BalanceContext balanceContext, RoleType roleType, String group) {
         balanceContext.beginRoutingAttempt(roleType);
-        String requestId = balanceContext.getRequestId();
-        long seqLen = balanceContext.getRequest().getSeqLen();
-        FlexlbConfig config = balanceContext.getConfig();
-
-        EndpointDiscovery discovery = discoverAvailableEndpoints(balanceContext, roleType, group);
-        if (discovery.candidates().isEmpty()) {
-            Logger.debug("Prefill select failed: no admission capacity, request_id={}", requestId);
-            balanceContext.recordSelectionReason(roleType, "NO_ADMISSION_CAPACITY");
-            return classifyAdmissionFailure(
-                    discovery.directory(), balanceContext.getPriority(), roleType, group);
-        }
-        CacheMatchResult cacheMatchResult = getCacheMatchResult(balanceContext, roleType, group);
-        Map<String, Integer> rejections = new java.util.HashMap<>();
-        Map<RoleType, Integer> poolWideBlockers = new EnumMap<>(RoleType.class);
-        PrefillCandidateSet survivors =
-                evaluateCandidates(
-                        discovery, balanceContext, cacheMatchResult, rejections, poolWideBlockers);
-        if (survivors.size() == 0) {
-            Logger.debug(
-                    "Prefill select failed: no available endpoints, request_id={},"
-                            + " rejections={}",
-                    requestId,
-                    rejections);
-            balanceContext.recordSelectionReason(roleType, "NO_AVAILABLE_CANDIDATES");
-            recordDecision(
-                    balanceContext,
-                    roleType,
-                    group,
-                    discovery.registeredCount(),
-                    survivors,
-                    -1,
-                    "NO_AVAILABLE_CANDIDATES",
-                    rejections);
-            RoleType poolWideBlocker =
-                    provenPoolWideBlocker(poolWideBlockers, discovery.registeredCount());
-            if (poolWideBlocker != null) {
-                return blockedWithDiagnostics(
-                        Response.error(StrategyErrorType.RESOURCE_EXHAUSTED),
-                        poolWideBlocker,
-                        discovery.registeredCount(),
-                        rejections);
-            }
-            return blockedWithDiagnostics(
-                    Response.error(StrategyErrorType.RESOURCE_EXHAUSTED),
-                    roleType,
-                    discovery.registeredCount(),
-                    rejections);
-        }
-
-        int selectedIndex =
-                selectBestCandidate(
-                        survivors, survivors.minimumTtftRank, roleType, group, seqLen, config);
-
-        if (selectedIndex < 0) {
-            Logger.debug(
-                    "Prefill select failed: all filtered out, request_id={}, rejections={}",
-                    requestId,
-                    rejections);
-            balanceContext.recordSelectionReason(roleType, "NO_SELECTED_CANDIDATE");
-            recordDecision(
-                    balanceContext,
-                    roleType,
-                    group,
-                    discovery.registeredCount(),
-                    survivors,
-                    -1,
-                    "NO_SELECTED_CANDIDATE",
-                    rejections);
-            return PlacementResult.blocked(roleType);
-        }
-
-        PrefillEndpoint best = survivors.endpoint(selectedIndex);
-        long bestCacheHit = survivors.cacheHit(selectedIndex);
-        long selectedPrefillMs = survivors.prefillMs(selectedIndex);
-        WorkerEndpoint.GenerationPin selectedPin =
-                workerDirectory.captureEndpoint(roleType, survivors.endpointAddress(selectedIndex));
-        if (selectedPin == null || selectedPin.endpoint() != best) {
-            recordDecision(
-                    balanceContext,
-                    roleType,
-                    group,
-                    discovery.registeredCount(),
-                    survivors,
-                    -1,
-                    "ENDPOINT_GENERATION_CHANGED",
-                    rejections);
-            if (selectedPin != null) {
-                selectedPin.close();
-            }
-            // The planning endpoint retired or was replaced after the
-            // full-fleet snapshot. Re-enter the queue rather than
-            // transferring ownership for a stale generation.
-            return PlacementResult.blocked(roleType);
-        }
-        long selectedTtft = survivors.projectedTtftMs(selectedIndex);
-        SelectedRole selectedRole =
-                buildSelectedRole(
-                        best,
-                        roleType,
-                        requestId,
-                        selectedTtft,
-                        selectedPrefillMs,
-                        bestCacheHit,
-                        survivors.ownershipVersion(selectedIndex),
-                        selectedPin);
-        if (balanceContext.selectionReason(roleType) == null) {
-            balanceContext.recordSelectionReason(roleType, "COST_BASED");
-        }
-        cacheAwareService.trackRoutingPrediction(
-                requestId,
-                roleType,
-                group,
-                best.getStatus(),
-                seqLen,
-                bestCacheHit,
-                cacheMatchResult);
-        HostCacheMatch selectedMatch = cacheMatchResult.hostMatch(best.getStatus());
-        if (cacheMatchResult.source() == CacheMatchSource.KVCM
-                && cacheMatchResult.querySucceeded()) {
-            engineHealthReporter.reportKvcmSelectedMatch(
-                    roleType,
-                    best.getStatus().getMetricIpPort(),
-                    selectedMatch == null
-                            ? 0
-                            : CacheMatchResult.matchedTokens(
-                                    selectedMatch.localMatchBlocks(),
-                                    cacheMatchResult.blockSize(),
-                                    seqLen),
-                    selectedMatch == null
-                            ? 0
-                            : CacheMatchResult.matchedTokens(
-                                    selectedMatch.globalMatchBlocks(),
-                                    cacheMatchResult.blockSize(),
-                                    seqLen),
-                    seqLen);
-        }
-        balanceContext.recordCacheSelection(roleType, best.getIp(), bestCacheHit);
-        recordDecision(
-                balanceContext,
-                roleType,
-                group,
-                discovery.registeredCount(),
-                survivors,
-                selectedIndex,
-                balanceContext.selectionReason(roleType),
-                rejections);
-        if (selectedTtft >= 0L) {
-            reportSelectedEstimates(roleType, best, config, selectedTtft, selectedPrefillMs);
-        }
-        reportCacheHitMetrics(roleType, best.getStatus().getMetricIpPort(), bestCacheHit, seqLen);
-        reportRoutingCacheMatchMetrics(
-                roleType,
-                survivors.routingCacheMatchTokens(selectedIndex),
-                survivors.maximumRoutingCacheMatchTokens,
-                seqLen);
-        return PlacementResult.success(selectedRole);
+        return select(balanceContext, roleType, group == null || group.isBlank() ? null : group, null);
     }
 
     /** Select from candidates that already passed the common hard filters. */
-    int selectBestCandidate(
-            PrefillCandidateSet survivors,
-            long minProjectedTtftMs,
-            RoleType roleType,
-            String group,
-            long seqLen,
-            FlexlbConfig config) {
-        if (survivors.size() == 0) {
-            return -1;
-        }
-
-        RoutingConfig.CacheAffinityConfig cacheAffinity =
-                config.getRouter().getRoles().getPrefill().getCacheAffinity();
-        BitSet preferredCandidates = new BitSet(survivors.size());
-        long affinityCutoffMs = 0L;
-        String affinityReason = null;
-        if (cacheAffinity != null && survivors.hasKnownTtft) {
-            long referenceHitTokens = 0L;
-            long maxHitTokens = survivors.maximumCacheHit;
-            affinityCutoffMs =
-                    saturatingAdd(
-                            minProjectedTtftMs, Math.max(0L, cacheAffinity.getMaxExtraTtftMs()));
-            affinityReason = "NO_CACHE_LEAD";
-            for (int i = 0; i < survivors.size(); i++) {
-                if (survivors.ttftRank(i) == minProjectedTtftMs) {
-                    referenceHitTokens = Math.max(referenceHitTokens, survivors.cacheHit(i));
-                }
-            }
-            if (maxHitTokens > referenceHitTokens) {
-                boolean minimumHitRateMet = false;
-                double minimumHitRate = normalizedHitRate(cacheAffinity.getMinPrefixHitPercent());
-                for (int i = 0; i < survivors.size(); i++) {
-                    long hitTokens = survivors.cacheHit(i);
-                    if (hitTokens <= referenceHitTokens
-                            || minimumHitRate > 0.0
-                                    && (seqLen <= 0L
-                                            || hitTokens * RoutingConfig.PERCENTAGE_SCALE / seqLen
-                                                    < minimumHitRate)) {
-                        continue;
-                    }
-                    minimumHitRateMet = true;
-                    if (survivors.projectedTtftMs(i) >= 0L
-                            && survivors.ttftRank(i) <= affinityCutoffMs) {
-                        preferredCandidates.set(i);
-                    }
-                }
-                affinityReason =
-                        !preferredCandidates.isEmpty()
-                                ? "CACHE_LEADER"
-                                : minimumHitRateMet ? "OVER_CAP" : "LOW_CACHE_HIT";
-            }
-        }
-
-        int selectedIndex;
-        if (!preferredCandidates.isEmpty()) {
-            selectedIndex = selectCacheLeader(survivors, preferredCandidates, roleType, group);
-        } else {
-            selectedIndex = selectBaselineCandidate(survivors, minProjectedTtftMs, roleType, group);
-        }
-
-        if (selectedIndex >= 0 && affinityReason != null) {
-            reportCacheAffinityDecision(
-                    roleType,
-                    survivors.endpoint(selectedIndex).getStatus().getMetricIpPort(),
-                    affinityReason);
-            if (Logger.isDebugEnabled()) {
-                Logger.debug(
-                        "CostBasedPrefill cache-affinity decision - role: {}, group: {}, "
-                                + "selected: {}, minProjectedTtftMs: {}, "
-                                + "selectedProjectedTtftMs: {}, ttftCutoffMs: {}, "
-                                + "hitTokens: {}, reason: {}",
-                        roleType,
-                        group,
-                        survivors.endpointAddress(selectedIndex),
-                        minProjectedTtftMs,
-                        survivors.ttftRank(selectedIndex),
-                        affinityCutoffMs,
-                        survivors.cacheHit(selectedIndex),
-                        affinityReason);
-            }
-        }
-        return selectedIndex;
-    }
+    
 
     static RoleType provenPoolWideBlocker(
             Map<RoleType, Integer> blockers, int registeredEndpoints) {
@@ -374,15 +151,12 @@ public class CostBasedPrefillStrategy {
                 candidates.ownershipVersion(index));
     }
 
-    private static PlacementResult<SelectedRole, RoleType> classifyAdmissionFailure(
-            List<EndpointRegistry.PrefillRoutingEntry> directory,
-            int priority,
-            RoleType role,
-            String group) {
+    private static PlacementResult<SelectedRole, PlacementKey> classifyAdmissionFailure(
+            EndpointDiscovery discovery, int priority, RoleType role, String group) {
         AdmissionRejectReason reason = null;
         int workerCount = 0;
         long observedRequestCount = 0;
-        for (var entry : directory) {
+        for (var entry : discovery.directory()) {
             PrefillEndpoint endpoint = entry.endpoint();
             if (group != null && !group.equals(endpoint.getStatus().topologySnapshot().group())) {
                 continue;
@@ -412,17 +186,20 @@ public class CostBasedPrefillStrategy {
                                     Response.error(StrategyErrorType.ADMISSION_UNAVAILABLE);
                         };
         return blockedWithDiagnostics(
-                failure, role, workerCount, Map.of("observedRequests", observedRequestCount));
+                failure,
+                new PlacementKey(role, group),
+                workerCount,
+                Map.of("observedRequests", observedRequestCount));
     }
 
-    private static PlacementResult<SelectedRole, RoleType> blockedWithDiagnostics(
-            Response failure, RoleType role, int workerCount, Map<String, ?> details) {
+    private static PlacementResult<SelectedRole, PlacementKey> blockedWithDiagnostics(
+            Response failure, PlacementKey key, int workerCount, Map<String, ?> details) {
         return PlacementResult.blocked(
-                role,
+                key,
                 failure,
                 Map.of(
                         "role",
-                        role.name(),
+                        key.role().name(),
                         "workers",
                         workerCount,
                         "observedAtMs",
@@ -431,77 +208,21 @@ public class CostBasedPrefillStrategy {
                         Map.copyOf(details)));
     }
 
-    private static double normalizedHitRate(double configuredRate) {
-        if (Double.isNaN(configuredRate) || configuredRate == Double.POSITIVE_INFINITY) {
-            return RoutingConfig.PERCENTAGE_SCALE;
-        }
-        if (configuredRate == Double.NEGATIVE_INFINITY) {
-            return 0.0;
-        }
-        return Math.min(RoutingConfig.PERCENTAGE_SCALE, Math.max(0.0, configuredRate));
-    }
+    
 
-    private int selectBaselineCandidate(
-            PrefillCandidateSet survivors, long minimumTtftMs, RoleType role, String group) {
-        return tieRotation.next(
-                role,
-                group,
-                survivors.size(),
-                i ->
-                        survivors.ttftRank(i) == minimumTtftMs
-                                && (!survivors.hasKnownTtft || survivors.projectedTtftMs(i) >= 0L),
-                survivors::endpointAddress);
-    }
+    
 
     /** Fairly rotate only endpoints with the same best cache hit and projected TTFT. */
-    private int selectCacheLeader(
-            PrefillCandidateSet survivors,
-            BitSet preferredCandidates,
-            RoleType role,
-            String group) {
-        long bestHit = Long.MIN_VALUE;
-        long bestProjectedTtftMs = Long.MAX_VALUE;
-        int tiedCount = 0;
-        for (int candidateIndex = 0; candidateIndex < survivors.size(); candidateIndex++) {
-            if (!contains(preferredCandidates, candidateIndex)) {
-                continue;
-            }
-            long hit = survivors.cacheHit(candidateIndex);
-            long projectedTtftMs = survivors.ttftRank(candidateIndex);
-            if (hit > bestHit || hit == bestHit && projectedTtftMs < bestProjectedTtftMs) {
-                bestHit = hit;
-                bestProjectedTtftMs = projectedTtftMs;
-                tiedCount = 1;
-            } else if (hit == bestHit && projectedTtftMs == bestProjectedTtftMs) {
-                tiedCount++;
-            }
-        }
-        if (tiedCount == 0) {
-            return -1;
-        }
-        long selectedHit = bestHit;
-        long selectedTtft = bestProjectedTtftMs;
-        return tieRotation.next(
-                role,
-                group,
-                survivors.size(),
-                i ->
-                        contains(preferredCandidates, i)
-                                && survivors.cacheHit(i) == selectedHit
-                                && survivors.ttftRank(i) == selectedTtft,
-                survivors::endpointAddress);
-    }
+    
 
-    private static boolean contains(BitSet candidates, int index) {
-        return candidates.get(index);
-    }
+    
 
     private PrefillCandidateSet evaluateCandidates(
             EndpointDiscovery discovery,
             BalanceContext balanceContext,
             CacheMatchResult cacheMatchResult,
             Map<String, Integer> rejections,
-            Map<RoleType, Integer> poolWideBlockers) {
+            Map<RoleType, Integer> poolWideBlockers, PrefillEndpoint migrationSource) {
         Request request = balanceContext.getRequest();
         int eligibleSize = discovery.candidates().size();
         PrefillCandidateSet candidates = CANDIDATES.get();
@@ -517,25 +238,47 @@ public class CostBasedPrefillStrategy {
             CacheTokenMatch cacheMatch =
                     calculateCacheMatch(ep, cacheMatchResult, request, balanceContext.getConfig());
             long cacheHit = cacheMatch.effectiveHitTokens();
-            long routingCacheMatchTokens = cacheMatch.routingHitTokens();
+            if (ep == migrationSource) {
+                candidates.addQueuedSource(endpointAddress, ep, cacheHit, cacheMatch.routingHitTokens());
+                continue;
+            }
+            RoleType blockedRole = null;
             RouteProjection.Inputs projectionInputs = ep.captureRouteProjectionInputs();
             PrefillTimePredictor predictor = ep.getPredictor();
-            RouteProjection.CandidateView projection =
-                    projectionSession.projectView(
+            var evaluator = predictor == null ? null : predictor.evaluator();
+            var delivery = ep.deliveryProjection();
+            var projection =
+                    projectCandidate(
+                            projectionSession,
                             projectionInputs,
-                            request.getRequestId(),
+                            request,
                             balanceContext.getPriority(),
-                            planningAtMs,
-                            // RequestRegistry owns terminal deadlines.
-                            // Selection scores endpoint work only; an expiry race
-                            // must not be reported as a capacity blocker.
-                            Long.MAX_VALUE,
-                            request.getSeqLen(),
-                            cacheHit,
-                            routingCacheMatchTokens,
-                            predictor == null ? null : predictor.evaluator(),
-                            ep.deliveryProjection(),
+                            cacheMatch,
+                            evaluator,
+                            delivery,
                             planningAtMs);
+            String admissionBlock = null;
+            if (balanceContext.getConfig().isQueue()
+                    && (projection.state() == RouteProjection.Candidate.State.BLOCKED
+                            || projection.state() == RouteProjection.Candidate.State.UNAVAILABLE
+                            || projection.blockerRole() != null)) {
+                long totalKv = ep.getStatus().getTotalKvCacheTokens();
+                if (totalKv <= 0L || request.getSeqLen() <= totalKv) {
+                    boolean waitAtWorker = "PREFILL_KV_CAPACITY".equals(projection.detail());
+                    admissionBlock = waitAtWorker ? null : projection.detail();
+                    blockedRole = projection.blockerRole() == null ? ep.getStatus().getRole() : projection.blockerRole();
+                    projection =
+                            projectCandidate(
+                                    projectionSession,
+                                    projectionInputs.forBlockedRoutingRank(),
+                                    request,
+                                    balanceContext.getPriority(),
+                                    cacheMatch,
+                                    evaluator,
+                                    delivery,
+                                    planningAtMs);
+                }
+            }
             if (!projection.selectable() && !projection.engineWorkUnmodeled()) {
                 RoleType blockerRole = projection.blockerRole();
                 if (blockerRole != null) {
@@ -549,7 +292,11 @@ public class CostBasedPrefillStrategy {
             }
 
             candidates.addCandidate(
-                    endpointAddress, ep, projection, projectionInputs.ownershipVersion());
+                    endpointAddress,
+                    ep,
+                    projection,
+                    admissionBlock == null ? null : new PrefillCandidateSet.AdmissionBlock(admissionBlock, blockedRole),
+                    projectionInputs.ownershipVersion(), ep.tokenWorkloadSnapshot());
             if (Logger.isTraceEnabled()) {
                 Logger.trace(
                         "Prefill projection - ip: "
@@ -619,34 +366,73 @@ public class CostBasedPrefillStrategy {
         return new CacheTokenMatch(effectiveHit, routingHit);
     }
 
+    private static RouteProjection.CandidateView projectCandidate(
+            RouteProjection.Session session,
+            RouteProjection.Inputs inputs,
+            Request request,
+            int priority,
+            CacheTokenMatch cacheMatch,
+            PrefillTimePredictor.Evaluator evaluator,
+            RouteProjection.DeliveryProjection delivery,
+            long planningAtMs) {
+        return session.projectView(
+                inputs,
+                request.getRequestId(),
+                priority,
+                planningAtMs,
+                Long.MAX_VALUE,
+                request.getSeqLen(),
+                cacheMatch.effectiveHitTokens(),
+                cacheMatch.routingHitTokens(),
+                evaluator,
+                delivery,
+                planningAtMs);
+    }
+
     private EndpointDiscovery discoverAvailableEndpoints(
             BalanceContext context, RoleType roleType, String group) {
         List<EndpointRegistry.PrefillRoutingEntry> directory =
                 workerDirectory.prefillRoutingSnapshot(roleType);
         List<EndpointRegistry.PrefillRoutingEntry> matching = new ArrayList<>();
+        List<EndpointRegistry.PrefillRoutingEntry> fleet = new ArrayList<>();
         int registered = 0;
-        boolean preemptQueued = context.getConfig().allowsPreemption(VictimStage.PREFILL_QUEUED);
+        var config = context.getConfig();
+        boolean nonBatch = !config.isBatchDispatch();
+        boolean canWaitForCapacity = nonBatch && config.isQueue();
+        long nowUs = System.nanoTime() / 1000;
         for (EndpointRegistry.PrefillRoutingEntry entry : directory) {
             PrefillEndpoint endpoint = entry.endpoint();
             if (group != null && !group.equals(endpoint.getStatus().topologySnapshot().group())) {
                 continue;
             }
             registered++;
-            if (endpoint.canAcceptRequest()
-                    || preemptQueued && endpoint.canPreemptQueuedRequest(context.getPriority())) {
+            if (nonBatch && !endpoint.getStatus().hasFreshSchedulingStatus(nowUs)) {
+                continue;
+            }
+            fleet.add(entry);
+            if (canWaitForCapacity || endpoint.canAcceptRequest()) {
                 matching.add(entry);
             }
         }
-        return new EndpointDiscovery(directory, matching, registered);
+        return new EndpointDiscovery(fleet, matching, registered);
     }
 
     private CacheMatchResult getCacheMatchResult(
-            BalanceContext balanceContext, RoleType roleType, String group) {
+            BalanceContext balanceContext, RoleType roleType, String group,
+            List<EndpointRegistry.PrefillRoutingEntry> candidates) {
         Request request = balanceContext.getRequest();
         long blockSize =
                 request.getBlockSize() > 0L
                         ? request.getBlockSize()
                         : request.getCacheKeyBlockSize();
+        if (blockSize == 0 && balanceContext.getConfig().isKvcmCacheMatching()
+                && request.getBlockCacheKeys() != null && !request.getBlockCacheKeys().isEmpty()) {
+            blockSize = commonWorkerBlockSize(candidates);
+            if (blockSize == 0) {
+                balanceContext.recordCacheQuery(CacheMatchSource.NONE.name(), 0L);
+                return CacheMatchResult.empty(CacheMatchSource.NONE);
+            }
+        }
         CacheMatchResult result =
                 cacheAwareService.findMatchingEngines(
                         new CacheMatchQuery(
@@ -654,11 +440,32 @@ public class CostBasedPrefillStrategy {
                                 request.getBlockCacheKeys(),
                                 blockSize,
                                 roleType,
-                                group));
+                                group,
+                                masterElectService != null && masterElectService.isNeedConsistency()
+                                        ? (masterElectService.isMaster()
+                                                ? masterElectService.getLeadershipEpoch()
+                                                : -1L)
+                                        : null,
+                                balanceContext.getConfig().getCacheMatching() instanceof org.flexlb.config.LocalGlobalCacheMatchingConfig local
+                                        ? local.isRemoteKvsEnabled() : null));
         CacheMatchResult observed =
                 result == null ? CacheMatchResult.empty(CacheMatchSource.LOCAL_SYNC) : result;
         balanceContext.recordCacheQuery(observed.source().name(), observed.queryTimeUs());
         return observed;
+    }
+
+    private static long commonWorkerBlockSize(List<EndpointRegistry.PrefillRoutingEntry> candidates) {
+        long blockSize = 0L;
+        for (var candidate : candidates) {
+            long observed = candidate.endpoint().getStatus().committedEngineObservation().blockSize();
+            if (observed > 0L) {
+                if (blockSize != 0L && blockSize != observed) {
+                    return 0L;
+                }
+                blockSize = observed;
+            }
+        }
+        return blockSize;
     }
 
     private void reportCacheHitMetrics(
@@ -747,19 +554,9 @@ public class CostBasedPrefillStrategy {
         }
     }
 
-    private void reportCacheAffinityDecision(RoleType roleType, String engineIp, String decision) {
-        engineHealthReporter.reportCacheAffinityDecision(roleType, engineIp, decision);
-    }
+    
 
-    private static long saturatingAdd(long left, long right) {
-        if (right > 0L && left > Long.MAX_VALUE - right) {
-            return Long.MAX_VALUE;
-        }
-        if (right < 0L && left < Long.MIN_VALUE - right) {
-            return Long.MIN_VALUE;
-        }
-        return left + right;
-    }
+    
 
     /**
      * Retains the discovered Prefill candidates and the addresses used for cache matching.
@@ -792,7 +589,364 @@ public class CostBasedPrefillStrategy {
     /**
      * Separates local and remote cache-hit token estimates for one candidate.
      */
-    private record CacheTokenMatch(long effectiveHitTokens, long routingHitTokens) {
-        private static final CacheTokenMatch NONE = new CacheTokenMatch(0L, 0L);
+    
+
+private static ServerStatus prefillStatus(PrefillEndpoint ep, RoleType roleType, String requestId,
+                                              long projectedTtftMs, long bestCacheHit) {
+        DebugInfo debugInfo = new DebugInfo();
+        debugInfo.setHitCacheLen(bestCacheHit);
+        WorkerStatus workerStatus = ep.getStatus();
+        WorkerStatus.TopologySnapshot topology = workerStatus.topologySnapshot();
+        WorkerStatus.EngineObservation status = workerStatus.committedEngineObservation();
+        ServerStatus result = new ServerStatus();
+        result.setRole(roleType);
+        result.setRequestId(requestId);
+        result.setPrefillTime(projectedTtftMs);
+        result.setGroup(topology.group());
+        result.setServerIp(topology.ip());
+        result.setHttpPort(topology.port());
+        if (topology.multiEngineNum() > 1) { result.setEngineIndex(topology.engineIndex()); }
+        result.setGrpcPort(CommonUtils.toGrpcPort(topology.port()));
+        result.setDpRank(status.dpRank());
+        result.setDebugInfo(debugInfo);
+        result.setSuccess(true);
+        return result;
     }
+
+
+
+
+
+public PrefillQueueShedding.Estimate estimateQueuedWork(
+            BalanceContext balanceContext, RoleType roleType, String group) {
+        EndpointDiscovery discovery = discoverEndpoints(roleType, group);
+        int workers = discovery.candidates().size();
+        if (workers <= 0) {
+            return null;
+        }
+        Request request = balanceContext.getRequest();
+        long seqLen = Math.max(0L, request.getSeqLen());
+        CacheMatchResult cacheMatchResults = getCacheMatchResult(balanceContext, roleType, group, discovery.candidates());
+        long bestHit = 0L;
+        long bestWorkMs = -1L;
+        for (EndpointRegistry.PrefillRoutingEntry routingEntry : discovery.candidates()) {
+            PrefillEndpoint endpoint = routingEntry.endpoint();
+            CacheTokenMatch cacheMatch = calculateCacheMatch(
+                    endpoint, cacheMatchResults, request, balanceContext.getConfig());
+            long hit = Math.max(0L, cacheMatch.effectiveHitTokens());
+            bestHit = Math.max(bestHit, hit);
+            PrefillTimePredictor predictor = endpoint.getPredictor();
+            if (predictor == null) {
+                continue;
+            }
+            try {
+                long workMs = PrefillPredictionBoundary.predictSingleRequestMs(
+                        predictor.evaluator(), seqLen, hit);
+                if (bestWorkMs < 0L || workMs < bestWorkMs) {
+                    bestWorkMs = workMs;
+                }
+            } catch (RuntimeException predictionFailure) {
+                // A broken estimator only removes its own candidate from the estimate.
+            }
+        }
+        if (bestWorkMs < 0L) {
+            return null;
+        }
+        return new PrefillQueueShedding.Estimate(seqLen, bestHit, bestWorkMs, workers);
+    }
+
+public boolean hasBetterResidentPrefix(BalanceContext context, RoleType role, String group,
+                                           PrefillEndpoint provisional) {
+        Request request = context.getRequest();
+        if (request.getBlockCacheKeys() == null || request.getBlockCacheKeys().isEmpty()) { return false; }
+        EndpointDiscovery discovery = discoverEndpoints(role, group);
+        if (discovery.candidates().size() < 2 || discovery.directory().isEmpty()) { return false; }
+        var matches = getCacheMatchResult(context, role, group, discovery.candidates());
+        long current = calculateCacheMatch(provisional, matches, request, context.getConfig()).routingHitTokens();
+        for (var candidate : discovery.candidates()) {
+            if (candidate.endpoint() != provisional && calculateCacheMatch(candidate.endpoint(), matches, request, context.getConfig()).routingHitTokens() > current) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+public boolean isPrefillClusterOverloaded(RoleType roleType, String group, long nowMs) {
+        List<EndpointRegistry.PrefillRoutingEntry> candidates =
+                discoverEndpoints(roleType, group).candidates();
+        int waiting = 0;
+        for (EndpointRegistry.PrefillRoutingEntry routingEntry : candidates) {
+            if (routingEntry.endpoint().getStatus()
+                    .committedEngineObservation().waitingQueryLen() > 10) {
+                waiting++;
+            }
+        }
+        return queuePressure.observe(roleType, group, candidates.size(), waiting, nowMs);
+    }
+
+public PrefillPoolSnapshot prefillPoolSnapshot(RoleType roleType, String group) {
+        List<EndpointRegistry.PrefillRoutingEntry> candidates =
+                discoverEndpoints(roleType, group).candidates();
+        if (candidates.isEmpty()) {
+            return null;
+        }
+        int accepting = 0;
+        long pendingTokens = 0L;
+        for (EndpointRegistry.PrefillRoutingEntry routingEntry : candidates) {
+            PrefillEndpoint endpoint = routingEntry.endpoint();
+            if (!endpoint.engineQueueAdmissionBlocked()) {
+                accepting++;
+            }
+            pendingTokens += Math.max(0L, endpoint.pendingTokenWork());
+        }
+        return new PrefillPoolSnapshot(candidates.size(), accepting, pendingTokens);
+    }
+
+public record PrefillPoolSnapshot(int workers, int accepting, long pendingTokens) { }
+
+private PlacementResult<SelectedRole, PlacementKey> registerChoice(
+            BalanceContext context, RoleType role, String group, PrefillCandidateSet candidates,
+            PrefillCandidateRanking.Choice choice, List<EndpointRegistry.PrefillRoutingEntry> pool,
+            HotspotRedirect redirect, PrefillEndpoint migrationSource, CacheMatchResult matches) {
+        long seqLen = context.getRequest().getSeqLen();
+        FlexlbConfig config = context.getConfig();
+        while (choice.index() >= 0) {
+            int index = choice.index();
+            WorkerEndpoint.GenerationPin pin = null;
+            PrefillTokenWorkload.Reservation work = null;
+            boolean transferred = false;
+            try {
+                PrefillEndpoint endpoint = candidates.endpoint(index);
+                String address = candidates.endpointAddress(index);
+                var block = candidates.admissionBlock(index);
+                boolean directCapacityFull = block == null && config.isDirect() && !endpoint.canAcceptRequest();
+                pin = workerDirectory.captureEndpoint(role, address);
+                if (pin == null || pin.endpoint() != endpoint) {
+                    if (redirect != null) { redirect.onAbandon("TARGET_GENERATION_CHANGED"); }
+                    var status = endpoint.getStatus();
+                    if (pin == null && config.isQueue() && config.isBatchDispatch()
+                            && status.isSchedulingStatusStale(System.nanoTime() / 1000)
+                            && workerDirectory.exactEndpoint(role, address, status) == endpoint) {
+                        context.recordSelectionReason(role, "STATUS_STALE");
+                        return PlacementResult.blocked(PlacementKey.exact(role, status.getGroup(), address));
+                    }
+                    context.recordSelectionReason(role, "ENDPOINT_GENERATION_CHANGED");
+                    return PlacementResult.blocked(new PlacementKey(role, group));
+                }
+                if (migrationSource != null && (endpoint.engineQueueAdmissionBlocked()
+                        || !hotspots.sample(role, group, pool, config.getRouter().getRoles().getPrefill().getHotspotRelease())
+                                .mayMoveQueuedRequest(migrationSource, endpoint))) {
+                    redirect.onAbandon("NO_ELIGIBLE_TARGET");
+                    return PlacementResult.blocked(new PlacementKey(role, group));
+                }
+                if (block != null || directCapacityFull) {
+                    if (redirect != null) { redirect.onAbandon("TARGET_ADMISSION_BLOCKED"); }
+                    Response failure = block == null ? admissionFailure(endpoint, context.getPriority()).withExhaustedRole(role)
+                            : Response.error(StrategyErrorType.RESOURCE_EXHAUSTED).withExhaustedRole(block.exhaustedRole());
+                    return PlacementResult.blocked(PlacementKey.exact(role,
+                            endpoint.getStatus().topologySnapshot().group(), address), failure, Map.of(
+                            "role", role.name(), "workers", pool.size(), "observedAtMs", System.currentTimeMillis(),
+                            "selectedEndpoint", address, "cacheHitTokens", candidates.cacheHit(index),
+                            "projectedTtftMs", RouteProjection.Candidate.UNKNOWN,
+                            "reason", block == null ? "PREFILL_CAPACITY" : block.reason()));
+                }
+
+                long hit = candidates.cacheHit(index);
+                long duration = candidates.prefillMs(index);
+                work = endpoint.tryPlanTokenWork(choice.expectedVersion(candidates),
+                        Math.max(0L, seqLen - hit), duration);
+                if (work == null) {
+                    if (redirect != null) { redirect.onAbandon("TARGET_VERSION_CHANGED"); }
+                    return PlacementResult.replan();
+                }
+                if (choice.redirect()) {
+                    var release = config.getRouter().getRoles().getPrefill().getHotspotRelease();
+                    long baselineHit = migrationSource == null ? candidates.maximumCacheHit : candidates.cacheHit(choice.hotspotSource());
+                    var acquisition = redirectLimiter.tryAcquire(Math.max(0L, baselineHit - hit), release.getMaxExtraComputePermille());
+                    if (acquisition instanceof HotspotRedirectLimiter.Rejection denied) {
+                        redirect.onAbandon(denied.name());
+                        choice = choice.rateLimited();
+                        continue;
+                    }
+                    redirect.attach((HotspotRedirectLimiter.Ticket) acquisition);
+                }
+
+                long ttft = candidates.projectedTtftMs(index);
+                var status = prefillStatus(endpoint, role, context.getRequestId(), ttft, hit);
+                long version = candidates.ownershipVersion(index);
+                transferred = true; // The factory consumes the pin, work and redirect even on failure.
+                SelectedRole selected = SelectedRole.prefill(pin, status, duration, version, work, redirect);
+                try {
+                    if (migrationSource == null) {
+                        try {
+                            cacheAwareService.trackRoutingPrediction(context.getRequestId(), role, group, endpoint.getStatus(), seqLen, hit, matches);
+                            engineHealthReporter.reportSelectedCacheSource(role, matches.source().name());
+                            var selectedMatch = matches.hostMatch(endpoint.getStatus());
+                            if (matches.source() == CacheMatchSource.KVCM && matches.querySucceeded()) {
+                                engineHealthReporter.reportKvcmSelectedMatch(role, endpoint.getStatus().getMetricIpPort(),
+                                        selectedMatch == null ? 0 : CacheMatchResult.matchedTokens(selectedMatch.localMatchBlocks(), matches.blockSize(), seqLen),
+                                        selectedMatch == null ? 0 : CacheMatchResult.matchedTokens(selectedMatch.globalMatchBlocks(), matches.blockSize(), seqLen), seqLen);
+                            }
+                            context.recordCacheSelection(role, endpoint.getIp(), hit);
+                            String selectionReason =
+                                    choice.reason() == null ? "COST_BASED" : choice.reason();
+                            context.recordSelectionReason(role, selectionReason);
+                            recordDecision(
+                                    context,
+                                    role,
+                                    group,
+                                    pool.size(),
+                                    candidates,
+                                    index,
+                                    selectionReason,
+                                    Map.of());
+                        } catch (RuntimeException metricFailure) {
+                            Logger.debug("Failed to report selected cache source for {}", address, metricFailure);
+                        }
+                        ranking.report(candidates, role, group, index, choice.reason());
+                        reportSelectedEstimates(role, endpoint, config, ttft, duration);
+                        reportCacheHitMetrics(role, endpoint.getStatus().getMetricIpPort(), hit, seqLen);
+                        reportRoutingCacheMatchMetrics(role, candidates.routingCacheMatchTokens(index),
+                                candidates.maximumRoutingCacheMatchTokens, seqLen);
+                    }
+                    return PlacementResult.success(selected);
+                } catch (RuntimeException | Error failure) {
+                    try (selected) { throw failure; }
+                }
+            } finally {
+                if (!transferred) {
+                    try (var ownedPin = pin; var ownedWork = work; var ownedRedirect = redirect) {
+                        redirect = null;
+                    }
+                }
+            }
+        }
+        return PlacementResult.blocked(new PlacementKey(role, group));
+    }
+
+private PlacementResult<SelectedRole, PlacementKey> select(BalanceContext balanceContext, RoleType roleType,
+                                                               String group, PrefillEndpoint migrationSource) {
+        // Cache matching sees every live Prefill, including busy or blocked workers.
+        EndpointDiscovery discovery = discoverAvailableEndpoints(balanceContext, roleType, group);
+        var release = balanceContext.getConfig().getRouter().getRoles().getPrefill().getHotspotRelease();
+        if (migrationSource != null && (!release.isEnabled() || !hotspots.sample(roleType, group,
+                discovery.candidates(), release).hasQueuedMigrationReceiver(migrationSource, discovery.candidates()))) {
+            return PlacementResult.blocked(new PlacementKey(roleType, group));
+        }
+        if (discovery.candidates().isEmpty()) {
+            return classifyAdmissionFailure(discovery, balanceContext.getPriority(), roleType, group);
+        }
+        CacheMatchResult cacheMatchResults = getCacheMatchResult(balanceContext, roleType, group, discovery.candidates());
+        return AdmissionVersion.retryConflicts(() -> {
+            Map<String, Integer> rejections = new java.util.HashMap<>();
+            Map<RoleType, Integer> blockers = new EnumMap<>(RoleType.class);
+            PrefillCandidateSet candidates = evaluateCandidates(discovery, balanceContext, cacheMatchResults,
+                    rejections, blockers, migrationSource);
+            if (candidates.size() == 0) {
+                RoleType blocker = provenPoolWideBlocker(blockers, discovery.registeredCount());
+                RoleType exhaustedRole = blocker == null ? roleType : blocker;
+                balanceContext.recordSelectionReason(roleType, "NO_AVAILABLE_CANDIDATES");
+                recordDecision(balanceContext, roleType, group, discovery.registeredCount(), candidates, -1, "NO_AVAILABLE_CANDIDATES", rejections);
+                return blockedWithDiagnostics(Response.error(StrategyErrorType.RESOURCE_EXHAUSTED).withExhaustedRole(exhaustedRole),
+                        new PlacementKey(exhaustedRole, group), discovery.candidates().size(), rejections);
+            }
+            if (release.isEnabled()) {
+                if (migrationSource == null) { redirectLimiter.recordPlacement(balanceContext, candidates.maximumCacheHit); }
+                candidates.setHotspots(hotspots.sample(roleType, group, discovery.directory(), release));
+            }
+            PrefillCandidateRanking.Choice choice;
+            if (migrationSource == null) {
+                choice = ranking.select(candidates, roleType, group, balanceContext);
+            } else {
+                int source = candidates.indexOf(migrationSource);
+                if (source < 0 || !candidates.isHotspot(source)) { return PlacementResult.blocked(new PlacementKey(roleType, group)); }
+                choice = ranking.selectQueuedMigration(candidates, roleType, group, balanceContext, source);
+            }
+            HotspotRedirect redirect = release.isEnabled()
+                    ? HotspotRedirect.observe(engineHealthReporter, candidates, choice, migrationSource != null) : null;
+            return registerChoice(balanceContext, roleType, group, candidates, choice, discovery.directory(), redirect, migrationSource, cacheMatchResults);
+        }, attempt -> attempt.status() == PlacementResult.Status.REPLAN);
+    }
+
+public PlacementResult<SelectedRole, PlacementKey> selectQueuedMigration(
+            BalanceContext context, RoleType role, String group, PrefillEndpoint source) {
+        return select(context, role, group == null || group.isBlank() ? null : group,
+                java.util.Objects.requireNonNull(source, "source"));
+    }
+
+public List<PrefillEndpoint> queuedMigrationSources(RoleType role, HotspotReleaseConfig config) {
+        if (!config.isEnabled()) { return List.of(); }
+        var fleet = workerDirectory.prefillRoutingSnapshot(role);
+        if (fleet.size() < 2) { return List.of(); }
+        var groups = new LinkedHashMap<String, List<EndpointRegistry.PrefillRoutingEntry>>();
+        var sources = new LinkedHashSet<PrefillEndpoint>();
+        var all = hotspots.sample(role, null, fleet, config);
+        for (var entry : fleet) {
+            var endpoint = entry.endpoint();
+            if (all.isRedirectSource(endpoint)) { sources.add(endpoint); }
+            String group = endpoint.getStatus().topologySnapshot().group();
+            if (group != null) { groups.computeIfAbsent(group, ignored -> new ArrayList<>()).add(entry); }
+        }
+        groups.forEach((group, members) -> {
+            if (members.size() < 2) { return; }
+            var local = hotspots.sample(role, group, members, config);
+            for (var entry : members) {
+                if (local.isRedirectSource(entry.endpoint())) { sources.add(entry.endpoint()); }
+            }
+        });
+        return List.copyOf(sources);
+    }
+
+CostBasedPrefillStrategy(WorkerDirectory workerDirectory,
+                             CacheAwareService cacheAwareService,
+                             EngineHealthReporter engineHealthReporter,
+                             HotspotRedirectLimiter redirectLimiter, PrefillHotspots hotspots) {
+        this.hotspots = hotspots;
+        this.redirectLimiter = redirectLimiter;
+        this.ranking = new PrefillCandidateRanking(engineHealthReporter);
+        this.workerDirectory = workerDirectory;
+        this.cacheAwareService = cacheAwareService;
+        this.engineHealthReporter = engineHealthReporter;
+    }
+
+
+
+private final PrefillHotspots hotspots;
+
+private final PrefillQueuePressure queuePressure = new PrefillQueuePressure();
+
+private final PrefillCandidateRanking ranking;
+
+
+
+private final HotspotRedirectLimiter redirectLimiter;
+
+private EndpointDiscovery discoverEndpoints(
+            RoleType roleType,
+            String group) {
+        List<EndpointRegistry.PrefillRoutingEntry> directory =
+                workerDirectory.prefillRoutingSnapshot(roleType);
+        List<EndpointRegistry.PrefillRoutingEntry> matching = new ArrayList<>();
+        for (EndpointRegistry.PrefillRoutingEntry entry : directory) {
+            PrefillEndpoint endpoint = entry.endpoint();
+            if (group != null && !group.equals(endpoint.getStatus().topologySnapshot().group())) {
+                continue;
+            }
+            matching.add(entry);
+        }
+        return new EndpointDiscovery(directory, matching, matching.size());
+    }
+
+private static Response admissionFailure(PrefillEndpoint endpoint, int priority) {
+        AdmissionRejectReason reason = endpoint.admissionRejectReason(priority);
+        return switch (reason) {
+            case HIGHER_PRIORITY_AHEAD, SAME_PRIORITY_AHEAD ->
+                    Response.error(StrategyErrorType.PRIORITY_ADMISSION_REJECTED, reason);
+            case RESOURCE_EXHAUSTED -> Response.error(StrategyErrorType.RESOURCE_EXHAUSTED);
+            case UNSPECIFIED -> Response.error(StrategyErrorType.ADMISSION_UNAVAILABLE);
+        };
+    }
+
+    @Autowired(required = false)
+    private org.flexlb.consistency.MasterElectService masterElectService;
 }

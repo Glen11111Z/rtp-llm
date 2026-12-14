@@ -51,8 +51,8 @@ struct TaggedBlockIdPair {
     int32_t valid_tokens = 0;
 };
 
-// Process-local tensor representation. group_id is resolved from a stable tag
-// immediately before execution and is never used as an external identity.
+// In the tensor, group_id indexes the accompanying payload tags. The coordinator
+// translates it to a request row before copying blocks.
 struct GroupBlockIdPair {
     GroupIdType  group_id;
     BlockIdxType src;
@@ -202,6 +202,12 @@ struct InsertInfo {
     // entry owned by owner_stream_id and visible only to same-epoch siblings.
     int64_t batch_epoch     = 0;
     int64_t owner_stream_id = 0;
+};
+
+struct InsertKVCacheResult {
+    size_t inserted_tokens{0};
+    size_t inserted_blocks{0};
+    size_t already_cached_tokens{0};
 };
 
 }  // namespace rtp_llm

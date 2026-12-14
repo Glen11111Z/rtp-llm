@@ -44,10 +44,8 @@ def _gate_world_worker(
     rank,
     rendezvous,
     result_dir,
-    fail_rank,
+    scenarios,
     backend="gloo",
-    fail_allocation=0,
-    mixed_sm=False,
 ):
     import torch.distributed as dist
 
@@ -63,76 +61,81 @@ def _gate_world_worker(
         world_size=2,
         timeout=timedelta(seconds=20),
     )
-    installed, operations = [], []
-    status = torch.ones(1, dtype=torch.int32, device=device)
     original_empty = torch.empty
-    allocations = 0
-    model = SimpleNamespace(
-        prepare_fmha_impl=lambda: None,
-        layer_num=1,
-        config=SimpleNamespace(
-            getAttentionConfigs=lambda size: SimpleNamespace(
-                rope_config=None, max_seq_len=128
-            )
-        ),
-        parallelism_config=SimpleNamespace(world_size=2, get_attn_tp_size=lambda: 1),
-        set_decode_backend_gate=installed.append,
-    )
-
-    def allocate(*args, **kwargs):
-        nonlocal allocations
-        current = allocations
-        allocations += 1
-        if rank == fail_rank and current == fail_allocation:
-            raise MemoryError("injected candidate mask allocation failure")
-        kwargs["device"] = device
-        return original_empty(*args, **kwargs)
-
-    def reduce(mask, group):
-        operations.append(("SUM", mask.numel()))
-        dist.all_reduce(mask, op=dist.ReduceOp.SUM)
-
-    error = None
+    scenario_results = []
     try:
-        registry = [type("Good", (), {})]
-        if mixed_sm:
-            registry.append(type("XQADecodeImpl", (), {}))
-        with patch(module + ".DECODE_MHA_IMPS", registry), patch(
-            module + ".PREFILL_MHA_IMPS", [type("Good", (), {})]
-        ), patch(module + ".torch.empty", side_effect=allocate), patch(
-            "rtp_llm.models_py.modules.factory.attention.accuracy.tensor_recorder.get_rope_cache_once"
-        ):
-            try:
-                recorder = GateRecorder(model)
-            except MemoryError as exc:
-                error = str(exc)
-                status.zero_()
-        # Mirror AccuracyChecker's existing recorder-init status convergence.
-        operations.append(("MIN", 1))
-        dist.all_reduce(status, op=dist.ReduceOp.MIN)
-        if status.item():
-            recorder._profile = (False, gate_config(False))
-            recorder._current_scenario_base_name = "s"
-            recorder._candidates = {"decode_0": [cls.__name__ for cls in registry]}
-            recorder.active_ids = {("s", "decode_0"): (0, 1)}
-            recorder.records, _ = records_fixture()
-            with patch(module + ".all_reduce", side_effect=reduce), patch(
-                module + ".get_sm", return_value=(9 + rank if mixed_sm else 9, 0)
-            ), patch(
-                module + ".torch.empty",
-                side_effect=AssertionError("collective storage allocated after init"),
-            ), patch(
-                module + ".torch.tensor",
-                side_effect=AssertionError("collective tensor created after init"),
-            ), patch.object(
-                recorder, "_calibration_coverage", return_value={}
+        for fail_rank, fail_allocation, mixed_sm in scenarios:
+            installed, operations = [], []
+            status = torch.ones(1, dtype=torch.int32, device=device)
+            allocations = 0
+            model = SimpleNamespace(
+                prepare_fmha_impl=lambda: None,
+                layer_num=1,
+                config=SimpleNamespace(
+                    getAttentionConfigs=lambda size: SimpleNamespace(
+                        rope_config=None, max_seq_len=128
+                    )
+                ),
+                parallelism_config=SimpleNamespace(
+                    world_size=2, get_attn_tp_size=lambda: 1
+                ),
+                set_decode_backend_gate=installed.append,
+            )
+
+            def allocate(*args, **kwargs):
+                nonlocal allocations
+                current = allocations
+                allocations += 1
+                if rank == fail_rank and current == fail_allocation:
+                    raise MemoryError("injected candidate mask allocation failure")
+                kwargs["device"] = device
+                return original_empty(*args, **kwargs)
+
+            def reduce(mask, group):
+                operations.append(("SUM", mask.numel()))
+                dist.all_reduce(mask, op=dist.ReduceOp.SUM)
+
+            error = None
+            registry = [type("Good", (), {})]
+            if mixed_sm:
+                registry.append(type("XQADecodeImpl", (), {}))
+            with patch(module + ".DECODE_MHA_IMPS", registry), patch(
+                module + ".PREFILL_MHA_IMPS", [type("Good", (), {})]
+            ), patch(module + ".torch.empty", side_effect=allocate), patch(
+                "rtp_llm.models_py.modules.factory.attention.accuracy.tensor_recorder.get_rope_cache_once"
             ):
-                assert recorder.list_candidates("decode_0") == ["Good"]
-                assert recorder.expected[("s", "decode_0")] == ((0, 1), ("Good",))
-                recorder.finalize()
-            recorder.close()
-        Path(result_dir, f"rank-{rank}.json").write_text(
-            json.dumps(
+                try:
+                    recorder = GateRecorder(model)
+                except MemoryError as exc:
+                    error = str(exc)
+                    status.zero_()
+            # Mirror AccuracyChecker's existing recorder-init status convergence.
+            operations.append(("MIN", 1))
+            dist.all_reduce(status, op=dist.ReduceOp.MIN)
+            if status.item():
+                recorder._profile = (False, gate_config(False))
+                recorder._current_scenario_base_name = "s"
+                recorder._candidates = {"decode_0": [cls.__name__ for cls in registry]}
+                recorder.active_ids = {("s", "decode_0"): (0, 1)}
+                recorder.records, _ = records_fixture()
+                with patch(module + ".all_reduce", side_effect=reduce), patch(
+                    module + ".get_sm", return_value=(9 + rank if mixed_sm else 9, 0)
+                ), patch(
+                    module + ".torch.empty",
+                    side_effect=AssertionError(
+                        "collective storage allocated after init"
+                    ),
+                ), patch(
+                    module + ".torch.tensor",
+                    side_effect=AssertionError("collective tensor created after init"),
+                ), patch.object(
+                    recorder, "_calibration_coverage", return_value={}
+                ):
+                    assert recorder.list_candidates("decode_0") == ["Good"]
+                    assert recorder.expected[("s", "decode_0")] == ((0, 1), ("Good",))
+                    recorder.finalize()
+                recorder.close()
+            scenario_results.append(
                 dict(
                     ready=bool(status.item()),
                     error=error,
@@ -140,7 +143,8 @@ def _gate_world_worker(
                     operations=operations,
                 )
             )
-        )
+            dist.barrier()
+        Path(result_dir, f"rank-{rank}.json").write_text(json.dumps(scenario_results))
     finally:
         dist.destroy_process_group()
 
@@ -746,69 +750,70 @@ class DecodeGateThresholdInjectionTest(unittest.TestCase):
 
     def test_two_rank_mask_allocation_and_collective_order(self):
         context = multiprocessing.get_context("spawn")
-        for fail_rank, allocation, mixed_sm in (
+        scenarios = (
             (-1, 0, False),
             (1, 0, False),
             (1, 1, False),
             (1, 2, False),
             (-1, 0, True),
-        ):
-            with self.subTest(
-                fail_rank=fail_rank, allocation=allocation, mixed_sm=mixed_sm
-            ), tempfile.TemporaryDirectory() as tmp:
-                workers = [
-                    context.Process(
-                        target=_gate_world_worker,
-                        args=(
-                            rank,
-                            str(Path(tmp, "rendezvous")),
-                            tmp,
-                            fail_rank,
-                            "gloo",
-                            allocation,
-                            mixed_sm,
-                        ),
-                    )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            workers = [
+                context.Process(
+                    target=_gate_world_worker,
+                    args=(
+                        rank,
+                        str(Path(tmp, "rendezvous")),
+                        tmp,
+                        scenarios,
+                        "gloo",
+                    ),
+                )
+                for rank in range(2)
+            ]
+            try:
+                for worker in workers:
+                    worker.start()
+                for worker in workers:
+                    worker.join(timeout=60)
+                self.assertTrue(all(not worker.is_alive() for worker in workers))
+                self.assertEqual([worker.exitcode for worker in workers], [0, 0])
+                per_rank_results = [
+                    json.loads(Path(tmp, f"rank-{rank}.json").read_text())
                     for rank in range(2)
                 ]
-                try:
-                    for worker in workers:
-                        worker.start()
-                    for worker in workers:
-                        worker.join(timeout=60)
-                    self.assertTrue(all(not worker.is_alive() for worker in workers))
-                    self.assertEqual([worker.exitcode for worker in workers], [0, 0])
-                    results = [
-                        json.loads(Path(tmp, f"rank-{rank}.json").read_text())
-                        for rank in range(2)
-                    ]
-                    expected_ops = (
-                        [
-                            ["MIN", 1],
-                            ["SUM", 2 if mixed_sm else 1],
-                            ["SUM", 3 if mixed_sm else 2],
-                        ]
-                        if fail_rank == -1
-                        else [["MIN", 1]]
-                    )
-                    for rank, result in enumerate(results):
-                        self.assertEqual(result["operations"], expected_ops)
-                        self.assertEqual(result["ready"], fail_rank == -1)
-                        self.assertEqual(
-                            result["installed"],
-                            (
-                                [None, ["Good"]]
-                                if fail_rank == -1
-                                else ([] if rank == fail_rank else [None])
-                            ),
+                for idx, (fail_rank, allocation, mixed_sm) in enumerate(scenarios):
+                    with self.subTest(
+                        fail_rank=fail_rank, allocation=allocation, mixed_sm=mixed_sm
+                    ):
+                        results = [per_rank_results[rank][idx] for rank in range(2)]
+                        expected_ops = (
+                            [
+                                ["MIN", 1],
+                                ["SUM", 2 if mixed_sm else 1],
+                                ["SUM", 3 if mixed_sm else 2],
+                            ]
+                            if fail_rank == -1
+                            else [["MIN", 1]]
                         )
-                    if fail_rank == 1:
-                        self.assertIn("allocation failure", results[1]["error"])
-                finally:
-                    for worker in workers:
-                        if worker.is_alive():
-                            worker.terminate()
-                            worker.join(timeout=5)
+                        for rank, result in enumerate(results):
+                            self.assertEqual(result["operations"], expected_ops)
+                            self.assertEqual(result["ready"], fail_rank == -1)
+                            self.assertEqual(
+                                result["installed"],
+                                (
+                                    [None, ["Good"]]
+                                    if fail_rank == -1
+                                    else ([] if rank == fail_rank else [None])
+                                ),
+                            )
+                        if fail_rank == 1:
+                            self.assertIn("allocation failure", results[1]["error"])
+            finally:
+                for worker in workers:
+                    if worker.is_alive():
+                        worker.terminate()
+                        worker.join(timeout=5)
 
     def test_coverage_failure_does_not_block_admission(self):
         module = "rtp_llm.models_py.modules.factory.attention.dispatch.gate_recorder"

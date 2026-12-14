@@ -1,5 +1,7 @@
 package org.flexlb.engine.grpc.client;
 
+import org.flexlb.kvcm.grpc.StorageType;
+import org.junit.jupiter.params.provider.CsvSource;
 import com.google.protobuf.UnknownFieldSet;
 import io.grpc.Deadline;
 import org.flexlb.config.CacheMatchConfiguration;
@@ -49,6 +51,17 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.flexlb.kvcm.grpc.StorageType.ST_TAIRMEMPOOL;
+
+import static org.flexlb.kvcm.grpc.StorageType.ST_EVENT_REPORT_L2;
+
+
+import org.junit.jupiter.params.ParameterizedTest;
+
+import org.flexlb.config.KvcmCacheMatchingConfig.BackendType;
+
+import com.google.protobuf.ByteString;
+
 
 /**
  * Checks KVCM RPC request construction and responses.
@@ -202,8 +215,8 @@ class KvcmGrpcClientTest {
         runtimeConfig.setLeaderRefreshIntervalMs(60_000);
         runtimeConfig.setMaxQueryRetryCount(0);
         runtimeConfig.setMedium(List.of("hbm", "kvs"));
-        runtimeConfig.setGlobalKvsHostCount(5);
-        runtimeConfig.setEnableP2p(true);
+        runtimeConfig.setTopKHostCount(5);
+        runtimeConfig.setBackendTypes(List.of(BackendType.ST_TAIRMEMPOOL, BackendType.ST_EVENT_REPORT_L2));
         when(configuration.isKvcmEnabled()).thenReturn(true);
         when(configuration.getKvcmConfig()).thenReturn(config);
         when(configuration.getKvcmRuntimeConfig()).thenReturn(runtimeConfig);
@@ -258,55 +271,17 @@ class KvcmGrpcClientTest {
                 .getHostCacheState(any(), sentRequest.capture(), any(Deadline.class));
         assertEquals(List.of("hbm", "kvs"), sentRequest.getValue().getMediumList());
         assertEquals(5, sentRequest.getValue().getGlobalKvsHostCount());
-        assertTrue(sentRequest.getValue().getEnableP2P());
+        assertEquals(List.of(ST_TAIRMEMPOOL, ST_EVENT_REPORT_L2), org.flexlb.kvcm.grpc.BackendFilters.parseFrom(sentRequest.getValue().toByteArray()).getBackendTypesList());
         UnknownFieldSet wireFields =
                 UnknownFieldSet.parseFrom(sentRequest.getValue().toByteArray());
         assertEquals(List.of(5L), wireFields.getField(7).getVarintList());
-        assertEquals(List.of(1L), wireFields.getField(8).getVarintList());
-        assertTrue(wireFields.getField(8).getLengthDelimitedList().isEmpty());
+        assertEquals(List.of(ByteString.copyFrom(new byte[] {3, 8})), wireFields.getField(8).getLengthDelimitedList());
 
         assertEquals(2, result.get("10.0.0.1:8601@1").localMatchBlocks());
         assertEquals(10, result.get("10.0.0.1:8601@1").globalMatchBlocks());
     }
 
-    @Test
-    void queriesThreeGlobalHostsWithoutP2pByDefault() {
-        CacheMatchConfiguration configuration = mock(CacheMatchConfiguration.class);
-        KvcmCacheMatchingConfig runtimeConfig = new KvcmCacheMatchingConfig();
-        runtimeConfig.setLeaderRefreshIntervalMs(60_000);
-        runtimeConfig.setMaxQueryRetryCount(0);
-        when(configuration.isKvcmEnabled()).thenReturn(true);
-        when(configuration.getKvcmConfig()).thenReturn(new KvcmConfig());
-        when(configuration.getKvcmRuntimeConfig()).thenReturn(runtimeConfig);
-
-        KvcmMetaServiceClient metaServiceClient = mock(KvcmMetaServiceClient.class);
-        KvcmLeaderResolver leaderResolver = mock(KvcmLeaderResolver.class);
-        KvcmWorkerMetadataResolver metadataResolver = mock(KvcmWorkerMetadataResolver.class);
-        when(metadataResolver.resolveNamespace(RoleType.PREFILL, "default", 2192L))
-                .thenReturn("deployment_2192");
-        when(metadataResolver.resolveQueryType(RoleType.PREFILL, "default"))
-                .thenReturn(QueryType.QT_PREFIX_MATCH);
-        when(leaderResolver.resolve()).thenReturn(new GrpcTarget("127.0.0.1", 7001));
-        when(metaServiceClient.getHostCacheState(any(), any(), any(Deadline.class)))
-                .thenReturn(GetHostCacheStateResponse.newBuilder().setHeader(okHeader()).build());
-
-        client =
-                createClient(
-                        configuration,
-                        metaServiceClient,
-                        leaderResolver,
-                        metadataResolver,
-                        mock(GrpcReporter.class));
-        client.findMatchingEngines("request-3", List.of(11L), 2192L, RoleType.PREFILL, "default");
-
-        ArgumentCaptor<GetHostCacheStateRequest> sentRequest =
-                ArgumentCaptor.forClass(GetHostCacheStateRequest.class);
-        verify(metaServiceClient)
-                .getHostCacheState(any(), sentRequest.capture(), any(Deadline.class));
-        assertEquals(3, sentRequest.getValue().getGlobalKvsHostCount());
-        assertFalse(sentRequest.getValue().getEnableP2P());
-        assertTrue(sentRequest.getValue().getMediumList().isEmpty());
-    }
+    
 
     @Test
     void skipsQueriesWhenDisabled() {
@@ -408,7 +383,7 @@ class KvcmGrpcClientTest {
     }
 
     @Test
-    void usesTheLatestRuntimeConfigForEveryQuery() {
+    void usesTheLatestRuntimeConfigForEveryQuery() throws Exception {
         CacheMatchConfiguration configuration = mock(CacheMatchConfiguration.class);
         KvcmCacheMatchingConfig initialConfig = new KvcmCacheMatchingConfig();
         initialConfig.setLeaderRefreshIntervalMs(60_000);
@@ -442,8 +417,8 @@ class KvcmGrpcClientTest {
         KvcmCacheMatchingConfig updatedConfig = new KvcmCacheMatchingConfig();
         updatedConfig.setLeaderRefreshIntervalMs(60_000);
         updatedConfig.setMaxQueryRetryCount(0);
-        updatedConfig.setGlobalKvsHostCount(9);
-        updatedConfig.setEnableP2p(true);
+        updatedConfig.setTopKHostCount(9);
+        updatedConfig.setBackendTypes(List.of(BackendType.ST_EVENT_REPORT_L2));
         updatedConfig.setMedium(List.of("kvs"));
         updatedConfig.setRequestTimeoutMs(900L);
         runtimeConfig.set(updatedConfig);
@@ -456,21 +431,21 @@ class KvcmGrpcClientTest {
                 .getHostCacheState(any(), sentRequest.capture(), deadline.capture());
         assertEquals(3, sentRequest.getAllValues().get(0).getGlobalKvsHostCount());
         assertEquals(9, sentRequest.getAllValues().get(1).getGlobalKvsHostCount());
-        assertFalse(sentRequest.getAllValues().get(0).getEnableP2P());
-        assertTrue(sentRequest.getAllValues().get(1).getEnableP2P());
+        assertEquals(List.of(ST_TAIRMEMPOOL), org.flexlb.kvcm.grpc.BackendFilters.parseFrom(sentRequest.getAllValues().get(0).toByteArray()).getBackendTypesList());
+        assertEquals(List.of(ST_EVENT_REPORT_L2), org.flexlb.kvcm.grpc.BackendFilters.parseFrom(sentRequest.getAllValues().get(1).toByteArray()).getBackendTypesList());
         assertEquals(List.of("kvs"), sentRequest.getAllValues().get(1).getMediumList());
         assertTrue(deadline.getAllValues().get(1).timeRemaining(TimeUnit.MILLISECONDS) <= 900L);
         assertTrue(deadline.getAllValues().get(1).timeRemaining(TimeUnit.MILLISECONDS) > 0L);
     }
 
     @Test
-    void reusesRuntimeConfigSnapshotAcrossQueryRetries() {
+    void reusesRuntimeConfigSnapshotAcrossQueryRetries() throws Exception {
         CacheMatchConfiguration configuration = mock(CacheMatchConfiguration.class);
         KvcmCacheMatchingConfig initialConfig = new KvcmCacheMatchingConfig();
         initialConfig.setLeaderRefreshIntervalMs(60_000);
         initialConfig.setMaxQueryRetryCount(1);
-        initialConfig.setGlobalKvsHostCount(4);
-        initialConfig.setEnableP2p(true);
+        initialConfig.setTopKHostCount(4);
+        initialConfig.setBackendTypes(List.of(BackendType.ST_TAIRMEMPOOL, BackendType.ST_EVENT_REPORT_L2));
         initialConfig.setMedium(List.of("hbm"));
         initialConfig.setRequestTimeoutMs(700L);
         AtomicReference<KvcmCacheMatchingConfig> runtimeConfig =
@@ -496,8 +471,8 @@ class KvcmGrpcClientTest {
                                         new KvcmCacheMatchingConfig();
                                 updatedConfig.setLeaderRefreshIntervalMs(60_000);
                                 updatedConfig.setMaxQueryRetryCount(0);
-                                updatedConfig.setGlobalKvsHostCount(9);
-                                updatedConfig.setEnableP2p(false);
+                                updatedConfig.setTopKHostCount(9);
+                                updatedConfig.setBackendTypes(List.of());
                                 updatedConfig.setMedium(List.of("kvs"));
                                 updatedConfig.setRequestTimeoutMs(900L);
                                 runtimeConfig.set(updatedConfig);
@@ -524,7 +499,7 @@ class KvcmGrpcClientTest {
                 .getHostCacheState(any(), sentRequest.capture(), deadline.capture());
         for (GetHostCacheStateRequest request : sentRequest.getAllValues()) {
             assertEquals(4, request.getGlobalKvsHostCount());
-            assertTrue(request.getEnableP2P());
+            assertEquals(List.of(ST_TAIRMEMPOOL, ST_EVENT_REPORT_L2), org.flexlb.kvcm.grpc.BackendFilters.parseFrom(request.toByteArray()).getBackendTypesList());
             assertEquals(List.of("hbm"), request.getMediumList());
         }
         assertSame(
@@ -790,5 +765,98 @@ class KvcmGrpcClientTest {
         return CommonResponseHeader.newBuilder()
                 .setStatus(Status.newBuilder().setCode(ErrorCode.OK))
                 .build();
+    }
+
+@ParameterizedTest
+    @CsvSource({"false,false", "true,false", "false,true"})
+    void selectsWireFormatForRemoteLocalOnlyAndLegacyP2p(boolean localOnly, boolean legacyP2p) throws Exception {
+        CacheMatchConfiguration configuration = mock(CacheMatchConfiguration.class);
+        KvcmCacheMatchingConfig runtimeConfig = new KvcmCacheMatchingConfig();
+        runtimeConfig.setEnableP2p(legacyP2p);
+        if (localOnly) {
+            runtimeConfig.setTopKHostCount(0);
+            runtimeConfig.setBackendTypes(List.of(BackendType.ST_EVENT_REPORT_L2));
+        }
+        runtimeConfig.setLeaderRefreshIntervalMs(60_000);
+        runtimeConfig.setMaxQueryRetryCount(0);
+        when(configuration.isKvcmEnabled()).thenReturn(true);
+        when(configuration.getKvcmConfig()).thenReturn(new KvcmConfig());
+        when(configuration.getKvcmRuntimeConfig()).thenReturn(runtimeConfig);
+
+        KvcmMetaServiceClient metaServiceClient = mock(KvcmMetaServiceClient.class);
+        KvcmLeaderResolver leaderResolver = mock(KvcmLeaderResolver.class);
+        KvcmWorkerMetadataResolver metadataResolver = mock(KvcmWorkerMetadataResolver.class);
+        when(metadataResolver.resolveNamespace(RoleType.PREFILL, "default", 2192L))
+                .thenReturn("deployment_2192");
+        when(metadataResolver.resolveQueryType(RoleType.PREFILL, "default"))
+                .thenReturn(QueryType.QT_PREFIX_MATCH);
+        when(leaderResolver.resolve()).thenReturn(new GrpcTarget("127.0.0.1", 7001));
+        when(metaServiceClient.getHostCacheState(any(), any(), any(Deadline.class)))
+                .thenReturn(GetHostCacheStateResponse.newBuilder().setHeader(okHeader()).build());
+
+        client =
+                createClient(
+                        configuration,
+                        metaServiceClient,
+                        leaderResolver,
+                        metadataResolver,
+                        mock(GrpcReporter.class));
+        client.findMatchingEngines("request-3", List.of(11L), 2192L, RoleType.PREFILL, "default");
+
+        ArgumentCaptor<GetHostCacheStateRequest> sentRequest =
+                ArgumentCaptor.forClass(GetHostCacheStateRequest.class);
+        verify(metaServiceClient)
+                .getHostCacheState(any(), sentRequest.capture(), any(Deadline.class));
+        assertEquals(localOnly ? 0 : 3, sentRequest.getValue().getGlobalKvsHostCount());
+        assertEquals(legacyP2p, sentRequest.getValue().getEnableP2P());
+        // The legacy bool occupies tag 8. New masters decode that varint as enum value 1.
+        assertEquals(legacyP2p ? List.of(StorageType.ST_3FS)
+                        : localOnly ? List.of() : List.of(ST_TAIRMEMPOOL),
+                org.flexlb.kvcm.grpc.BackendFilters.parseFrom(sentRequest.getValue().toByteArray()).getBackendTypesList());
+        assertTrue(sentRequest.getValue().getMediumList().isEmpty());
+    }
+
+    @Test
+    void topKHostCountZeroMustNotSendEnableP2pOnWire() {
+        GetHostCacheStateRequest captured = sendWithEnableP2pAndTopK(true, 0);
+
+        assertFalse(
+                captured.getEnableP2P(),
+                "topKHostCount=0 means local matches only and must not send enable_p2p=true");
+    }
+
+    private GetHostCacheStateRequest sendWithEnableP2pAndTopK(
+            boolean enableP2p, int topKHostCount) {
+        CacheMatchConfiguration configuration = mock(CacheMatchConfiguration.class);
+        KvcmCacheMatchingConfig runtimeConfig = new KvcmCacheMatchingConfig();
+        runtimeConfig.setLeaderRefreshIntervalMs(60_000L);
+        runtimeConfig.setEnableP2p(enableP2p);
+        runtimeConfig.setTopKHostCount(topKHostCount);
+        when(configuration.isKvcmEnabled()).thenReturn(true);
+        when(configuration.getKvcmConfig()).thenReturn(new KvcmConfig());
+        when(configuration.getKvcmRuntimeConfig()).thenReturn(runtimeConfig);
+
+        KvcmMetaServiceClient metaClient = mock(KvcmMetaServiceClient.class);
+        when(metaClient.getHostCacheState(any(), any(), any(Deadline.class)))
+                .thenReturn(GetHostCacheStateResponse.newBuilder().setHeader(okHeader()).build());
+
+        KvcmLeaderResolver leaderResolver = mock(KvcmLeaderResolver.class);
+        when(leaderResolver.resolve()).thenReturn(new GrpcTarget("127.0.0.1", 10000));
+        KvcmWorkerMetadataResolver metadataResolver = mock(KvcmWorkerMetadataResolver.class);
+        when(metadataResolver.resolveNamespace(any(), any(), anyLong())).thenReturn("ns");
+        when(metadataResolver.resolveQueryType(any(), any())).thenReturn(QueryType.QT_PREFIX_MATCH);
+
+        client =
+                createClient(
+                        configuration,
+                        metaClient,
+                        leaderResolver,
+                        metadataResolver,
+                        mock(GrpcReporter.class));
+        client.findMatchingEngines("req-tag8", List.of(1L, 2L), 16L, RoleType.PREFILL, "g1");
+        ArgumentCaptor<GetHostCacheStateRequest> requestCaptor =
+                ArgumentCaptor.forClass(GetHostCacheStateRequest.class);
+        verify(metaClient).getHostCacheState(any(), requestCaptor.capture(), any(Deadline.class));
+        return requestCaptor.getValue();
     }
 }

@@ -2,6 +2,8 @@ package org.flexlb.config;
 
 import lombok.Getter;
 import lombok.Setter;
+import com.fasterxml.jackson.annotation.JsonAlias;
+
 
 /**
  * Per-worker concurrency limits for dispatch decisions.
@@ -9,11 +11,11 @@ import lombok.Setter;
 @Getter
 @Setter
 public final class DispatcherConfig {
-    public static final int DEFAULT_MAX_INFLIGHT_PER_PREFILL_WORKER = 2;
+    public static final int DEFAULT_MAX_INFLIGHT_PER_PREFILL_WORKER = 128;
     public static final int DEFAULT_MAX_INFLIGHT_PER_ENCODER_WORKER = Integer.MAX_VALUE;
     public static final int DEFAULT_FETCH_ATTACH_TIMEOUT_MS = 60_000;
 
-    private Type type = Type.BATCH;
+    private Type type = Type.NON_BATCH;
 
     private int maxInflightPerPrefillWorker = DEFAULT_MAX_INFLIGHT_PER_PREFILL_WORKER;
     private int maxInflightPerEncoderWorker = DEFAULT_MAX_INFLIGHT_PER_ENCODER_WORKER;
@@ -42,9 +44,16 @@ public final class DispatcherConfig {
         if (type == Type.BATCH && scheduler.getType() == SchedulerConfig.Type.DIRECT) {
             throw new ConfigValidationException("dispatcher.type", "DIRECT requires NON_BATCH");
         }
-        if (maxInflightPerPrefillWorker <= 0) {
+        if (smoothPrefillDispatch && (type != Type.NON_BATCH || scheduler.getType() != SchedulerConfig.Type.QUEUE)) {
+            throw new ConfigValidationException("dispatcher.smoothPrefillDispatch", "requires QUEUE and NON_BATCH");
+        }
+        if ( maxInflightPerPrefillWorker <= 0) {
             throw new ConfigValidationException(
                     "dispatcher.maxInflightPerPrefillWorker", "must be greater than zero");
+        }
+        if (maxWaitingSizePrefillWorker != -1 && maxWaitingSizePrefillWorker <= 0) {
+            throw new ConfigValidationException("dispatcher.maxWaitingSizePrefillWorker",
+                    "must be -1 (disabled) or greater than zero" );
         }
         if (maxInflightPerEncoderWorker <= 0) {
             throw new ConfigValidationException(
@@ -60,4 +69,19 @@ public final class DispatcherConfig {
         BATCH,
         NON_BATCH
     }
+
+public static DispatcherConfig batch() {
+        DispatcherConfig config = new DispatcherConfig();
+        config.setType(Type.BATCH);
+        config.setSmoothPrefillDispatch(false);
+        config.setPrefillCostOrder(false);
+        return config;
+    }
+
+private boolean smoothPrefillDispatch = true;
+
+@JsonAlias("maxRunningSizePrefillWorker")
+    private int maxWaitingSizePrefillWorker = -1;
+
+private boolean prefillCostOrder = true;
 }

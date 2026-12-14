@@ -174,11 +174,12 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
                             const torch_ext::LayerKVCache&       layer_kv,
                             const CacheConfig&                   cache_config,
                             std::shared_ptr<CacheStore>          cache_store,
-                            size_t                               cache_model_id,
+                            size_t                               model_id,
                             int                                  cp_rank,
                             int                                  cp_size,
                             std::shared_ptr<torch::Event>        pre_created_event,
-                            CacheStoreCompletionRegistrar        register_store_completion) {
+                            CacheStoreCompletionRegistrar        register_store_completion,
+                            uint32_t                             layer_offset) {
     const auto& param = cache_store_inputs;
     const auto  requireHostTensor =
         [](const torch::Tensor& tensor, const char* name, int64_t expected_dim, c10::ScalarType expected_type) {
@@ -228,7 +229,14 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
 
     const size_t max_blocks_per_batch = static_cast<size_t>(param.host_kv_cache_offset.size(1));
 
-    const auto& group = cache_config.groupForLayer(layer_kv.layer_id, layer_kv.tag);
+    const auto& topology = cache_config.moduleTopology(model_id);
+    // Model-side layer ids are stage/module-local, while the main topology
+    // carries global ids: shift main-model lookups by the stage window like
+    // makeCacheKey below; draft topologies stay module-local (offset 0).
+    // local_layer_id below is already topology-coordinate (post-shift for the
+    // main module), unlike writeP2PLayer's same-named parameter (pre-shift).
+    const auto  local_layer_id = model_id == 0 ? static_cast<int>(layer_offset) + layer_kv.layer_id : layer_kv.layer_id;
+    const auto& group          = topology.groupForLayer(local_layer_id, topology.groupForSpec(layer_kv.tag).tag);
     RTP_LLM_CHECK_WITH_INFO(
         group.spec != nullptr, "cache-store tag=%s has no KVCacheSpec attached", layer_kv.tag.c_str());
 
@@ -238,7 +246,7 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
     const size_t kv_scale_stride_bytes           = group.kvScaleStrideBytes();
     const size_t kv_block_transfer_bytes         = group.kvBlockStrideBytes();
     const size_t kv_scale_transfer_bytes         = group.kvScaleStrideBytes();
-    const bool   use_group_cache_transfer_policy = cache_config.usesGroupCacheTransferPolicy();
+    const bool   use_group_cache_transfer_policy = topology.groups().size() > 1;
 
     RTP_LLM_CHECK_WITH_INFO(
         seq_size_per_block > 0, "cache-store tag=%s has zero tokens_per_block", layer_kv.tag.c_str());
@@ -398,9 +406,9 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
                                     key_index,
                                     cache_keys_per_batch);
             const std::string cache_key = makeCacheKey(
-                cache_model_id,
+                model_id,
                 std::to_string(cache_keys[static_cast<int64_t>(batch_id)][static_cast<int64_t>(key_index)]),
-                cache_config.cacheKeyLayerId(layer_kv.layer_id),
+                layer_offset + layer_kv.layer_id,
                 layer_kv.tag);
             const int32_t block_id = host_kv_cache_offset[input_index][static_cast<int64_t>(offset_index)];
             // Host block-offset tables use -1 as the null block sentinel.
@@ -435,8 +443,12 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
                 // full row. Dividing here would slice an already-sliced row.
             }
 
-            const bool use_opaque_key_prefix = cache_config.use_opaque_kv_cache_store || use_group_cache_transfer_policy
-                                               || group.spec->type == KVCacheSpecType::MultiHeadLatentAttention;
+            const auto spec_type = group.spec->type;
+            const bool opaque_cache =
+                model_id == 0 ? cache_config.use_opaque_kv_cache_store :
+                                spec_type == KVCacheSpecType::OpaqueKV || spec_type == KVCacheSpecType::OpaqueState;
+            const bool use_opaque_key_prefix = opaque_cache || use_group_cache_transfer_policy
+                                               || spec_type == KVCacheSpecType::MultiHeadLatentAttention;
             void*                 kv_addr = kv_cache_data + static_cast<size_t>(block_id) * kv_block_stride_bytes;
             std::shared_ptr<void> kv_block_addr(kv_cache_owner, kv_addr);
             RTP_LLM_LOG_DEBUG("PD_CACHE_KEY_WRITE_BLOCK key=kv_%s request_id=%ld tag=%s layer=%d cp_rank=%d "
@@ -514,9 +526,9 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
             const int64_t deadline_ms = param.request_deadline_ms.defined() ?
                                             param.request_deadline_ms.data_ptr<int64_t>()[batch_id] :
                                             std::numeric_limits<int64_t>::max();
-            if (!param.p2p_layer_write(cache_model_id,
+            if (!param.p2p_layer_write(model_id,
                                        layer_kv.layer_id,
-                                       layer_kv.tag,
+                                       group.tag,
                                        publication_lease_keys,
                                        publication_lease_blocks,
                                        request_id,
@@ -531,10 +543,10 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
             CacheStoreCompletionCallback store_completion;
             if (register_store_completion) {
                 store_completion =
-                    register_store_completion(publication_lease_keys, publication_lease_blocks, layer_kv.tag);
+                    register_store_completion(publication_lease_keys, publication_lease_blocks, group.tag);
             }
             auto store_callback = [layer_id = layer_kv.layer_id,
-                                   cache_model_id,
+                                   model_id,
                                    tag = layer_kv.tag,
                                    request_id,
                                    request_blocks,
@@ -543,7 +555,7 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
                     RTP_LLM_LOG_WARNING("PD_CACHE_KEY_WRITE_FAILED request_id=%ld model_id=%zu local_layer_id=%d "
                                         "tag=%s error_code=%d error=%s buffer={%s}",
                                         static_cast<long>(request_id),
-                                        cache_model_id,
+                                        model_id,
                                         layer_id,
                                         tag.c_str(),
                                         static_cast<int>(ec),
@@ -556,7 +568,7 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
                     } else {
                         store_completion(std::make_exception_ptr(std::runtime_error(
                             "cache-store publication failed for request " + std::to_string(request_id) + ", model "
-                            + std::to_string(cache_model_id) + ", layer " + std::to_string(layer_id) + ", tag " + tag
+                            + std::to_string(model_id) + ", layer " + std::to_string(layer_id) + ", tag " + tag
                             + ", error code " + std::to_string(static_cast<int>(ec)))));
                     }
                 }
@@ -859,6 +871,11 @@ bool isCpuTpBroadcasterInitialized() {
     return CpuTpBroadcaster::instance().isInitialized();
 }
 
+bool isCommOpsRegistered() {
+    std::lock_guard<std::mutex> lock(g_comm_mutex);
+    return g_allreduce_fn != nullptr;
+}
+
 AllReduceOutput execAllReduce(const AllReduceParams& params) {
     py::gil_scoped_acquire gil;
     py::function           fn;
@@ -949,7 +966,7 @@ void initRuntime(size_t device_id) {
 // Pybind registration
 // ============================================================
 
-void registerExecCtxOps(pybind11::module& m) {
+__attribute__((visibility("default"))) void registerExecCtxOps(pybind11::module& m) {
     m.def("get_device_id", &getDeviceId);
     m.def("cuda_graph_warmup_forward_enabled", &cudaGraphWarmupForwardEnabled);
     m.def("preprocess_weight_scale", &preprocessWeightScale, py::arg("weight"), py::arg("scale"));

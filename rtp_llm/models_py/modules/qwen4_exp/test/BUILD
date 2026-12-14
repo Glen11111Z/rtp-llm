@@ -1,4 +1,4 @@
-load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test", "models_py_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -12,10 +12,25 @@ _REFERENCE_DEPS = [
     ":test_support",
 ]
 
-models_py_test(
-    name = "state_cache_inputs_test",
-    src = "state_cache_inputs_test.py",
+models_py_merged_test(
+    name = "qwen4_ple_gdn_moe_l20_test",
+    srcs = [
+        "state_cache_inputs_test.py",
+        "ple/ple_test.py",
+        "ple/ple_prefetch_test.py",
+        "ple/ple_inline_uva_graph_test.py",
+        "ple/ple_decode_test.py",
+        "ple/ple_gate_test.py",
+        "gdn/gdn_composition_test.py",
+        "gdn/gdn_prefill_norm_test.py",
+        "moe/moe_topk_triton_test.py",
+        "moe/factory_isolation_test.py",
+        "parity/gdn_upstream_parity_test.py",
+    ],
     gpu = "L20_CU13",
+    deps = _REFERENCE_DEPS + [
+        ":upstream_fixture",
+    ],
 )
 
 # Keep the standalone grouped-FP8 kernel test free of the native-engine testlib.
@@ -49,33 +64,7 @@ py_library(
     ],
 )
 
-models_py_test(
-    name = "ple_test",
-    src = "ple/ple_test.py",
-    gpu = "L20_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "ple_prefetch_test",
-    src = "ple/ple_prefetch_test.py",
-    gpu = "L20_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "ple_inline_uva_graph_test",
-    src = "ple/ple_inline_uva_graph_test.py",
-    gpu = "L20_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "ple_decode_test",
-    src = "ple/ple_decode_test.py",
-    gpu = "L20_CU13",
-    deps = _REFERENCE_DEPS,
-)
+# Merged into qwen4_ple_gdn_moe_l20_test above.
 
 models_py_test(
     name = "upstream_parity_test",
@@ -88,15 +77,9 @@ models_py_test(
     ],
 )
 
-models_py_test(
+test_suite(
     name = "gdn_upstream_parity_test",
-    src = "parity/gdn_upstream_parity_test.py",
-    gpu = "L20_CU13",
-    deps = [
-        ":math_references",
-        ":test_support",
-        ":upstream_fixture",
-    ],
+    tests = [":qwen4_ple_gdn_moe_l20_test"],
 )
 
 models_py_test(
@@ -105,25 +88,27 @@ models_py_test(
     deps = _REFERENCE_DEPS,
 )
 
-models_py_test(
-    name = "indexer_decode_triton_test",
-    src = "qsa/indexer_decode_triton_test.py",
+models_py_merged_test(
+    name = "qwen4_qsa_l20_test",
+    srcs = [
+        "qsa/indexer_decode_triton_test.py",
+        "qsa/indexer_prefill_triton_test.py",
+        "qsa/qsa_topk_triton_test.py",
+        "qsa/qsa_decode_graph_test.py",
+        "qsa/sparse_gqa_impl_test.py",
+        "qsa/draft_prefill_graph_test.py",
+        "qsa/pd_cache_store_test.py",
+        "qsa/prefetch_order_test.py",
+        "qsa/decode_rope_stride_test.py",
+        "qsa/draft_qsa_fused_test.py",
+        "qsa/indexer_cuda_contract_test.py",
+        "qsa/prefill_preflight_test.py",
+        "qsa/rope_cache_policy_test.py",
+    ],
     gpu = "L20_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "indexer_prefill_triton_test",
-    src = "qsa/indexer_prefill_triton_test.py",
-    gpu = "L20_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "moe_topk_triton_test",
-    src = "moe/moe_topk_triton_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
+    deps = _REFERENCE_DEPS + [
+        "//rtp_llm/models_py/standalone:auto_model",
+    ],
 )
 
 models_py_test(
@@ -160,111 +145,100 @@ models_py_test(
     deps = _REFERENCE_DEPS + ["//rtp_llm/models_py/kernels/cuda/marlin_nvfp4/test:marlin_test_support"],
 )
 
-models_py_test(
-    name = "target_writer_fusion_test",
-    src = "qsa/target_writer_fusion_test.py",
+# Merged RTX_5000_PRO_CU13 QSA/GDN/MoE/PLE/gated-residual component tests (single GPU process).
+models_py_merged_test(
+    name = "qwen4_qsa_gdn_moe_sm120_test",
+    srcs = [
+        "qsa/target_writer_fusion_test.py",
+        "qsa/indexer_rope_triton_test.py",
+        "qsa/sparse_paged_fmha_test.py",
+        "qsa/prefill_silu_quant_test.py",
+        "qsa/fp8_kv_test.py",
+        "qsa/qsa_projection_pair_test.py",
+        "qsa/mtp_embedding_norm_test.py",
+        "qsa/qsa_target_prepare_test.py",
+        "qsa/decode_snapshot_test.py",
+        "qsa/qsa_main_metadata_test.py",
+        "qsa/main_qk_norm_rope_test.py",
+        "qsa/main_qk_cache_test.py",
+        "gdn/gdn_norm_quant_test.py",
+        "moe/shared_expert_overlap_test.py",
+        "parity/gated_residual_bf16_test.py",
+        "parity/hc_prefill_mix_test.py",
+    ],
+    extra_modules = [
+        "rtp_llm.models_py.kernels.cuda.qwen4_ple.test.ple_outer_residual_test",
+        "rtp_llm.models_py.kernels.cuda.qwen4_ple.test.ple_hash_triton_test",
+        "rtp_llm.models_py.kernels.cuda.qwen4_ple.test.gate_test",
+        "rtp_llm.models_py.triton_kernels.gated_residual.test.residual_up_mix_test",
+        "rtp_llm.models_py.triton_kernels.gated_residual.test.residual_norm_fp8_test",
+        "rtp_llm.models_py.triton_kernels.gated_residual.test.residual_medium_up_mix_test",
+        "rtp_llm.models_py.triton_kernels.gated_residual.test.residual_prefill_inject_norm_test",
+        "rtp_llm.models_py.triton_kernels.gated_residual.test.residual_inject_projection_test",
+        "rtp_llm.models_py.triton_kernels.gated_residual.test.residual_splitk_inject_test",
+        "rtp_llm.models_py.triton_kernels.gated_residual.test.residual_prefill_up_mix_test",
+        "rtp_llm.models_py.triton_kernels.gated_residual.test.epilogue_mix_test",
+    ],
     gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "indexer_rope_triton_test",
-    src = "qsa/indexer_rope_triton_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = [
-        ":math_references",
-        ":test_support",
+    deps = _REFERENCE_DEPS + [
+        "//rtp_llm/models_py/kernels/cuda/qsa/test:fp8_kv_test_support",
+        "//rtp_llm/models_py/kernels/cuda/qwen4_ple/test:qwen4_ple_sm120_test_lib",
         "//rtp_llm/models_py/model_desc/test/qwen4_exp:qsa_fixtures",
+        "//rtp_llm/models_py/triton_kernels/gated_residual/test:gated_residual_sm120_test_lib",
     ],
 )
 
-models_py_test(
-    name = "qsa_topk_triton_test",
-    src = "qsa/qsa_topk_triton_test.py",
+test_suite(
+    name = "qwen4_parity_sm120_test",
+    tests = [":qwen4_qsa_gdn_moe_sm120_test"],
+)
+
+# Merged RTX_5000_PRO_CU13 Triton common/MoE + base common + hybrid residual + MTP norm component tests (single GPU process).
+models_py_merged_test(
+    name = "qwen4_components_sm120_test",
+    srcs = [],
+    extra_modules = [
+        "rtp_llm.models_py.triton_kernels.common.test.fp8_small_quant_test",
+        "rtp_llm.models_py.triton_kernels.common.test.silu_fp8_quant_test",
+        "rtp_llm.models_py.triton_kernels.common.test.vocab_byte_gather_test",
+        "rtp_llm.models_py.triton_kernels.common.test.zero_centered_compile_test",
+        "rtp_llm.models_py.triton_kernels.common.test.grouped_qk_norm_test",
+        "rtp_llm.models_py.triton_kernels.moe.test.decode_alignment_test",
+        "rtp_llm.models_py.triton_kernels.moe.test.small_moe_gemv_test",
+        "rtp_llm.models_py.modules.base.common.test.vocab_embedding_test",
+        "rtp_llm.models_py.modules.base.common.test.grouped_qk_norm_test",
+        "rtp_llm.models_py.modules.base.common.test.vocab_byte_gather_test",
+        "rtp_llm.models_py.modules.base.common.test.fp8_quantization_contract_test",
+        "rtp_llm.models_py.modules.base.common.test.fp8_dense_gemv_test",
+        "rtp_llm.models_py.modules.hybrid.test.gated_residual_test",
+        "rtp_llm.models_py.modules.hybrid.test.residual_pending_test",
+        "rtp_llm.models_py.modules.hybrid.test.residual_up_mix_test",
+        "rtp_llm.models_py.modules.hybrid.test.residual_norm_fp8_test",
+        "rtp_llm.models_py.modules.hybrid.test.residual_prefill_up_mix_test",
+        "rtp_llm.models_py.modules.hybrid.test.residual_prefill_inject_norm_test",
+        "rtp_llm.models_py.modules.hybrid.test.residual_splitk_inject_test",
+        "rtp_llm.models_py.kernels.cuda.test.qwen4_mtp_norm_test",
+    ],
     gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
+    deps = [
+        "//rtp_llm/models_py/kernels/cuda/test:qwen4_mtp_norm_test_lib",
+        "//rtp_llm/models_py/modules/base/common/test:base_common_sm120_test_lib",
+        "//rtp_llm/models_py/modules/hybrid/test:hybrid_residual_sm120_test_lib",
+        "//rtp_llm/models_py/triton_kernels/common/test:triton_common_sm120_test_lib",
+        "//rtp_llm/models_py/triton_kernels/moe/test:triton_moe_sm120_test_lib",
+    ],
 )
 
-models_py_test(
-    name = "qsa_decode_graph_test",
-    src = "qsa/qsa_decode_graph_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
-)
+# Merged into qwen4_qsa_l20_test above.
 
-models_py_test(
-    name = "sparse_gqa_impl_test",
-    src = "qsa/sparse_gqa_impl_test.py",
-    gpu = "L20_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "sparse_paged_fmha_test",
-    src = "qsa/sparse_paged_fmha_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "draft_prefill_graph_test",
-    src = "qsa/draft_prefill_graph_test.py",
-    gpu = "L20_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "prefill_silu_quant_test",
-    src = "qsa/prefill_silu_quant_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "pd_cache_store_test",
-    src = "qsa/pd_cache_store_test.py",
-    gpu = "L20_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "gdn_composition_test",
-    src = "gdn/gdn_composition_test.py",
-    gpu = "L20_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "fp8_kv_test",
-    src = "qsa/fp8_kv_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS + ["//rtp_llm/models_py/kernels/cuda/qsa/test:fp8_kv_test_support"],
-)
-
-models_py_test(
+test_suite(
     name = "prefill_preflight_test",
-    src = "qsa/prefill_preflight_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    testlib = "//rtp_llm/models_py/standalone:auto_model",
+    tests = [":qwen4_qsa_l20_test"],
 )
 
 models_py_test(
     name = "compute_weight_view_test",
     src = "parity/compute_weight_view_test.py",
-    testlib = "//rtp_llm/models_py/standalone:auto_model",
-)
-
-models_py_test(
-    name = "gated_residual_bf16_test",
-    src = "parity/gated_residual_bf16_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    testlib = "//rtp_llm/models_py/standalone:auto_model",
-)
-
-models_py_test(
-    name = "hc_prefill_mix_test",
-    src = "parity/hc_prefill_mix_test.py",
-    gpu = "RTX_5000_PRO_CU13",
     testlib = "//rtp_llm/models_py/standalone:auto_model",
 )
 
@@ -294,40 +268,7 @@ models_py_test(
     ],
 )
 
-models_py_test(
-    name = "gdn_prefill_norm_test",
-    src = "gdn/gdn_prefill_norm_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "ple_gate_test",
-    src = "ple/ple_gate_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "qsa_projection_pair_test",
-    src = "qsa/qsa_projection_pair_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "mtp_embedding_norm_test",
-    src = "qsa/mtp_embedding_norm_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "qsa_target_prepare_test",
-    src = "qsa/qsa_target_prepare_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
-)
+# Merged into qwen4_ple_gdn_moe_l20_test above.
 
 models_py_test(
     name = "tp_registered_input_test",
@@ -335,68 +276,21 @@ models_py_test(
     deps = _REFERENCE_DEPS,
 )
 
-models_py_test(
-    name = "prefetch_order_test",
-    src = "qsa/prefetch_order_test.py",
-    gpu = "L20_CU13",
-    deps = _REFERENCE_DEPS,
-)
+# prefetch_order_test merged into qwen4_qsa_l20_test above.
 
-models_py_test(
-    name = "decode_snapshot_test",
-    src = "qsa/decode_snapshot_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
+test_suite(
     name = "main_qk_cache_test",
-    src = "qsa/main_qk_cache_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
+    tests = [":qwen4_qsa_gdn_moe_sm120_test"],
 )
 
-models_py_test(
-    name = "qsa_main_metadata_test",
-    src = "qsa/qsa_main_metadata_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
-)
+# decode_rope_stride_test merged into qwen4_qsa_l20_test above.
 
-models_py_test(
-    name = "decode_rope_stride_test",
-    src = "qsa/decode_rope_stride_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
+test_suite(
     name = "rope_cache_policy_test",
-    src = "qsa/rope_cache_policy_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
+    tests = [":qwen4_qsa_l20_test"],
 )
 
-models_py_test(
-    name = "gdn_norm_quant_test",
-    src = "gdn/gdn_norm_quant_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "shared_expert_overlap_test",
-    src = "moe/shared_expert_overlap_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
-)
-
-models_py_test(
-    name = "draft_qsa_fused_test",
-    src = "qsa/draft_qsa_fused_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
-)
+# draft_qsa_fused_test merged into qwen4_qsa_l20_test above.
 
 models_py_test(
     name = "eager_validation_test",
@@ -409,12 +303,7 @@ models_py_test(
     deps = _REFERENCE_DEPS,
 )
 
-models_py_test(
-    name = "indexer_cuda_contract_test",
-    src = "qsa/indexer_cuda_contract_test.py",
-    gpu = "L20_CU13",
-    deps = _REFERENCE_DEPS,
-)
+# indexer_cuda_contract_test merged into qwen4_qsa_l20_test above.
 
 # Preserve the existing CI entrypoint while sharing component parity coverage.
 test_suite(
@@ -426,10 +315,9 @@ test_suite(
     name = "qwen4_parity",
     tests = [
         ":gdn_upstream_parity_test",
-        ":hc_prefill_mix_test",
-        ":gated_residual_bf16_test",
+        ":qwen4_parity_sm120_test",
         ":compute_weight_view_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:histogram_topk_test",
+        "//rtp_llm/models_py/kernels/cuda/qsa/test:qsa_standalone_sm120_test",
         ":upstream_parity_test",
     ],
 )
@@ -437,70 +325,28 @@ test_suite(
 test_suite(
     name = "qwen4_ple",
     tests = [
-        ":ple_decode_test",
-        ":ple_gate_test",
-        "//rtp_llm/models_py/kernels/cuda/qwen4_ple/test:gate_test",
+        ":qwen4_ple_gdn_moe_l20_test",
         "//rtp_llm/models_py/kernels/cuda/qwen4_ple/test:ple_gather_triton_test",
-        "//rtp_llm/models_py/kernels/cuda/qwen4_ple/test:ple_hash_triton_test",
-        ":ple_inline_uva_graph_test",
-        "//rtp_llm/models_py/kernels/cuda/qwen4_ple/test:ple_outer_residual_test",
-        ":ple_prefetch_test",
         "//rtp_llm/models_py/kernels/cuda/qwen4_ple/test:ple_read_blocks_test",
-        ":ple_test",
+        "//rtp_llm/models_py/kernels/cuda/qwen4_ple/test:qwen4_ple_sm120_test",
     ],
 )
 
 test_suite(
     name = "qwen4_qsa",
     tests = [
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:sparse_paged_fmha_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:fp8_kv_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:topk_test",
-        "//rtp_llm/models_py/triton_kernels/common/test:silu_fp8_quant_test",
-        ":decode_rope_stride_test",
-        ":decode_snapshot_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:draft_metadata_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:draft_paged_fmha_test",
-        ":draft_prefill_graph_test",
-        ":draft_qsa_fused_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:draft_qsa_layout_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:draft_qsa_metadata_test",
-        ":fp8_kv_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:chunk_paged_gqa_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:indexer_tensorcore_test",
+        "//rtp_llm/models_py/kernels/cuda/qsa/test:qsa_kernels_l20_test",
+        "//rtp_llm/models_py/kernels/cuda/qsa/test:qsa_kernels_sm120_test",
+        "//rtp_llm/models_py/kernels/cuda/qsa/test:qsa_standalone_sm120_test",
+        "//rtp_llm/models_py/triton_kernels/common/test:triton_common_sm120_test",
         ":prefill_preflight_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:grouped_fp8_test",
         ":indexer_compressor_test",
         ":indexer_cpu_contract_test",
-        ":indexer_cuda_contract_test",
-        ":indexer_decode_triton_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:indexer_norm_rope_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:indexer_paged_score_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:indexer_prefill_score_test",
-        ":indexer_prefill_triton_test",
-        ":indexer_rope_triton_test",
         ":main_qk_cache_test",
-        "//rtp_llm/models_py/modules/qwen4_exp/test:main_qk_norm_rope_test",
-        ":mtp_embedding_norm_test",
         "//rtp_llm/models_py/kernels/cuda/test:qwen4_mtp_norm_test",
-        ":pd_cache_store_test",
-        ":prefetch_order_test",
-        ":prefill_silu_quant_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:qsa_cub_topk_test",
-        ":qsa_decode_graph_test",
-        ":qsa_main_metadata_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:qsa_packed_count_test",
-        ":qsa_projection_pair_test",
-        ":qsa_target_prepare_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:qsa_tma_prefill_test",
-        ":qsa_topk_triton_test",
         ":rope_cache_policy_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:sparse_fmha_test",
-        ":sparse_gqa_impl_test",
-        ":sparse_paged_fmha_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:sparse_prefill_bitmap_test",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:target_metadata_test",
-        ":target_writer_fusion_test",
+        ":qwen4_qsa_l20_test",
+        ":qwen4_qsa_gdn_moe_sm120_test",
     ],
 )
 
@@ -509,16 +355,14 @@ test_suite(
     tests = [
         "//rtp_llm/models_py/kernels/cuda/marlin_nvfp4/test:marlin_nvfp4_hopper_test",
         "//rtp_llm/models_py/kernels/cuda/marlin_nvfp4/test:marlin_nvfp4_test",
-        "//rtp_llm/models_py/triton_kernels/moe/test:decode_alignment_test",
-        "//rtp_llm/models_py/triton_kernels/moe/test:small_moe_gemv_test",
+        "//rtp_llm/models_py/triton_kernels/moe/test:triton_moe_sm120_test",
         ":factory_isolation_test",
-        "//rtp_llm/models_py/kernels/cuda/marlin_nvfp4/test:marlin_large_decode_test",
+        "//rtp_llm/models_py/kernels/cuda/marlin_nvfp4/test:marlin_nvfp4_standalone_sm120_test",
         ":marlin_nvfp4_hopper_test",
         ":marlin_nvfp4_test",
-        "//rtp_llm/models_py/kernels/cuda/marlin_nvfp4/test:marlin_prefill_test",
-        ":moe_topk_triton_test",
+        ":qwen4_ple_gdn_moe_l20_test",
         "//rtp_llm/models_py/triton_kernels/moe/test:qwen4_topk_test",
-        ":shared_expert_overlap_test",
+        ":qwen4_qsa_gdn_moe_sm120_test",
         "//rtp_llm/models_py/modules/factory/fused_moe/impl/cuda/executors/test:small_moe_gemv_test",
     ],
 )
@@ -526,12 +370,9 @@ test_suite(
 test_suite(
     name = "qwen4_gdn",
     tests = [
-        ":gdn_composition_test",
-        ":gdn_norm_quant_test",
-        "//rtp_llm/models_py/kernels/cuda/gdn_sm120/test:norm_quant_test",
-        "//rtp_llm/models_py/kernels/cuda/gdn_sm120/test:norm_test",
-        "//rtp_llm/models_py/kernels/cuda/gdn_sm120/test:prefill_test",
-        ":gdn_prefill_norm_test",
+        ":qwen4_ple_gdn_moe_l20_test",
+        ":qwen4_qsa_gdn_moe_sm120_test",
+        "//rtp_llm/models_py/kernels/cuda/gdn_sm120/test:gdn_sm120_test",
     ],
 )
 
@@ -545,19 +386,11 @@ test_suite(
 test_suite(
     name = "qwen4_components",
     tests = [
-        "//rtp_llm/models_py/modules/hybrid/test:residual_up_mix_test",
-        "//rtp_llm/models_py/modules/hybrid/test:residual_norm_fp8_test",
-        "//rtp_llm/models_py/modules/hybrid/test:residual_prefill_up_mix_test",
-        "//rtp_llm/models_py/modules/hybrid/test:residual_prefill_inject_norm_test",
+        "//rtp_llm/models_py/modules/hybrid/test:hybrid_residual_sm120_test",
         "//rtp_llm/models_py/modules/hybrid/test:residual_inject_projection_test",
-        "//rtp_llm/models_py/modules/hybrid/test:residual_splitk_inject_test",
-        "//rtp_llm/models_py/modules/base/common/test:fp8_quantization_contract_test",
-        "//rtp_llm/models_py/modules/base/common/test:fp8_dense_gemv_test",
-        "//rtp_llm/models_py/modules/qwen4_exp/test:main_qk_norm_rope_test",
-        "//rtp_llm/models_py/triton_kernels/gated_residual/test:epilogue_mix_test",
-        "//rtp_llm/models_py/triton_kernels/common/test:vocab_byte_gather_test",
-        "//rtp_llm/models_py/triton_kernels/common/test:zero_centered_compile_test",
-        "//rtp_llm/models_py/triton_kernels/common/test:grouped_qk_norm_test",
+        "//rtp_llm/models_py/modules/base/common/test:base_common_sm120_test",
+        "//rtp_llm/models_py/triton_kernels/gated_residual/test:gated_residual_sm120_test",
+        "//rtp_llm/models_py/triton_kernels/common/test:triton_common_sm120_test",
         "//rtp_llm/models_py/triton_kernels/common/test:vocab_lookup_test",
         ":qwen4_gdn",
         ":qwen4_moe",
@@ -567,15 +400,7 @@ test_suite(
     ],
 )
 
-models_py_test(
+test_suite(
     name = "factory_isolation_test",
-    src = "moe/factory_isolation_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-)
-
-models_py_test(
-    name = "main_qk_norm_rope_test",
-    src = "qsa/main_qk_norm_rope_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = [":test_support"],
+    tests = [":qwen4_ple_gdn_moe_l20_test"],
 )

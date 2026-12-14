@@ -7,6 +7,7 @@ import unittest
 from http.client import HTTPConnection
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import Mock
 from urllib.parse import urlsplit
 
 from rtp_llm.test.perf_test.aone.broker import run_gang_broker
@@ -16,7 +17,7 @@ def _default_resolver(address):
     return _LOOPBACK_HOSTS.get(address)
 
 
-def _wait_for(predicate, timeout=5.0):
+def _wait_for(predicate, timeout=10.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -132,8 +133,12 @@ class GangBrokerTest(unittest.TestCase):
             ("run_deadline_s", "run_deadline_exceeded"),
         ):
             with self.subTest(deadline=deadline):
-                broker = self._start_broker(machine_count=2, **{deadline: 0.05})
+                clock = Mock(return_value=0.0)
+                broker = self._start_broker(
+                    machine_count=2, clock=clock, **{deadline: 1.0}
+                )
                 self.assertEqual(200, _register(broker, 0, "host-a", 9000)[0])
+                clock.return_value = 1.0
                 self.assertTrue(_wait_for(lambda: broker.gang_state == "failed"))
                 self.assertEqual(reason, broker.failure_reason)
 
@@ -149,17 +154,21 @@ class GangBrokerTest(unittest.TestCase):
         )
 
     def test_heartbeat_expiry_marks_member_lost(self):
+        clock = Mock(return_value=0.0)
         broker = self._start_broker(
             machine_count=1,
             register_deadline_s=60.0,
             run_deadline_s=60.0,
-            heartbeat_expiry_s=0.25,
+            heartbeat_expiry_s=1.0,
+            clock=clock,
         )
         self.assertEqual(200, _register(broker, 0, "host-a", 9000)[0])
         self.assertEqual(200, _request(broker, "members", method="GET")[0])
+        clock.return_value = 0.5
         self.assertEqual(
             200, _request(broker, "heartbeat", payload={"shard_index": 0})[0]
         )
+        clock.return_value = 1.5
         self.assertTrue(_wait_for(lambda: broker.gang_state == "failed"))
         self.assertEqual("heartbeat_expired", broker.failure_reason)
         state = json.loads((self.state_dir / "broker_state.json").read_text())
@@ -182,7 +191,7 @@ class GangBrokerTest(unittest.TestCase):
         response = []
 
         def members():
-            response.append(_request(broker, "members", method="GET", timeout=3))
+            response.append(_request(broker, "members", method="GET", timeout=10))
 
         waiter = threading.Thread(target=members, daemon=True)
         waiter.start()
@@ -190,13 +199,13 @@ class GangBrokerTest(unittest.TestCase):
             self.assertEqual(
                 200, _register(broker, 1, "host-b", 9001, source_address="127.0.0.2")[0]
             )
-            waiter.join(timeout=4)
+            waiter.join(timeout=10)
             self.assertFalse(waiter.is_alive())
             (status, body) = response[0]
         finally:
             if waiter.is_alive():
                 broker.stop()
-                waiter.join(timeout=4)
+                waiter.join(timeout=10)
         self.assertEqual(200, status)
         self.assertEqual("ready", body["gang_state"])
         self.assertEqual([0, 1], [member["shard_index"] for member in body["members"]])

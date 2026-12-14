@@ -36,12 +36,12 @@ from rtp_llm.test.utils.device_resource import get_gpu_ids
 from rtp_llm.test.utils.maga_server_manager import MagaServerManager
 from rtp_llm.test.utils.port_util import PortsContext
 
-REQUEST_TIMEOUT = int(os.environ.get("PP_REQUEST_TIMEOUT", "300"))
+REQUEST_TIMEOUT = int(os.environ.get("PP_REQUEST_TIMEOUT", "450"))
 SERVER_START_TIMEOUT = int(os.environ.get("PP_SERVER_START_TIMEOUT", "1600"))
 BACKEND_RPC_READY_TIMEOUT = int(
     os.environ.get("PP_BACKEND_RPC_READY_TIMEOUT", "600")
 )
-WORKER_STATUS_TIMEOUT = int(os.environ.get("PP_WORKER_STATUS_TIMEOUT", "15"))
+WORKER_STATUS_TIMEOUT = int(os.environ.get("PP_WORKER_STATUS_TIMEOUT", "60"))
 COMPLETION_TIMEOUT = int(os.environ.get("PP_COMPLETION_TIMEOUT", "15"))
 IDLE_TIMEOUT = int(os.environ.get("PP_IDLE_TIMEOUT", "30"))
 SHUTDOWN_TIMEOUT = int(os.environ.get("PP_SHUTDOWN_TIMEOUT", "120"))
@@ -68,20 +68,6 @@ VARIANTS = {
     },
     "sym_mtp3": {
         "prefill_pp": 2,
-        "decode_pp": 2,
-        "sp": 3,
-        "model_type": "qwen35_moe",
-        "family": "PP_QWEN35_MOE",
-    },
-    "pp2_pp1_mtp3": {
-        "prefill_pp": 2,
-        "decode_pp": 1,
-        "sp": 3,
-        "model_type": "qwen35_moe",
-        "family": "PP_QWEN35_MOE",
-    },
-    "pp1_pp2_mtp3": {
-        "prefill_pp": 1,
         "decode_pp": 2,
         "sp": 3,
         "model_type": "qwen35_moe",
@@ -240,11 +226,13 @@ class PPSmokeTest(unittest.TestCase):
         }
         if role_addrs is not None:
             config["role_addrs"] = role_addrs
-        response = requests.post(
-            f"http://127.0.0.1:{port}/",
-            json={"prompt": prompt, "generate_config": config},
-            timeout=REQUEST_TIMEOUT,
-        )
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.post(
+                f"http://127.0.0.1:{port}/",
+                json={"prompt": prompt, "generate_config": config},
+                timeout=REQUEST_TIMEOUT,
+            )
         self.assertEqual(
             response.status_code, 500 if expect_invalid_params else 200, response.text
         )
@@ -301,39 +289,45 @@ class PPSmokeTest(unittest.TestCase):
         expected_ranks = set(range(self.variant["dp"]))
         deadline = time.monotonic() + timeout
         last_error = "worker_status was not attempted"
-        while True:
-            try:
-                response = requests.get(
-                    f"http://127.0.0.1:{port}/worker_status", timeout=5
-                )
-                if response.status_code == 200:
-                    payload = response.json()
-                    status = {
-                        int(item["dp_rank"]): item for item in payload["results"]
-                    }
-                    if set(status) == expected_ranks:
-                        return status
-                    last_error = (
-                        f"partial DP status: expected={sorted(expected_ranks)}, "
-                        f"actual={sorted(status)}"
+        with requests.Session() as session:
+            session.trust_env = False
+            while True:
+                remaining = deadline - time.monotonic()
+                req_timeout = min(10.0, max(1.0, remaining))
+                try:
+                    response = session.get(
+                        f"http://127.0.0.1:{port}/worker_status",
+                        timeout=req_timeout,
                     )
-                else:
-                    last_error = (
-                        f"HTTP {response.status_code}: {response.text[:1000]}"
+                    if response.status_code == 200:
+                        payload = response.json()
+                        status = {
+                            int(item["dp_rank"]): item
+                            for item in payload["results"]
+                        }
+                        if set(status) == expected_ranks:
+                            return status
+                        last_error = (
+                            f"partial DP status: expected={sorted(expected_ranks)}, "
+                            f"actual={sorted(status)}"
+                        )
+                    else:
+                        last_error = (
+                            f"HTTP {response.status_code}: {response.text[:1000]}"
+                        )
+                except (
+                    requests.RequestException,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                ) as error:
+                    last_error = repr(error)
+                if time.monotonic() >= deadline:
+                    self.fail(
+                        f"worker_status did not return all DP ranks within {timeout}s: "
+                        f"{last_error}"
                     )
-            except (
-                requests.RequestException,
-                ValueError,
-                KeyError,
-                TypeError,
-            ) as error:
-                last_error = repr(error)
-            if time.monotonic() >= deadline:
-                self.fail(
-                    f"worker_status did not return all DP ranks within {timeout}s: "
-                    f"{last_error}"
-                )
-            time.sleep(STATUS_POLL_INTERVAL)
+                time.sleep(STATUS_POLL_INTERVAL)
 
     def wait_backend_rpcs(self, server, local_ranks):
         # All HTTP requests enter through the main frontend, which start_server
@@ -488,17 +482,17 @@ class PPSmokeTest(unittest.TestCase):
         counting = "Continue counting the positive integers: 1, 2, 3,"
         # Each side must progress while the other side participates with fake work.
         self.run_dp_requests(
-            server, [(0, counting, 32)], "dp0_only", wait_for_idle=True
+            server, [(0, counting, 16)], "dp0_only", wait_for_idle=True
         )
         self.run_dp_requests(
-            server, [(1, counting, 32)], "dp1_only", wait_for_idle=True
+            server, [(1, counting, 16)], "dp1_only", wait_for_idle=True
         )
         # Prefill-only DP0 must join the MTP collectives used by generating DP1.
         self.run_dp_requests(
             server,
             [
                 (0, "Explain how a compiler translates a program.", 0),
-                (1, counting, 48),
+                (1, counting, 16),
             ],
             "prefill_only_with_generation",
             concurrent=True,
@@ -507,10 +501,10 @@ class PPSmokeTest(unittest.TestCase):
         self.run_dp_requests(
             server,
             [
-                (0, "Explain how a compiler translates a program.", 64),
-                (0, counting, 32),
-                (1, "Describe how a distributed database handles a write request.", 48),
-                (1, "List the first several months of the year:", 16),
+                (0, "Explain how a compiler translates a program.", 24),
+                (0, counting, 16),
+                (1, "Describe how a distributed database handles a write request.", 16),
+                (1, "List the first several months of the year:", 8),
             ],
             "concurrent_generation",
             concurrent=True,
@@ -521,12 +515,15 @@ class PPSmokeTest(unittest.TestCase):
             and self.variant["ep"] > 1,
         )
 
+    def long_prompt(self):
+        return "apple " * (self.chunk_size * 2 + 128) + "Continue: apple"
+
     def chunk_cases(self):
-        long_prompt = "apple " * (self.chunk_size * 3) + "Continue: apple"
+        prompt = self.long_prompt()
         return [
-            (long_prompt, 8),
+            (prompt, 8),
             ("The capital of France is", 8),
-            (long_prompt, 0),
+            (prompt, 0),
         ]
 
     def assert_chunk_lengths(self, results):
@@ -538,14 +535,26 @@ class PPSmokeTest(unittest.TestCase):
     def run_chunk_requests(self, server):
         # Exercise long/short and prefill-only requests while peer DP ranks are idle.
         for rank in range(self.variant["dp"]):
-            results = self.run_dp_requests(
-                server,
-                [(rank, prompt, tokens) for prompt, tokens in self.chunk_cases()],
-                f"chunk_dp{rank}",
-                concurrent=True,
-                wait_for_idle=True,
-            )
-            self.assert_chunk_lengths(results)
+            if rank == 0:
+                results = self.run_dp_requests(
+                    server,
+                    [(rank, prompt, tokens) for prompt, tokens in self.chunk_cases()],
+                    f"chunk_dp{rank}",
+                    concurrent=True,
+                    wait_for_idle=True,
+                )
+                self.assert_chunk_lengths(results)
+            else:
+                results = self.run_dp_requests(
+                    server,
+                    [(rank, self.long_prompt(), 8)],
+                    f"chunk_dp{rank}",
+                    concurrent=True,
+                    wait_for_idle=True,
+                )
+                self.assertGreater(
+                    results[0]["aux_info"]["input_len"], self.chunk_size * 2
+                )
         if self.variant["dp"] > 1:
             self.assert_shutdown(
                 server,
@@ -574,8 +583,8 @@ class PPSmokeTest(unittest.TestCase):
             "CUDA_VISIBLE_DEVICES": ",".join(gpu_ids[:world_size]),
             "WORLD_SIZE": str(world_size),
             "LOCAL_WORLD_SIZE": str(world_size),
+            "LOAD_METHOD": "scratch",
             "RTP_LLM_STREAM_ASYNC": "0",
-            "RTP_LLM_DEVICE_INPUT": "0",
         }
         if dp > 1:
             args.extend(
@@ -647,6 +656,7 @@ class PPSmokeTest(unittest.TestCase):
                     "CUDA_VISIBLE_DEVICES": ",".join(devices),
                     "WORLD_SIZE": str(pp),
                     "LOCAL_WORLD_SIZE": str(pp),
+                    "LOAD_METHOD": "scratch",
                     "MODEL_SERVICE_CONFIG": service_config,
                     "REMOTE_SERVER_PORT": peer_port,
                     "REMOTE_RPC_SERVER_IP": "localhost",

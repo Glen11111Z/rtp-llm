@@ -113,46 +113,79 @@ def _test_cp_moe_roundtrip_worker(
         raise
 
 
+def _persistent_cp_moe_worker(rank: int, cmd_queue, resp_queue):
+    """Persistent spawned worker reusing Python/CUDA startup across topologies."""
+    while True:
+        task = cmd_queue.get()
+        if task is None:
+            return
+        world_size, tp_size, dp_size, nccl_port = task
+        try:
+            _test_cp_moe_roundtrip_worker(rank, world_size, tp_size, dp_size, nccl_port)
+            resp_queue.put((rank, None))
+        except Exception:
+            import traceback
+
+            resp_queue.put((rank, traceback.format_exc()))
+
+
 class TestCpMoeRoundtrip(unittest.TestCase):
     """Test allgather+reduce_scatter roundtrip with real NCCL (multi-GPU)."""
 
-    def setUp(self):
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA not available")
-        try:
-            mp.set_start_method("spawn", force=True)
-        except RuntimeError:
-            pass
-        self.port_manager = PortManager()
+    _WORLD_SIZE = 4
 
-    def _run_test(self, worker_func, world_size, tp_size, dp_size):
-        ports, locks = self.port_manager.get_consecutive_ports(1)
+    @classmethod
+    def setUpClass(cls):
+        if not torch.cuda.is_available():
+            raise unittest.SkipTest("CUDA not available")
+        cls._ctx = mp.get_context("spawn")
+        cls._cmd_queues = [cls._ctx.Queue() for _ in range(cls._WORLD_SIZE)]
+        cls._resp_queue = cls._ctx.Queue()
+        cls._processes = []
+        for rank in range(cls._WORLD_SIZE):
+            p = cls._ctx.Process(
+                target=_persistent_cp_moe_worker,
+                args=(rank, cls._cmd_queues[rank], cls._resp_queue),
+                name=f"rank-{rank}",
+            )
+            p.start()
+            cls._processes.append(p)
+        cls._port_manager = PortManager()
+
+    @classmethod
+    def tearDownClass(cls):
+        for q in cls._cmd_queues:
+            q.put(None)
+        for p in cls._processes:
+            p.join(timeout=30)
+            if p.is_alive():
+                p.terminate()
+                p.join()
+
+    def _run_test(self, world_size, tp_size, dp_size):
+        ports, locks = self._port_manager.get_consecutive_ports(1)
         nccl_port = ports[0]
         try:
-            processes = []
-            for rank in range(world_size):
-                p = mp.Process(
-                    target=worker_func,
-                    args=(rank, world_size, tp_size, dp_size, nccl_port),
-                    name=f"rank-{rank}",
-                )
-                p.start()
-                processes.append(p)
-            for p in processes:
-                p.join(timeout=120)
-                if p.exitcode != 0:
-                    raise RuntimeError(f"Process {p.name} exited with code {p.exitcode}")
+            for q in self._cmd_queues:
+                q.put((world_size, tp_size, dp_size, nccl_port))
+            errors = []
+            for _ in range(self._WORLD_SIZE):
+                rank, err = self._resp_queue.get(timeout=120)
+                if err is not None:
+                    errors.append(f"Rank {rank}:\n{err}")
+            if errors:
+                raise RuntimeError("\n".join(errors))
         finally:
             for lock in locks:
                 lock.__exit__(None, None, None)
 
     def test_roundtrip_tp4(self):
         """allgather+reduce_scatter roundtrip with tp_size=4"""
-        self._run_test(_test_cp_moe_roundtrip_worker, world_size=4, tp_size=4, dp_size=1)
+        self._run_test(world_size=4, tp_size=4, dp_size=1)
 
     def test_roundtrip_tp2_dp2(self):
         """allgather+reduce_scatter roundtrip with tp_size=2, dp_size=2"""
-        self._run_test(_test_cp_moe_roundtrip_worker, world_size=4, tp_size=2, dp_size=2)
+        self._run_test(world_size=4, tp_size=2, dp_size=2)
 
 
 if __name__ == "__main__":

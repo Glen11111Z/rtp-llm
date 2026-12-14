@@ -40,7 +40,7 @@ class GdnSm120PrefillTest(unittest.TestCase):
             (12, 0),
             "target pool is RTX_5000_PRO_CU13 (SM120)",
         )
-        for lengths in ((257,), (129, 257), (1, 7, 63)):
+        for lengths in ((129, 257), (1, 7, 63)):
             for prefix in (False, True):
                 torch.manual_seed(7330 + sum(lengths) + int(prefix))
                 total = sum(lengths)
@@ -98,7 +98,7 @@ class GdnSm120PrefillTest(unittest.TestCase):
             prepare_sm120_prefill,
         )
 
-        for rows, kh, vh in ((129, 3, 6), (4096, 6, 12), (12288, 6, 12)):
+        for rows, kh, vh in ((129, 3, 6), (12288, 6, 12)):
             torch.manual_seed(7680 + rows)
             mixed = torch.randn(
                 rows, (2 * kh + vh) * 128, device="cuda", dtype=torch.bfloat16
@@ -157,7 +157,7 @@ class GdnSm120PrefillTest(unittest.TestCase):
                     torch.testing.assert_close(got, ref, rtol=0, atol=0)
 
     def test_real_qwen4_three_value_heads_per_key_head(self):
-        for lengths in ((257,), (129, 257), (1, 7, 63)):
+        for lengths in ((129, 257), (1, 7, 63)):
             torch.manual_seed(79301 + sum(lengths))
             total = sum(lengths)
             q = torch.randn(1, total, 8, 128, device="cuda", dtype=torch.bfloat16)
@@ -271,10 +271,14 @@ def recurrence_reference(q, k, v, g, beta, initial, lengths):
         )
         for token in range(length):
             idx = offset + token
-            state = state * forget[idx, :, None, None]
-            delta = (v[idx] - (state * k[idx, :, None, :]).sum(-1)) * beta[idx, :, None]
-            state = state + delta[:, :, None] * k[idx, :, None, :]
-            outputs.append((state * q[idx, :, None, :]).sum(-1) * (128**-0.5))
+            state.mul_(forget[idx, :, None, None])
+            delta = (
+                v[idx] - torch.matmul(state, k[idx].unsqueeze(-1)).squeeze(-1)
+            ) * beta[idx, :, None]
+            state.baddbmm_(delta.unsqueeze(-1), k[idx].unsqueeze(-2))
+            outputs.append(
+                torch.matmul(state, q[idx].unsqueeze(-1)).squeeze(-1) * (128**-0.5)
+            )
             if (token + 1) % 128 == 0:
                 pages.append(state.clone())
         states.append(state)

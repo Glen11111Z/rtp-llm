@@ -45,6 +45,7 @@ class AccMetrics(Enum):
     CACHE_STATUS_QPS_METRIC = "py_rtp_cache_status_qps"
     # route:
     ROUTE_QPS_METRIC = "py_rtp_route_qps"
+    DECODE_BATCH_PREFILL_OVERRIDE_QPS_METRIC = "py_rtp_decode_batch_prefill_override_qps"
     MASTER_ROUTE_QPS_METRIC = "py_rtp_master_route_qps"
     DOMAIN_ROUTE_QPS_METRIC = "py_rtp_domain_route_qps"
     MASTER_ROUTE_ERROR_QPS_METRIC = "py_rtp_master_route_error_qps"
@@ -209,6 +210,9 @@ class GaugeMetrics(Enum):
     FRONTEND_CACHED_TOKEN_LENGTH_METRIC = "py_rtp_frontend_cached_token_length"
     FRONTEND_CACHE_HIT_RATIO_METRIC = "py_rtp_frontend_cache_hit_ratio"
     FRONTEND_CONCURRENCY_METRIC = "py_rtp_frontend_concurrency"
+    PD_DECODE_ENQUEUE_TO_FRONTEND_FIRST_VISIBLE_US = (
+        "py_rtp_pd_decode_enqueue_to_frontend_first_visible_us"
+    )
     FRONTEND_TTFT_MS_METRIC = "py_rtp_frontend_ttft_ms"
     FRONTEND_TPOT_MS_METRIC = "py_rtp_frontend_tpot_ms"
     FRONTEND_REQUEST_RT_MS_METRIC = "py_rtp_frontend_request_rt_ms"

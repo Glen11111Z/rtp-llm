@@ -328,6 +328,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(pybind11::init<const std::string&>(),
              pybind11::arg("json_str"))  // JSON string constructor
         .def_readwrite("max_server_pollers", &GrpcConfig::max_server_pollers)
+        .def_readwrite("grpc_keepalive_time_ms", &GrpcConfig::grpc_keepalive_time_ms)
+        .def_readwrite("grpc_keepalive_timeout_ms", &GrpcConfig::grpc_keepalive_timeout_ms)
         .def("to_string", &GrpcConfig::to_string)
         .def("from_json", &GrpcConfig::from_json, "Initialize from JSON string")
         .def("get_client_config", &GrpcConfig::get_client_config)
@@ -345,16 +347,24 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 for (const auto& pair : server_config) {
                     server_dict[py::str(pair.first)] = pair.second;
                 }
-                return py::make_tuple(client_dict, server_dict, self.max_server_pollers);
+                return py::make_tuple(client_dict,
+                                      server_dict,
+                                      self.max_server_pollers,
+                                      self.grpc_keepalive_time_ms,
+                                      self.grpc_keepalive_timeout_ms);
             },
             [](py::tuple t) {
-                if (t.size() != 2 && t.size() != 3)
+                if (t.size() != 2 && t.size() != 3 && t.size() != 5)
                     throw std::runtime_error("Invalid state!");
                 GrpcConfig c;
                 try {
                     py::dict client_dict = t[0].cast<py::dict>();
                     py::dict server_dict = t[1].cast<py::dict>();
-                    int      max_pollers = (t.size() == 3) ? t[2].cast<int>() : 0;
+                    int      max_pollers = (t.size() >= 3) ? t[2].cast<int>() : 0;
+                    if (t.size() == 5) {
+                        c.grpc_keepalive_time_ms    = t[3].cast<int>();
+                        c.grpc_keepalive_timeout_ms = t[4].cast<int>();
+                    }
 
                     // Convert Python dicts to JSON string
                     std::ostringstream oss;
@@ -474,7 +484,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("use_asm_pa", &FMHAConfig::use_asm_pa)
         .def_readwrite("use_triton_pa", &FMHAConfig::use_triton_pa)
         .def_readwrite("deterministic_gemm", &FMHAConfig::deterministic_gemm)
+        .def_readwrite("indexer_native_mtp", &FMHAConfig::indexer_native_mtp)
         .def_readwrite("absorb_opt_len", &FMHAConfig::absorb_opt_len)
+        .def_readwrite("prefill_kv_workspace_budget_bytes", &FMHAConfig::prefill_kv_workspace_budget_bytes)
         .def("to_string", &FMHAConfig::to_string)
         .def(py::pickle(
             [](const FMHAConfig& self) {
@@ -489,11 +501,13 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.absorb_opt_len,
                                       self.enable_flashinfer_trtllm_gen,
                                       self.disable_flashinfer_hybrid_prefill,
-                                      self.deterministic_gemm);
+                                      self.deterministic_gemm,
+                                      self.indexer_native_mtp,
+                                      self.prefill_kv_workspace_budget_bytes);
             },
             [](py::tuple t) {
-                if (t.size() != 11 && t.size() != 12)
-                    throw std::runtime_error("FMHAConfig: expected 11- or 12-element state, got "
+                if (t.size() < 11 || t.size() > 14)
+                    throw std::runtime_error("FMHAConfig: expected 11- to 14-element state, got "
                                              + std::to_string(t.size()));
                 FMHAConfig c;
                 try {
@@ -508,8 +522,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.absorb_opt_len                      = t[8].cast<int64_t>();
                     c.enable_flashinfer_trtllm_gen        = t[9].cast<bool>();
                     c.disable_flashinfer_hybrid_prefill   = t[10].cast<bool>();
-                    if (t.size() == 12)
+                    if (t.size() >= 12)
                         c.deterministic_gemm = t[11].cast<bool>();
+                    if (t.size() >= 13)
+                        c.indexer_native_mtp = t[12].cast<bool>();
+                    if (t.size() >= 14 && !t[13].is_none())
+                        c.prefill_kv_workspace_budget_bytes = t[13].cast<int64_t>();
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("FMHAConfig unpickle error: ") + e.what());
                 }
@@ -521,6 +539,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(py::init<>())
         .def_readwrite("reuse_cache", &KVCacheConfig::reuse_cache)
         .def_readwrite("enable_remote_cache", &KVCacheConfig::enable_remote_cache)
+        .def_readwrite("enable_synthetic_kv_cache", &KVCacheConfig::enable_synthetic_kv_cache)
+        .def_readwrite("btc_device_copy_backend", &KVCacheConfig::btc_device_copy_backend)
+        .def_readwrite("synthetic_kv_cache_auth_token", &KVCacheConfig::synthetic_kv_cache_auth_token)
         .def_readwrite("enable_device_cache", &KVCacheConfig::enable_device_cache)
         .def_readwrite("enable_crc", &KVCacheConfig::enable_crc)
         .def_readwrite("multi_task_prompt", &KVCacheConfig::multi_task_prompt)
@@ -528,7 +549,6 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("multi_task_prompt_tokens", &KVCacheConfig::multi_task_prompt_tokens)
         .def_readwrite("reserve_block_ratio", &KVCacheConfig::reserve_block_ratio)
         .def_readwrite("memory_cache_size_mb", &KVCacheConfig::memory_cache_size_mb)
-        .def_readwrite("memory_cache_swa_block_ratio", &KVCacheConfig::memory_cache_swa_block_ratio)
         .def_readwrite("dsv41_decoder_swa_pool_blocks", &KVCacheConfig::dsv41_decoder_swa_pool_blocks)
         .def_readwrite("device_host_timeout_ms", &KVCacheConfig::device_host_timeout_ms)
         .def_readwrite("disk_cache_paths", &KVCacheConfig::disk_cache_paths)
@@ -537,12 +557,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("disk_to_device_timeout_ms", &KVCacheConfig::disk_to_device_timeout_ms)
         .def_readwrite("host_to_disk_timeout_ms", &KVCacheConfig::host_to_disk_timeout_ms)
         .def_readwrite("block_tree_last_tier_evict_strategy", &KVCacheConfig::block_tree_last_tier_evict_strategy)
-        .def_readwrite("device_cache_evict_max_pending_bytes", &KVCacheConfig::device_cache_evict_max_pending_bytes)
-        .def_readwrite("host_cache_evict_max_pending_bytes", &KVCacheConfig::host_cache_evict_max_pending_bytes)
-        .def_readwrite("disk_cache_staging_block_count", &KVCacheConfig::disk_cache_staging_block_count)
-        .def_readwrite("disk_cache_full_staging_block_count", &KVCacheConfig::disk_cache_full_staging_block_count)
-        .def_readwrite("disk_cache_swa_staging_block_count", &KVCacheConfig::disk_cache_swa_staging_block_count)
-        .def_readwrite("disk_cache_linear_staging_block_count", &KVCacheConfig::disk_cache_linear_staging_block_count)
+        .def_readwrite("device_cache_evict_mib_per_sec", &KVCacheConfig::device_cache_evict_mib_per_sec)
+        .def_readwrite("host_cache_evict_mib_per_sec", &KVCacheConfig::host_cache_evict_mib_per_sec)
         .def_readwrite("memory_cache_max_descriptors_per_transfer_batch",
                        &KVCacheConfig::memory_cache_max_descriptors_per_transfer_batch)
         .def_readwrite("block_tree_task_pool_size", &KVCacheConfig::block_tree_task_pool_size)
@@ -568,6 +584,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("swa_pool_blocks", &KVCacheConfig::swa_pool_blocks)
         .def_readwrite("enable_linear_cache_reclaim", &KVCacheConfig::enable_linear_cache_reclaim)
         .def_readwrite("kv_cache_pool_block_weights", &KVCacheConfig::kv_cache_pool_block_weights)
+        .def_readwrite("memory_cache_pool_block_weights", &KVCacheConfig::memory_cache_pool_block_weights)
+        .def_readwrite("disk_cache_pool_block_weights", &KVCacheConfig::disk_cache_pool_block_weights)
         .def_readwrite("fp8_kv_cache", &KVCacheConfig::fp8_kv_cache)
         .def_readwrite("ssm_state_dtype", &KVCacheConfig::ssm_state_dtype)
         .def_readwrite("kv_cache_mem_mb", &KVCacheConfig::kv_cache_mem_mb)
@@ -576,6 +594,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("seq_size_per_block", &KVCacheConfig::seq_size_per_block)
         .def_readwrite("kernel_seq_size_per_block", &KVCacheConfig::kernel_seq_size_per_block)
         .def_readwrite("test_block_num", &KVCacheConfig::test_block_num)
+        .def_readwrite("enable_sparse_kv_offload", &KVCacheConfig::enable_sparse_kv_offload)
+        .def_readwrite("sparse_kv_offload_host_mb_per_rank", &KVCacheConfig::sparse_kv_offload_host_mb_per_rank)
+        .def_readwrite("sparse_kv_offload_hot_rows", &KVCacheConfig::sparse_kv_offload_hot_rows)
+        .def_readwrite("sparse_kv_offload_policy", &KVCacheConfig::sparse_kv_offload_policy)
+        .def_readwrite("sparse_kv_offload_hbm_share_denominator",
+                       &KVCacheConfig::sparse_kv_offload_hbm_share_denominator)
         .def_readwrite("enable_memory_cache", &KVCacheConfig::enable_memory_cache)
         .def_readwrite("enable_disk_cache", &KVCacheConfig::enable_disk_cache)
         .def_readwrite("device_eviction_policy", &KVCacheConfig::device_eviction_policy)
@@ -641,13 +665,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(py::pickle(
             [](const KVCacheConfig& self) {
                 return py::make_tuple(std::string("KVCacheConfig"),
-                                      30,
+                                      36,
                                       self.reuse_cache,
                                       self.multi_task_prompt,
                                       self.multi_task_prompt_str,
                                       self.multi_task_prompt_tokens,
                                       self.reserve_block_ratio,
-                                      py::int_(16),
                                       self.memory_cache_size_mb,
                                       self.device_host_timeout_ms,
                                       self.reuse_cache_tail_blocks,
@@ -657,7 +680,6 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.seq_size_per_block,
                                       self.kernel_seq_size_per_block,
                                       self.test_block_num,
-                                      py::int_(-1),
                                       self.enable_device_cache,
                                       self.enable_memory_cache,
                                       self.enable_disk_cache,
@@ -666,7 +688,6 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.disk_cache_size_mb,
                                       self.disk_cache_buffered_io,
                                       self.disk_to_device_timeout_ms,
-                                      self.disk_cache_staging_block_count,
                                       self.device_eviction_policy,
                                       self.memory_eviction_policy,
                                       self.disk_eviction_policy,
@@ -711,30 +732,80 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.enable_crc,
                                       self.linear_pool_blocks,
                                       self.swa_pool_blocks,
-                                      self.memory_cache_swa_block_ratio,
                                       self.dsv41_decoder_swa_pool_blocks,
                                       self.kvcm_task_timeout_ms,
                                       self.kv_cache_event_snapshot_interval_ms,
                                       self.host_to_disk_timeout_ms,
-                                      self.host_cache_evict_max_pending_bytes,
+                                      self.host_cache_evict_mib_per_sec,
                                       self.block_tree_task_pool_size,
                                       self.block_tree_frozen_force_release_timeout_ms,
-                                      // v24 appends the linear history reclaim flag and v25
-                                      // the per-pool block weights at the tail so indices 0-78
-                                      // stay identical to main's v23.
                                       self.enable_linear_cache_reclaim,
                                       self.kv_cache_pool_block_weights,
                                       self.block_tree_last_tier_evict_strategy,
-                                      self.device_cache_evict_max_pending_bytes,
-                                      self.disk_cache_full_staging_block_count,
-                                      self.disk_cache_swa_staging_block_count,
-                                      self.disk_cache_linear_staging_block_count,
-                                      // v30 appends the batch-private reuse switch and registry
-                                      // capacity so indices 0-85 stay identical to v29.
+                                      self.device_cache_evict_mib_per_sec,
+                                      self.memory_cache_pool_block_weights,
+                                      self.disk_cache_pool_block_weights,
+                                      self.enable_synthetic_kv_cache,
+                                      self.synthetic_kv_cache_auth_token,
+                                      self.btc_device_copy_backend,
+                                      self.enable_sparse_kv_offload,
+                                      self.sparse_kv_offload_host_mb_per_rank,
+                                      self.sparse_kv_offload_hot_rows,
+                                      self.sparse_kv_offload_policy,
+                                      self.sparse_kv_offload_hbm_share_denominator,
+                                      // v36 extended layout appends the batch-private reuse switch and
+                                      // registry capacity so indices 0-88 stay identical to main v36.
                                       self.enable_reuse_cache_in_batch,
                                       self.block_tree_batch_private_max_entries);
             },
             [](py::tuple t) {
+                // v36 has two wire layouts: main (size 89) and dev extended (size 91,
+                // with batch-private fields appended). Legacy dev v30 (size 88)
+                // shares the version number with main's synthetic v30, so distinguish
+                // it by the type at index 87.
+                bool   has_batch_private_fields  = false;
+                bool   batch_reuse_enabled       = false;
+                size_t batch_private_max_entries = 4096;
+                if (t.size() == 91 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 36) {
+                    has_batch_private_fields  = true;
+                    batch_reuse_enabled       = t[89].cast<bool>();
+                    batch_private_max_entries = t[90].cast<size_t>();
+                    t                         = t[py::slice(0, 89, 1)].cast<py::tuple>();
+                } else if (t.size() == 88 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 30
+                           && !py::isinstance<py::str>(t[87])) {
+                    has_batch_private_fields  = true;
+                    batch_reuse_enabled       = t[86].cast<bool>();
+                    batch_private_max_entries = t[87].cast<size_t>();
+                    t                         = t[py::slice(0, 86, 1)].cast<py::tuple>();
+                    t[1]                      = py::int_(29);
+                }
+                // Main's v35 (size 84) drops retired staging/block slots and adds btc_device_copy_backend.
+                // v36 appends the 5 offload fields (size 89). Earlier offload branch states appended
+                // 4 offload fields to v28/v29/v30 (v29 size 87, v30 size 90, v31 size 92) or
+                // 5 fields to v30/v33 (v32 size 93, v34 size 94).
+                const int wire_version = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
+                const bool has_v36_offload = wire_version == 36 && t.size() == 89;
+                const bool has_v34_offload = wire_version == 34 && t.size() == 94;
+                const bool has_v32_offload = wire_version == 32 && t.size() == 93;
+                const bool has_v31_offload = wire_version == 31 && t.size() == 92;
+                const bool has_v30_offload = wire_version == 30 && t.size() == 90;
+                const bool has_v29_offload = wire_version == 29 && t.size() == 87;
+                const bool has_offload_fields =
+                    has_v36_offload || has_v34_offload || has_v32_offload || has_v31_offload || has_v30_offload
+                    || has_v29_offload;
+                py::tuple offload_fields;
+                if (has_offload_fields) {
+                    const auto offload_count = (has_v36_offload || has_v34_offload || has_v32_offload) ? 5 : 4;
+                    const auto offset        = t.size() - offload_count;
+                    offload_fields           = t[py::slice(offset, t.size(), 1)].cast<py::tuple>();
+                    t                        = t[py::slice(0, offset, 1)].cast<py::tuple>();
+                    t[1]                     = py::int_(
+                        has_v36_offload
+                            ? 35
+                            : (has_v34_offload
+                                   ? 33
+                                   : ((has_v32_offload || has_v31_offload) ? 30 : (has_v30_offload ? 29 : 28))));
+                }
                 // Pickle version ladder after merging main #1643 (dsv41 btc):
                 // v9  = ours enable_linear_cache_reclaim (size 71);
                 // v10 = ours reclaim + pool weights (size 72) or reclaim +
@@ -744,49 +815,27 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 //       at the tail (size 80), keeping main's indices untouched;
                 // v25 = v24 + kv_cache_pool_block_weights appended at the tail
                 //       (size 81).
-                // Each step strips its tail fields and steps the version down so
-                // both families' older states keep decoding through main's ladder.
-                // v30 = v29 (86 fields) + batch-private reuse switch and registry capacity
-                // appended at the tail. Capture them, then step down to v29 for the
-                // shared ladder below.
-                const py::tuple extended_state = t;
-                bool            has_v30_batch_private_fields = false;
-                bool            batch_reuse_enabled          = false;
-                size_t          batch_private_max_entries    = 4096;
-                if (t.size() == 88 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 30) {
-                    has_v30_batch_private_fields = true;
-                    batch_reuse_enabled          = t[86].cast<bool>();
-                    batch_private_max_entries    = t[87].cast<size_t>();
-                    t                            = t[py::slice(0, 86, 1)].cast<py::tuple>();
-                    t[1]                         = py::int_(29);
-                }
+                // v24 and later share the v23 base fields. v32 omits the retired HOST ratio.
                 const auto extended_version = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
+                const bool has_v35_layout   = extended_version == 35 && t.size() == 84;
+                const bool has_v34_layout   = has_v35_layout || (extended_version == 34 && t.size() == 90);
+                const bool has_v33_layout   = has_v34_layout || (extended_version == 33 && t.size() == 89);
+                const bool has_branch_backend = extended_version == 31 && t.size() == 89;
+                const bool has_v32_layout   = has_v33_layout || (extended_version == 32 && t.size() == 87);
+                const bool has_synthetic_fields = has_v33_layout || has_branch_backend || (extended_version == 30 && t.size() == 88);
                 // v29 appends staging counts to v28. The earlier staging branch appended them to v25.
-                const bool has_v29_staging = extended_version == 29 && t.size() == 86;
-                const bool has_v26_staging = extended_version == 26 && t.size() == 84;
+                const bool has_tier_weights = has_v32_layout || (extended_version == 31 && t.size() == 88);
+                const bool has_shared_pools = has_tier_weights || (extended_version == 30 && t.size() == 87);
+                const bool has_v29_staging =
+                    has_shared_pools || has_synthetic_fields || (extended_version == 29 && t.size() == 86);
+                const bool has_v26_staging     = extended_version == 26 && t.size() == 84;
                 const bool has_eviction_fields = has_v29_staging || (extended_version == 28 && t.size() == 83)
                                                  || (extended_version == 27 && t.size() == 86)
                                                  || (extended_version == 26 && t.size() == 85);
-                if (has_eviction_fields || has_v26_staging) {
-                    t    = t[py::slice(0, 81, 1)].cast<py::tuple>();
-                    t[1] = py::int_(25);
-                }
-                const py::tuple pool_weights_v25_state = t;
-                const bool      has_v25_pool_weights_field =
-                    t.size() == 81 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 25;
-                if (has_v25_pool_weights_field) {
-                    // Drop the tail per-pool weights; indices 0-79 become v24.
-                    t    = t[py::slice(0, 80, 1)].cast<py::tuple>();
-                    t[1] = py::int_(24);
-                }
-                const py::tuple reclaim_v24_state = t;
-                const bool      has_v24_reclaim_field =
-                    t.size() == 80 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 24;
-                if (has_v24_reclaim_field) {
-                    // Drop the tail reclaim flag; indices 0-78 become main's v23.
-                    t    = t[py::slice(0, 79, 1)].cast<py::tuple>();
-                    t[1] = py::int_(23);
-                }
+                const bool has_v25_pool_weights_field =
+                    has_eviction_fields || has_v26_staging || (extended_version == 25 && t.size() == 81);
+                const bool has_v24_reclaim_field =
+                    has_v25_pool_weights_field || (extended_version == 24 && t.size() == 80);
                 const py::tuple merged_pool_state = t;
                 const bool      has_merged_pool_fields =
                     t.size() == 74 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 11;
@@ -830,7 +879,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     throw std::runtime_error("invalid KVCacheConfig state");
                 }
 
-                const int  version = t[1].cast<int>();
+                const int  version = has_v24_reclaim_field ? 23 : t[1].cast<int>();
                 const bool valid_legacy_state =
                     version == 1 && (t.size() == kLegacyFieldCount + 2 || t.size() == kQueueConfigFieldCount + 2);
                 const bool valid_write_sync_state = version == 2 && t.size() == kWriteSyncFieldCount + 2;
@@ -840,7 +889,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 const bool valid_reserve_removed_state = version == 5 && t.size() == kReserveRemovedFieldCount + 2;
                 const bool valid_v6_state              = version == 6 && t.size() == kV6FieldCount + 2;
                 const bool valid_extended_state =
-                    version >= 7 && version <= 23 && t.size() == kExtendedStateSizes[version - 7];
+                    has_v24_reclaim_field
+                    || (version >= 7 && version <= 23 && t.size() == kExtendedStateSizes[version - 7]);
                 if (!valid_legacy_state && !valid_write_sync_state && !valid_queue_write_sync_state
                     && !valid_pinned_host_state && !valid_reserve_removed_state && !valid_v6_state
                     && !valid_extended_state) {
@@ -851,10 +901,18 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 // The compact layout starts at version 21. Version 22 drops the abort ratios.
                 const bool   compact_state       = version >= 21;
                 const size_t retired_abort_slots = version == 21 ? 2 : 0;
-                // Version 23 drops the fixed-pool placement flag from slot 53.
-                const auto field = [&](size_t index) { return t[index - (version >= 23 && index > 53 ? 1 : 0)]; };
+                // In v22 coordinates, v23 removed the placement flag at 53 and v32 removed the HOST ratio at 72.
+                const auto wire_index = [&](size_t index) {
+                    const size_t slot = index - (version >= 23 && index > 53) - (has_v32_layout && index > 72);
+                    // v35 also drops max_block_size_per_item, use_block_cache and disk_cache_staging_block_count.
+                    return has_v35_layout ? slot - (slot > 7) - (slot > 17) - (slot > 26) : slot;
+                };
+                const auto field = [&](size_t index) { return t[wire_index(index)]; };
                 if (version >= 11) {
-                    c.memory_cache_swa_block_ratio  = field(compact_state ? 72 : 78).cast<double>();
+                    if (!has_v32_layout && field(compact_state ? 72 : 78).cast<double>() != 1.0) {
+                        throw std::runtime_error(
+                            "Migrate MEMORY_CACHE_SWA_BLOCK_RATIO to MEMORY_CACHE_POOL_BLOCK_WEIGHTS");
+                    }
                     c.dsv41_decoder_swa_pool_blocks = field(compact_state ? 73 : 79).cast<uint32_t>();
                 }
                 if (version >= 12) {
@@ -865,7 +923,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.host_to_disk_timeout_ms = field(compact_state ? 76 : 88).cast<int64_t>();
                 }
                 if (version >= 17) {
-                    c.host_cache_evict_max_pending_bytes =
+                    c.host_cache_evict_mib_per_sec =
                         field(compact_state ? 77 + retired_abort_slots : 91).cast<int64_t>();
                 }
                 if (version >= 19) {
@@ -894,7 +952,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 c.memory_cache_size_mb     = value(6).cast<int64_t>();
                 c.device_host_timeout_ms   = value(7).cast<int64_t>();
                 if (version >= 9) {
-                    c.reuse_cache_tail_blocks = t[10].cast<int>();
+                    c.reuse_cache_tail_blocks = field(10).cast<int>();
                     c.linear_pool_blocks      = field(70).cast<uint32_t>();
                     c.swa_pool_blocks         = field(71).cast<uint32_t>();
                     if (c.reuse_cache_tail_blocks <= 0 || c.linear_pool_blocks == 1 || c.swa_pool_blocks == 1
@@ -917,7 +975,6 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 c.disk_cache_size_mb                              = value(22).cast<int64_t>();
                 c.disk_cache_buffered_io                          = value(23).cast<bool>();
                 c.disk_to_device_timeout_ms                       = value(24).cast<int64_t>();
-                c.disk_cache_staging_block_count                  = value(25).cast<int64_t>();
                 c.device_eviction_policy                          = value(26).cast<std::string>();
                 c.memory_eviction_policy                          = value(27).cast<std::string>();
                 c.disk_eviction_policy                            = value(28).cast<std::string>();
@@ -972,25 +1029,34 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 if (has_reclaim_field) {
                     c.enable_linear_cache_reclaim = reclaim_state[70].cast<bool>();
                 }
+                size_t tail = wire_index(80);  // First appended field in v24 and later.
                 if (has_v24_reclaim_field) {
-                    // v24 appended the reclaim flag at index 79 after main's v23 fields.
-                    c.enable_linear_cache_reclaim = reclaim_v24_state[79].cast<bool>();
+                    c.enable_linear_cache_reclaim = t[tail++].cast<bool>();
                 }
                 if (has_v25_pool_weights_field) {
-                    // v25 appended the per-pool weights at index 80 after v24.
-                    c.kv_cache_pool_block_weights = pool_weights_v25_state[80].cast<std::string>();
+                    c.kv_cache_pool_block_weights = t[tail++].cast<std::string>();
                 }
                 if (has_eviction_fields) {
-                    c.block_tree_last_tier_evict_strategy  = extended_state[81].cast<std::string>();
-                    c.device_cache_evict_max_pending_bytes = extended_state[82].cast<int64_t>();
+                    c.block_tree_last_tier_evict_strategy  = t[tail++].cast<std::string>();
+                    c.device_cache_evict_mib_per_sec       = t[tail++].cast<int64_t>();
                 }
-                if (has_v29_staging || has_v26_staging) {
-                    const size_t offset = has_v29_staging ? 83 : 81;
-                    c.disk_cache_full_staging_block_count   = extended_state[offset].cast<std::optional<int64_t>>();
-                    c.disk_cache_swa_staging_block_count    = extended_state[offset + 1].cast<std::optional<int64_t>>();
-                    c.disk_cache_linear_staging_block_count = extended_state[offset + 2].cast<std::optional<int64_t>>();
+                if (!has_v35_layout && (has_v29_staging || has_v26_staging)) {
+                    tail += 3;  // Retired per-type staging overrides.
                 }
-                if (has_v30_batch_private_fields) {
+                if (has_tier_weights) {
+                    c.memory_cache_pool_block_weights = t[tail++].cast<std::string>();
+                    c.disk_cache_pool_block_weights   = t[tail++].cast<std::string>();
+                } else if (has_shared_pools && !t[tail].cast<std::string>().empty()) {
+                    throw std::runtime_error("Migrate KV_CACHE_SHARED_POOLS to per-tier pool block weights");
+                }
+                if (has_synthetic_fields) {
+                    c.enable_synthetic_kv_cache     = t[tail++].cast<bool>();
+                    c.synthetic_kv_cache_auth_token = t[tail++].cast<std::string>();
+                }
+                if (has_v34_layout || has_branch_backend) {
+                    c.btc_device_copy_backend = t[tail].cast<std::string>();
+                }
+                if (has_batch_private_fields) {
                     c.enable_reuse_cache_in_batch          = batch_reuse_enabled;
                     c.block_tree_batch_private_max_entries = batch_private_max_entries;
                 }
@@ -1024,6 +1090,28 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                         || c.linear_pool_blocks > static_cast<uint32_t>(std::numeric_limits<int>::max())
                         || c.swa_pool_blocks > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
                         throw std::runtime_error("invalid KVCacheConfig tail or pool blocks");
+                    }
+                }
+                if (has_offload_fields) {
+                    c.enable_sparse_kv_offload           = offload_fields[0].cast<bool>();
+                    c.sparse_kv_offload_host_mb_per_rank = offload_fields[1].cast<int64_t>();
+                    c.sparse_kv_offload_hot_rows         = offload_fields[2].cast<int64_t>();
+                    if (c.sparse_kv_offload_hot_rows < 0) {
+                        throw std::runtime_error("sparse_kv_offload_hot_rows must be non-negative");
+                    }
+                    c.sparse_kv_offload_policy = offload_fields[3].cast<std::string>();
+                    if (c.sparse_kv_offload_policy != "shared_rr" && c.sparse_kv_offload_policy != "rr"
+                        && c.sparse_kv_offload_policy != "lru") {
+                        throw std::runtime_error("sparse_kv_offload_policy must be shared_rr, rr, or lru");
+                    }
+                    if (offload_fields.size() == 5) {
+                        c.sparse_kv_offload_hbm_share_denominator = offload_fields[4].cast<int64_t>();
+                        if (c.sparse_kv_offload_hbm_share_denominator < 0
+                            || c.sparse_kv_offload_hbm_share_denominator == 1
+                            || c.sparse_kv_offload_hbm_share_denominator > std::numeric_limits<uint32_t>::max()) {
+                            throw std::runtime_error(
+                                "sparse_kv_offload_hbm_share_denominator must be 0 or in [2, UINT32_MAX]");
+                        }
                     }
                 }
                 return c;
@@ -1075,7 +1163,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.record_decode_sample_rate);
             },
             [](py::tuple t) {
-                if (t.size() != 12 && t.size() != 13 && t.size() != 15 && t.size() != 16 && t.size() != 19)
+                if (t.size() != 12 && t.size() != 13 && t.size() != 15 && t.size() != 16 && t.size() != 19
+                    && t.size() != 20)
                     throw std::runtime_error("Invalid state!");
 
                 ProfilingDebugLoggingConfig c;
@@ -1149,6 +1238,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("disable_dpc_random", &HWKernelConfig::disable_dpc_random)
         .def_readwrite("rocm_disable_custom_ag", &HWKernelConfig::rocm_disable_custom_ag)
         .def_readwrite("enable_fuse_kernels", &HWKernelConfig::enable_fuse_kernels)
+        .def_readwrite("indexer_fused_topk", &HWKernelConfig::indexer_fused_topk)
+        .def_readwrite("glm5_eh_fusion", &HWKernelConfig::glm5_eh_fusion)
+        .def_readwrite("glm5_cmp_moe_dual_stream", &HWKernelConfig::glm5_cmp_moe_dual_stream)
+        .def_readwrite("glm5_cp_defer_padded_scatter", &HWKernelConfig::glm5_cp_defer_padded_scatter)
+        .def_readwrite("fused_router_pad", &HWKernelConfig::fused_router_pad)
         .def_readwrite("glm5_cp_opt", &HWKernelConfig::glm5_cp_opt)
         .def_readwrite("enable_glm5_cmp", &HWKernelConfig::enable_glm5_cmp)
         .def("to_string", &HWKernelConfig::to_string)
@@ -1168,11 +1262,17 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.dyn_decode_gate_thresholds,
                                       self.enable_fuse_kernels,
                                       self.glm5_cp_opt,
-                                      self.enable_glm5_cmp);
+                                      self.enable_glm5_cmp,
+                                      self.indexer_fused_topk,
+                                      self.glm5_eh_fusion,
+                                      self.glm5_cmp_moe_dual_stream,
+                                      self.fused_router_pad,
+                                      self.glm5_cp_defer_padded_scatter);
             },
             [](py::tuple t) {
                 if (t.size() != 5 && t.size() != 7 && t.size() != 8 && t.size() != 9 && t.size() != 10 && t.size() != 11
-                    && t.size() != 12 && t.size() != 13 && t.size() != 15)
+                    && t.size() != 12 && t.size() != 13 && t.size() != 15 && t.size() != 16 && t.size() != 19
+                    && t.size() != 20)
                     throw std::runtime_error("Invalid state!");
                 HWKernelConfig c;
                 try {
@@ -1202,13 +1302,24 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                             c.glm5_cp_opt     = t[11].cast<bool>();
                             c.enable_glm5_cmp = t[12].cast<bool>();
                         }
-                    } else if (t.size() == 12 || t.size() == 15) {
+                    } else if (t.size() == 12 || t.size() >= 15) {
                         c.enable_dynamic_decode_backend = t[10].cast<bool>();
                         c.dyn_decode_gate_thresholds    = t[11].cast<std::optional<std::string>>();
-                        if (t.size() == 15) {
+                        if (t.size() >= 15) {
                             c.enable_fuse_kernels = t[12].cast<bool>();
                             c.glm5_cp_opt         = t[13].cast<bool>();
                             c.enable_glm5_cmp     = t[14].cast<bool>();
+                        }
+                        if (t.size() == 20) {
+                            c.glm5_cp_defer_padded_scatter = t[19].cast<bool>();
+                        }
+                        if (t.size() >= 19) {
+                            c.glm5_eh_fusion = t[16].cast<bool>();
+                            c.glm5_cmp_moe_dual_stream = t[17].cast<bool>();
+                            c.fused_router_pad = t[18].cast<bool>();
+                        }
+                        if (t.size() >= 16) {
+                            c.indexer_fused_topk = t[15].cast<bool>();
                         }
                     }
                 } catch (const std::exception& e) {
@@ -1233,6 +1344,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("ll_num_max_token", &MoeConfig::ll_num_max_token)
         .def_readwrite("moe_strategy", &MoeConfig::moe_strategy)
         .def_readwrite("fp4_moe_op", &MoeConfig::fp4_moe_op)
+        .def_readwrite("shared_expert_weight_shard", &MoeConfig::shared_expert_weight_shard)
         .def("to_string", &MoeConfig::to_string)
         .def(py::pickle(
             [](const MoeConfig& self) {
@@ -1248,10 +1360,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.use_all_gather,
                                       self.ll_num_max_token,
                                       self.moe_strategy,
-                                      self.fp4_moe_op);
+                                      self.fp4_moe_op,
+                                      self.shared_expert_weight_shard);
             },
             [](py::tuple t) {
-                if (t.size() != 12 && t.size() != 13)
+                if (t.size() < 12 || t.size() > 14)
                     throw std::runtime_error("Invalid state!");
                 MoeConfig c;
                 try {
@@ -1267,8 +1380,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.use_all_gather             = t[9].cast<bool>();
                     c.ll_num_max_token           = t[10].cast<int>();
                     c.moe_strategy               = t[11].cast<std::string>();
-                    if (t.size() == 13) {
+                    if (t.size() >= 13) {
                         c.fp4_moe_op = t[12].cast<std::string>();
+                    }
+                    if (t.size() == 14) {
+                        c.shared_expert_weight_shard = t[13].cast<bool>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("MoeConfig unpickle error: ") + e.what());
@@ -1325,13 +1441,20 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("sp_dspark_mask_token_id", &SpeculativeExecutionConfig::sp_dspark_mask_token_id)
         .def_readwrite("sp_dspark_sample_from_anchor", &SpeculativeExecutionConfig::sp_dspark_sample_from_anchor)
         .def_readwrite("sp_dspark_confidence_mode", &SpeculativeExecutionConfig::sp_dspark_confidence_mode)
-        .def_readwrite("sp_dspark_confidence_temperature", &SpeculativeExecutionConfig::sp_dspark_confidence_temperature)
+        .def_readwrite("sp_dspark_confidence_temperature",
+                       &SpeculativeExecutionConfig::sp_dspark_confidence_temperature)
         .def_readwrite("sp_dspark_verify_budget", &SpeculativeExecutionConfig::sp_dspark_verify_budget)
         .def_readwrite("sp_dspark_verify_mode", &SpeculativeExecutionConfig::sp_dspark_verify_mode)
         .def_readwrite("sp_dspark_verify_budget_mode", &SpeculativeExecutionConfig::sp_dspark_verify_budget_mode)
         .def("to_string", [](const SpeculativeExecutionConfig& self) { return self.to_string(); })
         .def(py::pickle(
             [](const SpeculativeExecutionConfig& self) {
+                // Older workers read this tuple slot with cast<int64_t>(), including the default -1.
+                py::object budget = py::float_(self.sp_dspark_verify_budget);
+                if (std::isfinite(self.sp_dspark_verify_budget)
+                    && std::floor(self.sp_dspark_verify_budget) == self.sp_dspark_verify_budget) {
+                    budget = py::int_(budget);
+                }
                 return py::make_tuple(self.model_type,
                                       SpeculativeExecutionConfig::to_string(self.type),
                                       self.tree_decode_config,
@@ -1342,7 +1465,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.sp_dspark_sample_from_anchor,
                                       self.sp_dspark_confidence_mode,
                                       self.sp_dspark_confidence_temperature,
-                                      self.sp_dspark_verify_budget,
+                                      budget,
                                       self.sp_dspark_verify_mode,
                                       self.sp_dspark_verify_budget_mode);
             },
@@ -1367,7 +1490,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     if (t.size() == 13) {
                         c.sp_dspark_confidence_mode = t[8].cast<std::string>();
                         c.sp_dspark_confidence_temperature = t[9].cast<double>();
-                        c.sp_dspark_verify_budget = t[10].cast<int64_t>();
+                        c.sp_dspark_verify_budget          = t[10].cast<double>();
                         c.sp_dspark_verify_mode = t[11].cast<std::string>();
                         c.sp_dspark_verify_budget_mode = t[12].cast<std::string>();
                     }
@@ -1392,10 +1515,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("p2p_transfer_not_done_resource_hold_ms",
                        &CacheStoreConfig::p2p_transfer_not_done_resource_hold_ms)
         .def_readwrite("p2p_lease_query_timeout_ms", &CacheStoreConfig::p2p_lease_query_timeout_ms)
+        .def_readwrite("p2p_kv_force_release_timeout_ms", &CacheStoreConfig::p2p_kv_force_release_timeout_ms)
         .def_readwrite("p2p_cancel_broadcast_timeout_ms", &CacheStoreConfig::p2p_cancel_broadcast_timeout_ms)
         .def_readwrite("p2p_cancelled_keys_ttl_ms", &CacheStoreConfig::p2p_cancelled_keys_ttl_ms)
         .def_readwrite("cache_store_tcp_anet_rpc_thread_num", &CacheStoreConfig::cache_store_tcp_anet_rpc_thread_num)
         .def_readwrite("cache_store_tcp_anet_rpc_queue_num", &CacheStoreConfig::cache_store_tcp_anet_rpc_queue_num)
+        .def_readwrite("cache_store_tcp_client_queue_limit", &CacheStoreConfig::cache_store_tcp_client_queue_limit)
         .def_readwrite("cache_store_tcp_worker_queue_size", &CacheStoreConfig::cache_store_tcp_worker_queue_size)
         .def_readwrite("rdma_transfer_worker_thread_count", &CacheStoreConfig::rdma_transfer_worker_thread_count)
         .def_readwrite("rdma_transfer_worker_queue_size", &CacheStoreConfig::rdma_transfer_worker_queue_size)
@@ -1433,61 +1558,74 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.p2p_prefill_sender_queue_size,
                                       self.p2p_writeback_enable,
                                       self.p2p_writeback_max_kv_ratio,
-                                      self.p2p_writeback_require_device_prefix);
+                                      self.p2p_writeback_require_device_prefix,
+                                      self.p2p_kv_force_release_timeout_ms,
+                                      // Sizes 27-29 identify older layouts.
+                                      py::none(), py::none(), py::none(),
+                                      self.cache_store_tcp_client_queue_limit);
             },
             [](py::tuple t) {
                 if (t.size() == 18) {
                     CacheStoreConfig c;
                     try {
-                        c.cache_store_rdma_mode                        = t[0].cast<bool>();
-                        c.thread_count                                 = t[1].cast<int>();
-                        c.rdma_connect_timeout_ms                      = t[2].cast<int>();
-                        c.rdma_qp_count_per_connection                 = t[3].cast<int>();
-                        c.rdma_io_thread_count                         = t[4].cast<int>();
-                        c.rdma_worker_thread_count                     = t[5].cast<int>();
-                        c.messager_io_thread_count                     = t[6].cast<int>();
-                        c.messager_worker_thread_count                 = t[7].cast<int>();
-                        c.rdma_max_block_pairs_per_connection          = t[9].cast<int>();
-                        c.p2p_transfer_not_done_resource_hold_ms       = t[12].cast<int64_t>();
-                        c.p2p_cancel_broadcast_timeout_ms              = t[15].cast<int64_t>();
-                        c.cache_store_tcp_anet_rpc_thread_num          = t[16].cast<int>();
-                        c.cache_store_tcp_anet_rpc_queue_num           = t[17].cast<int>();
+                        c.cache_store_rdma_mode                  = t[0].cast<bool>();
+                        c.thread_count                           = t[1].cast<int>();
+                        c.rdma_connect_timeout_ms                = t[2].cast<int>();
+                        c.rdma_qp_count_per_connection           = t[3].cast<int>();
+                        c.rdma_io_thread_count                   = t[4].cast<int>();
+                        c.rdma_worker_thread_count               = t[5].cast<int>();
+                        c.messager_io_thread_count               = t[6].cast<int>();
+                        c.messager_worker_thread_count           = t[7].cast<int>();
+                        c.rdma_max_block_pairs_per_connection    = t[9].cast<int>();
+                        c.p2p_transfer_not_done_resource_hold_ms = t[12].cast<int64_t>();
+                        c.p2p_cancel_broadcast_timeout_ms        = t[15].cast<int64_t>();
+                        c.cache_store_tcp_anet_rpc_thread_num    = t[16].cast<int>();
+                        c.cache_store_tcp_anet_rpc_queue_num     = t[17].cast<int>();
                     } catch (const std::exception& e) {
                         throw std::runtime_error(std::string("CacheStoreConfig unpickle error: ") + e.what());
                     }
                     return c;
                 }
                 // The 27-, 28-, and 29-field layouts append retired values.
-                if (t.size() != 22 && t.size() != 25 && t.size() != 27 && t.size() != 28 && t.size() != 29) {
+                if (t.size() != 22 && t.size() != 23 && t.size() != 25 && t.size() != 26 && t.size() != 27
+                    && t.size() != 28 && t.size() != 29 && t.size() != 30) {
                     throw std::runtime_error("Invalid CacheStoreConfig state");
                 }
                 CacheStoreConfig c;
-                c.cache_store_rdma_mode = t[0].cast<bool>();
-                c.thread_count = t[1].cast<int>();
-                c.rdma_connect_timeout_ms = t[2].cast<int>();
-                c.rdma_qp_count_per_connection = t[3].cast<int>();
-                c.rdma_io_thread_count = t[4].cast<int>();
-                c.rdma_worker_thread_count = t[5].cast<int>();
-                c.messager_io_thread_count = t[6].cast<int>();
-                c.messager_worker_thread_count = t[7].cast<int>();
-                c.rdma_max_block_pairs_per_connection = t[8].cast<int>();
+                c.cache_store_rdma_mode                  = t[0].cast<bool>();
+                c.thread_count                           = t[1].cast<int>();
+                c.rdma_connect_timeout_ms                = t[2].cast<int>();
+                c.rdma_qp_count_per_connection           = t[3].cast<int>();
+                c.rdma_io_thread_count                   = t[4].cast<int>();
+                c.rdma_worker_thread_count               = t[5].cast<int>();
+                c.messager_io_thread_count               = t[6].cast<int>();
+                c.messager_worker_thread_count           = t[7].cast<int>();
+                c.rdma_max_block_pairs_per_connection    = t[8].cast<int>();
                 c.p2p_transfer_not_done_resource_hold_ms = t[9].cast<int64_t>();
-                c.p2p_lease_query_timeout_ms = t[10].cast<int64_t>();
-                c.p2p_cancel_broadcast_timeout_ms = t[11].cast<int64_t>();
-                c.p2p_cancelled_keys_ttl_ms = t[12].cast<int64_t>();
-                c.cache_store_tcp_anet_rpc_thread_num = t[13].cast<int>();
-                c.cache_store_tcp_anet_rpc_queue_num = t[14].cast<int>();
-                c.cache_store_tcp_worker_queue_size = t[15].cast<int>();
-                c.rdma_transfer_worker_thread_count = t[16].cast<int>();
-                c.rdma_transfer_worker_queue_size = t[17].cast<int>();
-                c.p2p_rdma_enable_h2d_copy = t[18].cast<bool>();
-                c.p2p_rdma_staging_total_bytes = t[19].cast<int64_t>();
-                c.p2p_prefill_sender_thread_count = t[20].cast<int>();
-                c.p2p_prefill_sender_queue_size = t[21].cast<int>();
-                if (t.size() == 25) {
+                c.p2p_lease_query_timeout_ms             = t[10].cast<int64_t>();
+                c.p2p_cancel_broadcast_timeout_ms        = t[11].cast<int64_t>();
+                c.p2p_cancelled_keys_ttl_ms              = t[12].cast<int64_t>();
+                c.cache_store_tcp_anet_rpc_thread_num    = t[13].cast<int>();
+                c.cache_store_tcp_anet_rpc_queue_num     = t[14].cast<int>();
+                c.cache_store_tcp_worker_queue_size      = t[15].cast<int>();
+                c.rdma_transfer_worker_thread_count      = t[16].cast<int>();
+                c.rdma_transfer_worker_queue_size        = t[17].cast<int>();
+                c.p2p_rdma_enable_h2d_copy               = t[18].cast<bool>();
+                c.p2p_rdma_staging_total_bytes           = t[19].cast<int64_t>();
+                c.p2p_prefill_sender_thread_count        = t[20].cast<int>();
+                c.p2p_prefill_sender_queue_size          = t[21].cast<int>();
+                if (t.size() == 25 || t.size() == 26 || t.size() == 30) {
                     c.p2p_writeback_enable                = t[22].cast<bool>();
                     c.p2p_writeback_max_kv_ratio          = t[23].cast<double>();
                     c.p2p_writeback_require_device_prefix = t[24].cast<bool>();
+                }
+                if (t.size() == 23) {
+                    c.p2p_kv_force_release_timeout_ms = t[22].cast<int>();
+                } else if (t.size() == 26 || t.size() == 30) {
+                    c.p2p_kv_force_release_timeout_ms = t[25].cast<int>();
+                }
+                if (t.size() == 30) {
+                    c.cache_store_tcp_client_queue_limit = t[29].cast<int>();
                 }
                 return c;
             }));
@@ -1738,8 +1876,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
             [](py::tuple t) {
                 // Main's nine-slot state ends in force_single_prefill (bool);
                 // older KV-budget states end in max_batch_kv_len (int).
-                if (t.size() != 2 && t.size() != 4 && t.size() != 6 && t.size() != 7 && t.size() != 8
-                    && t.size() != 9 && t.size() != 10)
+                if (t.size() != 2 && t.size() != 4 && t.size() != 6 && t.size() != 7 && t.size() != 8 && t.size() != 9
+                    && t.size() != 10)
                     throw std::runtime_error("Invalid state!");
                 FIFOSchedulerConfig c;
                 try {
@@ -1873,6 +2011,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
     // Register RuntimeConfig - only expose its own members, not sub-config members
     py::class_<RuntimeConfig> runtime_config(m, "RuntimeConfig");
     runtime_config.def(py::init<>())
+        .def_readwrite("prefill_progress_slot", &RuntimeConfig::prefill_progress_slot)
+        .def_readwrite("torch_cuda_pool_prealloc_mb", &RuntimeConfig::torch_cuda_pool_prealloc_mb)
+        .def_readwrite("torch_cuda_pool_prealloc_safety_mb", &RuntimeConfig::torch_cuda_pool_prealloc_safety_mb)
         .def_readwrite("max_generate_batch_size", &RuntimeConfig::max_generate_batch_size)
         .def_readwrite("reserve_runtime_mem_mb", &RuntimeConfig::reserve_runtime_mem_mb)
         .def_readwrite("warm_up", &RuntimeConfig::warm_up)
@@ -1913,10 +2054,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.model_warm_up,
                                       self.output_dispatcher_worker_count,
                                       self.enable_linear_replay,
-                                      self.shutdown_worker_grpc_addrs);
+                                      self.shutdown_worker_grpc_addrs,
+                                      self.torch_cuda_pool_prealloc_mb,
+                                      self.torch_cuda_pool_prealloc_safety_mb);
             },
             [](py::tuple t) {
-                if (t.size() != 12 && t.size() != 13 && t.size() != 14 && t.size() != 15 && t.size() != 16)
+                if (t.size() < 12 || t.size() > 18)
                     throw std::runtime_error("Invalid state!");
                 RuntimeConfig c;
                 try {
@@ -1937,16 +2080,30 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     if (t.size() >= 14) {
                         c.output_dispatcher_worker_count = t[13].cast<int>();
                     }
-                    if (t.size() >= 15) {
+                    // The GLM5 branch stored pool sizes at slots 14/15 before they
+                    // were appended to main's replay and shutdown-peer fields.
+                    if ((t.size() == 16 || t.size() == 17) && py::isinstance<py::int_>(t[14])
+                        && !py::isinstance<py::bool_>(t[14])) {
+                        c.torch_cuda_pool_prealloc_mb        = t[14].cast<int64_t>();
+                        c.torch_cuda_pool_prealloc_safety_mb = t[15].cast<int64_t>();
+                        if (t.size() == 17) {
+                            c.enable_linear_replay = t[16].cast<bool>();
+                        }
+                    } else if (t.size() >= 15) {
                         if (py::isinstance<py::bool_>(t[14])) {
                             c.enable_linear_replay = t[14].cast<bool>();
                         } else {
-                            // Older feature snapshots used this slot for shutdown peers.
                             c.shutdown_worker_grpc_addrs = t[14].cast<std::vector<std::string>>();
                         }
-                    }
-                    if (t.size() >= 16) {
-                        c.shutdown_worker_grpc_addrs = t[15].cast<std::vector<std::string>>();
+                        if (t.size() >= 16) {
+                            c.shutdown_worker_grpc_addrs = t[15].cast<std::vector<std::string>>();
+                        }
+                        if (t.size() >= 17) {
+                            c.torch_cuda_pool_prealloc_mb = t[16].cast<int64_t>();
+                        }
+                        if (t.size() == 18) {
+                            c.torch_cuda_pool_prealloc_safety_mb = t[17].cast<int64_t>();
+                        }
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("RuntimeConfig unpickle error: ") + e.what());
@@ -2301,6 +2458,29 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 return c;
             }));
 
+    py::class_<CacheOffloadPolicy>(m, "CacheOffloadPolicy")
+        .def(py::init<>())
+        .def_readwrite("enabled", &CacheOffloadPolicy::enabled)
+        .def_readwrite("max_selected_rows", &CacheOffloadPolicy::max_selected_rows)
+        .def_readwrite("max_requests", &CacheOffloadPolicy::max_requests)
+        .def_readwrite("eviction_policy", &CacheOffloadPolicy::eviction_policy)
+        .def_readwrite("runtime_group", &CacheOffloadPolicy::runtime_group)
+        .def(py::pickle(
+            [](const CacheOffloadPolicy& self) {
+                return py::make_tuple(
+                    self.enabled, self.max_selected_rows, self.max_requests, self.eviction_policy, self.runtime_group);
+            },
+            [](py::tuple t) {
+                if (t.size() != 5) {
+                    throw std::runtime_error("Invalid CacheOffloadPolicy state!");
+                }
+                return CacheOffloadPolicy{t[0].cast<bool>(),
+                                          t[1].cast<uint32_t>(),
+                                          t[2].cast<uint32_t>(),
+                                          t[3].cast<std::string>(),
+                                          t[4].cast<std::optional<uint32_t>>()};
+            }));
+
     py::class_<KVCacheSpecDesc>(m, "KVCacheSpecDesc")
         .def(py::init<>())
         .def_readwrite("tag", &KVCacheSpecDesc::tag)
@@ -2324,6 +2504,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("memory", &KVCacheSpecDesc::memory)
         .def_readwrite("tail", &KVCacheSpecDesc::tail)
         .def_readwrite("cp", &KVCacheSpecDesc::cp)
+        .def_readwrite("offload", &KVCacheSpecDesc::offload)
         .def(py::pickle(
             [](const KVCacheSpecDesc& self) {
                 return py::make_tuple(self.tag,
@@ -2346,11 +2527,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.memory,
                                       self.tail,
                                       self.cp,
-                                      self.tp_transfer_mode);
+                                      self.tp_transfer_mode,
+                                      self.offload);
             },
             [](py::tuple t) {
                 KVCacheSpecDesc c;
-                if (t.size() != 20 && t.size() != 21)
+                if (t.size() != 20 && t.size() != 21 && t.size() != 22)
                     throw std::runtime_error("Invalid KVCacheSpecDesc state!");
                 c.tag                                  = t[0].cast<std::string>();
                 c.cache_type                           = t[1].cast<KVCacheSpecType>();
@@ -2372,8 +2554,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 c.memory                               = t[17].cast<std::optional<CacheMemoryPolicyDesc>>();
                 c.tail                                 = t[18].cast<std::optional<CacheTailPolicyDesc>>();
                 c.cp                                   = t[19].cast<std::optional<CacheCpPolicyDesc>>();
-                if (t.size() == 21) {
+                if (t.size() >= 21) {
                     c.tp_transfer_mode = t[20].cast<TpCacheTransferMode>();
+                }
+                if (t.size() == 22) {
+                    c.offload = t[21].cast<std::optional<CacheOffloadPolicy>>();
                 }
                 return c;
             }));
@@ -2558,18 +2743,18 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     const auto  timeout_index = t.size() >= 19 ? 13 : 9;
                     PDSepConfig c;
                     try {
-                        c.role_type                           = t[0].cast<RoleType>();
-                        c.cache_store_rdma_mode               = t[1].cast<bool>();
-                        c.cache_store_listen_port             = t[2].cast<int64_t>();
-                        c.cache_store_connect_port            = t[3].cast<int64_t>();
-                        c.cache_store_rdma_listen_port        = t[4].cast<int64_t>();
-                        c.cache_store_rdma_connect_port       = t[5].cast<int64_t>();
-                        c.remote_rpc_server_port              = t[6].cast<int64_t>();
-                        c.prefill_retry_times                 = t[7].cast<int64_t>();
-                        c.prefill_retry_timeout_ms            = t[8].cast<int64_t>();
-                        c.load_cache_timeout_ms               = t[timeout_index].cast<int64_t>();
-                        c.max_rpc_timeout_ms                  = t[timeout_index + 1].cast<int64_t>();
-                        c.worker_port_offset                  = t[timeout_index + 2].cast<int64_t>();
+                        c.role_type                     = t[0].cast<RoleType>();
+                        c.cache_store_rdma_mode         = t[1].cast<bool>();
+                        c.cache_store_listen_port       = t[2].cast<int64_t>();
+                        c.cache_store_connect_port      = t[3].cast<int64_t>();
+                        c.cache_store_rdma_listen_port  = t[4].cast<int64_t>();
+                        c.cache_store_rdma_connect_port = t[5].cast<int64_t>();
+                        c.remote_rpc_server_port        = t[6].cast<int64_t>();
+                        c.prefill_retry_times           = t[7].cast<int64_t>();
+                        c.prefill_retry_timeout_ms      = t[8].cast<int64_t>();
+                        c.load_cache_timeout_ms         = t[timeout_index].cast<int64_t>();
+                        c.max_rpc_timeout_ms            = t[timeout_index + 1].cast<int64_t>();
+                        c.worker_port_offset            = t[timeout_index + 2].cast<int64_t>();
                         if (t.size() == 13 || t.size() == 20)
                             c.decode_linear_tail_only = t[t.size() == 13 ? 12 : 19].cast<bool>();
                     } catch (const std::exception& e) {

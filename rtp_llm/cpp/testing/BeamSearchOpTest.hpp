@@ -8,9 +8,11 @@ using namespace rtp_llm;
 
 class BeamSearchOpTest: public DeviceTestBase {
 public:
-    torch::TensorOptions bool_options  = torch::TensorOptions(torch::kBool).device(torch::Device(torch::kCPU));
-    torch::TensorOptions int_options   = torch::TensorOptions(torch::kInt).device(torch::Device(torch::kCPU));
-    torch::TensorOptions float_options = torch::TensorOptions(torch::kFloat).device(torch::Device(torch::kCPU));
+    torch::TensorOptions bool_options       = torch::TensorOptions(torch::kBool).device(torch::Device(torch::kCPU));
+    torch::TensorOptions int_options        = torch::TensorOptions(torch::kInt).device(torch::Device(torch::kCPU));
+    torch::TensorOptions float_options      = torch::TensorOptions(torch::kFloat).device(torch::Device(torch::kCPU));
+    torch::TensorOptions cuda_int_options   = torch::TensorOptions(torch::kInt).device(torch::Device(torch::kCUDA));
+    torch::TensorOptions cuda_float_options = torch::TensorOptions(torch::kFloat).device(torch::Device(torch::kCUDA));
 
     // BS: batch_size, MSL: max_seq_len
     // BMI: beam_width_in, BMO: beam_width_out
@@ -56,27 +58,31 @@ public:
         auto       sequence_lengths = torch::full({batch_size, beam_width_in}, rand_sequence_length, int_options);
         at::Tensor cum_log_probs, token_ids, logits;
         if (beam_width_in == beam_width_out && rand_sequence_length == rand_input_length) {
-            logits = torch::randn({batch_size, 1, vocab_size}, float_options).repeat({1, beam_width_in, 1});
-            token_ids =
-                torch::randint(0, vocab_size, {batch_size, 1, max_seq_len}, int_options).repeat({1, beam_width_in, 1});
-            cum_log_probs = torch::full({batch_size, beam_width_in}, -1e9);
+            logits    = torch::randn({batch_size, 1, vocab_size}, cuda_float_options).repeat({1, beam_width_in, 1});
+            token_ids = torch::randint(0, vocab_size, {batch_size, 1, max_seq_len}, cuda_int_options)
+                            .repeat({1, beam_width_in, 1});
+            cum_log_probs = torch::full({batch_size, beam_width_in}, -1e9, cuda_float_options);
             cum_log_probs.index_put_({"...", 0}, 0.0);
         } else {
-            logits        = torch::randn({batch_size, beam_width_in, vocab_size}, float_options);
-            token_ids     = torch::randint(0, vocab_size, {batch_size, beam_width_in, max_seq_len}, int_options);
-            cum_log_probs = torch::randn({batch_size, beam_width_in}, float_options);
+            logits        = torch::randn({batch_size, beam_width_in, vocab_size}, cuda_float_options);
+            token_ids     = torch::randint(0, vocab_size, {batch_size, beam_width_in, max_seq_len}, cuda_int_options);
+            cum_log_probs = torch::randn({batch_size, beam_width_in}, cuda_float_options);
         }
 
         return TestBeamSearchInput({logits, token_ids, input_lengths, sequence_lengths, cum_log_probs, beam_width_out});
     };
 
+    static torch::Tensor copyToCuda(const torch::Tensor& tensor) {
+        return tensor.is_cuda() ? tensor.clone() : tensor.to(torch::kCUDA);
+    }
+
     TestBeamSearchOutput opRun(TestBeamSearchInput& input) {
-        auto logits     = input.logits.to(torch::kCUDA);
+        auto logits     = copyToCuda(input.logits);
         auto cuda_input = BeamSearchParams({logits,
-                                            input.token_ids.to(torch::kCUDA),
-                                            input.input_lengths.to(torch::kCUDA),
-                                            input.sequence_lengths.to(torch::kCUDA),
-                                            input.cum_log_probs.to(torch::kCUDA),
+                                            copyToCuda(input.token_ids),
+                                            copyToCuda(input.input_lengths),
+                                            copyToCuda(input.sequence_lengths),
+                                            copyToCuda(input.cum_log_probs),
                                             static_cast<size_t>(input.beam_width_out)});
 
         auto result = execSampleBeamSearch(std::move(cuda_input));
@@ -89,22 +95,22 @@ public:
     };
 
     TestBeamSearchOutput torchRef(TestBeamSearchInput& input) {
+        auto logits_cuda                     = input.logits.to(torch::kCUDA);
+        auto cum_log_probs_cuda              = input.cum_log_probs.to(torch::kCUDA);
+        auto log_probs                       = std::get<0>(logits_cuda.log_softmax(-1).topk(input.beam_width_out, -1));
+        log_probs                            = log_probs + cum_log_probs_cuda.unsqueeze(-1);
+        auto [final_log_probs, beam_indices] = log_probs.flatten(1).topk(input.beam_width_out, -1);
+        auto beam_indices_in           = torch::div(beam_indices, input.beam_width_out, "floor").to(torch::kLong).cpu();
+        auto input_lengths_cpu         = input.input_lengths.cpu();
+        auto sequence_lengths_cpu      = input.sequence_lengths.cpu();
+        auto expected_input_lengths    = input_lengths_cpu.gather(1, beam_indices_in);
+        auto expected_sequence_lengths = sequence_lengths_cpu.gather(1, beam_indices_in) + 1;
 
-        torch_impl::BeamSearchOp beam_search;
-        beam_search.ptr()->to(torch::Device(torch::kCPU));
-
-        auto result = beam_search->forward({input.logits,
-                                            input.token_ids,
-                                            input.input_lengths,
-                                            input.sequence_lengths,
-                                            input.cum_log_probs,
-                                            input.beam_width_out});
-
-        return TestBeamSearchOutput({result.token_ids,
-                                     result.input_lengths,
-                                     result.sequence_lengths,
-                                     result.cum_log_probs,
-                                     result.beam_indices});
+        return TestBeamSearchOutput({torch::Tensor(),
+                                     expected_input_lengths,
+                                     expected_sequence_lengths,
+                                     final_log_probs.cpu(),
+                                     beam_indices_in.to(torch::kInt)});
     };
 
     void simpleTest(int batch_size, int beam_width, int vocab_size, int max_seq_len) {

@@ -801,6 +801,7 @@ class RequestTraceState:
                     return
                 if self._first_visible_token_ns is None:
                     self._first_visible_token_ns = observed_ns
+                    self.server_span.add_event(trace_attrs.EVENT_FRONTEND_FIRST_VISIBLE_TOKEN)
                     ttft_ms = (observed_ns - self._request_start_ns) / 1e6
                     self.server_span.set_attribute(
                         trace_attrs.GEN_AI_TIME_TO_FIRST_TOKEN, ttft_ms

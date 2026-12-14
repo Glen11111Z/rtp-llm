@@ -1,18 +1,6 @@
-load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test")
 
 package(default_visibility = ["//visibility:public"])
-
-models_py_test(
-    name = "norm_test",
-    src = "norm_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-)
-
-models_py_test(
-    name = "norm_quant_test",
-    src = "norm_quant_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-)
 
 py_library(
     testonly = True,
@@ -21,9 +9,13 @@ py_library(
     deps = ["//rtp_llm:testlib"],
 )
 
-models_py_test(
-    name = "prefill_test",
-    src = "prefill_test.py",
+models_py_merged_test(
+    name = "gdn_sm120_test",
+    srcs = [
+        "norm_test.py",
+        "norm_quant_test.py",
+        "prefill_test.py",
+    ],
     gpu = "RTX_5000_PRO_CU13",
     deps = [
         ":prefill_reference",

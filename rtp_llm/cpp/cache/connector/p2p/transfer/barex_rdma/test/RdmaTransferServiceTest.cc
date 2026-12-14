@@ -25,7 +25,7 @@
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/barex_rdma/proto/rdma_service.pb.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
-#include "rtp_llm/models_py/bindings/cuda/cuda_host_utils.h"
+#include "rtp_llm/models_py/bindings/NoBlockCopy.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 
 namespace rtp_llm {
@@ -648,13 +648,14 @@ TEST_F(RdmaTransferServiceTest, B5_BlockedStagingH2d_KeepsTaskInflightAfterDeadl
         task_store_, immediate_client, nullptr, staging_pool, /*rdma_disconnect_after_deadline_ms=*/50);
     ASSERT_TRUE(service_->init(1000, 1));
 
+    constexpr size_t size = 64;
+    char             src[size];
+    auto             dst = makeReadyCudaZeros(size);
+    // Hold the same per-device H2D stream owner as the transfer worker.
+    const auto streams = acquireDeviceHostCopyStreams(0);
     CudaEventGate gate;
     ASSERT_TRUE(gate.init());
-    std::promise<cudaError_t> stream_primed;
-    auto stream_primed_future = stream_primed.get_future();
-    constexpr size_t size = 64;
-    char src[size];
-    torch::Tensor dst;
+    ASSERT_EQ(cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(streams->h2d_stream), gate.event(), 0), cudaSuccess);
     ::rdma_transfer::RdmaLayerBlockTransferRequest req;
     ::rdma_transfer::RdmaLayerBlockTransferResponse resp;
     std::unique_ptr<BlockingClosure> closure;
@@ -667,16 +668,7 @@ TEST_F(RdmaTransferServiceTest, B5_BlockedStagingH2d_KeepsTaskInflightAfterDeadl
         }
     } cleanup{gate, service_};
 
-    ASSERT_EQ(service_->worker_thread_pool_->pushTask([&]() {
-        auto copy_stream = getNoBlockCopyStream(0).stream();
-        stream_primed.set_value(cudaStreamWaitEvent(copy_stream, gate.event(), 0));
-    }),
-              autil::ThreadPoolBase::ERROR_NONE);
-    ASSERT_EQ(stream_primed_future.wait_for(kWait), std::future_status::ready);
-    ASSERT_EQ(stream_primed_future.get(), cudaSuccess);
-
     std::memset(src, 'J', size);
-    dst                       = makeReadyCudaZeros(size);
     const int64_t deadline_ms = currentTimeMs() + 100;
     auto task = task_store_->addTask("k_b5", makeCudaKvBlocks(1, dst), deadline_ms);
     ASSERT_NE(task, nullptr);

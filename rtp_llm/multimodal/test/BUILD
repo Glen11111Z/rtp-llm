@@ -29,11 +29,10 @@ py_test(
     srcs = [
         "multimodal_image_load_test.py",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -57,6 +56,7 @@ py_test(
 py_test(
     name = "multiprocess_preprocess_executor_test",
     srcs = ["multiprocess_preprocess_executor_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm:testlib"],
 )
 
@@ -65,6 +65,7 @@ py_test(
     srcs = [
         "multimodal_util_test.py",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:multimodal",
         "//rtp_llm:testlib_lite",
@@ -80,6 +81,7 @@ py_test(
     srcs = [
         "mm_profiler_test.py",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
@@ -90,6 +92,7 @@ py_test(
     srcs = [
         "vit_metrics_test.py",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
@@ -100,6 +103,7 @@ py_test(
     srcs = [
         "qwen35_prefix_detection_test.py",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
@@ -121,6 +125,7 @@ py_test(
     srcs = [
         "mm_output_transport_test.py",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
@@ -148,6 +153,7 @@ py_test(
 py_test(
     name = "mm_embedding_cache_test",
     srcs = ["mm_embedding_cache_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm:testlib"],
 )
 
@@ -173,61 +179,82 @@ py_test(
 py_test(
     name = "mm_kvcm_emb_client_test",
     srcs = ["mm_kvcm_emb_client_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm:testlib"],
 )
 
 py_test(
     name = "mm_kvcm_emb_config_test",
     srcs = ["mm_kvcm_emb_config_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm:testlib"],
 )
 
 py_test(
     name = "mm_kvcm_tensor_object_test",
     srcs = ["mm_kvcm_tensor_object_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm:testlib"],
 )
 
+# Zero-CUDA test; keeps L20 image solely for librtp_compute_ops -> libcuda.so.1
+# import while reserving zero GPUs.
 py_test(
     name = "mm_cancellation_test",
     srcs = ["mm_cancellation_test.py"],
-    deps = [":process_engine_test_helpers"],
-    exec_properties = {"gpu": "L20_CU13"},
+    env = {"GPU_COUNT": "0"},
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "0"},
     tags = ["L20_CU13"],
+    deps = [":process_engine_test_helpers"],
 )
 
 py_test(
     name = "cuda_graph_gate_test",
     srcs = ["cuda_graph_gate_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm:testlib"],
 )
 
 py_test(
     name = "qwen3_vl_embedding_test",
     srcs = ["qwen3_vl_embedding_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm:testlib"],
 )
 
 py_test(
     name = "deepseek_v41_processor_test",
     srcs = ["deepseek_v41_processor_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm:testlib"],
-    tags = ["SM100_ARM_CU13"],
-    exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    tags = ["open_skip"],
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 py_test(
     name = "deepseek_v41_vision_test",
     srcs = ["deepseek_v41_vision_test.py"],
     deps = ["//rtp_llm:testlib"],
-    tags = ["SM100_ARM_CU13"],
-    exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    tags = ["SM103_CU13", "open_skip"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
+# Unconditionally skips all tests unless DSV41_MODEL_PATH points to a local/GB200 checkpoint.
 py_test(
     name = "deepseek_vision_test",
     srcs = ["deepseek_vision_test.py"],
     deps = ["//rtp_llm:testlib"],
-    tags = ["SM100_ARM_CU13"],
-    exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    tags = ["manual", "SM103_CU13", "open_skip"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )

@@ -31,6 +31,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.BooleanSupplier;
+
+import org.flexlb.dao.route.RoleType;
+
 
 /**
  * Eviction-only admission component. It neither selects the scheduler mode nor
@@ -249,9 +253,8 @@ public class EvictionManager {
                     decodeEp.reservationHandle(request.requestId());
             if (incoming == null) {
                 handle.terminate(
-                        admissionError(
-                                StrategyErrorType.RESOURCE_EXHAUSTED,
-                                AdmissionRejectReason.RESOURCE_EXHAUSTED,
+                        resourceExhausted(
+                                RoleType.DECODE,
                                 "Decode reservation disappeared before canonical placement"));
                 return true;
             }
@@ -434,10 +437,7 @@ public class EvictionManager {
         }
     }
 
-    private static Response admissionError(
-            StrategyErrorType errorType, AdmissionRejectReason reason, String message) {
-        return Response.error(errorType, reason, message);
-    }
+    
 
     /** Metrics never participate in the committed reservation handoff. */
     private void reportCommittedEnginePreemption(
@@ -597,4 +597,50 @@ public class EvictionManager {
             DecodeEndpointSnapshot target,
             DecodeEvictionProposal proposal,
             DecodeBinding request) {}
+
+private static Response resourceExhausted(RoleType role, String message) {
+        return Response.buildErrorResponse(StrategyErrorType.RESOURCE_EXHAUSTED, message).withExhaustedRole(role);
+    }
+
+private static DecodePreemptionCoordinator.PreemptionCommand preemptionCommand(
+            DecodeBinding request, DecodeEndpoint endpoint, DecodeEvictionProposal proposal,
+            PreemptionConfig policy, BooleanSupplier requestOpen) {
+        return new DecodePreemptionCoordinator.PreemptionCommand(endpoint,
+                request.requestId(), request.inputKvTokens(), request.inputAndMaxOutputKvTokens(), request.priority(),
+                request.capacity(), proposal.victims(), 50L, policy.getTimeoutMs(), requestOpen,
+                "preempted by higher-priority request " + request.requestId());
+    }
+
+public CompletableFuture<Response> preemptForDispatch(ScheduledRequest item, DecodeEndpoint endpoint) {
+        DecodeBinding request = item.decodeBinding();
+        if (shutdown || request.mode() != DecodeMode.PREEMPT_AT_PLACEMENT
+                || !PriorityNormalizer.hasPriority(request.priority()) || !requests.isDispatchPending(item)) {
+            return null;
+        }
+        PreemptionConfig policy = item.ctx().getConfig().queueScheduler().getOrdering().preemptionPolicy().orElse(null);
+        if (policy == null || !policy.allows(VictimStage.DECODE_ENGINE_OWNED)) { return null; }
+        PlannedDecodeEviction planned = planDecodeEviction(request, policy, endpoint);
+        // Master-queued owners consume no dispatch budget and cannot unblock this request.
+        if (planned == null || !planned.proposal().requiresEngineCancel()) { return null; }
+        var proposal = planned.proposal();
+        BalanceContext ctx = item.ctx();
+        var command = preemptionCommand(request, endpoint, proposal, policy, () -> requests.isDispatchPending(item));
+        reportCancelRequests(ctx, proposal);
+        return preemptionCoordinator.preemptForDispatch(command).handle((result, error) -> {
+            if (result != null && result.committed()) {
+                reportCommittedEnginePreemption(ctx, proposal, true);
+                recordDecodePlanObservability(ctx, proposal);
+                return null;
+            }
+            if (error == null && result != null && !result.controlFailure()) { return null; }
+            reportCancelTimeout(ctx, proposal.endpointId());
+            return resourceExhausted(RoleType.DECODE,
+                    result != null ? result.detail() : "Decode eviction control failed before dispatch");
+        });
+    }
+
+private static Response admissionError(
+            StrategyErrorType errorType, AdmissionRejectReason reason, String message) {
+        return Response.error(errorType, reason, message);
+    }
 }

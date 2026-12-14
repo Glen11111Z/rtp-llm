@@ -13,12 +13,19 @@
 namespace rtp_llm {
 
 class CrcDumpWriter;
+enum class DeviceCopyBackend {
+    Auto,
+    Staged,
+    Copy3D
+};
 using CrcCopyMetadata = std::map<std::string, std::string>;
 
 struct CrcCopyTile {
     void*  device{nullptr};
     size_t offset{0};
     size_t bytes{0};
+    // Equal non-null tags identify tiles in the same device allocation for pitched DMA.
+    const void* allocation{nullptr};
 };
 
 struct CrcCopyItem {
@@ -50,7 +57,8 @@ struct CrcCopyFailure {
     // current kernel always records nvcompSuccess (0).
     int nvcomp_status{0};
     // Populated only after capture is admitted. CPU is observed after the
-    // verdict; GPU contains the exact staging record that was checked.
+    // verdict; the GPU snapshot contains the checked record (reconstructed from
+    // the destination tiles and retained tail for direct 3D loads).
     std::vector<uint8_t> cpu_snapshot;
     std::vector<uint8_t> staging_snapshot;
     std::string          capture_error;
@@ -74,9 +82,12 @@ struct CrcCopyMemoryUsage {
 // load additionally requires device target spans across items to be disjoint:
 // two items aliasing the same target would race in the scatter instead of
 // failing. evict only reads device sources, so aliasing source spans are safe.
-// max_payload_bytes must be <= UINT32_MAX: the kernel's byte counters are
-// 32-bit, so larger capacities are rejected at construction.
-// Host storage must have encodedBytes(payload) capacity.
+// With checksum enabled, either backend requires max_payload_bytes <= UINT32_MAX
+// and host capacity >= encodedBytes(payload_bytes) for the aligned CRC footer.
+// With checksum disabled, either backend needs only payload_bytes of host capacity
+// and has no CRC-imposed 4 GiB limit. Size/address overflow and tile limits still apply.
+// Staged copies need device payload staging and host/device tile descriptors.
+// Direct 3D copies need no explicit workspace buffers when checksum is disabled.
 // Synchronous calls accept pageable memory and serialize with asynchronous calls.
 // Asynchronous buffers must be pinned/registered. Every buffer and its actual
 // allocation references must remain live until finish(), not just trySubmit().
@@ -97,7 +108,9 @@ public:
                      size_t                         max_items,
                      size_t                         max_payload_bytes,
                      size_t                         max_tiles,
-                     std::shared_ptr<CrcDumpWriter> dump_writer = nullptr);
+                     std::shared_ptr<CrcDumpWriter> dump_writer = nullptr,
+                     DeviceCopyBackend              backend     = DeviceCopyBackend::Auto,
+                     bool                           checksum    = true);
     ~CrcCopyWorkspace();
     CrcCopyWorkspace(const CrcCopyWorkspace&)            = delete;
     CrcCopyWorkspace& operator=(const CrcCopyWorkspace&) = delete;
@@ -105,7 +118,11 @@ public:
     static bool available();
     // Pure capacity calculation: no CUDA context, streams or buffers are created.
     // Uses the same layout as construction; excludes CUDA/allocator internal memory.
-    static CrcCopyMemoryUsage memoryUsage(size_t max_items, size_t max_payload_bytes, size_t max_tiles);
+    static CrcCopyMemoryUsage memoryUsage(size_t            max_items,
+                                          size_t            max_payload_bytes,
+                                          size_t            max_tiles,
+                                          DeviceCopyBackend backend  = DeviceCopyBackend::Auto,
+                                          bool              checksum = true);
     static size_t             encodedBytes(size_t payload_bytes) {
         if (payload_bytes > std::numeric_limits<size_t>::max() - 19) {
             throw std::overflow_error("CRC encoded block size overflow");

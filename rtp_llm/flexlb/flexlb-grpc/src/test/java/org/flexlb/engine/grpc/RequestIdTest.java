@@ -1,5 +1,6 @@
 package org.flexlb.engine.grpc;
 
+import com.google.protobuf.ByteString;
 import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.DescriptorProtos;
 import com.google.protobuf.Descriptors;
@@ -280,6 +281,70 @@ class RequestIdTest {
             var parsedByOldReader = DynamicMessage.parseFrom(descriptor, message.toByteArray());
             assertEquals(id, parsedByOldReader.getField(descriptor.findFieldByNumber(1)));
         }
+    }
+
+    @Test
+    void requireMatchingGenerateInputValidatesPackedAndUnpackedTokensAndRejectsMalformedInput()
+            throws Exception {
+        ByteString packed =
+                EngineRpcService.GenerateInputPB.newBuilder()
+                        .setRequestId(42L)
+                        .addTokenIds(101)
+                        .addTokenIds(202)
+                        .addTokenIds(303)
+                        .setGenerateConfig(
+                                EngineRpcService.GenerateConfigPB.newBuilder().setMaxNewTokens(16))
+                        .build()
+                        .toByteString();
+        RequestId.requireMatchingGenerateInput("42", packed);
+
+        // Unpacked repeated token_ids wire encoding.
+        var unpackedBytes = new ByteArrayOutputStream();
+        var unpackedWire = CodedOutputStream.newInstance(unpackedBytes);
+        unpackedWire.writeInt64(1, 99L);
+        unpackedWire.writeInt32(2, 7);
+        unpackedWire.writeInt32(2, 8);
+        unpackedWire.flush();
+        RequestId.requireMatchingGenerateInput("99", ByteString.copyFrom(unpackedBytes.toByteArray()));
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> RequestId.requireMatchingGenerateInput("042", packed));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> RequestId.requireMatchingGenerateInput("43", packed));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> RequestId.requireMatchingGenerateInput("42", ByteString.EMPTY));
+
+        // Truncated varint inside packed token_ids must still be rejected.
+        var malformedTokens = new ByteArrayOutputStream();
+        var malformedWire = CodedOutputStream.newInstance(malformedTokens);
+        malformedWire.writeInt64(1, 42L);
+        malformedWire.writeTag(2, com.google.protobuf.WireFormat.WIRETYPE_LENGTH_DELIMITED);
+        malformedWire.writeUInt32NoTag(2);
+        malformedWire.writeRawByte((byte) 0x80);
+        malformedWire.writeRawByte((byte) 0x80);
+        malformedWire.flush();
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        RequestId.requireMatchingGenerateInput(
+                                "42", ByteString.copyFrom(malformedTokens.toByteArray())));
+
+        // Malformed nested GenerateConfigPB must still be rejected.
+        var malformedNested = new ByteArrayOutputStream();
+        var nestedWire = CodedOutputStream.newInstance(malformedNested);
+        nestedWire.writeInt64(1, 42L);
+        nestedWire.writeByteArray(
+                EngineRpcService.GenerateInputPB.GENERATE_CONFIG_FIELD_NUMBER,
+                new byte[] {(byte) 0xFF, (byte) 0xFF});
+        nestedWire.flush();
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        RequestId.requireMatchingGenerateInput(
+                                "42", ByteString.copyFrom(malformedNested.toByteArray())));
     }
 
     private static byte[] oldIntegerId(long id) throws Exception {

@@ -11,6 +11,7 @@ import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.VictimStage;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.SchedulingMetadata;
+import org.flexlb.dao.loadbalance.AdmissionRejectReason;
 import org.flexlb.dao.loadbalance.Request;
 import org.flexlb.dao.loadbalance.Response;
 import org.flexlb.dao.loadbalance.ServerStatus;
@@ -72,7 +73,7 @@ class RequestSchedulerTest {
                 "prompt-logits",
                 "multimodal"
             })
-    void requestsThatCannotUseBatchAdmissionRetainQueueAdmission(String kind) {
+    void requestsThatCannotUseBatchAdmissionRetainQueueAdmission(String kind) throws Exception {
         FlexlbConfig config = SchedulingTestConfig.batchConfig();
         ConfigService service = mock(ConfigService.class);
         when(service.loadBalanceConfig()).thenReturn(config);
@@ -102,7 +103,11 @@ class RequestSchedulerTest {
         context.getRequest().setNumBeams(generation.getNumBeams());
         var future = new CompletableFuture<Response>();
         when(lifecycle.register(context)).thenReturn(future);
+        when(lifecycle.claimAdmissionHandle(context.getRequestId(), future))
+                .thenReturn(mock(RequestSlot.AdmissionHandle.class));
         when(router.select(context))
+                .thenReturn(PlacementResult.blocked(new PlacementKey(RoleType.PREFILL, null)));
+        when(router.select(context, null))
                 .thenReturn(PlacementResult.blocked(new PlacementKey(RoleType.PREFILL, null)));
         var scheduler =
                 new RequestScheduler(
@@ -115,6 +120,11 @@ class RequestSchedulerTest {
                         new PlacementAvailability());
         try {
             assertSame(future, scheduler.submit(context));
+            // Wait until the global-queue planner has completed placement and parked the
+            // blocked request so background mock calls on router settle before verify().
+            RequestLifecycleTestSupport.awaitCondition(
+                    () -> scheduler.getBlockedRequestCount() == 1);
+            verify(router).select(context, null);
             verify(router, never()).select(context);
             assertTrue(BatchDeliveryStrategy.requiresClientRoute(context));
             assertFalse(future.isDone());
@@ -177,6 +187,42 @@ class RequestSchedulerTest {
                 verify(router).select(pd);
             }
             pdFuture.complete(new Response());
+        } finally {
+            scheduler.closePlacement();
+        }
+    }
+
+    @Test
+    void vitOnlyRejectsImmediatelyWhenQueueDeadlineAlreadyExpired() {
+        FlexlbConfig config = SchedulingTestConfig.batchConfig();
+        SchedulingTestConfig.useNonBatchDispatcher(config);
+        ConfigService service = mock(ConfigService.class);
+        when(service.loadBalanceConfig()).thenReturn(config);
+        DefaultRouter router = mockRouter();
+        RequestRegistry lifecycle = mock(RequestRegistry.class);
+        EndpointRegistry endpoints = mock(EndpointRegistry.class);
+        BalanceContext vision = RequestLifecycleTestSupport.context(config, 919L);
+        vision.getRequest().setVitRouteOnly(true);
+        vision.setSchedulingMetadata(
+                SchedulingMetadata.of(50, null, System.currentTimeMillis() - 100L, 50));
+        RequestScheduler scheduler =
+                new RequestScheduler(
+                        service,
+                        router,
+                        endpoints,
+                        mock(BatchSchedulerReporter.class),
+                        mock(EvictionManager.class),
+                        lifecycle,
+                        new PlacementAvailability());
+        try {
+            Response response = scheduler.submit(vision).join();
+            assertFalse(response.isSuccess());
+            assertEquals(StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(), response.getCode());
+            assertEquals(
+                    AdmissionRejectReason.RESOURCE_EXHAUSTED, response.getAdmissionRejectReason());
+            assertEquals(RoleType.VIT, response.getExhaustedRole());
+            verify(router, never()).routeVit(any());
+            verify(lifecycle, never()).register(any());
         } finally {
             scheduler.closePlacement();
         }
@@ -293,7 +339,6 @@ class RequestSchedulerTest {
         when(configService.loadBalanceConfig()).thenReturn(config);
         DefaultRouter router = mockRouter();
         EndpointRegistry endpointRegistry = mock(EndpointRegistry.class);
-        when(endpointRegistry.getEndpointCount(RoleType.PREFILL)).thenReturn(1);
         AtomicInteger availableSlots = new AtomicInteger();
         RequestRegistry lifecycle = mock(RequestRegistry.class);
         BalanceContext context = context(config, 899L);
@@ -753,8 +798,7 @@ class RequestSchedulerTest {
             assertTrue(fixture.requests.get(0).future.cancel(false));
             fixture.allowHeadRetry.countDown();
             fixture.requests.get(1).future.get(5, TimeUnit.SECONDS);
-            assertTrue(fixture.requests.get(2).blockedAttempt.await(5, TimeUnit.SECONDS));
-            fixture.awaitIndependentCommit();
+            RequestLifecycleTestSupport.awaitCondition(() -> fixture.requests.get(2).attempts.get()>= 2);
 
             assertEquals(List.of("821"), fixture.admitted);
             assertEquals(0, fixture.availableSlots.get());

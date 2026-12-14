@@ -1,8 +1,11 @@
 load("@arch_config//:arch_select.bzl", "telemetry_test_deps")
 
+package(default_visibility = ["//visibility:public"])
+
 py_test(
     name = "custom_output_response_test",
     srcs = ["custom_output_response_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:frontend",
         "//rtp_llm:testlib",
@@ -38,11 +41,10 @@ py_test(
     srcs = [
         "frontend_server_test.py",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ] + telemetry_test_deps(),
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -50,6 +52,7 @@ py_test(
     srcs = [
         "frontend_shutdown_test.py",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:fastapi",
         "//rtp_llm:frontend",
@@ -63,6 +66,7 @@ py_test(
     srcs = [
         "frontend_graceful_shutdown_business_test.py",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:fastapi",
         "//rtp_llm:frontend",
@@ -75,6 +79,7 @@ py_test(
 py_test(
     name = "request_id_generator_test",
     srcs = ["request_id_generator_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:frontend",
         "//rtp_llm:testlib",
@@ -84,6 +89,7 @@ py_test(
 py_test(
     name = "frontend_request_metrics_test",
     srcs = ["frontend_request_metrics_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:frontend",
         "//rtp_llm/metrics:metrics",

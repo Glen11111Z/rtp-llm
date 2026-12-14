@@ -15,6 +15,8 @@ import org.flexlb.util.PriorityNormalizer;
  */
 public final class FlexlbConfigValidator {
     private static final int MIN_STALE_TIMEOUT_TO_RPC_TIMEOUT_RATIO = 2;
+    /** Max entries fitting in a single 2^30-slot open-addressing hash table at 0.67 load factor. */
+    private static final long MAX_RECENT_KEY_WINDOW_OCCURRENCES = 719_407_022L;
 
     private FlexlbConfigValidator() {}
 
@@ -27,7 +29,7 @@ public final class FlexlbConfigValidator {
         if (scheduler.isObject()) {
             String type = effectiveDocument.path("scheduler").path("type").asText("QUEUE");
             if ("DIRECT".equals(type)) {
-                rejectFieldsExcept(scheduler, "scheduler", "type");
+                rejectFieldsExcept(scheduler, "scheduler", "type", "nettyMemoryReporter");
             } else if ("QUEUE".equals(type)) {
                 validateOrderingShape(
                         scheduler.path("ordering"),
@@ -40,12 +42,15 @@ public final class FlexlbConfigValidator {
 
         JsonNode dispatcher = document.path("dispatcher");
         if (dispatcher.isObject()) {
+            require(!dispatcher.has("maxWaitingSizePrefillWorker") || !dispatcher.has("maxRunningSizePrefillWorker"),
+                    "dispatcher.maxWaitingSizePrefillWorker", "cannot also specify maxRunningSizePrefillWorker");
             rejectFieldsExcept(
                     dispatcher,
                     "dispatcher",
                     "type",
                     "maxInflightPerPrefillWorker",
-                    "maxInflightPerEncoderWorker",
+                    "maxInflightPerEncoderWorker", "smoothPrefillDispatch", "prefillCostOrder",
+                    "maxWaitingSizePrefillWorker", "maxRunningSizePrefillWorker",
                     "fetchAttachTimeoutMs");
         }
 
@@ -62,6 +67,15 @@ public final class FlexlbConfigValidator {
         if (prefill.isObject()) {
             validateEstimatorShape(prefill.path("executionTimeEstimator"));
         }
+
+        JsonNode cacheMatching = document.path("cacheMatching");
+        if (cacheMatching.isObject()) {
+            require(
+                    !cacheMatching.has("topKHostCount")
+                            || !cacheMatching.has("globalKvsHostCount"),
+                    "cacheMatching.topKHostCount",
+                    "cannot also specify legacy alias globalKvsHostCount");
+        }
     }
 
     public static void validate(FlexlbConfig config) {
@@ -71,10 +85,19 @@ public final class FlexlbConfigValidator {
                 "must equal " + FlexlbConfig.CURRENT_SCHEMA_VERSION);
         require(config.getScheduler() != null, "scheduler", "is required");
         require(config.getScheduler().getType() != null, "scheduler.type", "is required");
+        validateNettyMemoryReporter(config.getScheduler().getNettyMemoryReporter());
         require(config.getDispatcher() != null, "dispatcher", "is required");
         require(config.getRouter() != null, "router", "is required");
         require(config.getWorkerRegistry() != null, "workerRegistry", "is required");
         require(config.getObservability() != null, "observability", "is required");
+        var engineGrpc = config.getEngineGrpc();
+        require(engineGrpc != null, "engineGrpc", "is required");
+        positive(engineGrpc.getExecutorThreads(), "engineGrpc.executorThreads");
+        positive(engineGrpc.getExecutorQueueCapacity(), "engineGrpc.executorQueueCapacity");
+        positive(engineGrpc.getEventLoopThreads(), "engineGrpc.eventLoopThreads");
+        positive(
+                engineGrpc.getKvCacheMaxInboundMessageBytes(),
+                "engineGrpc.kvCacheMaxInboundMessageBytes");
         require(config.getServiceDiscovery() != null, "serviceDiscovery", "is required");
         require(config.getCacheMatching() != null, "cacheMatching", "is required");
         require(config.getOptimizer() != null, "optimizer", "is required");
@@ -82,15 +105,26 @@ public final class FlexlbConfigValidator {
         positive(config.getFallbackBatchTokenCapacity(), "fallbackBatchTokenCapacity");
 
         if (!config.isDirect()) {
-            validateQueue(config.queueScheduler());
+            PrefillQueueSheddingConfig shedding = config.queueScheduler().getPrefillQueueShedding();
+            if (shedding != null) {
+                require(config.getDispatcher().getType() == DispatcherConfig.Type.NON_BATCH,
+                        "scheduler.prefillQueueShedding",
+                        "is supported only with the NON_BATCH dispatcher");
+                require(config.getRouter().getRoles().getPrefill().getTokenBalance() != null
+                                || shedding.getDeadlineBudget() == null,
+                        "scheduler.prefillQueueShedding.deadlineBudget",
+                        "requires router.roles.prefill.tokenBalance for token accounting");
+            } validateQueue(config.queueScheduler());
         }
-        config.getDispatcher().validateFor(config.getScheduler());
+        require(!config.getDispatcher().isPrefillCostOrder()
+                        || (config.isSingleDecision() && config.getDispatcher().getType() == DispatcherConfig.Type.NON_BATCH),
+                "dispatcher.prefillCostOrder", "requires QUEUE, SINGLE and NON_BATCH"); config.getDispatcher().validateFor(config.getScheduler());
         validateRequestLifecycle(config.getRequestLifecycle());
         validateRouting(config.getRouter());
         validateWorkerRegistry(config.getWorkerRegistry());
         validateObservability(config.getObservability());
         validateServiceDiscovery(config.getServiceDiscovery());
-        validateCacheMatching(config.getCacheMatching());
+        validateCacheMatching(config.getCacheMatching(), config.getObservability());
         validateOptimizer(config.getOptimizer());
         validateConsistency(config.getConsistency());
         FlexlbConfig.GrpcServerConfig grpc = config.getGrpcServer();
@@ -98,7 +132,16 @@ public final class FlexlbConfigValidator {
         nonNegative(grpc.getExecutorCoreSize(), "grpcServer.executorCoreSize");
         positive(grpc.getExecutorMaxSize(), "grpcServer.executorMaxSize");
         positive(grpc.getExecutorQueueSize(), "grpcServer.executorQueueSize");
+        nonNegative(grpc.getMaxReceivingRequests(), "grpcServer.maxReceivingRequests");
+        nonNegative(
+                grpc.getMaxReceivingControlRequests(), "grpcServer.maxReceivingControlRequests");
+        positive(grpc.getReceiveTimeoutMs(), "grpcServer.receiveTimeoutMs");
+        require(
+                grpc.getReceiveBudgetBytes() == 0 || grpc.getReceiveBudgetBytes() >= 8,
+                "grpcServer.receiveBudgetBytes",
+                "must be zero or at least 8");
         positive(grpc.getShutdownQuietPeriodMs(), "grpcServer.shutdownQuietPeriodMs");
+        nonNegative(grpc.getPermitKeepAliveTimeMs(), "grpcServer.permitKeepAliveTimeMs");
         require(
                 grpc.getExecutorMaxSize() >= grpc.getExecutorCoreSize(),
                 "grpcServer.executorMaxSize",
@@ -134,7 +177,7 @@ public final class FlexlbConfigValidator {
         if (!ordering.isObject()) {
             return;
         }
-        String type = effectiveOrdering.path("type").asText("FIFO");
+        String type = effectiveOrdering.path("type").asText("PRIORITY");
         if ("FIFO".equals(type)) {
             rejectFieldsExcept(ordering, "scheduler.ordering", "type");
         } else if ("PRIORITY".equals(type)) {
@@ -164,7 +207,7 @@ public final class FlexlbConfigValidator {
         if (!decision.isObject()) {
             return;
         }
-        String type = effectiveDecision.path("type").asText("FIXED_WINDOW");
+        String type = effectiveDecision.path("type").asText("SINGLE");
         if ("SINGLE".equals(type)) {
             rejectFieldsExcept(decision, "scheduler.decision", "type");
         } else if ("FIXED_WINDOW".equals(type)) {
@@ -176,6 +219,33 @@ public final class FlexlbConfigValidator {
                     "maxCollectionWaitMs",
                     "maxPredictedExecutionMs");
         }
+    }
+
+    private static void validateNettyMemoryReporter(NettyMemoryReporterConfig memory) {
+        String path = "scheduler.nettyMemoryReporter";
+        require(memory != null, path, "is required");
+        require(memory.getIntervalMs() >= 1_000L, path + ".intervalMs", "must be at least 1000 ms");
+        var capture = memory.getAutoCapture();
+        require(capture != null, path + ".autoCapture", "is required");
+        positive(capture.getThresholdBytes(), path + ".autoCapture.thresholdBytes");
+        require(
+                capture.getCooldownMs() >= 1_000L,
+                path + ".autoCapture.cooldownMs",
+                "must be at least 1000 ms");
+        require(
+                !capture.isEnabled() || memory.isEnabled(),
+                path + ".autoCapture.enabled",
+                "requires scheduler.nettyMemoryReporter.enabled");
+    }
+
+    private static void require(boolean condition, String field, String message) {
+        if (!condition) {
+            throw new ConfigValidationException(field, message);
+        }
+    }
+
+    private static void positive(long value, String field) {
+        require(value > 0, field, "must be greater than zero");
     }
 
     private static void validateQueue(SchedulerConfig queue) {
@@ -218,10 +288,9 @@ public final class FlexlbConfigValidator {
             PreemptionConfig preemption = ordering.getPreemption();
             if (preemption != null) {
                 require(
-                        preemption.getAllowedVictimStages() != null
-                                && !preemption.getAllowedVictimStages().isEmpty(),
+                        preemption.getAllowedVictimStages() != null,
                         "scheduler.ordering.preemption.allowedVictimStages",
-                        "must contain at least one stage when preemption is configured");
+                        "is required when preemption is configured");
                 positive(preemption.getTimeoutMs(), "scheduler.ordering.preemption.timeoutMs");
                 require(
                         preemption.getEngineCancellation() != null,
@@ -238,15 +307,72 @@ public final class FlexlbConfigValidator {
                     "scheduler.ordering.preemption",
                     "is supported only with PRIORITY");
         }
-    }
-
-    private static void positive(long value, String field) {
-        require(value > 0, field, "must be greater than zero");
-    }
-
-    private static void require(boolean condition, String field, String message) {
-        if (!condition) {
-            throw new ConfigValidationException(field, message);
+            PrefillQueueSheddingConfig shedding = queue.getPrefillQueueShedding();
+        if (shedding != null) {
+            positive(shedding.getExpectedWaitThresholdMs(),
+                    "scheduler.prefillQueueShedding.expectedWaitThresholdMs");
+            positive(shedding.getMaxWaitMs(),
+                    "scheduler.prefillQueueShedding.maxWaitMs");
+            require(shedding.getMaxWaitMs() >= shedding.getExpectedWaitThresholdMs(),
+                    "scheduler.prefillQueueShedding.maxWaitMs",
+                    "must not be below expectedWaitThresholdMs");
+            require(shedding.getMinAcceptingWorkerPercent() > 0
+                            && shedding.getMinAcceptingWorkerPercent()
+                                    <= RoutingConfig.PERCENTAGE_SCALE,
+                    "scheduler.prefillQueueShedding.minAcceptingWorkerPercent",
+                    "must be in (0, 100]");
+            PrefillQueueSheddingConfig.RecoveryConfig recovery = shedding.getRecovery();
+            if (recovery != null) {
+                positive(recovery.getWindowMs(),
+                        "scheduler.prefillQueueShedding.recovery.windowMs");
+                require(recovery.getMaxGraceMs() > 0
+                                && recovery.getMaxGraceMs() <= shedding.getMaxWaitMs(),
+                        "scheduler.prefillQueueShedding.recovery.maxGraceMs",
+                        "must be in (0, maxWaitMs]");
+                positive(recovery.getBurstProbeMs(),
+                        "scheduler.prefillQueueShedding.recovery.burstProbeMs");
+                require(recovery.getWaitMultiplier() > 1.0,
+                        "scheduler.prefillQueueShedding.recovery.waitMultiplier",
+                        "must be above 1 so relief never tightens eviction");
+                require(recovery.getMaxEvictionFraction() > 0
+                                && recovery.getMaxEvictionFraction() <= 1.0,
+                        "scheduler.prefillQueueShedding.recovery.maxEvictionFraction",
+                        "must be in (0, 1]");
+                require(recovery.getMinArrivalDropFraction() > 0
+                                && recovery.getMinArrivalDropFraction() < 1.0,
+                        "scheduler.prefillQueueShedding.recovery.minArrivalDropFraction",
+                        "must be in (0, 1)");
+                require(recovery.getMinQueueDrainFraction() > 0
+                                && recovery.getMinQueueDrainFraction() < 1.0,
+                        "scheduler.prefillQueueShedding.recovery.minQueueDrainFraction",
+                        "must be in (0, 1)");
+            }
+            PrefillQueueSheddingConfig.DeadlineBudgetConfig deadlineBudget =
+                    shedding.getDeadlineBudget();
+            if (deadlineBudget != null) {
+                require(Double.isFinite(deadlineBudget.getTokensPerSecond())
+                                && deadlineBudget.getTokensPerSecond() > 0,
+                        "scheduler.prefillQueueShedding.deadlineBudget.tokensPerSecond",
+                        "must be calibrated to a positive tokens/second rate");
+                require(Double.isFinite(deadlineBudget.getCapacityFactor())
+                                && deadlineBudget.getCapacityFactor() > 0
+                                && deadlineBudget.getCapacityFactor()
+                                        <= RoutingConfig.PERCENTAGE_SCALE / 100,
+                        "scheduler.prefillQueueShedding.deadlineBudget.capacityFactor",
+                        "must be in (0, 1]");
+                require(deadlineBudget.getSaturatedWorkerPercent() > 0
+                                && deadlineBudget.getSaturatedWorkerPercent()
+                                        <= RoutingConfig.PERCENTAGE_SCALE,
+                        "scheduler.prefillQueueShedding.deadlineBudget.saturatedWorkerPercent",
+                        "must be in (0, 100]");
+                positive(deadlineBudget.getSaturationHoldMs(),
+                        "scheduler.prefillQueueShedding.deadlineBudget.saturationHoldMs");
+                require(deadlineBudget.getDispatchSlackMs() >= 0
+                                && deadlineBudget.getDispatchSlackMs()
+                                        < shedding.getExpectedWaitThresholdMs(),
+                        "scheduler.prefillQueueShedding.deadlineBudget.dispatchSlackMs",
+                        "must be in [0, expectedWaitThresholdMs)");
+            }
         }
     }
 
@@ -297,9 +423,11 @@ public final class FlexlbConfigValidator {
         }
         CacheAffinityConfig affinity = prefill.getCacheAffinity();
         if (affinity != null) {
-            nonNegative(
-                    affinity.getMaxExtraTtftMs(),
-                    "router.roles.prefill.cacheAffinity.maxExtraTtftMs");
+            if (affinity.getMaxExtraTtftMs() != null) {
+                nonNegative(
+                        affinity.getMaxExtraTtftMs(),
+                        "router.roles.prefill.cacheAffinity.maxExtraTtftMs");
+            }
             range(
                     affinity.getMinPrefixHitPercent(),
                     0,
@@ -312,6 +440,10 @@ public final class FlexlbConfigValidator {
                     "router.roles.prefill.cacheAffinity.remoteDiscount");
         }
 
+        var vit = routing.getRoles().getVit();
+        require(vit != null, "router.roles.vit", "is required");
+        positive(vit.getLoadMaxAgeMs(), "router.roles.vit.loadMaxAgeMs");
+        nonNegative(vit.getMaxExtraInflightInputs(), "router.roles.vit.maxExtraInflightInputs");
         require(routing.getRoles().getDecode() != null, "router.roles.decode", "is required");
         DecodeCostEstimatorConfig costEstimator = routing.getRoles().getDecode().getCostEstimator();
         require(costEstimator != null, "router.roles.decode.costEstimator", "is required");
@@ -330,26 +462,63 @@ public final class FlexlbConfigValidator {
         }
         DecodeAvailabilityConfig decodeAvailability =
                 routing.getRoles().getDecode().getAvailability();
-        require(decodeAvailability != null, "router.roles.decode.availability", "is required");
-        if (costFormula.requiresMaxRunningSize()) {
-            require(
-                    decodeAvailability.getMaxEngineRequests() != null,
-                    "router.roles.decode.availability.maxEngineRequests",
-                    "is required when costEstimator.expression uses max_running_size");
+        require(decodeAvailability != null,
+                "router.roles.decode.availability", "is required");
+        Long maxEngineRequests = decodeAvailability.getMaxEngineRequests();
+        if (decodeAvailability.getMaxKvUsagePercent() != -1L) {
+            range(decodeAvailability.getMaxKvUsagePercent(), 1, RoutingConfig.PERCENTAGE_SCALE,
+                    "router.roles.decode.availability.maxKvUsagePercent");
         }
-        range(
-                decodeAvailability.getMaxKvUsagePercent(),
-                1,
-                RoutingConfig.PERCENTAGE_SCALE,
-                "router.roles.decode.availability.maxKvUsagePercent");
-        if (decodeAvailability.getMaxEngineRequests() != null) {
-            positive(
-                    decodeAvailability.getMaxEngineRequests(),
+        if (maxEngineRequests != null && maxEngineRequests != -1L) {
+            positive(maxEngineRequests,
                     "router.roles.decode.availability.maxEngineRequests");
+        }
+        if (decodeAvailability.getMaxRunningStreamSize() != -1L) {
+            positive(decodeAvailability.getMaxRunningStreamSize(), "router.roles.decode.availability.maxRunningStreamSize");
+        }
+        if (costFormula.requiresMaxRunningSize()) {
+            long maxRunningSize = DecodeCostFormula.resolveMaxRunningSize(
+                    maxEngineRequests == null ? 0L : maxEngineRequests, decodeAvailability.getMaxRunningStreamSize());
+            require(maxRunningSize > 0L, "router.roles.decode.availability",
+                    "maxEngineRequests or maxRunningStreamSize must be positive when costEstimator.expression uses max_running_size");
         }
         if (routing.getGroupSelector() != null) {
             TrafficPolicyConfig.validate(routing.getGroupSelector());
         }
+            RoutingConfig.TokenBalanceConfig tokenBalance = prefill.getTokenBalance();
+        if (tokenBalance != null) {
+            range(tokenBalance.getMinPrefixHitPercent(), 0,
+                    RoutingConfig.PERCENTAGE_SCALE,
+                    "router.roles.prefill.tokenBalance.minPrefixHitPercent");
+            if (tokenBalance.getEngineQueueAdmissionThreshold() != null) {
+                nonNegative(tokenBalance.getEngineQueueAdmissionThreshold(),
+                        "router.roles.prefill.tokenBalance.engineQueueAdmissionThreshold");
+            }
+            nonNegative(tokenBalance.getEngineQueueOverloadDurationMs(),
+                    "router.roles.prefill.tokenBalance.engineQueueOverloadDurationMs");
+        }
+        RoutingConfig.HotspotReleaseConfig hotspotRelease = prefill.getHotspotRelease();
+        if (hotspotRelease != null) {
+            require(hotspotRelease.getTargetPolicy() != null,
+                    "router.roles.prefill.hotspotRelease.targetPolicy", "is required");
+            require(hotspotRelease.getQueuedRequestPolicy() != null,
+                    "router.roles.prefill.hotspotRelease.queuedRequestPolicy", "is required");
+            positive(hotspotRelease.getMaxQueuedMigrationAttempts(),
+                    "router.roles.prefill.hotspotRelease.maxQueuedMigrationAttempts");
+            require(hotspotRelease.getOutlierFactor() >= 1.0,
+                    "router.roles.prefill.hotspotRelease.outlierFactor",
+                    "must be at least 1.0");
+            nonNegative(hotspotRelease.getSustainedPressureMs(),
+                    "router.roles.prefill.hotspotRelease.sustainedPressureMs");
+            nonNegative(hotspotRelease.getSourceTopK(), "router.roles.prefill.hotspotRelease.sourceTopK");
+            range(hotspotRelease.getMaxExtraComputePermille(), 0, 1000,
+                    "router.roles.prefill.hotspotRelease.maxExtraComputePermille");
+            nonNegative(hotspotRelease.getSetpointFloor(),
+                    "router.roles.prefill.hotspotRelease.setpointFloor");
+            nonNegative(hotspotRelease.getComputeTokenFloor(),
+                    "router.roles.prefill.hotspotRelease.computeTokenFloor");
+        }
+
     }
 
     private static void validateRequestLifecycle(RequestLifecycleConfig lifecycle) {
@@ -382,13 +551,24 @@ public final class FlexlbConfigValidator {
         positive(
                 workers.getHealth().getCleanupIntervalMs(),
                 "workerRegistry.health.cleanupIntervalMs");
-        require(
-                workers.getHealth().getStatusRpcTimeoutMs()
-                        <= workers.getHealth().getStatusStaleAfterMs()
-                                / MIN_STALE_TIMEOUT_TO_RPC_TIMEOUT_RATIO,
-                "workerRegistry.health.statusStaleAfterMs",
-                "must be at least twice statusRpcTimeoutMs");
+        Long statusStaleAfterMs = workers.getHealth().getStatusStaleAfterMs();
+        if (statusStaleAfterMs != null) {
+            positive(statusStaleAfterMs,
+                    "workerRegistry.health.statusStaleAfterMs");
+            require(statusStaleAfterMs >= 2L * workers.getHealth().getStatusRpcTimeoutMs(),
+                    "workerRegistry.health.statusStaleAfterMs",
+                    "must be at least twice workerRegistry.health.statusRpcTimeoutMs");
+        }
         require(workers.getCacheStatus() != null, "workerRegistry.cacheStatus", "is required");
+        positive(
+                workers.getCacheStatus().getDiffParallelism(),
+                "workerRegistry.cacheStatus.diffParallelism");
+        positive(
+                workers.getCacheStatus().getPollExecutorThreads(),
+                "workerRegistry.cacheStatus.pollExecutorThreads");
+        positive(
+                workers.getCacheStatus().getPollExecutorQueueCapacity(),
+                "workerRegistry.cacheStatus.pollExecutorQueueCapacity");
         positive(
                 workers.getCacheStatus().getTargetDiffSize(),
                 "workerRegistry.cacheStatus.targetDiffSize");
@@ -420,6 +600,11 @@ public final class FlexlbConfigValidator {
         positive(
                 cacheHit.getRecentKeyWindow().getMaxKeyOccurrences(),
                 "observability.cacheHit.recentKeyWindow.maxKeyOccurrences");
+        require(
+                cacheHit.getRecentKeyWindow().getMaxKeyOccurrences()
+                        <= MAX_RECENT_KEY_WINDOW_OCCURRENCES,
+                "observability.cacheHit.recentKeyWindow.maxKeyOccurrences",
+                "must not exceed " + MAX_RECENT_KEY_WINDOW_OCCURRENCES);
         if (cacheHit.getTheoryLog() != null) {
             require(
                     cacheHit.getTheoryLog().getPath() != null
@@ -437,7 +622,17 @@ public final class FlexlbConfigValidator {
         positive(serviceDiscovery.getKeepAliveDurationMs(), "serviceDiscovery.keepAliveDurationMs");
     }
 
-    private static void validateCacheMatching(CacheMatchingConfig cacheMatching) {
+    private static void validateCacheMatching(
+            CacheMatchingConfig cacheMatching, ObservabilityConfig observability) {
+        if (cacheMatching instanceof LocalGlobalCacheMatchingConfig localGlobal) {
+            if (localGlobal.isRemoteKvsEnabled()) {
+                require(
+                        observability.getCacheHit().getRecentKeyWindow().isWriteEnabled(),
+                        "cacheMatching.remoteKvsEnabled",
+                        "requires observability.cacheHit.recentKeyWindow.writeEnabled=true");
+            }
+            return;
+        }
         if (!(cacheMatching instanceof KvcmCacheMatchingConfig kvcm)) {
             return;
         }
@@ -447,7 +642,7 @@ public final class FlexlbConfigValidator {
         positive(kvcm.getQueryFailureThreshold(), "cacheMatching.queryFailureThreshold");
         nonNegative(kvcm.getMaxQueryRetryCount(), "cacheMatching.maxQueryRetryCount");
         positive(kvcm.getRecoverySuccessThreshold(), "cacheMatching.recoverySuccessThreshold");
-        nonNegative(kvcm.getGlobalKvsHostCount(), "cacheMatching.globalKvsHostCount");
+        nonNegative(kvcm.getTopKHostCount(), "cacheMatching.topKHostCount");
         require(
                 kvcm.getLocalStandby() != null,
                 "cacheMatching.localStandby",

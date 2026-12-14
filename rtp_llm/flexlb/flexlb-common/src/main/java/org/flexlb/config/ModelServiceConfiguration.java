@@ -64,6 +64,9 @@ public class ModelServiceConfiguration {
             }
         }
         for (Endpoint endpoint : endpoints) {
+            if (endpoint.getDiscovery() == null && endpoint.getLegacyType() != null && !endpoint.getLegacyType().isBlank()) {
+                throw new IllegalArgumentException("endpoint discovery must be configured for address: " + endpoint.getAddress());
+            }
             validateEngineEndpointConfiguration(endpoint);
             serviceDiscovery.validate(endpoint);
         }

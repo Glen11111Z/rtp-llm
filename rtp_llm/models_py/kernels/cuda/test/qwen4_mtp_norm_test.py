@@ -16,26 +16,9 @@ class MtpEmbeddingNormTest(unittest.TestCase):
         torch.manual_seed(112201)
 
     def test_fp32_variance_and_bf16_bytes_match_native_mean(self):
-        for rows in (
-            1,
-            2,
-            3,
-            4,
-            5,
-            6,
-            7,
-            8,
-            12,
-            16,
-            20,
-            24,
-            28,
-            32,
-            4093,
-            4096,
-            12288,
-            32768,
-        ):
+        # Cover every reduction-lane bucket (512, 256, 128, 64, 32), odd/power-of-2
+        # boundaries, and large unaligned/aligned row counts.
+        for rows in (1, 2, 3, 4, 7, 8, 16, 32, 4093, 32768):
             for dtype in (torch.bfloat16, torch.float32):
                 x = torch.randn(rows, 2560, device="cuda", dtype=torch.bfloat16)
                 gamma = torch.randn(2560, device="cuda", dtype=dtype) * 0.2

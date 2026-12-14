@@ -104,6 +104,16 @@ import static org.flexlb.constant.MetricConstant.REQUEST_NETWORK_DELAY_MS;
 import static org.flexlb.constant.MetricConstant.REQUEST_SEQ_LEN;
 import static org.flexlb.constant.MetricConstant.ZK_MASTER_EVENT;
 import static org.flexlb.constant.MetricConstant.ZK_MASTER_NODE;
+import static org.flexlb.constant.MetricConstant.PREFILL_HOTSPOT_DECISION;
+
+import static org.flexlb.constant.MetricConstant.KVCM_SELECTED_INPUT_TOKENS;
+
+import static org.flexlb.constant.MetricConstant.KVCM_SELECTED_GLOBAL_TOKENS;
+
+import static org.flexlb.constant.MetricConstant.KVCM_SELECTED_LOCAL_TOKENS;
+
+import static org.flexlb.constant.MetricConstant.CACHE_MATCH_SELECTED_SOURCE_QPS;
+
 
 /**
  * Engine health reporter for monitoring engine status and metrics
@@ -207,6 +217,9 @@ public class EngineHealthReporter {
                 PREFILL_SELECTED_ESTIMATED_TTFT_MS, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
         this.monitor.register(
                 PREFILL_SELECTED_EXECUTION_TIME_MS, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
+        this.monitor.register(
+                PREFILL_HOTSPOT_DECISION, FlexMetricType.QPS, FlexPriorityType.PRECISE);
+        monitor.register(CACHE_MATCH_SELECTED_SOURCE_QPS, FlexMetricType.QPS);
 
         this.monitor.register(ZK_MASTER_NODE, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
         this.monitor.register(ZK_MASTER_EVENT, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
@@ -783,6 +796,36 @@ public class EngineHealthReporter {
     public void reportForwardToMasterResult(String type, String code) {
         monitor.report(
                 FORWARD_TO_MASTER_RESULT, FlexMetricTags.of("type", type, "code", code), 1.0);
+    }
+
+    public void reportPrefillHotspotDecision(String sourceIp, String status, String reason) {
+        try {
+            monitor.report(
+                    PREFILL_HOTSPOT_DECISION,
+                    FlexMetricTags.ofEngine(sourceIp, "status", status, "reason", reason),
+                    1.0);
+        } catch (RuntimeException failure) {
+            logger.debug(
+                    "Hotspot decision metric failed for source {} and status {}",
+                    sourceIp,
+                    status,
+                    failure);
+        }
+    }
+
+    public void reportKvcmSelectedTokens(
+            RoleType role, String address, long local, long global, long input) {
+        var tags = FlexMetricTags.ofEngine(address, "role", role.name());
+        monitor.report(KVCM_SELECTED_LOCAL_TOKENS, tags, local);
+        monitor.report(KVCM_SELECTED_GLOBAL_TOKENS, tags, global);
+        monitor.report(KVCM_SELECTED_INPUT_TOKENS, tags, input);
+    }
+
+    public void reportSelectedCacheSource(RoleType role, String source) {
+        monitor.report(
+                CACHE_MATCH_SELECTED_SOURCE_QPS,
+                FlexMetricTags.of("role", role.name(), "source", source),
+                1);
     }
 
     @Scheduled(fixedRate = 2000)

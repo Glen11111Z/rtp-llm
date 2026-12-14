@@ -1,5 +1,6 @@
 package org.flexlb.balance.scheduler;
 
+import com.google.protobuf.ByteString;
 import org.flexlb.balance.PlacementResult;
 import org.flexlb.balance.endpoint.DecodeEndpoint;
 import org.flexlb.balance.endpoint.EncoderEndpoint;
@@ -738,15 +739,19 @@ class RequestRegistryTest {
 
     @Test
     void cancelRequiresTheExpectedBatchGenerationAndUnknownIdsStayAbsent() {
-        CompletableFuture<Response> future = lifecycle.register(context(501L));
+        var ctx = context(501L);
+        ctx.setGenerateInputPb(ByteString.copyFromUtf8("still queued"));
+        CompletableFuture<Response> future = lifecycle.register(ctx);
 
         assertNull(lifecycle.cancelRequest("999", 0L, CancelReason.CLIENT_CANCELLED));
         assertNull(lifecycle.cancelRequest("501", 91L, CancelReason.CLIENT_CANCELLED));
         assertFalse(future.isDone());
+        assertNotNull(ctx.getGenerateInputPb());
 
         RequestState exact = lifecycle.cancelRequest("501", 0L, CancelReason.CLIENT_CANCELLED);
         assertNotNull(exact);
         assertEquals(StrategyErrorType.REQUEST_CANCELLED.getErrorCode(), future.join().getCode());
+        assertNull(ctx.getGenerateInputPb());
     }
 
     @Test
@@ -780,9 +785,10 @@ class RequestRegistryTest {
         expired.setSchedulingMetadata(
                 SchedulingMetadata.explicit(90, System.currentTimeMillis() - 1L));
         // QUEUE expiry before placement is admission capacity exhaustion (8431).
-        assertEquals(
-                StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(),
-                lifecycle.register(expired).get(5, TimeUnit.SECONDS).getCode());
+        Response response =
+                lifecycle.register(expired).get(5, TimeUnit.SECONDS);
+        assertEquals(StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(), response .getCode());
+        assertNull(response.getExhaustedRole ());
         assertFalse(low.isDone());
         assertEquals(1, lifecycle.trackedRequestCount());
     }
@@ -904,5 +910,21 @@ class RequestRegistryTest {
                         reservation,
                         System.currentTimeMillis()),
                 future);
+    }
+
+@Test
+    void dispatchSignalsPotentialPreemptionAfterTheSlotPublishesOwnership() {
+        Registered registered = registerItem(706L);
+        assertEquals(PlacementResult.Status.SUCCESS, commitRoute(lifecycle, registered));
+        ScheduledRequest item = registered.item();
+        RequestSlot slot = lifecycle.requestSlot(item.requestId());
+        org.mockito.Mockito.doAnswer(call -> {
+            assertFalse(Thread.holdsLock(slot), "waking a different Prefill must run outside the slot lock");
+            assertEquals(RequestState.Phase.DISPATCHING, slot.snapshot().state());
+            return null;
+        }).when(item.decodeEp()).signalEngineOwnerAvailable(item.priority());
+
+        assertNotNull(RequestLifecycleTestSupport.claimRouteWithoutPrediction(lifecycle, item, () -> true));
+        verify(item.decodeEp()).signalEngineOwnerAvailable(item.priority());
     }
 }

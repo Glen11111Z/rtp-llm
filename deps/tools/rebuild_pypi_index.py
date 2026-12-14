@@ -19,6 +19,7 @@ Idempotent: re-running regenerates identical pages; sha256 values are cached loc
 import argparse
 import concurrent.futures
 import datetime
+import functools
 import hashlib
 import html
 import json
@@ -70,6 +71,35 @@ ARCH_PLATFORMS = {
 DEFAULT_CACHE = os.path.join("~", ".cache", "rtp-opensource", "rebuild_pypi_index.sha256.json")
 
 HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+ROOT_LINK_RE = re.compile(r'href="([^"/]+)/"')
+PKG_LINK_RE = re.compile(r'href="([^"#]+)#sha256=([0-9a-fA-F]{64})"[^>]*>([^<]+)<')
+
+
+def fetch_text(url):
+    try:
+        import urllib.request
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=15) as resp:
+            return resp.read().decode("utf-8", "ignore")
+    except Exception:
+        return None
+
+
+@functools.lru_cache(maxsize=8)
+def detect_ossutil_major(ossutil):
+    for flag in ("--version", "-v"):
+        proc = subprocess.run(
+            [ossutil, flag],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        m = re.search(r"ossutil\s+version:\s*(?:v)?(\d+)\.", txt, re.I)
+        if m:
+            return int(m.group(1))
+    return 2
 
 
 def log(msg):
@@ -96,13 +126,28 @@ def normalize_prefix(prefix):
 
 # --------------------------------------------------------------------------- ossutil plumbing
 
-def run_ossutil(ossutil, region, args):
-    cmd = [ossutil] + list(args) + ["--region", region]
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          universal_newlines=True)
+def run_ossutil(ossutil, region, args, config_file=None, cwd=None):
+    major = detect_ossutil_major(ossutil)
+    cmd = [ossutil]
+    if config_file:
+        cmd.extend(["-c", os.path.expanduser(config_file)])
+    cmd.extend(list(args))
+    if major < 2:
+        cmd.extend(["-e", "oss-%s.aliyuncs.com" % region])
+    else:
+        cmd.extend(["--region", region])
+    proc = subprocess.run(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+    )
     if proc.returncode != 0:
-        raise RuntimeError("ossutil failed (%d): %s\n%s" % (proc.returncode, " ".join(cmd),
-                                                            (proc.stderr or "").strip()))
+        raise RuntimeError(
+            "ossutil failed (%d): %s\n%s"
+            % (proc.returncode, " ".join(cmd), (proc.stderr or proc.stdout or "").strip())
+        )
     return proc.stdout
 
 
@@ -134,9 +179,11 @@ def oss_key(url):
     return url[len("oss://%s/" % BUCKET):]
 
 
-def list_objects(ossutil, region, prefix):
+def list_objects(ossutil, region, prefix, config_file=None):
     """Recursive listing of oss://BUCKET/<prefix> (prefix may end with '/' or not)."""
-    out = run_ossutil(ossutil, region, ["ls", "oss://%s/%s" % (BUCKET, prefix)])
+    out = run_ossutil(
+        ossutil, region, ["ls", "oss://%s/%s" % (BUCKET, prefix)], config_file=config_file
+    )
     objs = []
     for o in parse_ls(out):
         o["key"] = oss_key(o["url"])
@@ -144,13 +191,17 @@ def list_objects(ossutil, region, prefix):
     return objs
 
 
-def list_children(ossutil, region, prefix):
+def list_children(ossutil, region, prefix, config_file=None):
     """First-level entries (dirs and loose objects) under oss://BUCKET/<prefix>.
 
     Note: `ossutil ls -d` needs the prefix to end with '/' to list the children;
     without it the command returns just the prefix itself."""
-    out = run_ossutil(ossutil, region,
-                      ["ls", "oss://%s/%s/" % (BUCKET, prefix.strip("/")), "-d"])
+    out = run_ossutil(
+        ossutil,
+        region,
+        ["ls", "oss://%s/%s/" % (BUCKET, prefix.strip("/")), "-d"],
+        config_file=config_file,
+    )
     base = "oss://%s/%s" % (BUCKET, prefix.strip("/"))
     children = set()
     for line in out.splitlines():
@@ -203,13 +254,13 @@ def parse_mtime(raw):
     return datetime.datetime.min
 
 
-def collect_wheels(ossutil, region, arch, recursive):
+def collect_wheels(ossutil, region, arch, recursive, config_file=None):
     """Scan one arch dir. Returns (kept, skipped_events, stats).
 
     kept: canonical wheel dicts; skipped_events: (reason, wheel) tuples, e.g. the
     %-encoded duplicate keys (rocm holds pairs like 'torch-2.9.1%2Bgit...whl' next to
     the identical-bytes 'torch-2.9.1+git...whl')."""
-    objs = list_objects(ossutil, region, "%s/%s/" % (SRC_ROOT, arch))
+    objs = list_objects(ossutil, region, "%s/%s/" % (SRC_ROOT, arch), config_file=config_file)
     wheels = []
     non_whl = 0
     subdir_wheels = 0
@@ -266,9 +317,10 @@ class HashStore(object):
     Priority: local cache -> ossutil stat (x-oss-meta-sha256 user meta) -> download
     with ossutil cp and hash the bytes. No credentials involved here."""
 
-    def __init__(self, ossutil, region, cache_path, workdir):
+    def __init__(self, ossutil, region, cache_path, workdir, config_file=None):
         self.ossutil = ossutil
         self.region = region
+        self.config_file = config_file
         self.cache_path = os.path.expanduser(cache_path)
         self.workdir = workdir
         self.lock = threading.Lock()
@@ -295,8 +347,12 @@ class HashStore(object):
             os.replace(tmp, self.cache_path)
 
     def _meta_sha256(self, key):
-        out = run_ossutil(self.ossutil, self.region,
-                          ["stat", "oss://%s/%s" % (BUCKET, key)])
+        out = run_ossutil(
+            self.ossutil,
+            self.region,
+            ["stat", "oss://%s/%s" % (BUCKET, key)],
+            config_file=self.config_file,
+        )
         for line in out.splitlines():
             if ":" not in line:
                 continue
@@ -310,8 +366,13 @@ class HashStore(object):
     def _download_sha256(self, w, idx):
         local = os.path.join(self.workdir, "hash-%06d.whl" % idx)
         try:
-            run_ossutil(self.ossutil, self.region,
-                        ["cp", "oss://%s/%s" % (BUCKET, w["key"]), local, "-f"])
+            run_ossutil(
+                self.ossutil,
+                self.region,
+                ["cp", "oss://%s/%s" % (BUCKET, w["key"]), local, "-f"],
+                config_file=self.config_file,
+                cwd=self.workdir,
+            )
             h = hashlib.sha256()
             with open(local, "rb") as fh:
                 for chunk in iter(lambda: fh.read(4 * 1024 * 1024), b""):
@@ -402,12 +463,74 @@ def build_parser():
                         "temp dir, removed afterwards)")
     p.add_argument("--ossutil", default=None,
                    help="path to ossutil (default: PATH lookup)")
+    p.add_argument("--config-file", default=None,
+                   help="optional ossutil config file passed via -c")
     p.add_argument("--region", default=REGION, help="OSS region (default: %(default)s)")
+    p.add_argument("--no-flat-simple", action="store_true",
+                   help="skip merging canonical entries into flat <prefix>simple/")
     p.add_argument("--prune", action="store_true",
                    help="also delete <prefix>/<platform>/<pkg>/ trees of packages that "
                         "are not part of the rebuilt plan (default: off, stale pages are "
                         "left in place)")
     return p
+
+
+def upload_index_dir(ossutil, region, src_dir, dest, config_file, workdir):
+    major = detect_ossutil_major(ossutil)
+    if major < 2:
+        args = [
+            "cp", "-r", src_dir, dest, "-f",
+            "--meta", "Content-Type:text/html; charset=utf-8",
+            "--output-dir", workdir,
+        ]
+    else:
+        args = [
+            "cp", "-r", src_dir, dest, "-f",
+            "--content-type", "text/html; charset=utf-8",
+        ]
+    run_ossutil(ossutil, region, args, config_file=config_file, cwd=workdir)
+
+
+def parse_existing_pkg_entries(html_text):
+    entries = []
+    if not html_text:
+        return entries
+    for href, sha, label in PKG_LINK_RE.findall(html_text):
+        fname = urllib.parse.unquote(href.rsplit("/", 1)[-1])
+        entries.append((fname, href + "#sha256=" + sha.lower(), sha.lower()))
+    return entries
+
+
+def merge_flat_simple_pages(outdir, prefix, plan, sha_by_key):
+    """Merge canonical wheel links into flat <prefix>simple/<pkg>/ & simple/index.html."""
+    flat_dir = os.path.join(outdir, "simple")
+    os.makedirs(flat_dir, exist_ok=True)
+    plan_by_pkg = {}
+    for _plat, pkgs in sorted(plan.items()):
+        for pkg, entries in pkgs.items():
+            bucket = plan_by_pkg.setdefault(pkg, {})
+            for fname, href, key in entries:
+                sha = sha_by_key[key]
+                bucket.setdefault((fname, sha), (fname, href + "#sha256=" + sha, sha))
+
+    root_html = fetch_text("%s/%ssimple/index.html" % (PUBLIC_BASE, prefix)) or ""
+    existing_root_pkgs = set(ROOT_LINK_RE.findall(root_html))
+    merged_pkgs = sorted(existing_root_pkgs | set(plan_by_pkg))
+
+    for pkg, canon_map in sorted(plan_by_pkg.items()):
+        existing_html = fetch_text("%s/%ssimple/%s/index.html" % (PUBLIC_BASE, prefix, pkg)) or ""
+        merged = dict(canon_map)
+        for fname, full_href, sha in parse_existing_pkg_entries(existing_html):
+            merged.setdefault((fname, sha), (fname, full_href, sha))
+        rendered = [(fname, full_href) for fname, full_href, _sha in merged.values()]
+        pkg_dir = os.path.join(flat_dir, pkg)
+        os.makedirs(pkg_dir, exist_ok=True)
+        with open(os.path.join(pkg_dir, "index.html"), "wb") as fh:
+            fh.write(render_pkg_page(pkg, sorted(rendered)))
+
+    with open(os.path.join(flat_dir, "index.html"), "wb") as fh:
+        fh.write(render_root_page(merged_pkgs))
+    return flat_dir, len(plan_by_pkg), len(merged_pkgs)
 
 
 def main(argv=None):
@@ -426,7 +549,7 @@ def main(argv=None):
     log("")
 
     # ---- discover the first level of rtp_llm/
-    children = list_children(ossutil, args.region, SRC_ROOT)
+    children = list_children(ossutil, args.region, SRC_ROOT, config_file=args.config_file)
     mapped = sorted(c for c in children if c in ARCH_PLATFORMS)
     simple_trees = sorted(c for c in children if c.startswith("simple"))
     loose = sorted(c for c in children
@@ -441,7 +564,9 @@ def main(argv=None):
 
     log("== source scan: oss://%s/ ==" % SRC_ROOT)
     for arch in mapped:
-        kept, skipped, stats = collect_wheels(ossutil, args.region, arch, args.recursive)
+        kept, skipped, stats = collect_wheels(
+            ossutil, args.region, arch, args.recursive, config_file=args.config_file
+        )
         skipped_events.extend(skipped)
         subdir_note = ""
         if stats["subdir_wheels"]:
@@ -485,7 +610,7 @@ def main(argv=None):
                 total_bytes += w["size"]
 
     for d in unknown:
-        objs = list_objects(ossutil, args.region, "%s/%s/" % (SRC_ROOT, d))
+        objs = list_objects(ossutil, args.region, "%s/%s/" % (SRC_ROOT, d), config_file=args.config_file)
         whls = [o for o in objs if o["key"].endswith(".whl")]
         log("  dir  %-9s: not mapped, skipped (%d object(s), %d whl)"
             % (d, len(objs), len(whls)))
@@ -523,7 +648,7 @@ def main(argv=None):
     workdir = args.workdir or tempfile.mkdtemp(prefix="rebuild_pypi_index_")
     if not os.path.isdir(workdir):
         os.makedirs(workdir)
-    store = HashStore(ossutil, args.region, args.cache, workdir)
+    store = HashStore(ossutil, args.region, args.cache, workdir, config_file=args.config_file)
     sha_by_key = {}
     log("hashing %d wheel(s) ..." % len(hash_targets))
     try:
@@ -570,20 +695,42 @@ def main(argv=None):
     for plat in sorted(plan):
         src_dir = os.path.join(outdir, plat) + "/"
         dest = "oss://%s/%s%s/" % (BUCKET, prefix, plat)
-        run_ossutil(ossutil, args.region,
-                    ["cp", "-r", src_dir, dest, "-f",
-                     "--content-type", "text/html; charset=utf-8"])
+        upload_index_dir(ossutil, args.region, src_dir, dest, args.config_file, workdir)
         log("  uploaded %s%s/" % (prefix, plat))
+
+    if not args.no_flat_simple:
+        flat_dir, touched_pkgs, total_root_pkgs = merge_flat_simple_pages(
+            outdir, prefix, plan, sha_by_key
+        )
+        upload_index_dir(
+            ossutil,
+            args.region,
+            flat_dir + "/",
+            "oss://%s/%ssimple/" % (BUCKET, prefix),
+            args.config_file,
+            workdir,
+        )
+        log(
+            "  uploaded %ssimple/ (%d pkg page(s) merged, %d root packages)"
+            % (prefix, touched_pkgs, total_root_pkgs)
+        )
 
     if args.prune:
         log("")
         log("pruning stale package trees ...")
         for plat in sorted(plan):
-            existing = list_children(ossutil, args.region, "%s%s" % (prefix, plat))
+            existing = list_children(
+                ossutil, args.region, "%s%s" % (prefix, plat), config_file=args.config_file
+            )
             stale = [c for c in existing if c not in plan[plat] and "." not in c]
             for pkg in sorted(stale):
-                run_ossutil(ossutil, args.region,
-                            ["rm", "-r", "-f", "oss://%s/%s%s/%s/" % (BUCKET, prefix, plat, pkg)])
+                run_ossutil(
+                    ossutil,
+                    args.region,
+                    ["rm", "-r", "-f", "oss://%s/%s%s/%s/" % (BUCKET, prefix, plat, pkg)],
+                    config_file=args.config_file,
+                    cwd=workdir,
+                )
                 log("  removed %s%s/%s/" % (prefix, plat, pkg))
             if not stale:
                 log("  %s: nothing stale" % plat)

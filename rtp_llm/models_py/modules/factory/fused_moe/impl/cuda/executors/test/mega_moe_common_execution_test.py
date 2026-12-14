@@ -66,6 +66,7 @@ class CommonMegaMoeExecutionTest(unittest.TestCase):
             max_tokens_per_rank=8,
             warmup_include_capacity=False,
             swiglu_limit=7.0,
+            activation_type="swiglu",
             route_scale=1.5,
             mega_moe_policy=MegaMoeExecutionPolicy() if prepared else None,
         )
@@ -401,7 +402,7 @@ class CommonMegaMoeExecutionTest(unittest.TestCase):
                 PACKAGE + ".mega_moe.prepare_fp4_weight_scale_for_deepgemm",
                 side_effect=lambda t, *args: t,
             ), patch(
-                "deep_gemm.transform_weights_for_mega_moe", side_effect=transform
+                "deep_gemm.transform_weights_for_mega_moe", new=transform
             ), patch(
                 "deep_gemm.mega._transpose_sf_for_utccp", side_effect=lambda t: t
             ), patch.object(

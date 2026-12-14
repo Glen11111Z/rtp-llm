@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import socket
@@ -227,6 +228,174 @@ def _gpu_free_memory_mib() -> int:
     except ValueError:
         logging.warning("invalid RTP_GPU_FREE_MEMORY_MIB=%r; using 1024", raw)
         return 1024
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+_INT_RE = re.compile(r"\d+")
+
+
+def _numa_sort_key(numa_id: str) -> Tuple[int, str]:
+    match = _INT_RE.search(numa_id)
+    return (int(match.group(0)) if match else sys.maxsize, numa_id)
+
+
+def _is_tight_p2p_link(link: str) -> bool:
+    return link in ("X", "PIX", "PXB") or link.startswith("NV")
+
+
+def _is_same_numa_link(link: str) -> bool:
+    return _is_tight_p2p_link(link) or link in ("PHB", "NODE")
+
+
+def _topology_connected_components(
+    gpu_ids: List[int],
+    links: Dict[Tuple[int, int], str],
+    predicate,
+) -> List[List[int]]:
+    visited: Set[int] = set()
+    components: List[List[int]] = []
+    for start in gpu_ids:
+        if start in visited:
+            continue
+        stack = [start]
+        comp: List[int] = []
+        visited.add(start)
+        while stack:
+            node = stack.pop()
+            comp.append(node)
+            for other in gpu_ids:
+                if other in visited:
+                    continue
+                fwd = links[(node, other)] if (node, other) in links else ""
+                rev = links[(other, node)] if (other, node) in links else ""
+                if fwd and rev:
+                    connected = predicate(fwd) and predicate(rev)
+                else:
+                    connected = predicate(fwd or rev)
+                if connected:
+                    visited.add(other)
+                    stack.append(other)
+        components.append(sorted(comp))
+    return components
+
+
+def _parse_topology_groups(stdout: str) -> Tuple[List[List[int]], List[List[int]]]:
+    """Parse ``nvidia-smi topo -m`` into (tight_p2p_groups, numa_socket_groups).
+
+    Strips ANSI escapes, collapses variable multi-tab alignment padding, keeps
+    non-digit ``NUMA Affinity`` labels (e.g. ``0-1``/``2-3``), and recovers any
+    GPUs whose NUMA affinity is ``N/A`` or missing from the interconnect matrix
+    (intra-NUMA = ``PIX``/``PXB``/``PHB``/``NODE``/``NV*``; ``SYS`` = boundary).
+    """
+    header: Optional[List[str]] = None
+    gpu_columns: Dict[int, int] = {}
+    numa_column = -1
+    gpu_ids: List[int] = []
+    numa_by_gpu: Dict[int, str] = {}
+    links: Dict[Tuple[int, int], str] = {}
+
+    for raw_line in stdout.splitlines():
+        clean = _ANSI_ESCAPE_RE.sub("", raw_line).rstrip("\r\n")
+        if not clean.strip():
+            if header is not None and gpu_ids:
+                break
+            continue
+        columns = [col.strip() for col in re.split(r"\t+", clean)]
+        if header is None:
+            has_gpu_col = any(
+                col.startswith("GPU") and col[3:].isdigit() for col in columns
+            )
+            if not has_gpu_col and "NUMA Affinity" not in columns:
+                continue
+            if columns and columns[0] != "":
+                columns = [""] + columns
+            header = columns
+            for idx, col in enumerate(header):
+                if col.startswith("GPU") and col[3:].isdigit():
+                    gpu_columns[int(col[3:])] = idx
+            if "NUMA Affinity" in header:
+                numa_column = header.index("NUMA Affinity")
+            continue
+
+        name = columns[0]
+        if not name.startswith("GPU") or not name[3:].isdigit():
+            continue
+        gpu_id = int(name[3:])
+        if gpu_id not in gpu_ids:
+            gpu_ids.append(gpu_id)
+        if 0 <= numa_column < len(columns):
+            numa_id = columns[numa_column]
+            if numa_id and numa_id.upper() != "N/A":
+                numa_by_gpu[gpu_id] = numa_id
+        for other_gpu, col_idx in gpu_columns.items():
+            if col_idx < len(columns):
+                link = columns[col_idx].upper()
+                if link:
+                    links[(gpu_id, other_gpu)] = link
+
+    if not gpu_ids:
+        return [], []
+
+    gpu_ids = sorted(gpu_ids)
+    same_numa_cliques = (
+        _topology_connected_components(gpu_ids, links, _is_same_numa_link)
+        if links
+        else []
+    )
+    tight_cliques = (
+        _topology_connected_components(gpu_ids, links, _is_tight_p2p_link)
+        if links
+        else []
+    )
+
+    numa_buckets: Dict[str, List[int]] = {}
+    for gpu_id in gpu_ids:
+        if gpu_id in numa_by_gpu:
+            numa_id = numa_by_gpu[gpu_id]
+            if numa_id not in numa_buckets:
+                numa_buckets[numa_id] = []
+            numa_buckets[numa_id].append(gpu_id)
+
+    socket_groups: List[List[int]] = []
+    assigned: Set[int] = set()
+    if numa_buckets:
+        for _, bucket in sorted(
+            numa_buckets.items(), key=lambda item: _numa_sort_key(item[0])
+        ):
+            bucket_set = set(bucket)
+            if same_numa_cliques:
+                subgroups = [
+                    sorted(gpu for gpu in clique if gpu in bucket_set)
+                    for clique in same_numa_cliques
+                ]
+                subgroups = [g for g in subgroups if g]
+                socket_groups.extend(subgroups or [sorted(bucket)])
+            else:
+                socket_groups.append(sorted(bucket))
+            assigned.update(bucket_set)
+
+    unassigned = [gpu for gpu in gpu_ids if gpu not in assigned]
+    if unassigned:
+        unassigned_set = set(unassigned)
+        if same_numa_cliques:
+            for clique in same_numa_cliques:
+                recovered = [gpu for gpu in clique if gpu in unassigned_set]
+                if recovered:
+                    socket_groups.append(recovered)
+                    unassigned_set.difference_update(recovered)
+        if unassigned_set:
+            socket_groups.append(sorted(unassigned_set))
+
+    tight_groups: List[List[int]] = []
+    if tight_cliques and socket_groups:
+        for group in socket_groups:
+            group_set = set(group)
+            for clique in tight_cliques:
+                sub = [gpu for gpu in clique if gpu in group_set]
+                if len(sub) > 1 and sub != group:
+                    tight_groups.append(sub)
+
+    return tight_groups, socket_groups
 
 
 class DeviceResource:
@@ -660,14 +829,16 @@ class DeviceResource:
             self.candidate_groups = [[id] for id in self.total_gpus]
             return self.candidate_groups
 
-        numa_groups = self._get_topology_numa_groups()
+        preferred_groups = self._get_topology_priority_groups()
         candidates: List[List[int]] = []
         seen = set()
         total_gpu_set = set(self.total_gpus)
-        for group in numa_groups:
+        for group in preferred_groups:
             visible_group = [id for id in group if id in total_gpu_set]
             for start in range(0, len(visible_group) - self.required_gpu_count + 1):
-                candidate = visible_group[start : start + self.required_gpu_count]
+                candidate = list(
+                    visible_group[start : start + self.required_gpu_count]
+                )
                 key = tuple(candidate)
                 if key not in seen:
                     seen.add(key)
@@ -676,7 +847,7 @@ class DeviceResource:
         # NUMA grouping is only a preference: fall back to every window over the
         # visible GPUs so a busy NUMA node can never starve the whole request.
         for start in range(0, len(self.total_gpus) - self.required_gpu_count + 1):
-            candidate = self.total_gpus[start : start + self.required_gpu_count]
+            candidate = list(self.total_gpus[start : start + self.required_gpu_count])
             key = tuple(candidate)
             if key not in seen:
                 seen.add(key)
@@ -686,7 +857,7 @@ class DeviceResource:
         self.candidate_groups = candidates
         return candidates
 
-    def _get_topology_numa_groups(self) -> List[List[int]]:
+    def _query_topology_stdout(self) -> str:
         try:
             result = subprocess.run(
                 ["nvidia-smi", "topo", "-m"],
@@ -694,28 +865,19 @@ class DeviceResource:
                 text=True,
                 timeout=_NVIDIA_SMI_TIMEOUT_SECONDS,
             )
-            if result.returncode != 0:
-                return []
-            numa_column = -1
-            groups: Dict[str, List[int]] = {}
-            for raw_line in result.stdout.splitlines():
-                columns = [column.strip() for column in raw_line.split("\t")]
-                if numa_column < 0:
-                    if "NUMA Affinity" in columns:
-                        numa_column = columns.index("NUMA Affinity")
-                    continue
-                name = columns[0]
-                if not name.startswith("GPU") or not name[3:].isdigit():
-                    continue
-                if numa_column >= len(columns):
-                    continue
-                numa_id = columns[numa_column]
-                if not numa_id.isdigit():
-                    continue
-                groups.setdefault(numa_id, []).append(int(name[3:]))
-            return [sorted(group) for _, group in sorted(groups.items())]
+            return result.stdout if result.returncode == 0 else ""
         except Exception:
-            return []
+            return ""
+
+    def _get_topology_priority_groups(self) -> List[List[int]]:
+        tight_groups, socket_groups = _parse_topology_groups(
+            self._query_topology_stdout()
+        )
+        return [*tight_groups, *socket_groups]
+
+    def _get_topology_numa_groups(self) -> List[List[int]]:
+        _, socket_groups = _parse_topology_groups(self._query_topology_stdout())
+        return socket_groups
 
     def __enter__(self):
         logging.info(

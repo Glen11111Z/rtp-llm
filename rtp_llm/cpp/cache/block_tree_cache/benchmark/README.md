@@ -7,8 +7,7 @@ Host↔Disk 由磁盘 I/O 原样搬运记录。涉及 Device 的 Host/Disk fixtu
 slot 数，`--transfer-queue-max-size` 控制每方向驻留 batch 总预算。结果的 `resolved_config`
 记录这些容量、批次上限、`transfer_implementation=workloop` 和 Device 路径的 `actual_copy_strategy=crc`。
 
-Disk→Device staging 只在 load owner 上分配。每 rank 的 staging 预算按 worker 拆分，每个 owner 的
-FULL、SWA、LINEAR 各按自己的块数和 stride 独立分配，缺少该类别时不建池。每个池须容纳完整配置批次。
+Disk→Device 的每个 load worker 为每个参与读回的物理盘池分配两个满批的 staging；共享物理盘池的组共用这份容量。
 结果分别报告 `staging_full_blocks`、`staging_swa_blocks` 和 `staging_data_bytes`。
 PerRank 统一推导磁盘读队列 `Q * min(M, read_threads)` 和写队列 `Q`，结果记录实际容量。
 
@@ -22,7 +21,7 @@ PerRank 统一推导磁盘读队列 `Q * min(M, read_threads)` 和写队列 `Q`�
 - C++ binary 提供 `tree`、`transfer` 测量子命令和 `capabilities` 诊断子命令；suite/case registry 由 `benchmark_cases.py` 统一维护。
 - Tree case 是 scaled/flattened 在线生命周期 microbenchmark：**C32 是 32 个逻辑 request context（内存数据对象，不是线程）**，只有一个 foreground scheduler 线程串行调用 match/insert/release；BlockTreeCache 的共享 load/evict/store task pool 是唯一的 Tree 调节参数（`--task-pool-size`，默认 4）。GroupSet fixture 按 profile 构造真实 group set 类型：FULL 组构造 `FullGroupSet`，SWA 组构造 `SWAGroupSet`（含 profile 的滑动窗口语义）。payload 为 scaled，不复刻 profile 的 member fan-out、device-only group 或真实 GPU forward。
 - `tree_online_high_variation_c32` 是**唯一** active/representative Tree perf case。该 case 使用混合 BASE/CONTINUATION 请求：BASE 使用 shared-base + unique suffix（原 high-variation 形状），CONTINUATION 完整继承同一 family 的 parent path 并追加唯一 tail（append-only）。family 状态跨 warmup/measured 持久化，scheduler 正确处理 dependency skip 与 token-budget FIFO。
-- Transfer 的 device 侧按 profile member/layer 构造真实 copy tile；device/host lane blocks 只按 wave width 分配，host/disk working set 独立寻址，不按 working set 大小扩张 GPU staging 内存。每个 wave 按方向将独立 endpoint 组成 transfer-engine descriptor batch，再等待该方向完成后推进配对方向。device↔disk staging lease 数至少取 wave width，避免 lane 超订导致 `staging pool exhausted`。
+- Transfer 的 device 侧按 profile member/layer 构造真实 copy tile；device/host lane blocks 只按 wave width 分配，host/disk working set 独立寻址，不按 working set 大小扩张 GPU staging 内存。每个 wave 按方向将独立 endpoint 组成 transfer-engine descriptor batch，再等待该方向完成后推进配对方向。同池 staging 用尽时，后续读回等待已占用的块释放。
 - mixed case 在同一 measured window 内交替执行两个方向。展示的“混合总吞吐”是该窗口内两个方向成功字节数之和除以墙钟时间，不是两个单方向峰值的相加。
 - tier round-trip 已删除。evict/load 生命周期正确性继续由现有功能测试看护。
 - 计时边界：阶段为 `bootstrap → profile load → allocation → setup → warmup → measured → finalize`，只有 `measured`（含 deadline 后的已 admission request drain）计入指标；perf 运行是独立进程，其 wall time 不进入统计。
@@ -187,7 +186,7 @@ logical_coordinate = operation_index / direction_count
 working_set_index = permutation(logical_coordinate) % working_set_blocks
 ```
 
-`--transfer-descriptor-batch-size` 控制单次引擎提交的 descriptor 数，0 表示跟随 concurrency。各方向使用同一个配置的批次上限；初始化时会验证 Disk→Device staging 容量。
+`--transfer-descriptor-batch-size` 控制单次引擎提交的 descriptor 数，0 表示跟随 concurrency。各方向使用同一个配置的批次上限；每个 load worker 的每个盘池按该上限的两倍分配 staging。
 
 正式结果必须满足：
 
@@ -553,7 +552,6 @@ curl -sI "http://search-ad.oss-cn-hangzhou-zmf.aliyuncs.com/$PREFIX/index.html" 
 | 旧 perf/core/disk working set 占满 `/tmp` | buffered case 空间不足、结果受磁盘余量影响或中途失败 | 开跑前只清理明确属于旧 benchmark 的目录/core/perf 文件；每个 repetition 完成 drain 后由 driver 删除自己的 disk 目录 |
 | 修改 `benchmark_cases.py` 后未重建 driver | 新 case 参数不生效 | 重新构建 `block_tree_cache_benchmark_driver` |
 | 修改 C++ runner 后未重建 binary | 行为与源码不一致 | 重新构建 `block_tree_cache_gpu_benchmark` |
-| device↔disk case 报 `staging pool exhausted` | 显式 staging 容量不足以承载当前提交形态 | benchmark 不会静默放大配置；调整 `--device-disk-staging-block-count`、batch 或并发度，并核对结果中的 staging count/capacity |
 | case 失败但 result.json 无任何指标 | warmup/pilot 阶段失败被静默丢弃 | 已修复为写入 `warmup.*` / `pilot.*` first_error；旧 binary 需重新构建 |
 | tree 结果 `pressure_ready=false` | warmup 后未达到预期压力形态 | 查看 `warmup.*` / `pool.*` 快照解释容量或时长；它是观察项，不会单独使 repetition 无效 |
 | 某张 perf 火焰图样本很少 | 短 case 或大量 off-CPU 等待导致 on-CPU samples 不足 | 在报告标明样本数并避免强热点归因；必要时延长独立 profiling process，不伪装成 suite repetition |

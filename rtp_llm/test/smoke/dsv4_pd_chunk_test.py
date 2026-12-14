@@ -5,13 +5,21 @@ import logging
 import os
 import re
 import sys
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 
+import grpc
 import requests
 from transformers import AutoTokenizer
+
+from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import (
+    EmptyPB,
+    StatusVersionPB,
+)
+from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2_grpc import RpcServiceStub
 
 # The shared runner's imports use the same smoke package root as entry.py.
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -47,7 +55,6 @@ class DSV4PDChunkTest(unittest.TestCase):
             "LOAD_PYTHON_MODEL=1",
             "WORLD_SIZE=2",
             "DG_JIT_CPP_STANDARD=20",
-            "RTP_LLM_DEVICE_INPUT=1",
             "CP_FORCE_SINGLE_PREFILL=0",
             "FRONTEND_SERVER_COUNT=1",
         ]
@@ -105,6 +112,62 @@ class DSV4PDChunkTest(unittest.TestCase):
         )
         return actual
 
+    def _submit_batch_when_queued(
+        self,
+        server,
+        prompts,
+        *,
+        wait_timeout_s: float = 60.0,
+        poll_interval_s: float = 0.05,
+    ):
+        """Pause prefill until the concurrent batch is queued so scheduler runs rows > 1."""
+        with grpc.insecure_channel(f"127.0.0.1:{server.port + 1}") as channel:
+            stub = RpcServiceStub(channel)
+            baseline_status = stub.GetWorkerStatus(
+                StatusVersionPB(latest_finished_version=-1), timeout=5
+            )
+            baseline_finished = {
+                task.request_id for task in baseline_status.finished_task_list
+            }
+            stub.SetPause(EmptyPB(), timeout=5)
+            barrier = Barrier(len(prompts))
+            with ThreadPoolExecutor(max_workers=len(prompts)) as executor:
+                try:
+                    futures = [
+                        executor.submit(
+                            self.request,
+                            server,
+                            f"batch_{i}",
+                            prompt,
+                            True,
+                            barrier,
+                        )
+                        for i, prompt in enumerate(prompts)
+                    ]
+                    deadline = time.monotonic() + wait_timeout_s
+                    while time.monotonic() < deadline:
+                        status = stub.GetWorkerStatus(
+                            StatusVersionPB(latest_finished_version=-1), timeout=5
+                        )
+                        new_finished = {
+                            task.request_id for task in status.finished_task_list
+                        } - baseline_finished
+                        queued = len(status.running_task_info) + len(new_finished)
+                        if (
+                            queued >= len(prompts)
+                            or all(future.done() for future in futures)
+                            or any(
+                                future.done() and future.exception() is not None
+                                for future in futures
+                            )
+                        ):
+                            break
+                        time.sleep(poll_interval_s)
+                finally:
+                    # Restart before ThreadPoolExecutor.__exit__ waits on active requests.
+                    stub.SetRestart(EmptyPB(), timeout=5)
+                return [future.result() for future in futures]
+
     def check_requests(self, server):
         prefix = "Read the archive and answer the final instruction.\n"
         while len(self.tokenizer.encode(prefix)) < self.chunk_size:
@@ -136,15 +199,7 @@ class DSV4PDChunkTest(unittest.TestCase):
 
         log_path = Path(server.log_file_path)
         log_offset = log_path.stat().st_size
-        barrier = Barrier(len(prompts))
-        with ThreadPoolExecutor(max_workers=len(prompts)) as executor:
-            futures = [
-                executor.submit(
-                    self.request, server, f"batch_{i}", prompt, True, barrier
-                )
-                for i, prompt in enumerate(prompts)
-            ]
-            actuals = [future.result() for future in futures]
+        actuals = self._submit_batch_when_queued(server, prompts)
         for i, (reference, actual) in enumerate(zip(references, actuals)):
             self.assertEqual(actual["input_ids"], reference["input_ids"], f"row {i}")
             self.assertEqual(actual["output_ids"], reference["output_ids"], f"row {i}")

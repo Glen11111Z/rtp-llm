@@ -109,6 +109,7 @@ cc_library(
     ],
     hdrs = [
         "CacheConfig.h",
+        "CacheTier.h",
         "CacheTopology.h",
         "LinearReplayPlan.h",
     ],
@@ -120,6 +121,7 @@ cc_library(
         "//rtp_llm/cpp/config:config_modules",
         "//rtp_llm/cpp/utils:core_utils",
         "//rtp_llm/models_py/bindings/core:types",
+        "@rapidjson//:rapidjson",
     ],
 )
 
@@ -132,6 +134,8 @@ cc_library(
     deps = [
         ":batch_kv_cache_resource",
         ":cache_config",
+        "@com_google_absl//absl/status:statusor",
+        "//rtp_llm/cpp/cache/block_tree_cache:block_tree_cache_layout",
         "//rtp_llm/cpp/utils:core_utils",
         "//rtp_llm/cpp/config:config_modules",
     ],
@@ -169,7 +173,6 @@ cc_library(
     ],
     hdrs = [
         "CacheConfig.h",
-        "CacheTier.h",
         "Types.h",
         "WarmUpResult.h",
     ],
@@ -358,6 +361,7 @@ cc_library(
         ":batch_kv_cache_resource",
         ":cache_types",
         ":coordinator_cache_manager",
+        ":cp_slot_mapper",
         ":prefill_cache_hit_metrics_reporter",
         "//rtp_llm/cpp/cache/block_tree_cache",
         "//rtp_llm/cpp/config:model_config",
@@ -374,7 +378,6 @@ cc_library(
         "//rtp_llm/cpp/utils:kv_cache_utils",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
-        "@rapidjson//:rapidjson",
     ] + torch_deps() + select({
         "@//:using_cuda": [
             "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
@@ -426,6 +429,7 @@ cc_library(
         ":prefill_cache_hit_metrics_reporter",
         "//rtp_llm/cpp/cache/block_tree_cache",
         "//rtp_llm/cpp/model_rpc:broadcast_manager",
+        "//rtp_llm/cpp/config:stage_layer_range",
         "//rtp_llm/cpp/utils:time_util",
         "//rtp_llm/cpp/cache/connector:connector_base",
         "//rtp_llm/cpp/cache/connector/p2p:components",
@@ -437,6 +441,8 @@ cc_library(
         "//rtp_llm/models_py/bindings/core:type_convert",
         "//rtp_llm/models_py/bindings:op_defs",
         "//rtp_llm/cpp/utils:profiling_scope",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
     ] + torch_deps() + select({
         "//:using_remote_kv_cache": [
             "//rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm:kvcm_storage_backend",

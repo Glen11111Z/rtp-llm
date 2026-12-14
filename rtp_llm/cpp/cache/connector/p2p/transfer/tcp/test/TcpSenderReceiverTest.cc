@@ -120,7 +120,7 @@ protected:
     void SetUp() override {
         unused_port_ = autil::NetUtil::randomPort();
         sender_      = std::make_unique<TcpKVCacheSender>();
-        ASSERT_TRUE(sender_->init(2));
+        ASSERT_TRUE(sender_->init(2, 128));
     }
 
     static bool                       device_initialized_;
@@ -146,7 +146,7 @@ protected:
         test_port_ = autil::NetUtil::randomPort();
         sender_    = std::make_unique<TcpKVCacheSender>();
         receiver_  = std::make_unique<TcpKVCacheReceiver>();
-        ASSERT_TRUE(sender_->init(2));
+        ASSERT_TRUE(sender_->init(2, 128));
         ASSERT_TRUE(receiver_->init(test_port_, 2, 4));
     }
 
@@ -428,7 +428,7 @@ TEST_F(TcpSenderReceiverTest, B1_SenderTimeout_ReceiverHasNoMatchingTask) {
 // ===========================================================================
 
 // C1: Receiver registers a task then immediately cancels it; the RPC arrives,
-//     waitCheckProc finds the already-done task and responds CANCELLED.
+//     The matcher finds the already-done task and responds CANCELLED.
 TEST_F(TcpSenderReceiverTest, C1_RecvCancelledBeforeRpcArrives_Integration) {
     if (!device_initialized_) {
         GTEST_SKIP() << "No GPU device";

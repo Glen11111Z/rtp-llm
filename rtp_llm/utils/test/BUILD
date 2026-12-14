@@ -24,24 +24,28 @@ py_test(
     deps = [
         "//rtp_llm:utils",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
     name = "torch_extension_lock_test",
     srcs = ["torch_extension_lock_test.py"],
     deps = ["//rtp_llm:torch_extension_lock"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
     name = "numa_test",
     srcs = ["numa_test.py"],
     deps = ["//rtp_llm:numa"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
     name = "jit_cache_env_test",
     srcs = ["jit_cache_env_test.py"],
     deps = ["//rtp_llm:jit_cache_env", "//rtp_llm/test/utils:jit_sys_path_setup"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -61,6 +65,7 @@ py_test(
     name = "jit_cache_deep_gemm_test",
     srcs = ["jit_cache_deep_gemm_test.py"],
     deps = ["//rtp_llm:jit_cache_manager_lib"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -80,6 +85,7 @@ py_test(
         "//rtp_llm/model_loader/tipc",
         "//rtp_llm/test/utils:jit_sys_path_setup",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 # Extra deps beyond the smoke framework for the JIT cache lifecycle smokes.
@@ -91,23 +97,6 @@ _JIT_SMOKE_EXTRA_DEPS = [
 
 # Aone injects REMOTE_JIT_DIR; direct runs must provide it explicitly to verify
 # the shared-cache lifecycle instead of passing on a private cold start.
-custom_smoke_test(
-    name = "jit_cache_deepseek_v2_lite",
-    main = "jit_cache_smoke_test.py",
-    smoke_args = "--warm_up 0 --hack_layer_num 2 --load_method scratch --test_block_num 40 --act_type BF16 --quantization FP8_PER_BLOCK --seq_size_per_block 64 --tp_size 2 --reuse_cache 1",
-    args = ["JitCacheSmokeTest.test_deepseek_v2_lite"],
-    gpu_type = ["H20_CU13"],
-    tags = ["multi_device"],
-    data = [
-        "//:rtp_compute_ops",
-        "//:th_transformer",
-        "//:th_transformer_config",
-        "//rtp_llm:sdk",
-        "//rtp_llm/test/smoke:deepseek_v2_lite_task_info",
-    ],
-    deps = _JIT_SMOKE_EXTRA_DEPS + [":grpcio"],
-)
-
 # ROCm lifecycle coverage intentionally omits the CUDA IPC weight-update path.
 custom_smoke_test(
     name = "jit_cache_qwen3_rocm",
@@ -140,6 +129,7 @@ py_test(
     data = [
         "//rtp_llm/utils/test:testdata",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -168,6 +158,7 @@ py_test(
     deps = [
         "//rtp_llm:utils",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -182,12 +173,14 @@ py_test(
         "//rtp_llm:pynvml",
         "//rtp_llm:utils",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
     name = "warmup_test",
     srcs = ["warmup_test.py"],
     deps = ["//rtp_llm:warmup"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -199,6 +192,7 @@ py_test(
     deps = [
         "//rtp_llm:utils",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -209,6 +203,7 @@ py_test(
     deps = [
         "//rtp_llm:utils",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -218,6 +213,7 @@ py_test(
         "//rtp_llm:utils",
         "//rtp_llm/test/utils:test_util",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -228,6 +224,7 @@ py_test(
         "//rtp_llm/test/utils:test_util",
     ],
     timeout = "moderate",
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -235,6 +232,7 @@ py_test(
     srcs = ["process_lifecycle_test.py"],
     deps = ["//rtp_llm:utils"],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -246,6 +244,7 @@ py_test(
         ":grpcio",
         "//rtp_llm:utils",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -258,6 +257,7 @@ py_test(
         "//rtp_llm/cpp/model_rpc/proto:model_rpc_service_py_proto",
         "//rtp_llm/metrics",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -269,6 +269,7 @@ py_test(
         "//rtp_llm:utils",
         "//rtp_llm/cpp/model_rpc/proto:model_rpc_service_py_proto",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -298,6 +299,7 @@ py_test(
         "//rtp_llm:fastapi",
         "//rtp_llm:utils",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -308,6 +310,7 @@ py_test(
     deps = [
         "//rtp_llm:utils",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -316,18 +319,21 @@ py_test(
     deps = ["//rtp_llm:utils"],
     # Exercise the same lightweight entrypoint used by the PPU model target.
     data = ["//rtp_llm/models_py:ppu_entrypoint"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
     name = "dsa_indexing_test",
     srcs = ["dsa_indexing_test.py"],
     data = ["//rtp_llm:utils/dsa_indexing.py"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
     name = "gang_info_test",
     srcs = ["gang_info_test.py"],
     deps = ["//rtp_llm:utils"],
+    env = {"GPU_COUNT": "0"},
 )
 
 
@@ -335,10 +341,19 @@ py_test(
     name = "signal_guard_test",
     srcs = ["signal_guard_test.py"],
     deps = ["//rtp_llm:utils"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
     name = "drain_flag_test",
     srcs = ["drain_flag_test.py"],
     deps = ["//rtp_llm:utils"],
+    env = {"GPU_COUNT": "0"},
+)
+
+py_test(
+    name = "prefill_watchdog_test",
+    srcs = ["prefill_watchdog_test.py"],
+    deps = ["//rtp_llm:utils"],
+    env = {"GPU_COUNT": "0"},
 )

@@ -1,9 +1,9 @@
 import importlib.util
 import json
 import os
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
-import unittest
 from unittest import TestCase, main
 
 import torch
@@ -20,14 +20,14 @@ from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_vision import (
 class DeepSeekVisionTest(TestCase):
     @classmethod
     def setUpClass(cls):
-        if not torch.cuda.is_available():
-            raise RuntimeError("The vision foundation test requires a CUDA device")
         model = os.environ.get("DSV41_MODEL_PATH")
         if not model:
             raise unittest.SkipTest(
                 "DSV41_MODEL_PATH not set; real-weight tests run where the "
                 "checkpoint is available (GB200 lanes / local runs)"
             )
+        if not torch.cuda.is_available():
+            raise RuntimeError("The vision foundation test requires a CUDA device")
         model_path = Path(model)
         reference_path = model_path / "inference/vision.py"
         spec = importlib.util.spec_from_file_location(

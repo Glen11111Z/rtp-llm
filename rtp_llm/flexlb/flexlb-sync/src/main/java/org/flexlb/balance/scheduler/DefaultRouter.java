@@ -25,10 +25,15 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
+import org.flexlb.config.RoutingConfig.HotspotReleaseConfig;
+
+import org.flexlb.balance.strategy.CostBasedPrefillStrategy.PrefillPoolSnapshot;
+
+import org.flexlb.balance.endpoint.PrefillEndpoint;
+
 
 /**
  * <p>Validates requested roles, selects their exact worker generations, then prepares a route
@@ -77,14 +82,22 @@ public class DefaultRouter {
             return PlacementResult.rejected(validationFailure);
         }
         DecodeBinding decodeAdmission = DecodeBinding.capture(context);
-        try (PinnedRouting routing =
-                selectAll(context, requestedRoles(context), policyGroup, decodeAdmission)) {
-            if (routing.blocker() != null) {
-                return PlacementResult.blocked(
-                        routing.blocker(), routing.failure(), routing.diagnostics);
+        var roles = new LinkedHashSet<>(requestedRoles(context));
+        boolean deferDecode = context.getConfig().isQueue() && roles.stream().anyMatch(RoleType::supportsPrefill)
+                && roles.remove(RoleType.DECODE);
+        try (PinnedRouting routing = selectAll(context, roles, policyGroup, decodeAdmission)) {
+            if (routing.incomplete() != null) {
+                return routing.incomplete();
             }
-            if (routing.failure() != null) {
-                return PlacementResult.rejected(routing.failure(), routing.diagnostics);
+            if (deferDecode) {
+                String decodeGroup = StringUtils.isNotBlank(policyGroup) ? policyGroup : routing.selections().stream()
+                        .map(SelectedRole::serverStatus).filter(status -> status.getRole().supportsPrefill())
+                        .map(ServerStatus::getGroup).filter(Objects::nonNull).findFirst().orElse(null);
+                Response impossible = decodeSelector.validateDemand(decodeAdmission, decodeGroup);
+                if (impossible != null) {
+                    return PlacementResult.rejected(impossible.withExhaustedRole(RoleType.DECODE));
+                }
+                decodeAdmission = decodeAdmission.defer(decodeSelector, decodeGroup);
             }
             return PlacementResult.success(
                     RouteAdmission.prepare(
@@ -97,21 +110,18 @@ public class DefaultRouter {
 
     public Response routeVit(BalanceContext context) {
         Response invalid = validateRequest(context);
-        if (invalid != null) {
-            return invalid;
-        }
+        if (invalid != null) { return invalid; }
         if (!requiredRoles.contains(RoleType.VIT) || vitCacheSelector == null) {
             return Response.error(StrategyErrorType.NO_VIT_WORKER);
         }
+        vitCacheSelector.recordVitOnlyInputs(context.getRequest().getCacheAffinityKeys());
         ServerStatus vit = vitCacheSelector.select(context, resolvePolicyGroup(context));
-        if (vit.isSuccess()) {
-            return buildSuccessResponse(List.of(vit));
-        }
+        if (vit.isSuccess()) { return buildSuccessResponse(List.of(vit)); }
         Response failure = new Response();
         failure.setSuccess(false);
         failure.setCode(vit.getCode());
         failure.setErrorMessage(vit.getMessage());
-        return failure;
+        return failure.withExhaustedRole(RoleType.VIT);
     }
 
     public boolean selectedVitIsValid(BalanceContext context) {
@@ -205,18 +215,12 @@ public class DefaultRouter {
             if (context.getRequest().getSelectedVit() != null) {
                 if (vitCacheSelector == null) {
                     return new PinnedRouting(
-                            selected,
-                            null,
-                            Response.error(StrategyErrorType.VIT_ROUTE_STALE),
-                            null);
+                            selected, PlacementResult.rejected(Response.error(StrategyErrorType.VIT_ROUTE_STALE)));
                 }
                 SelectedRole vit = vitCacheSelector.selectPinned(context, policyGroup);
                 if (vit == null) {
                     return new PinnedRouting(
-                            selected,
-                            null,
-                            Response.error(StrategyErrorType.VIT_ROUTE_STALE),
-                            null);
+                            selected, PlacementResult.rejected(Response.error(StrategyErrorType.VIT_ROUTE_STALE)));
                 }
                 selected.add(vit);
                 group = vit.serverStatus().getGroup();
@@ -225,26 +229,17 @@ public class DefaultRouter {
                 if (role == RoleType.VIT && context.getRequest().getSelectedVit() != null) {
                     continue;
                 }
-                PlacementResult<SelectedRole, RoleType> result =
+                PlacementResult<SelectedRole, PlacementKey> result =
                         selectRole(context, role, group, decodeAdmission);
                 if (result.status() != PlacementResult.Status.SUCCESS) {
                     Logger.debug(
                             "Failed to select {} worker for request {}",
                             role.getCode(),
                             context.getRequestId());
-                    if (result.status() == PlacementResult.Status.REJECTED) {
-                        return new PinnedRouting(
-                                selected, null, result.failure(), result.diagnostics());
-                    }
-                    if (result.status() == PlacementResult.Status.BLOCKED) {
-                        return new PinnedRouting(
-                                selected,
-                                new PlacementKey(result.blocker(), group),
-                                result.failure(),
-                                result.diagnostics());
-                    }
-                    throw new IllegalStateException(
-                            "unexpected selector result: " + result.status());
+                    return new PinnedRouting(
+                            selected,
+                            new PlacementResult<>(
+                                    result.status(), null, result.failure(), result.blocker(), result.diagnostics()));
                 }
                 SelectedRole selection = result.value();
                 try {
@@ -257,29 +252,39 @@ public class DefaultRouter {
                     group = selection.serverStatus().getGroup();
                 }
             }
-            return new PinnedRouting(selected, null, null, null);
+            return new PinnedRouting(selected, null);
         } catch (RuntimeException | Error failure) {
             closeSelections(selected, failure);
             throw failure;
         }
     }
 
-    private PlacementResult<SelectedRole, RoleType> selectRole(
+    private PlacementResult<SelectedRole, PlacementKey> selectRole(
             BalanceContext context, RoleType role, String group, DecodeBinding decodeAdmission) {
         return switch (role) {
             case PREFILL, PDFUSION -> prefillSelector.select(context, role, group);
-            case DECODE -> decodeSelector.select(context, decodeAdmission, group);
-            case VIT -> selectedOrBlocked(vitSelector.select(context, role, group), role);
-            case ENCODER -> selectedOrBlocked(encoderSelector.select(context, group), role);
+            case DECODE -> {
+                var result = decodeSelector.select(context, decodeAdmission, group);
+                yield new PlacementResult<>(
+                        result.status(),
+                        result.value(),
+                        result.failure(),
+                        result.blocker() == null ? null : new PlacementKey(result.blocker(), group),
+                        result.diagnostics());
+            }
+            case VIT -> selectedOrBlocked(vitSelector.select(context, role, group), role, group);
+            case ENCODER -> selectedOrBlocked(encoderSelector.select(context, group), role, group);
             case FRONTEND ->
                     throw new IllegalArgumentException(
                             "Endpoint selection is not supported for FRONTEND");
         };
     }
 
-    private static PlacementResult<SelectedRole, RoleType> selectedOrBlocked(
-            SelectedRole selected, RoleType role) {
-        return selected == null ? PlacementResult.blocked(role) : PlacementResult.success(selected);
+    private static PlacementResult<SelectedRole, PlacementKey> selectedOrBlocked(
+            SelectedRole selected, RoleType role, String group) {
+        return selected == null
+                ? PlacementResult.blocked(new PlacementKey(role, group))
+                : PlacementResult.success(selected);
     }
 
     private static Throwable closeSelection(SelectedRole selection, Throwable primaryFailure) {
@@ -331,9 +336,7 @@ public class DefaultRouter {
      */
     private record PinnedRouting(
             List<SelectedRole> selections,
-            PlacementKey blocker,
-            Response failure,
-            Map<String, Object> diagnostics)
+            PlacementResult<RouteAdmission, PlacementKey> incomplete)
             implements AutoCloseable {
         @Override
         public void close() {
@@ -347,4 +350,46 @@ public class DefaultRouter {
             return DefaultRouter.serverStatuses(selections);
         }
     }
+
+public PrefillPoolSnapshot prefillPoolSnapshot(String policyGroup) {
+        RoleType role = prefillRole();
+        return role == null ? null : prefillSelector.prefillPoolSnapshot(role, policyGroup);
+    }
+
+public boolean isPrefillClusterOverloaded(String policyGroup, long nowMs) {
+        RoleType role = prefillRole();
+        return role != null && prefillSelector.isPrefillClusterOverloaded(role, policyGroup, nowMs);
+    }
+
+SelectedRole selectQueuedMigration(ScheduledRequest item) {
+        // Deferred Decode and any previously selected VIT still belong to the original route's group.
+        return prefillSelector.selectQueuedMigration(item.ctx(), item.prefill().getRole(),
+                item.prefill().getGroup(), item.prefillEp()).value();
+    }
+
+List<PrefillEndpoint> queuedMigrationSources(HotspotReleaseConfig config) {
+        RoleType role = prefillRole();
+        return role == null ? List.of() : prefillSelector.queuedMigrationSources(role, config);
+    }
+
+boolean hasBetterResidentPrefix(ScheduledRequest item, String policyGroup) {
+        return prefillSelector.hasBetterResidentPrefix(item.ctx(), item.prefill().getRole(), policyGroup, item.prefillEp());
+    }
+
+public PrefillQueueShedding.Estimate estimateQueuedWork(BalanceContext context, String policyGroup) {
+        RoleType role = prefillRole();
+        return role == null ? null
+                : prefillSelector.estimateQueuedWork(context, role, policyGroup);
+    }
+
+public RoleType prefillRole() {
+        for (RoleType role : requiredRoles) {
+            if (role.supportsPrefill()) {
+                return role;
+            }
+        }
+        return null;
+    }
+
+
 }

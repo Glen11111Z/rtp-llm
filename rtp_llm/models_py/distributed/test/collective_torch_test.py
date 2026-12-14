@@ -530,58 +530,86 @@ def _test_pp_singleton_groups_worker(
         destroy_distributed_environment()
 
 
+_WORKER_FUNCS = {
+    "all_collectives": _test_all_collectives_worker,
+    "pp_singleton_groups": _test_pp_singleton_groups_worker,
+}
+
+
+def _persistent_collective_worker(rank: int, cmd_queue, resp_queue):
+    """Persistent spawned worker reusing Python/CUDA startup across test topologies."""
+    while True:
+        task = cmd_queue.get()
+        if task is None:
+            return
+        worker_key, world_size, tp_size, dp_size, nccl_port = task
+        if rank >= world_size:
+            resp_queue.put((rank, None))
+            continue
+        try:
+            _WORKER_FUNCS[worker_key](rank, world_size, tp_size, dp_size, nccl_port)
+            resp_queue.put((rank, None))
+        except Exception:
+            import traceback
+
+            resp_queue.put((rank, traceback.format_exc()))
+
+
 class TestCollectiveOperations(unittest.TestCase):
     """Test collective operations with real multiprocessing"""
 
-    def setUp(self):
-        """Set up test fixtures"""
+    _MAX_WORLD_SIZE = 4
+
+    @classmethod
+    def setUpClass(cls):
         if not torch.cuda.is_available():
-            self.skipTest("CUDA not available")
+            raise unittest.SkipTest("CUDA not available")
+        cls._ctx = mp.get_context("spawn")
+        cls._cmd_queues = [cls._ctx.Queue() for _ in range(cls._MAX_WORLD_SIZE)]
+        cls._resp_queue = cls._ctx.Queue()
+        cls._processes = []
+        for rank in range(cls._MAX_WORLD_SIZE):
+            p = cls._ctx.Process(
+                target=_persistent_collective_worker,
+                args=(rank, cls._cmd_queues[rank], cls._resp_queue),
+                name=f"rank-{rank}",
+            )
+            p.start()
+            cls._processes.append(p)
+        cls._port_manager = PortManager()
 
-        # Set spawn method for multiprocessing
-        try:
-            mp.set_start_method("spawn", force=True)
-        except RuntimeError:
-            pass  # Already set
-
-        self.port_manager = PortManager()
-
-    def tearDown(self):
-        """Clean up after tests"""
-        pass
+    @classmethod
+    def tearDownClass(cls):
+        for q in cls._cmd_queues:
+            q.put(None)
+        for p in cls._processes:
+            p.join(timeout=30)
+            if p.is_alive():
+                p.terminate()
+                p.join()
 
     def _run_test(
-        self, worker_func, world_size: int, tp_size: int, dp_size: int, test_name: str
+        self,
+        worker_key: str,
+        world_size: int,
+        tp_size: int,
+        dp_size: int,
+        test_name: str,
     ):
-        """Helper to run a test with multiple processes"""
-        ports, locks = self.port_manager.get_consecutive_ports(1)
+        """Helper to run a test on the persistent worker pool."""
+        ports, locks = self._port_manager.get_consecutive_ports(1)
         nccl_port = ports[0]
-
         try:
-            processes = []
-            for rank in range(world_size):
-                p = mp.Process(
-                    target=worker_func,
-                    args=(rank, world_size, tp_size, dp_size, nccl_port),
-                    name=f"rank-{rank}",
-                )
-                p.start()
-                processes.append(p)
-
-            # Wait for all processes to complete
-            for p in processes:
-                p.join(timeout=120)
-                if p.exitcode != 0:
-                    raise RuntimeError(
-                        f"Process {p.name} exited with code {p.exitcode}"
-                    )
+            for q in self._cmd_queues:
+                q.put((worker_key, world_size, tp_size, dp_size, nccl_port))
+            errors = []
+            for _ in range(self._MAX_WORLD_SIZE):
+                rank, err = self._resp_queue.get(timeout=120)
+                if err is not None:
+                    errors.append(f"Rank {rank} ({test_name}):\n{err}")
+            if errors:
+                raise RuntimeError("\n".join(errors))
         finally:
-            for p in processes:
-                if p.is_alive():
-                    p.terminate()
-            for p in processes:
-                p.join()
-            # Release port locks
             for lock in locks:
                 lock.__exit__(None, None, None)
 
@@ -589,7 +617,7 @@ class TestCollectiveOperations(unittest.TestCase):
     def test_all_collectives_tp2_dp2(self):
         """Test all collective operations (all_reduce, broadcast, send/recv, all_gather) with tp_size=2, dp_size=2"""
         self._run_test(
-            _test_all_collectives_worker,
+            "all_collectives",
             world_size=4,
             tp_size=2,
             dp_size=2,
@@ -600,7 +628,7 @@ class TestCollectiveOperations(unittest.TestCase):
     def test_all_collectives_tp4_dp1(self):
         """Test all collective operations (all_reduce, broadcast, send/recv, all_gather) with tp_size=4, dp_size=1"""
         self._run_test(
-            _test_all_collectives_worker,
+            "all_collectives",
             world_size=4,
             tp_size=4,
             dp_size=1,
@@ -611,7 +639,7 @@ class TestCollectiveOperations(unittest.TestCase):
     def test_all_collectives_tp1_dp4(self):
         """Test all collective operations (all_reduce, broadcast, send/recv, all_gather) with tp_size=1, dp_size=4"""
         self._run_test(
-            _test_all_collectives_worker,
+            "all_collectives",
             world_size=4,
             tp_size=1,
             dp_size=4,
@@ -620,7 +648,7 @@ class TestCollectiveOperations(unittest.TestCase):
 
     def test_pp2_tp1_dp1_singleton_groups(self):
         self._run_test(
-            _test_pp_singleton_groups_worker,
+            "pp_singleton_groups",
             world_size=2,
             tp_size=1,
             dp_size=1,
@@ -629,7 +657,7 @@ class TestCollectiveOperations(unittest.TestCase):
 
     def test_all_collectives_pp2_tp1_dp2(self):
         self._run_test(
-            _test_all_collectives_worker,
+            "all_collectives",
             world_size=4,
             tp_size=1,
             dp_size=2,

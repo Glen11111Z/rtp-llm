@@ -279,6 +279,32 @@ class ScrKmonitorLifecycleTest(unittest.TestCase):
                     scr._start_native_kmonitor()
                 self.assertIn("native Kmonitor", messages.output[0])
 
+    def test_hippo_slave_ip_host_port_override_routes_flume_port(self):
+        cases = (
+            ("127.0.0.1:45678", ("127.0.0.1", 45678)),
+            ("10.0.0.1", ("10.0.0.1", 4141)),
+            ("::1", ("::1", 4141)),
+        )
+        for slave_ip, expected in cases:
+            with self.subTest(slave_ip=slave_ip), mock.patch.object(
+                reporters.HippoHelper, "is_hippo_env", return_value=True
+            ), mock.patch.object(
+                reporters.HippoHelper,
+                "get_hippo_tags",
+                return_value={"host_ip": slave_ip},
+            ), mock.patch.object(
+                reporters.ReportWorker, "start"
+            ) as start, mock.patch.object(
+                reporters, "FlumeClient"
+            ) as flume_cls, mock.patch.dict(
+                os.environ, {"HIPPO_SLAVE_IP": slave_ip}, clear=True
+            ):
+                worker = reporters.ReportWorker()
+
+            self.assertFalse(worker._transport_deferred)
+            flume_cls.assert_called_once_with(expected[0], expected[1], timeout=1000)
+            start.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

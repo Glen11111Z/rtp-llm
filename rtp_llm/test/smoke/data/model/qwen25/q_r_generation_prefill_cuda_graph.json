@@ -121,6 +121,88 @@
                     }
                 ]
             }
+        },
+        {
+            "endpoint": "/v1/chat/completions",
+            "query": {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "I really liked the way you describe that in terms of spirit and the memory but I still want you to improve the dialogue by talking about that in terms of three things first it is a spirit like what you said it's a spirit is like a butterfly and it's about flying into the sky we don't know where you go it's beautiful and also after that we are left with two things one is the body the other one is the memory as for the body the person who passed away will return the body to the nature so that is against the nature sustained the environment can be improved the nature can be renourished as for memory the person who passed away will leave the memory to us the memory will become our spiritual strength will give us hope will give us strength will guide us\nI really liked the way you describe that in terms of spirit and the memory but I still want you to improve the dialogue by talking about that in terms of three things first it is a spirit like what you said it's a spirit is like a butterfly and it's about flying into the sky we don't know where you go it's beautiful and also after that we are left with two things one is the body the other one is the memory as for the body the person who passed away will return the body to the nature so that is against the nature sustained the environment can be improved the nature can be renourished as for memory the person who passed away will leave the memory to us the memory will become our spiritual strength will give us hope will give us strength will guide us"
+                    }
+                ],
+                "max_tokens": 10,
+                "temperature": 0.0,
+                "top_p": 1.0
+            },
+            "result": {
+                "id": "chat-",
+                "object": "chat.completion",
+                "created": 1791780366,
+                "model": "",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Certainly! Let's refine the dialogue to better align",
+                            "partial": false
+                        },
+                        "finish_reason": "length"
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 340,
+                    "total_tokens": 350,
+                    "completion_tokens": 10
+                }
+            },
+            "compare_config": {
+                "required_aux_info": {
+                    "generation_prefill_cuda_graph_status": "input_tokens_exceed_capture_limit"
+                }
+            }
+        },
+        {
+            "endpoint": "/v1/chat/completions",
+            "query": {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "$prompt:s2"
+                    }
+                ],
+                "max_tokens": 10,
+                "temperature": 0.0,
+                "top_p": 1.0
+            },
+            "result": {
+                "id": "chat-",
+                "object": "chat.completion",
+                "created": 1791780364,
+                "model": "",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "当然可以！以下是几个英语听力方法的听力",
+                            "partial": false
+                        },
+                        "finish_reason": "length"
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 37,
+                    "total_tokens": 47,
+                    "completion_tokens": 10
+                }
+            },
+            "compare_config": {
+                "required_aux_info": {
+                    "generation_prefill_cuda_graph_status": "replayed"
+                }
+            }
         }
     ]
 }

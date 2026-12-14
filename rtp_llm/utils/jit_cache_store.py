@@ -20,6 +20,7 @@ from rtp_llm.utils.jit_cache_deep_gemm import (
     SNAPSHOT_MANIFEST,
     validate_deepjit_snapshot,
 )
+from rtp_llm.utils.fuser import _fuse_mount_options
 
 SNAPSHOT_SUFFIX, MTIME_MANIFEST = ".jit_snapshot.tar.zst", ".jit_mtime_ns.json"
 SNAPSHOT_KEEP, STALE_REMOTE_TMP_S, STALE_BATON_S = 20, 1800.0, 7200.0
@@ -183,7 +184,15 @@ class RemoteSnapshotStore:
                 remote_tmp = self.remote_root / f"{name}.tmp"
                 try:
                     shutil.copyfile(archive, remote_tmp)
-                    remote_tmp.chmod(0o644)
+                    # _mounted tracks cleanup ownership, not filesystem type:
+                    # an externally mounted FUSE directory has no owned mount.
+                    # Recheck the visible mount after restore; FUSE may expose
+                    # new objects only after upload and may not support chmod.
+                    if (
+                        not self._mounted
+                        and _fuse_mount_options(str(self.remote_root)) is None
+                    ):
+                        remote_tmp.chmod(0o644)
                     os.rename(remote_tmp, self.remote_root / name)
                 finally:
                     with suppress(OSError):
@@ -196,6 +205,35 @@ class RemoteSnapshotStore:
                             path.unlink()
 
 
+def _ensure_local_remote_root(root: Path, rwx: int) -> None:
+    if root.exists() or root.is_symlink():
+        return
+    if root.parent.is_dir() and os.access(root.parent, rwx):
+        dirs = (root,)
+    else:
+        workdir = os.environ.get("HIPPO_APP_WORKDIR", "").strip()
+        base = Path(workdir).expanduser() if workdir else None
+        if (
+            base
+            and base.is_absolute()
+            and root == base / "main" / "jit_cache"
+            and base.is_dir()
+            and os.access(base, rwx)
+            and not root.parent.is_symlink()
+        ):
+            dirs = (root.parent, root)
+        else:
+            return
+    for path in dirs:
+        try:
+            path.mkdir()
+        except FileExistsError:
+            pass
+        else:
+            with suppress(OSError):
+                path.chmod(0o777)
+
+
 def resolve_remote(value, version: str, scope_id: str):
     text, mounted = str(value or "").strip(), ""
     try:
@@ -205,9 +243,13 @@ def resolve_remote(value, version: str, scope_id: str):
 
             text = mounted = fetch(text, MountRwMode.RWMODE_RW, True)
         root = Path(text).expanduser()
-        if not text or not root.is_absolute() or not root.is_dir():
+        if not text or not root.is_absolute():
             raise OSError(f"invalid remote directory {text}")
         rwx = os.R_OK | os.W_OK | os.X_OK
+        if not mounted:
+            _ensure_local_remote_root(root, rwx)
+        if not root.is_dir():
+            raise OSError(f"invalid remote directory {text}")
         scope_root = root / version / scope_id
         for path in (scope_root.parent, scope_root):
             with suppress(OSError):  # trusted remote; FUSE may ignore chmod

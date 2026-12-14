@@ -75,26 +75,8 @@ class TestCudaGraphPrefill(unittest.TestCase):
         self.normal_model = model
 
     def _generate_prefill_capture_seq_lens(self) -> list:
-        """Generate prefill capture sequence lengths"""
-        seq_lens = [
-            1,
-            3,
-            6,
-            10,
-            30,
-            60,
-            100,
-            125,
-            128,
-            150,
-            278,
-            338,
-            466,
-            448,
-            512,
-            786,
-        ]
-        return seq_lens
+        """Capture the exact buckets replayed by test_batch_prefill (incl. 210->278 padding)."""
+        return [10, 30, 100, 150, 278, 338]
 
     def _calculate_padding_offset(
         self, input_lengths: torch.Tensor, cu_seqlens: torch.Tensor
@@ -105,21 +87,15 @@ class TestCudaGraphPrefill(unittest.TestCase):
         inputs_length:  [1,2,1,1], total_tokens = 5
         padding_offsets: [0,1,1,1,2]
         """
-        batch_size = input_lengths.size(0)
-        total_tokens = cu_seqlens[batch_size].item()
-        max_seq_len = input_lengths.max().item()
-
-        padding_offset = torch.zeros(total_tokens, dtype=torch.int32, device="cpu")
+        lengths = input_lengths.cpu().tolist()
+        max_seq_len = max(lengths)
+        padding_offset_list: List[int] = []
         cum_offset = 0
-        index = 0
-        for i in range(batch_size):
-            seq_len = input_lengths[i].item()
-            for _ in range(seq_len):
-                padding_offset[index] = cum_offset
-                index += 1
+        for seq_len in lengths:
+            padding_offset_list.extend([cum_offset] * seq_len)
             cum_offset += max_seq_len - seq_len
 
-        return padding_offset.cuda()
+        return torch.tensor(padding_offset_list, dtype=torch.int32, device="cuda")
 
     def build_inputs(
         self,
@@ -153,22 +129,23 @@ class TestCudaGraphPrefill(unittest.TestCase):
         total_tokens = int(total_tokens)  # Ensure total_tokens is int
         if use_max_padded_mode:
             # When using max_padded_mode, input_ids need to be generated in padded manner
-            input_ids = torch.ones(total_tokens, dtype=torch.int32, device="cuda")
+            input_ids_cpu = [1] * total_tokens
             current_pos = 0
             current_id = 1
             for i in range(batch_size):
                 # First 10*(i+1) positions of each batch contain meaningful data
                 actual_length = min(max_seq_len, 10 * (i + 1))
                 for j in range(actual_length):
-                    input_ids[current_pos + j] = (current_id % 10) + 10
+                    input_ids_cpu[current_pos + j] = (current_id % 10) + 10
                     current_id += 1
                 # Remaining positions stay as 1 (padding)
                 current_pos += max_seq_len
+            input_ids = torch.tensor(input_ids_cpu, dtype=torch.int32, device="cuda")
         else:
             # Otherwise use continuous incrementing method
-            input_ids = torch.zeros(total_tokens, dtype=torch.int32, device="cuda")
-            for i in range(total_tokens):
-                input_ids[i] = (i + 1) % 10 + 10
+            input_ids = (
+                torch.arange(1, total_tokens + 1, dtype=torch.int32, device="cuda") % 10
+            ) + 10
 
         inputs.input_ids = input_ids
         inputs.input_hiddens = torch.empty(0, dtype=torch.bfloat16, device="cuda")
@@ -184,19 +161,17 @@ class TestCudaGraphPrefill(unittest.TestCase):
         attention_inputs.dtype = get_typemeta(torch.zeros(1, dtype=torch.bfloat16))
         attention_inputs.is_s_padded = use_max_padded_mode
 
-        cu_len = batch_size + 1
-        cu_seqlens = torch.zeros(cu_len, dtype=torch.int32, device="cuda")
-
+        cu_seqlens_cpu = [0]
         total_seq_len = 0
         for i in range(batch_size):
-            cu_seqlens[i] = total_seq_len
             if use_max_padded_mode:
                 actual_length = min(max_seq_len, 10 * (i + 1))
                 total_seq_len += actual_length
             else:
                 total_seq_len += input_lengths_data[i]
+            cu_seqlens_cpu.append(total_seq_len)
 
-        cu_seqlens[batch_size] = total_seq_len
+        cu_seqlens = torch.tensor(cu_seqlens_cpu, dtype=torch.int32, device="cuda")
         attention_inputs.cu_seqlens_device = cu_seqlens
         attention_inputs.cu_kv_seqlens_device = cu_seqlens.clone()
         attention_inputs.context_total_kv_length = total_seq_len
@@ -217,34 +192,6 @@ class TestCudaGraphPrefill(unittest.TestCase):
         )
         outputs1 = self.normal_model.forward(inputs1)
         torch.cuda.synchronize()
-
-        inputs2 = self.build_inputs(
-            batch_size, max_seq_len, kernel_seq_size_per_block, True
-        )
-        outputs2 = self.normal_model.forward(inputs2)
-        torch.cuda.synchronize()
-
-        print(
-            f"outputs1.shape: {outputs1.hidden_states.shape}, outputs2.shape: {outputs2.hidden_states.shape}"
-        )
-
-        valid_outputs2 = []
-        for i in range(batch_size):
-            batch_start = i * max_seq_len
-            actual_length = min(max_seq_len, 10 * (i + 1))
-            valid_outputs2.append(
-                outputs2.hidden_states[batch_start : batch_start + actual_length]
-            )
-        valid_outputs2_tensor = torch.cat(valid_outputs2, dim=0)
-        print(f"valid_outputs2.shape: {valid_outputs2_tensor.shape}")
-        close_mask = torch.isclose(
-            outputs1.hidden_states, valid_outputs2_tensor, rtol=1e-2, atol=1e-2
-        )
-        padded_pass_ratio = close_mask.float().mean().item()
-        print(
-            f"padded vs non-padded pass ratio: {padded_pass_ratio*100:.2f}%", flush=True
-        )
-        print(f"trt padded mode success for batch: {batch_size}!!", flush=True)
 
         inputs3 = self.build_inputs(
             batch_size, max_seq_len, kernel_seq_size_per_block, False

@@ -10,13 +10,17 @@ SPDX-License-Identifier: Apache-2.0
 
 import hashlib
 import logging
+import sysconfig
 import threading
 from pathlib import Path
 
 import torch
 
 from rtp_llm.models_py.kernels.cuda.qsa.cub_topk import _CUDA_SOURCE, _TORCH_GIT
-from rtp_llm.utils.torch_extension_lock import locked_build_directory
+from rtp_llm.utils.torch_extension_lock import (
+    load_cached_extension,
+    locked_build_directory,
+)
 
 _MODULE = None
 _BUILD_FAILED = False
@@ -71,24 +75,27 @@ def _load_module(device):
                     "--expt-relaxed-constexpr",
                     "-gencode=arch=compute_120,code=sm_120",
                 ]
+                abi = f"{sysconfig.get_config_var('SOABI')}:{torch.version.cuda}"
                 identity = hashlib.sha256(
-                    (source + _TORCH_GIT + repr(flags)).encode()
+                    (source + _TORCH_GIT + abi + repr(flags)).encode()
                 ).hexdigest()[:16]
                 name = "qwen4_qsa_histogram_" + identity
                 with locked_build_directory(
                     _get_build_directory(name, verbose=False)
                 ) as build_directory:
-                    _MODULE = load_inline(
-                        name=name,
-                        cpp_sources="void qsa_radix_init(); void qsa_radix_topk(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, torch::Tensor fallback, bool finite_only);",
-                        cuda_sources=source,
-                        functions=["qsa_radix_init", "qsa_radix_topk"],
-                        extra_cflags=["-O2"],
-                        extra_cuda_cflags=flags,
-                        with_cuda=True,
-                        verbose=False,
-                        build_directory=str(build_directory),
-                    )
+                    _MODULE = load_cached_extension(name, build_directory)
+                    if _MODULE is None:
+                        _MODULE = load_inline(
+                            name=name,
+                            cpp_sources="void qsa_radix_init(); void qsa_radix_topk(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, torch::Tensor fallback, bool finite_only);",
+                            cuda_sources=source,
+                            functions=["qsa_radix_init", "qsa_radix_topk"],
+                            extra_cflags=["-O2"],
+                            extra_cuda_cflags=flags,
+                            with_cuda=True,
+                            verbose=False,
+                            build_directory=str(build_directory),
+                        )
                 _MODULE.qsa_radix_init()
                 _INITIALIZED_DEVICES.add(index)
                 logging.info("Qwen4 histogram TopK initialized source=%s", identity)

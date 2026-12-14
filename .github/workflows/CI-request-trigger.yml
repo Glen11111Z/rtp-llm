@@ -149,16 +149,23 @@ jobs:
             "${{ steps.review-gate.outputs.head_sha }}" \
             "${{ secrets.CI_SECRET }}" \
             "${{ github.repository }}" \
+            --pr-number "${{ steps.review-gate.outputs.pr_number }}" \
             --max-attempts 6 \
             --sleep-interval 20 \
             --output-file "$GITHUB_OUTPUT"; then
             echo "CI already completed or running, will not trigger duplicate CI"
           else
-            echo "CI not completed, will trigger new CI"
+            status=$?
+            if [ "$status" -ne 1 ]; then
+              exit "$status"
+            fi
+            echo "CI needs to be started"
           fi
 
       - name: Trigger CI
         if: steps.review-gate.outputs.qualified == 'true' && steps.pre-check.outputs.ci_action == 'trigger'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           echo "=== Task started at: $(date '+%Y-%m-%d %H:%M:%S') ==="
           echo "Using Commit ID: ${{ steps.review-gate.outputs.head_sha }}"
@@ -168,7 +175,8 @@ jobs:
             "${{ steps.review-gate.outputs.clone_url }}" \
             "${{ steps.review-gate.outputs.pr_number }}" \
             "${{ github.run_id }}" \
-            --repository "${{ github.repository }}"
+            --repository "${{ github.repository }}" \
+            ${{ github.event_name == 'pull_request' && '--verify-main-pr' || '' }}
           sleep 30
 
       - name: Add comment via REST API

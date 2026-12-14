@@ -20,7 +20,11 @@ class DeepSeekV41PDContractTest(contract.DeepSeekV41ContractTest):
     # Prefill owns request-level historical-cache accounting. Decode has its
     # own cache history and excludes the current request's P/D transfer.
     reuse_field = "prefill_total_reuse_len"
+    prefill_env = {}
     decode_env = {}
+
+    def _role_extra_env(self, role: str) -> dict:
+        return dict(self.decode_env) if role == "decode" else dict(self.prefill_env)
 
     def start_servers(self, role_suffix: str = ""):
         gpu_ids = list(get_gpu_ids())
@@ -28,6 +32,9 @@ class DeepSeekV41PDContractTest(contract.DeepSeekV41ContractTest):
         self.assertGreaterEqual(len(gpu_ids), 2 * role_size)
         prefill_port = MagaServerManager.get_free_port()
         decode_port = MagaServerManager.get_free_port()
+        self.gpu_ids = [int(gpu) for gpu in gpu_ids]
+        self.prefill_port = int(prefill_port)
+        self.decode_port = int(decode_port)
         route = ServiceRoute(
             service_id="v41_contract",
             use_local=True,
@@ -83,7 +90,7 @@ class DeepSeekV41PDContractTest(contract.DeepSeekV41ContractTest):
             manager = MagaServerManager(
                 env_args={
                     **common_env,
-                    **(self.decode_env if role == "decode" else {}),
+                    **self._role_extra_env(role),
                     "REMOTE_SERVER_PORT": peer,
                     "MODEL_SERVICE_CONFIG": route.model_dump_json(),
                 },

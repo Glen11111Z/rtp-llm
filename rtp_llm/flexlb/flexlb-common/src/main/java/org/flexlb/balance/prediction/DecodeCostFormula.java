@@ -49,4 +49,8 @@ public final class DecodeCostFormula {
         vars[4] = kvCapacity == 0L ? 0.0 : (double) kvUsed / kvCapacity;
         return formula.evaluateAsDouble(vars, null);
     }
+
+public static long resolveMaxRunningSize(long maxEngineRequests, long maxRunningStreamSize) {
+        return maxEngineRequests > 0L ? maxEngineRequests : Math.max(0L, maxRunningStreamSize);
+    }
 }

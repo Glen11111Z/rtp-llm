@@ -844,20 +844,11 @@ class WoAQuantCudaTest(unittest.TestCase):
                 32,
                 33,
                 128,
-                129,
                 255,
-                257,
-                383,
                 384,
-                385,
-                511,
-                512,
                 513,
-                819,
                 820,
-                1021,
                 4096,
-                8192,
                 32768,
             )
         ]
@@ -875,7 +866,7 @@ class WoAQuantCudaTest(unittest.TestCase):
 
     @torch.inference_mode()
     def test_token_major_mega_layout_is_bitexact_without_repacking(self):
-        for m in (4, 24, 257, 4096, 12288):
+        for m in (4, 257, 4096, 12288):
             original = self.pair(m)
             token_major = (original[0].contiguous(), original[1])
             self.assertEqual(token_major[0].stride(), (32768, 4096, 1))

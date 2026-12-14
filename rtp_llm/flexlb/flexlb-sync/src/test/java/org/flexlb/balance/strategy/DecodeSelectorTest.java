@@ -32,6 +32,8 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import org.flexlb.testfixture.BatchSchedulingFixture;
+
 
 /**
  * Checks Decode cost selection, logical engine identity and capture-conflict retry.
@@ -44,7 +46,8 @@ class DecodeSelectorTest {
     @BeforeEach
     void setUp() {
         configService = Mockito.mock(ConfigService.class);
-        Mockito.when(configService.loadBalanceConfig()).thenReturn(StrategyTestSupport.config());
+        Mockito.when(configService.loadBalanceConfig()).thenReturn(BatchSchedulingFixture.create());
+        configService.loadBalanceConfig().getRequestLifecycle().getRequest().setTimeoutMs(60_000L);
         decodeStatuses = new HashMap<>();
     }
 
@@ -311,31 +314,7 @@ class DecodeSelectorTest {
         Assertions.assertFalse(selected.contains("127.0.0.17"));
     }
 
-    @Test
-    void defaultCostUsesKvUsageRatioAcrossDifferentWorkerCapacities() {
-        var estimator =
-                configService
-                        .loadBalanceConfig()
-                        .getRouter()
-                        .getRoles()
-                        .getDecode()
-                        .getCostEstimator();
-        Assertions.assertEquals("kvcache_used_ratio", estimator.getExpression());
-        registerWorker("127.0.0.1", 1_000L, 500L);
-        registerWorker("127.0.0.2", 10_000L, 9_000L);
-
-        ServerStatus selected =
-                selectStatus(
-                        availableStrategy(decodeRegistry()),
-                        context(100L, 1_001L),
-                        RoleType.DECODE,
-                        null);
-
-        Assertions.assertEquals(
-                "127.0.0.2",
-                selected.getServerIp(),
-                "10% KV usage is cheaper than 50%, despite using more absolute tokens");
-    }
+    
 
     @Test
     void cacheCostIncludesExpectedLocalReservationsBeyondTheHardPromptReservation() {
@@ -408,15 +387,14 @@ class DecodeSelectorTest {
     void unnormalizedRunningSizeFormulaDoesNotRequireAnEngineRequestCap() {
         var decode = configService.loadBalanceConfig().getRouter().getRoles().getDecode();
         decode.getCostEstimator().setExpression("running_size");
-        Assertions.assertNull(decode.getAvailability().getMaxEngineRequests());
+        decode.getAvailability().setMaxEngineRequests(-1L);
         registerWorker("127.0.0.1", 10_000L, 10_000L);
         registerWorker("127.0.0.2", 10_000L, 10_000L);
         EndpointRegistry registry = decodeRegistry();
         reserveQueued(decodeEndpoint(registry, "127.0.0.1:8080"), 91L, 0L, 0L, 50);
 
-        ServerStatus selected =
-                selectStatus(
-                        availableStrategy(registry), context(100L, 1_001L), RoleType.DECODE, null);
+        ServerStatus selected = selectStatus(availableStrategy(registry), context(100L, 1_001L),
+                RoleType.DECODE, null);
 
         Assertions.assertEquals("127.0.0.2", selected.getServerIp());
     }
@@ -482,36 +460,7 @@ class DecodeSelectorTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void availabilityUsesDispatchForDirectAndAllReservationsForQueue(boolean direct) {
-        configureCost("running_size / max_running_size");
-        if (direct) {
-            configService.loadBalanceConfig().setScheduler(SchedulerConfig.direct());
-        }
-        configService
-                .loadBalanceConfig()
-                .getRouter()
-                .getRoles()
-                .getDecode()
-                .getAvailability()
-                .setMaxEngineRequests(1L);
-        registerWorker("127.0.0.1", 10_000L, 10_000L);
-        registerWorker("127.0.0.2", 10_000L, 10_000L);
-        EndpointRegistry registry = decodeRegistry();
-        reservePinned(decodeEndpoint(registry, "127.0.0.1:8080"), 91L, 0L, 0L, 50);
-        reserveQueued(decodeEndpoint(registry, "127.0.0.2:8080"), 92L, 0L, 0L, 50);
-        reserveQueued(decodeEndpoint(registry, "127.0.0.2:8080"), 93L, 0L, 0L, 50);
-
-        ServerStatus selected =
-                selectStatus(
-                        availableStrategy(registry), context(100L, 1_001L), RoleType.DECODE, null);
-
-        Assertions.assertEquals(
-                direct ? "127.0.0.2" : "127.0.0.1",
-                selected.getServerIp(),
-                "DIRECT can use dispatch capacity; QUEUE sees both workers full and selects a blocked placement candidate");
-    }
+    
 
     @ParameterizedTest
     @ValueSource(strings = {"kvcache_used_ratio", "running_size"})
@@ -767,17 +716,12 @@ class DecodeSelectorTest {
     }
 
     @ParameterizedTest
-    @ValueSource(longs = {-1L, 0L, 101L})
+    @ValueSource(longs = {-2L, 0L, 101L})
     void invalidKvPercentageFailsBeforeWorkerSelection(long percent) {
-        configService
-                .loadBalanceConfig()
-                .getRouter()
-                .getRoles()
-                .getDecode()
-                .getAvailability()
-                .setMaxKvUsagePercent(percent);
-        Assertions.assertThrows(
-                IllegalArgumentException.class, () -> DecodeBinding.capture(context(1L, 992L)));
+        configService.loadBalanceConfig().getRouter().getRoles().getDecode()
+                .getAvailability().setMaxKvUsagePercent(percent);
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> DecodeBinding.capture(context(1L, 992L)));
     }
 
     private WorkerStatus registerWorker(String ip, long totalKv, long availableKv) {
@@ -826,16 +770,10 @@ class DecodeSelectorTest {
     }
 
     private void configureQueue(QueuePolicy policy) {
-        QueueOrderingConfig ordering =
-                policy == QueuePolicy.FIFO
-                        ? new QueueOrderingConfig()
-                        : QueueOrderingConfig.priority();
-        if (policy == QueuePolicy.PRIORITY) {
-            ordering.setPreemption(null);
-        }
-        if (policy == QueuePolicy.PREEMPTIVE) {
-            ordering.setPreemption(preemption());
-        }
+        QueueOrderingConfig ordering = policy == QueuePolicy.FIFO
+                ? QueueOrderingConfig.fifo() : QueueOrderingConfig.priority();
+        if (policy == QueuePolicy.PRIORITY) { ordering.setPreemption(null); }
+        if (policy == QueuePolicy.PREEMPTIVE) { ordering.setPreemption(preemption()); }
         configService.loadBalanceConfig().queueScheduler().setOrdering(ordering);
     }
 
@@ -902,5 +840,207 @@ class DecodeSelectorTest {
         FIFO,
         PRIORITY,
         PREEMPTIVE
+    }
+
+@Test
+    void runningOnlyDispatchAcceptsDemandBeyondWorkerKvBudget() {
+        var availability = configService.loadBalanceConfig().getRouter().getRoles().getDecode().getAvailability();
+        availability.setMaxEngineRequests(-1L);
+        availability.setMaxKvUsagePercent(-1L);
+        availability.setMaxRunningStreamSize(1L);
+        registerWorker("127.0.0.1", 512L, 0L);
+        EndpointRegistry registry = decodeRegistry();
+        try {
+            var selector = availableStrategy(registry);
+            var request = DecodeBinding.capture(context(1024L, 992L));
+            var placement = selector.select(request, null);
+            Assertions.assertEquals(PlacementResult.Status.SUCCESS, placement.status());
+            placement.value().close();
+
+            var attempt = selector.tryDispatch(request, null, false);
+            Assertions.assertTrue(attempt.accepted());
+            var grant = attempt.value();
+            Assertions.assertTrue(grant.permit().release());
+            Assertions.assertTrue(grant.endpoint().release(grant.reservation(),
+                    DecodeEndpoint.ReleaseReason.LOCAL_ROLLBACK).released());
+        } finally {
+            registry.close();
+        }
+    }
+
+@ParameterizedTest
+    @CsvSource({"-1,64,64", "64,-1,64", "32,64,32"})
+    void normalizedLoadPrefersLessLoadedWorkerForSelectionAndDispatch(
+            long maxEngineRequests, long maxRunningStreamSize, long expectedDenominator) {
+        configureCost("1.0 * running_size / max_running_size ");
+        var availability = configService.loadBalanceConfig().getRouter().getRoles().getDecode().getAvailability();
+        availability.setMaxEngineRequests(maxEngineRequests);
+        availability.setMaxKvUsagePercent(-1L);
+        availability.setMaxRunningStreamSize(maxRunningStreamSize);
+        registerWorker("127.0.0.1", 512L, 512L);
+        registerWorker("127.0.0.2", 512L, 512L);
+        var registry = decodeRegistry();
+        try {
+            reservePinned(decodeEndpoint(registry, "127.0.0.1:8080"), 50L, 0L, 0L, 50);
+            var request = DecodeBinding.capture(context(100L, 51L));
+            Assertions.assertEquals(expectedDenominator, request.capacity().costMaxRunningSize());
+            var selector = availableStrategy(registry);
+            var placement = selector.select(request, null);
+            Assertions.assertEquals(PlacementResult.Status.SUCCESS, placement.status());
+            try (var selected = placement.value()) {
+                Assertions.assertEquals("127.0.0.2", selected.serverStatus().getServerIp());
+            }
+            var attempt = selector.tryDispatch(request, null, false);
+            Assertions.assertTrue(attempt.accepted());
+            var grant = attempt.value();
+            Assertions.assertEquals("127.0.0.2", grant.status().getServerIp());
+            grant.permit().release();
+            grant.endpoint().release(grant.reservation(), DecodeEndpoint.ReleaseReason.LOCAL_ROLLBACK);
+        } finally {
+            registry.close();
+        }
+    }
+
+@ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void availabilityPrefersDispatchCapacityEvenWhenQueuedCostIsHigher(boolean direct) {
+        configureCost("running_size / max_running_size");
+        if (direct) {
+            configService.loadBalanceConfig().setScheduler(SchedulerConfig.direct());
+        }
+        configService.loadBalanceConfig().getRouter().getRoles().getDecode()
+                .getAvailability().setMaxEngineRequests(1L);
+        registerWorker("127.0.0.1", 10_000L, 10_000L);
+        registerWorker("127.0.0.2", 10_000L, 10_000L);
+        EndpointRegistry registry = decodeRegistry();
+        reservePinned(decodeEndpoint(registry, "127.0.0.1:8080"), 91L, 0L, 0L, 50);
+        reserveQueued(decodeEndpoint(registry, "127.0.0.2:8080"), 92L, 0L, 0L, 50);
+        reserveQueued(decodeEndpoint(registry, "127.0.0.2:8080"), 93L, 0L, 0L, 50);
+
+        ServerStatus selected = selectStatus(availableStrategy(registry), context(100L, 1_001L),
+                RoleType.DECODE, null);
+
+        Assertions.assertEquals("127.0.0.2", selected.getServerIp());
+    }
+
+@Test
+    void kvCostUsesUsageRatioAcrossDifferentWorkerCapacities() {
+        var estimator = configService.loadBalanceConfig().getRouter().getRoles().getDecode().getCostEstimator();
+        Assertions.assertEquals("kvcache_used_ratio", estimator.getExpression());
+        registerWorker("127.0.0.1", 1_000L, 500L);
+        registerWorker("127.0.0.2", 10_000L, 9_000L);
+
+        ServerStatus selected = selectStatus(availableStrategy(decodeRegistry()), context(100L, 1_001L),
+                RoleType.DECODE, null);
+
+        Assertions.assertEquals("127.0.0.2", selected.getServerIp(),
+                "10% KV usage is cheaper than 50%, despite using more absolute tokens");
+    }
+
+@Test
+    void lowPriorityPermitHandoffWakesPreemptionWhileFleetRemainsFull() {
+        configureCost("running_size");
+        configService.loadBalanceConfig().getRouter().getRoles().getDecode()
+                .getAvailability().setMaxEngineRequests(1L);
+        registerWorker("127.0.0.1", 10_000, 10_000);
+        EndpointRegistry registry = decodeRegistry();
+        try {
+            var selector = availableStrategy(registry);
+            var low = context(100, 31L);
+            low.getRequest().setPriority(20);
+            var granted = selector.tryDispatch(DecodeBinding.capture(low), null, false).value();
+
+            var high = context(100, 32L);
+            high.getRequest().setPriority(90);
+            var ordinary = selector.tryDispatch(DecodeBinding.capture(high), null, false).boundary().availability();
+            var preemptive = selector.tryDispatch(DecodeBinding.capture(high), null, true).boundary().availability();
+            var equal = selector.tryDispatch(DecodeBinding.capture(low), null, true).boundary().availability();
+            Runnable wake = Mockito.mock(Runnable.class);
+            preemptive.addListener(wake);
+            Assertions.assertFalse(preemptive.isAvailable());
+
+            Assertions.assertEquals(DecodeEndpoint.EngineDispatchPermitTransferStatus.TRANSFERRED, granted.permit().dispatch());
+            granted.endpoint().signalEngineOwnerAvailable(low.getPriority());
+            Assertions.assertFalse(equal.isAvailable(), "equal priority cannot evict this owner");
+            Assertions.assertFalse(ordinary.isAvailable(), "no slot was released by handoff");
+            Assertions.assertTrue(preemptive.isAvailable(), "the busy worker now has an engine-owned victim");
+            Mockito.verify(wake).run();
+            preemptive.removeListener(wake);
+        } finally {
+            registry.close();
+        }
+    }
+
+@Test
+    void lateDispatchWaitsForCompatibleGroupAndRemembersAnEdgeBeforeSubscription() {
+        configureCost("running_size");
+        configService.loadBalanceConfig().getRouter().getRoles().getDecode()
+                .getAvailability().setMaxEngineRequests(1L);
+        WorkerStatus target = createWorkerStatus("127.0.0.1", "target");
+        WorkerStatus other = createWorkerStatus("127.0.0.2", "other");
+        setKv(target, 10_000, 10_000);
+        setKv(other, 10_000, 10_000);
+        EndpointRegistry registry = createDecodeRegistry(Map.of(target.getIpPort(), target, other.getIpPort(), other));
+        try {
+            DecodeSelector selector = availableStrategy(registry);
+            var occupied = selector.tryDispatch(DecodeBinding.capture(context(100, 10L)), "target", false).value();
+            var unrelated = selector.tryDispatch(DecodeBinding.capture(context(100, 20L)), "other", false).value();
+            var blocked = selector.tryDispatch(DecodeBinding.capture(context(100, 30L)), "target", false);
+            Assertions.assertTrue(blocked.boundary().unavailable());
+            var edge = blocked.boundary().availability();
+            Runnable listener = Mockito.mock(Runnable.class);
+            edge.addListener(listener);
+            unrelated.permit().release();
+            unrelated.endpoint().release(unrelated.reservation(), DecodeEndpoint.ReleaseReason.LOCAL_ROLLBACK);
+            Assertions.assertFalse(edge.isAvailable());
+            Mockito.verifyNoInteractions(listener);
+            var beforeRelease = selector.tryDispatch(DecodeBinding.capture(context(100, 31L)), "target", false)
+                    .boundary().availability();
+            occupied.permit().release();
+            occupied.endpoint().release(occupied.reservation(), DecodeEndpoint.ReleaseReason.LOCAL_ROLLBACK);
+            Mockito.verify(listener, Mockito.atLeastOnce()).run();
+            edge.removeListener(listener);
+            beforeRelease.addListener(listener);
+            Assertions.assertTrue(beforeRelease.isAvailable(), "release between search and listener install must wake retry");
+            beforeRelease.removeListener(listener);
+        } finally {
+            registry.close();
+        }
+    }
+
+@ParameterizedTest
+    @ValueSource(longs = {1, 64})
+    void lateDispatchReranksWhenTheSelectedWorkerVersionChanges(long limit) {
+        configureCost("running_size");
+        configService.loadBalanceConfig().getRouter().getRoles().getDecode()
+                .getAvailability().setMaxEngineRequests(limit);
+        registerWorker("127.0.0.1", 10_000, 10_000);
+        registerWorker("127.0.0.2", 10_000, 10_000);
+        EndpointRegistry registry = decodeRegistry();
+        try {
+            WorkerDirectory actual = new WorkerDirectory(registry);
+            List<DecodeEndpoint.DecodeRoutingView> stale = actual.decodeRoutingSnapshot(null);
+            var first = decodeEndpoint(registry, "127.0.0.1:8080");
+            reservePinned(first, 123L, 100, 100, 50);
+            WorkerDirectory racing = Mockito.mock(WorkerDirectory.class);
+            Mockito.when(racing.decodeRoutingSnapshot(null)).thenReturn(stale).thenAnswer(call -> actual.decodeRoutingSnapshot(null));
+            Mockito.when(racing.observeDecodeCapacity(null, 0)).thenReturn(actual.observeDecodeCapacity(null, 0));
+            Mockito.when(racing.captureDecodeGeneration(Mockito.any()))
+                    .thenAnswer(invocation -> actual.captureDecodeGeneration(invocation.getArgument(0)));
+            DecodeBinding request = DecodeBinding.capture(context(100, 456L));
+            var result = new DecodeSelector(racing).tryDispatch(request, null, false);
+            Assertions.assertTrue(result.accepted());
+            Mockito.verify(racing, Mockito.times(2)).decodeRoutingSnapshot(null);
+            var granted = result.value();
+            Assertions.assertEquals("127.0.0.2", granted.status().getServerIp());
+            Assertions.assertNull(first.reservationHandle(request.requestId()));
+            Assertions.assertEquals(1, granted.endpoint().routingView().engineCapacityUsed());
+            Assertions.assertTrue(granted.permit().release());
+            Assertions.assertTrue(granted.endpoint().release(granted.reservation(),
+                    DecodeEndpoint.ReleaseReason.LOCAL_ROLLBACK).released());
+            Assertions.assertEquals(0, granted.endpoint().routingView().engineCapacityUsed());
+        } finally {
+            registry.close();
+        }
     }
 }

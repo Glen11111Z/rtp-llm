@@ -1,3 +1,5 @@
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test")
+
 py_test_deps = [
     "//rtp_llm/models_py/standalone:py_standalone_testlib",
 ]
@@ -20,69 +22,53 @@ py_library(
     }),
 )
 
-py_test(
+models_py_merged_test(
+    name = "cuda_cp_impl_l20_test",
+    srcs = [
+        "test_cp_utils.py",
+        "test_allgather_cp_impl.py",
+        "test_fused_allgather_cp_impl.py",
+        "test_alltoall_cp_impl.py",
+        "test_allgather_overlap_impl.py",
+    ],
+    gpu = "L20_CU13",
+    testlib = "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    deps = [":cp_test_utils"] + select({
+        "@//:using_cuda13_x86": flashinfer_deps_with_cubin,
+        "@//:using_cuda12_9_x86": flashinfer_deps_with_cubin,
+        "@//:cuda_pre_12_9": flashinfer_deps,
+        "//conditions:default": [],
+    }),
+)
+
+test_suite(
     name = "test_cp_utils",
-    srcs = ["test_cp_utils.py"],
-    deps = py_test_deps + select({
-        "@//:using_cuda13_x86": flashinfer_deps_with_cubin,
-        "@//:using_cuda12_9_x86": flashinfer_deps_with_cubin,
-        "@//:cuda_pre_12_9": flashinfer_deps,
-        "//conditions:default": [],
-    }),
-    tags = ["L20_CU13"],
-    exec_properties = {"gpu": "L20_CU13"},
+    tests = [":cuda_cp_impl_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
-py_test(
+test_suite(
     name = "test_allgather_cp_impl",
-    srcs = ["test_allgather_cp_impl.py"],
-    deps = py_test_deps + [":cp_test_utils"] + select({
-        "@//:using_cuda13_x86": flashinfer_deps_with_cubin,
-        "@//:using_cuda12_9_x86": flashinfer_deps_with_cubin,
-        "@//:cuda_pre_12_9": flashinfer_deps,
-        "//conditions:default": [],
-    }),
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
+    tests = [":cuda_cp_impl_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
-py_test(
+test_suite(
     name = "test_fused_allgather_cp_impl",
-    srcs = ["test_fused_allgather_cp_impl.py"],
-    deps = py_test_deps + [":cp_test_utils"] + select({
-        "@//:using_cuda13_x86": flashinfer_deps_with_cubin,
-        "@//:using_cuda12_9_x86": flashinfer_deps_with_cubin,
-        "@//:cuda_pre_12_9": flashinfer_deps,
-        "//conditions:default": [],
-    }),
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
+    tests = [":cuda_cp_impl_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
-py_test(
+test_suite(
     name = "test_alltoall_cp_impl",
-    srcs = ["test_alltoall_cp_impl.py"],
-    deps = py_test_deps + [":cp_test_utils"] + select({
-        "@//:using_cuda13_x86": flashinfer_deps_with_cubin,
-        "@//:using_cuda12_9_x86": flashinfer_deps_with_cubin,
-        "@//:cuda_pre_12_9": flashinfer_deps,
-        "//conditions:default": [],
-    }),
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
+    tests = [":cuda_cp_impl_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
-py_test(
+test_suite(
     name = "test_allgather_overlap_impl",
-    srcs = ["test_allgather_overlap_impl.py"],
-    deps = py_test_deps + [":cp_test_utils"] + select({
-        "@//:using_cuda13_x86": flashinfer_deps_with_cubin,
-        "@//:using_cuda12_9_x86": flashinfer_deps_with_cubin,
-        "@//:cuda_pre_12_9": flashinfer_deps,
-        "//conditions:default": [],
-    }),
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
+    tests = [":cuda_cp_impl_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
 py_test(

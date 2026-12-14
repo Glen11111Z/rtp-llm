@@ -55,7 +55,7 @@ def fp8_attention_projections():
         fused_qkv_a_proj=linear(),
         q_b_proj=linear(),
         o_proj=linear(),
-        indexer=SimpleNamespace(wk=linear(), wq_b=linear()),
+        indexer=SimpleNamespace(wk=linear(), wq_b=linear(), packed_index_weight=None),
     )
 
 
@@ -189,10 +189,12 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
         fmha = {"default": object(), "indexer_kv": object()}
         first_output = None
         for step, token_ids in enumerate(([0, 1], [2])):
+            progress = []
             inputs = SimpleNamespace(
                 input_ids=torch.tensor(token_ids),
                 capture_hidden_states=True,
                 expert_token_counts=None,
+                prefill_layer_progress=progress.append,
             )
             embedded = model.embed_tokens(inputs.input_ids)
             final = (embedded + 6) / 2
@@ -201,6 +203,7 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
                 return_value=False,
             ):
                 output = model(inputs, fmha)
+            self.assertEqual(progress, [-1, 0, 1])
             expected_capture = torch.cat([embedded + 6, embedded + 2, final], dim=-1)
             torch.testing.assert_close(output.hidden_states, final)
             torch.testing.assert_close(output.captured_hidden_states, expected_capture)
@@ -216,6 +219,27 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
         torch.testing.assert_close(first_output.hidden_states, first_final)
         torch.testing.assert_close(first_output.captured_hidden_states, first_capture)
 
+    def test_expert_counts_and_prefill_progress_reach_each_layer(self):
+        model = self.make_capture_model([])
+        counts = torch.zeros(2, 4, dtype=torch.int32)
+        progress = []
+        inputs = SimpleNamespace(
+            input_ids=torch.tensor([0]),
+            capture_hidden_states=False,
+            expert_token_counts=counts,
+            prefill_layer_progress=progress.append,
+        )
+        with patch("rtp_llm.models_py.model_desc.glm5.should_enable_glm5_cmp") as cmp:
+            model(inputs, {"default": object(), "indexer_kv": object()})
+        cmp.assert_not_called()
+        self.assertEqual(progress, [-1, 0, 1])
+        for index, layer in enumerate(model.layers):
+            call = layer.calls[-1]
+            self.assertFalse(call["enable_cmp"])
+            self.assertEqual(
+                call["expert_load"].expert_token_counts.data_ptr(), counts[index].data_ptr()
+            )
+
     def test_capture_disabled_or_unconfigured_returns_only_final_hidden(self):
         for layer_ids, requested in (([1, 0], False), ([], True)):
             with self.subTest(layer_ids=layer_ids, requested=requested):
@@ -224,6 +248,7 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
                     input_ids=torch.tensor([0, 1]),
                     capture_hidden_states=requested,
                     expert_token_counts=None,
+                    prefill_layer_progress=None,
                 )
                 with patch(
                     "rtp_llm.models_py.model_desc.glm5.should_enable_glm5_cmp",
@@ -381,6 +406,7 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
                 )
                 parallel = SimpleNamespace(
                     role_type=RoleType.DECODE,
+                    get_attn_tp_size=lambda: 1,
                     get_ffn_tp_size=lambda: 1,
                     ep_size=2,
                 )
@@ -465,12 +491,14 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
         parallel = SimpleNamespace(
             role_type=RoleType.PREFILL if cp_prefill else RoleType.DECODE,
             prefill_cp_config=SimpleNamespace(is_enabled=lambda: cp_prefill),
+            get_attn_tp_size=lambda: 1,
             get_ffn_tp_size=lambda: ffn_tp_size,
             ep_size=2,
         )
         executor = MegaMoeExecutor.__new__(MegaMoeExecutor)
         nn.Module.__init__(executor)
         executor.cfg = SimpleNamespace(mega_moe_policy=MegaMoeExecutionPolicy())
+        executor.activation = "swiglu"
         executor._is_decode_role = not cp_prefill
         executor._mega_buf = SimpleNamespace(num_max_tokens_per_rank=8)
         executor.forward = Mock(return_value=torch.full((3, 4), 2.0))
@@ -520,7 +548,7 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
             "rtp_llm.models_py.model_desc.glm5.fixed_m_linear", return_value=logits
         ) as linear:
             ids, weights = layer._route(hidden)
-        linear.assert_called_once_with(layer.gate, hidden, 8192)
+        linear.assert_called_once_with(layer.gate, hidden, 8192, fuse_pad=True)
         self.assertEqual(ids.dtype, torch.int64)
         self.assertEqual(weights.dtype, torch.float32)
         topk_args = layer.group_topk.call_args.kwargs
@@ -589,8 +617,20 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
         layer.fused_moe.fused_experts.forward_prepacked.assert_called_once()
         layer.fused_moe.fused_experts.forward.assert_not_called()
 
+        order = []
+        layer.set_before_routed_moe_hook(lambda: order.append("quiesce"))
+        layer.fused_moe.fused_experts.forward_prepacked.side_effect = (
+            lambda hidden: order.append("moe") or torch.full_like(hidden, 2.0)
+        )
+        layer.forward_prepacked(
+            torch.zeros(3, 4), torch.zeros(3, 8), torch.ones(3, 8)
+        )
+        self.assertEqual(order, ["quiesce", "moe"])
+
     def test_graph_clone_preserves_common_routing_and_collective_state(self):
         layer = self.make_moe_layer(ffn_tp_size=2)
+        quiesce_hook = lambda: None
+        layer.set_before_routed_moe_hook(quiesce_hook)
         backend = self.make_moe_layer().fused_moe
         with patch.object(
             layer.fused_moe, "clone_for_cuda_graph", return_value=backend
@@ -603,6 +643,7 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
         self.assertEqual(clone.layer_idx, 7)
         self.assertTrue(clone.use_ep_shared_allreduce)
         self.assertFalse(clone.use_unified_tp_allreduce)
+        self.assertIs(clone._before_routed_moe_hook, quiesce_hook)
 
     def test_specialized_models_delegate_main_fmha_with_valid_super_dispatch(self):
         sentinel = object()
@@ -834,6 +875,55 @@ class Glm5CmpCallContractTest(unittest.TestCase):
                 object(),
             )
             self.assertEqual(reason is None, rows == 8)
+
+
+    def test_cmp_enables_with_offload_plans_without_default_layer_cache(self):
+        plan = SimpleNamespace(storage_index=0, begin=True, drain=True)
+        writer = SimpleNamespace()
+        self.cmp.self_attn.offload_plan = plan
+        self.cmp.self_attn.offload_writer = writer
+
+        def get_layer_cache(layer_idx, tag):
+            if tag == "default":
+                raise RuntimeError("offloaded default group has no LayerKVCache")
+            return SimpleNamespace(kv_cache_base=torch.empty(2, 64, 1, 132, dtype=torch.uint8))
+
+        offload_kv = SimpleNamespace(get_layer_cache=get_layer_cache)
+        offload_plans = {(0, "default"): plan}
+        for reuse_topk in (False, True):
+            with self.subTest(reuse_topk=reuse_topk):
+                self.cmp.ops = None
+                with (
+                    patch(
+                        "rtp_llm.models_py.modules.hybrid.glm5_cmp._load_ops"
+                    ) as load_ops,
+                    patch.object(self.cmp, "_initialize_for_cmp") as initialize,
+                ):
+                    selected = should_enable_glm5_cmp(
+                        [SimpleNamespace(cmp=self.cmp)],
+                        1,
+                        torch.empty(2, 6144, dtype=torch.bfloat16),
+                        self.inputs(2),
+                        offload_kv,
+                        force_reuse_topk_indices=reuse_topk,
+                        offload_plans=offload_plans,
+                    )
+                self.assertTrue(selected)
+                load_ops.assert_called_once()
+                initialize.assert_called_once_with(load_ops.return_value)
+
+        # Missing offload_writer disables CMP cleanly.
+        self.cmp.self_attn.offload_writer = None
+        self.assertFalse(
+            should_enable_glm5_cmp(
+                [SimpleNamespace(cmp=self.cmp)],
+                1,
+                torch.empty(2, 6144, dtype=torch.bfloat16),
+                self.inputs(2),
+                offload_kv,
+                offload_plans=offload_plans,
+            )
+        )
 
 
 if __name__ == "__main__":

@@ -60,3 +60,11 @@ py_test(
     ],
     visibility = ["//visibility:public"],
 )
+
+py_test(
+    name = "sglang_jit_test",
+    size = "small",
+    srcs = ["sglang_jit_test.py"],
+    data = ["//rtp_llm/models_py:ppu_sources"],
+    env = {"GPU_COUNT": "0"},
+)

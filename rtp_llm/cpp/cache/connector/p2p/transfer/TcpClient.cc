@@ -12,7 +12,15 @@ TcpClient::~TcpClient() {
     stop();
 }
 
-bool TcpClient::init(int io_thread_count, std::chrono::milliseconds idle_ttl, std::uint64_t sweep_every_n_calls) {
+bool TcpClient::init(int                       io_thread_count,
+                     int                       queue_limit,
+                     std::chrono::milliseconds idle_ttl,
+                     std::uint64_t             sweep_every_n_calls) {
+    if (queue_limit <= 0) {
+        RTP_LLM_LOG_ERROR("invalid cache_store_tcp_client_queue_limit: %d", queue_limit);
+        return false;
+    }
+    queue_limit_              = queue_limit;
     channel_idle_ttl_         = idle_ttl;
     sweep_every_n_calls_      = sweep_every_n_calls;
     get_channel_call_counter_ = 0;
@@ -129,7 +137,7 @@ std::shared_ptr<arpc::RPCChannelBase> TcpClient::openChannel(const std::string& 
     }
 
     return std::shared_ptr<arpc::RPCChannelBase>(
-        dynamic_cast<arpc::RPCChannelBase*>(rpc_channel_manager_->OpenChannel(spec, false, 1000ul)));
+        dynamic_cast<arpc::RPCChannelBase*>(rpc_channel_manager_->OpenChannel(spec, false, queue_limit_)));
 }
 
 }  // namespace transfer

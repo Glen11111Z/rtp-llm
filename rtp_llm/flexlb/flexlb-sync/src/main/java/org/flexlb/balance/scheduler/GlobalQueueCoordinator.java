@@ -9,6 +9,7 @@ import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.loadbalance.Response;
 import org.flexlb.dao.loadbalance.StrategyErrorType;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
+import org.flexlb.telemetry.FlexlbTrace;
 import org.flexlb.util.Logger;
 import org.flexlb.util.PriorityNormalizer;
 
@@ -29,6 +30,22 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.ScheduledExecutorService;
+
+import java.util.concurrent.ConcurrentHashMap;
+
+import java.util.ArrayList;
+
+import org.flexlb.dao.route.RoleType;
+
+import org.flexlb.config.RoutingConfig.QueuedRequestPolicy;
+
+import org.flexlb.config.RoutingConfig.HotspotReleaseConfig;
+
+import org.flexlb.config.PrefillQueueSheddingConfig;
+
+import org.flexlb.balance.endpoint.PrefillEndpoint;
+
 
 /**
  * Orders placement attempts by FIFO or priority and assigns bounded parallel planning slots.
@@ -38,6 +55,7 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 final class GlobalQueueCoordinator implements AutoCloseable {
     private static final int MIN_PLANNER_THREADS = 1;
+    private static final int INITIAL_PLANNER_WINDOW = 8;
 
     private final DefaultRouter router;
     private final BatchSchedulerReporter reporter;
@@ -56,14 +74,18 @@ final class GlobalQueueCoordinator implements AutoCloseable {
     private final PlacementWaitQueue waitingRequests;
 
     /** Retained until response completion so withdrawal reuses the original FIFO identity. */
-    private final Map<CompletableFuture<Response>, GlobalQueueEntry> registered =
-            new IdentityHashMap<>();
+    private final Map<CompletableFuture<Response>, GlobalQueueEntry> registered = new ConcurrentHashMap<>();
 
     // Protected by lock. A slot stays occupied until its result has been handled,
     // including when the request is cancelled while planning.
     private final Set<GlobalQueueEntry> inFlight =
             Collections.newSetFromMap(new IdentityHashMap<>());
     private final ArrayDeque<Plan> completedPlans = new ArrayDeque<>();
+    // Decision-thread adaptive concurrency window: halves on AdmissionVersion REPLAN
+    // conflicts and recovers additively (or doubles during slow-start) up to plannerCount.
+    private int activePlannerLimit;
+    private int conflictFreeCommits;
+    private boolean conflictObserved;
 
     /** Published by the decision thread; timeout readers never acquire the queue lock. */
     private volatile Map<String, Object> waitDiagnostics = Map.of("cause", "waiting for placement");
@@ -80,45 +102,61 @@ final class GlobalQueueCoordinator implements AutoCloseable {
             EvictionManager evictionManager,
             RequestRegistry lifecycle,
             PlacementAvailability availability) {
-        ConfigService checkedConfig = Objects.requireNonNull(configService, "configService");
+        ConfigService checkedConfig = Objects.requireNonNull(
+                configService, "configService");
         this.configService = checkedConfig;
         this.router = Objects.requireNonNull(router, "router");
         this.reporter = Objects.requireNonNull(reporter, "reporter");
-        this.evictionManager = Objects.requireNonNull(evictionManager, "evictionManager");
+        this.evictionManager = Objects.requireNonNull(
+                evictionManager, "evictionManager");
         this.lifecycle = Objects.requireNonNull(lifecycle, "lifecycle");
         this.availability = Objects.requireNonNull(availability, "availability");
         this.priorityOrdering = resolvePriorityOrdering(checkedConfig);
+        PrefillQueueSheddingConfig sheddingConfig = checkedConfig.loadBalanceConfig()
+                .queueScheduler().activePrefillQueueShedding();
+        this.shedding = sheddingConfig == null ? null : new PrefillSheddingMonitor(
+                sheddingConfig, router, priorityOrdering, this::evictPoolVictim);
         this.orderedQueue = new OrderedRequestQueue(priorityOrdering);
         this.waitingRequests = new PlacementWaitQueue(priorityOrdering, availability);
-        this.scanBudgetMultiplier =
-                checkedConfig.loadBalanceConfig().queueScheduler().getScanBudgetMultiplier();
+        this.scanBudgetMultiplier = checkedConfig.loadBalanceConfig().queueScheduler().getScanBudgetMultiplier();
 
         AtomicInteger plannerId = new AtomicInteger();
-        ThreadFactory plannerFactory =
-                task -> {
-                    Thread thread =
-                            new Thread(
-                                    task, "flexlb-global-planner-" + plannerId.incrementAndGet());
-                    thread.setDaemon(true);
-                    return thread;
-                };
-        this.plannerCount =
-                Math.max(
-                        MIN_PLANNER_THREADS,
-                        checkedConfig
-                                .loadBalanceConfig()
-                                .getInternalRuntime()
-                                .getQueuePlannerThreads());
+        ThreadFactory plannerFactory = task -> {
+            Thread thread = new Thread(task,
+                    "flexlb-global-planner-" + plannerId.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        };
+        this.plannerCount = Math.max(MIN_PLANNER_THREADS,
+                checkedConfig.loadBalanceConfig().getInternalRuntime()
+                        .getQueuePlannerThreads());
+        this.activePlannerLimit = Math.min(this.plannerCount, INITIAL_PLANNER_WINDOW);
         this.planners = Executors.newFixedThreadPool(this.plannerCount, plannerFactory);
-        this.decisionThread = new Thread(this::runDecisionLoop, "flexlb-global-decision");
+        this.decisionThread = new Thread(this::runDecisionLoop,
+                "flexlb-global-decision");
         this.decisionThread.setDaemon(true);
-        this.decisionThread.setUncaughtExceptionHandler(
-                (thread, failure) -> {
-                    Logger.error("Global queue decision thread failed", failure);
-                    close();
-                });
+        this.decisionThread.setUncaughtExceptionHandler((thread, failure) -> {
+            Logger.error("Global queue decision thread failed", failure);
+            close();
+        });
         availability.addListener(availabilityListener);
         lifecycle.attachGlobalQueue(this);
+        if (shedding != null) { shedding.start(); }
+        var startup = checkedConfig.loadBalanceConfig();
+        HotspotReleaseConfig release = startup.getRouter().getRoles().getPrefill().getHotspotRelease();
+        queuedMigration = release != null && release.isEnabled() && release.getQueuedRequestPolicy() != QueuedRequestPolicy.DISABLED
+                ? Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon()
+                        .name("flexlb-queued-hotspot-migration").factory()) : null;
+        if (queuedMigration != null) {
+            // The hotspot sampler refreshes every 100 ms, independently of new placements.
+            queuedMigration.scheduleWithFixedDelay(() -> {
+                try {
+                    migrateQueuedRequests(release, startup.isPrefillCostOrder());
+                } catch (RuntimeException failure) {
+                    Logger.error("Queued Prefill hotspot migration failed", failure);
+                }
+            }, 100L, 100L, TimeUnit.MILLISECONDS);
+        }
         decisionThread.start();
     }
 
@@ -138,7 +176,18 @@ final class GlobalQueueCoordinator implements AutoCloseable {
                 Thread.currentThread().interrupt();
             }
         }
+        if (shedding != null) {
+            shedding.close();
+        }
         awaitPlannerTermination();
+        if (queuedMigration != null) {
+            queuedMigration.shutdown();
+            try {
+                queuedMigration.awaitTermination(decisionThreadJoinTimeoutMs(), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException interruption) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     Map<String, Object> waitDiagnostics() {
@@ -169,11 +218,14 @@ final class GlobalQueueCoordinator implements AutoCloseable {
             if (closed.get()) {
                 return false;
             }
-            orderedQueue.add(entry);
+            ScheduledRequest.assignQueueSequence(context); orderedQueue.add(entry);
             registered.put(future, entry);
+            FlexlbTrace.schedulingEvent(context.getTraceContext(), "flexlb.queue.enqueued");
             // Completion removes this exact request from the ordering and wait
             // indexes without scanning the backlog.
-            future.whenComplete((ignored, failure) -> completeRequest(entry));
+            if (shedding != null) {
+                shedding.arrive(entry);
+            } future.whenComplete((ignored, failure) -> completeRequest(entry));
             changed.signal();
             return true;
         } finally {
@@ -208,6 +260,8 @@ final class GlobalQueueCoordinator implements AutoCloseable {
             entry.context.setPlanCost(0L);
             entry.context.setVictimCount(0);
             orderedQueue.restore(entry);
+            FlexlbTrace.recordScheduleEvent(
+                    entry.context.getTraceContext(), "flexlb.queue.requeued");
             changed.signal();
             return true;
         } finally {
@@ -216,9 +270,12 @@ final class GlobalQueueCoordinator implements AutoCloseable {
     }
 
     private void completeRequest(GlobalQueueEntry entry) {
+        registered.remove(entry.future, entry);
+        if (entry.removed) {
+            return;
+        }
         lock.lock();
         try {
-            registered.remove(entry.future, entry);
             removeRequestUnderLock(entry);
         } finally {
             lock.unlock();
@@ -231,6 +288,7 @@ final class GlobalQueueCoordinator implements AutoCloseable {
      * Caller holds {@link #lock}.
      */
     private void removeRequestUnderLock(GlobalQueueEntry entry) {
+        if (shedding != null) { shedding.remove(entry); }
         if (orderedQueue.remove(entry)) {
             waitingRequests.remove(entry);
             changed.signal();
@@ -240,36 +298,57 @@ final class GlobalQueueCoordinator implements AutoCloseable {
     private void runDecisionLoop() {
         try {
             while (!closed.get()) {
-                Plan completed = pollCompletedPlan();
-                if (completed != null) {
+                // Commit every plan that finished before this round began, then
+                // backfill all freed slots in one scan. A lone completion
+                // still backfills immediately because the batch drains first.
+                for (Plan completed : drainCompletedPlans()) {
                     processCompletedPlan(completed);
                 }
-                // Reuse released slots even when other completed plans are buffered.
-                claimPlanningSlots().forEach(this::submitPlan);
+                if (activePlannerLimit == 1) {
+                    GlobalQueueEntry inline = claimSingleInlineSlot();
+                    if (inline != null) {
+                        processCompletedPlan(planInline(inline));
+                        continue;
+                    }
+                } else {
+                    claimPlanningSlots().forEach(this::submitPlan);
+                }
                 awaitIfNoWork();
             }
         } finally {
             closed.set(true);
             availability.removeListener(availabilityListener);
+            if (queuedMigration != null) { queuedMigration.shutdownNow(); }
             planners.shutdown();
+            if (shedding != null) { shedding.close(); }
             drainOnClose();
         }
     }
 
-    private Plan pollCompletedPlan() {
-        lock.lock();
-        try {
-            return completedPlans.pollFirst();
-        } finally {
-            lock.unlock();
-        }
-    }
+    
 
     private void processCompletedPlan(Plan plan) {
         boolean retry = false;
         try {
             if (!closed.get()) {
                 Outcome outcome = commit(plan);
+                if (outcome == Outcome.REPLAN) {
+                    conflictObserved = true;
+                    activePlannerLimit = Math.max(MIN_PLANNER_THREADS, activePlannerLimit / 2);
+                    conflictFreeCommits = 0;
+                } else if (outcome == Outcome.DONE && activePlannerLimit < plannerCount) {
+                    int recoveryThreshold =
+                            conflictObserved
+                                    ? Math.max(32, activePlannerLimit * 8)
+                                    : activePlannerLimit;
+                    if (++conflictFreeCommits >= recoveryThreshold) {
+                        activePlannerLimit =
+                                conflictObserved
+                                        ? activePlannerLimit + 1
+                                        : Math.min(plannerCount, activePlannerLimit * 2);
+                        conflictFreeCommits = 0;
+                    }
+                }
                 retry = outcome == Outcome.REPLAN || (outcome == Outcome.BLOCKED && !park(plan));
             }
         } catch (Throwable failure) {
@@ -307,14 +386,15 @@ final class GlobalQueueCoordinator implements AutoCloseable {
         }
         if (plan.failure != null) {
             removeRequest(entry);
-            completeDecisionResponse(
-                    entry,
-                    error(
-                            StrategyErrorType.DISPATCH_FAILED,
-                            "Placement failed: " + plan.failure.getMessage()));
+            completeDecisionResponse(entry, error(
+                    StrategyErrorType.DISPATCH_FAILED,
+                    "Placement failed: " + plan.failure.getMessage()));
             return Outcome.DONE;
         }
         PlacementResult<RouteAdmission, PlacementKey> result = plan.result;
+        if (result.status() == PlacementResult.Status.REPLAN) {
+            return Outcome.REPLAN;
+        }
         if (result.status() == PlacementResult.Status.REJECTED) {
             removeRequest(entry);
             completeDecisionResponse(entry, result.failure());
@@ -341,6 +421,7 @@ final class GlobalQueueCoordinator implements AutoCloseable {
                 removeRequest(entry);
                 return Outcome.DONE;
             }
+            plan.handle.recordPlacement(publication.blocker().role(), publication.diagnostics());
             plan.blockedOn(publication.blocker());
             boolean staleSelection = admission.blockedEndpointChanged();
             if (!staleSelection && tryPriorityRescue(plan, admission.blockedEndpoint())) {
@@ -382,6 +463,7 @@ final class GlobalQueueCoordinator implements AutoCloseable {
     }
 
     private void reportRouteSubmitted(BalanceContext context, ScheduledRequest item) {
+        FlexlbTrace.schedulingEvent(context.getTraceContext(), "flexlb.prefill_queue.enqueued");
         try {
             reporter.reportRouteSubmitTimeMs(
                     item.prefill().getRole().name(),
@@ -416,10 +498,14 @@ final class GlobalQueueCoordinator implements AutoCloseable {
         boolean parked;
         lock.lock();
         try {
-            if (!isQueued(plan.entry)) {
-                return true;
-            }
+            if (!isQueued(plan.entry)) { return true; }
             parked = waitingRequests.park(plan.entry, plan.waitKey(), plan.availabilitySequence);
+            PrefillQueueShedding.Estimate estimate = plan.entry.sheddingEstimate;
+            if (estimate != null && estimate.hitTokens() == 0L) {
+                plan.entry.knownColdRequest = true;
+            }
+            plan.entry.lastBlocker = plan.waitKey();
+            if (parked && shedding != null && estimate != null) { shedding.blocked(plan.entry); }
             depth = orderedQueue.size();
             counts = orderedQueue.priorityCounts();
         } finally {
@@ -427,19 +513,13 @@ final class GlobalQueueCoordinator implements AutoCloseable {
         }
         Map<Integer, Integer> priorityCounts = new LinkedHashMap<>();
         for (int priority = 0; priority < counts.length; priority++) {
-            if (counts[priority] > 0) {
-                priorityCounts.put(priority, counts[priority]);
-            }
+            if (counts[priority] > 0) { priorityCounts.put(priority, counts[priority]); }
         }
         Map<String, Object> details = new LinkedHashMap<>();
         details.put("cause", plan.waitKey().role().name() + " placement unavailable");
         details.put("role", plan.waitKey().role().name());
-        if (plan.waitKey().group() != null) {
-            details.put("group", plan.waitKey().group());
-        }
-        if (plan.waitKey().endpoint() != null) {
-            details.put("endpoint", plan.waitKey().endpoint());
-        }
+        if (plan.waitKey().group() != null) { details.put("group", plan.waitKey().group()); }
+        if (plan.waitKey().endpoint() != null) { details.put("endpoint", plan.waitKey().endpoint()); }
         details.put("capturedAtMs", System.currentTimeMillis());
         details.put("queueDepth", depth);
         details.put("priorityCounts", Collections.unmodifiableMap(priorityCounts));
@@ -462,11 +542,37 @@ final class GlobalQueueCoordinator implements AutoCloseable {
         }
     }
 
+    private GlobalQueueEntry claimSingleInlineSlot() {
+        lock.lock();
+        try {
+            if (closed.get() || !inFlight.isEmpty() || !completedPlans.isEmpty()) {
+                return null;
+            }
+            List<GlobalQueueEntry> candidates = planningCandidates(1);
+            if (candidates.isEmpty()) {
+                return null;
+            }
+            GlobalQueueEntry entry = candidates.get(0);
+            inFlight.add(entry);
+            return entry;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private Plan planInline(GlobalQueueEntry entry) {
+        try {
+            return plan(entry);
+        } catch (Throwable failure) {
+            return Plan.failure(entry, failure, availability.sequence());
+        }
+    }
+
     private List<GlobalQueueEntry> claimPlanningSlots() {
         lock.lock();
         try {
-            int slots = plannerCount - inFlight.size();
-            if (closed.get() || slots == 0) {
+            int slots = activePlannerLimit - inFlight.size();
+            if (closed.get() || slots <= 0) {
                 return List.of();
             }
             List<GlobalQueueEntry> candidates = planningCandidates(slots);
@@ -479,17 +585,17 @@ final class GlobalQueueCoordinator implements AutoCloseable {
 
     /** Caller holds lock; every examined entry counts against the scan budget. */
     private List<GlobalQueueEntry> planningCandidates(int slots) {
-        waitingRequests.resumeReady(slots, orderedQueue::markRequestReadyForRetry);
+        waitingRequests.resumeReady(slots, entry -> {
+            if (shedding != null) { shedding.remove(entry); }
+            orderedQueue.markRequestReadyForRetry(entry);
+        });
         return orderedQueue.scanForPlanningCandidates(
-                slots,
-                calculateScanBudget(slots),
-                entry -> {
+                slots, calculateScanBudget(slots), entry -> {
                     if (entry.future.isDone()) {
                         removeRequestUnderLock(entry);
                         return false;
                     }
-                    return !entry.removed
-                            && !inFlight.contains(entry)
+                    return !entry.removed && !inFlight.contains(entry)
                             && !waitingRequests.isWaiting(entry);
                 });
     }
@@ -503,27 +609,18 @@ final class GlobalQueueCoordinator implements AutoCloseable {
         try {
             // Check under the same lock as arrivals and result publication: a signal
             // between processing and this check must not leave completed work asleep.
-            while (!closed.get()
-                    && completedPlans.isEmpty()
-                    && (inFlight.size() == plannerCount
-                            || (!orderedQueue.hasUnscannedRequests()
-                                    && !waitingRequests.hasReadyRequests()))) {
-                awaitChanged();
-            }
+            if (closed.get() || !completedPlans.isEmpty()) { return; }
+            if (inFlight.size() < activePlannerLimit && (orderedQueue.hasUnscannedRequests()
+                    || waitingRequests.hasReadyRequests())) { return; }
+            changed.await();
+        } catch (InterruptedException interruption) {
+            if (closed.get()) { Thread.currentThread().interrupt(); }
         } finally {
             lock.unlock();
         }
     }
 
-    private void awaitChanged() {
-        try {
-            changed.await();
-        } catch (InterruptedException interruption) {
-            if (closed.get()) {
-                Thread.currentThread().interrupt();
-            }
-        }
-    }
+    
 
     private void drainOnClose() {
         List<GlobalQueueEntry> abandoned;
@@ -586,9 +683,21 @@ final class GlobalQueueCoordinator implements AutoCloseable {
             // A wakeup grants a fresh fleet-wide decision, not an obligation
             // to return to the endpoint which published the capacity event.
             PlacementResult<RouteAdmission, PlacementKey> result =
-                    router.select(entry.context, entry.routingGroup);
-            handle.recordDiagnostics(result.diagnostics());
-            if (result.status() == PlacementResult.Status.SUCCESS) {
+                    FlexlbTrace.scheduleDecision(
+                            entry.context.getTraceContext(),
+                            () -> router.select(entry.context, entry.routingGroup));
+            Response failure = result.failure();
+            RoleType blocker = result.blocker() == null ? null : result.blocker().role();
+            if (failure != null && failure.getCode() == StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode()) {
+                blocker = failure.getExhaustedRole();
+            } handle.recordPlacement(blocker, result.diagnostics());
+            if (shedding != null
+                    && result.status() == PlacementResult.Status.BLOCKED) {
+                // Advisory fleet estimate captured while the request keeps
+                // waiting; eviction decisions read it later.
+                entry.sheddingEstimate = router.estimateQueuedWork(
+                        entry.context, entry.routingGroup);
+            } if (result.status() == PlacementResult.Status.SUCCESS) {
                 return Plan.success(entry, handle, result, availabilitySequence);
             }
             handle.close();
@@ -764,4 +873,118 @@ final class GlobalQueueCoordinator implements AutoCloseable {
             }
         }
     }
+
+private boolean evictPoolVictim(
+            PrefillSheddingMonitor.Blocked blocked,
+            boolean retry) {
+        GlobalQueueEntry victim = blocked.entry();
+        lock.lock();
+        try {
+            if (closed.get() || victim.removed || victim.future.isDone()
+                    || inFlight.contains(victim) || !shedding.isCurrent(blocked)
+                    || victim.context.requestExpired(System.currentTimeMillis())) {
+                return false;
+            }
+            if (retry) {
+                // Cold-request veto: workers still admit, so retry placement
+                // instead of dropping work that has not started anywhere.
+                shedding.remove(victim);
+                waitingRequests.remove(victim);
+                orderedQueue.markRequestReadyForRetry(victim);
+                changed.signal();
+                return false;
+            }
+            removeRequestUnderLock(victim);
+        } finally {
+            lock.unlock();
+        }
+        completeDecisionResponse(victim, error(
+                StrategyErrorType.RESOURCE_EXHAUSTED,
+                "prefill queue overloaded: request evicted while waiting for placement"));
+        Logger.info(
+                "Prefill queue shedding evicted request: request_id={}, pool={}",
+                victim.context.getRequestId(), victim.routingGroup);
+        return true;
+    }
+
+void recordPlacementTimeout(CompletableFuture<Response> future) {
+        if (shedding != null) {
+            GlobalQueueEntry entry = registered.get(future);
+            if (entry != null && !entry.removed) { shedding.hardTimeout(entry); }
+        }
+    }
+
+CompletableFuture<Response> preemptForDispatch(ScheduledRequest item) {
+        var binding = item.decodeBinding();
+        for (var endpoint : binding.decodeSelector().preemptionCandidates(binding, binding.decodeGroup())) {
+            var result = evictionManager.preemptForDispatch(item, endpoint);
+            if (result != null) { return result; }
+        }
+        return null;
+    }
+
+private List<Plan> drainCompletedPlans() {
+        lock.lock();
+        try {
+            if (completedPlans.isEmpty()) {
+                return List.of();
+            }
+            List<Plan> ready = new ArrayList<>(completedPlans);
+            completedPlans.clear();
+            return ready;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+boolean hasBetterResidentPrefix(ScheduledRequest item) {
+        GlobalQueueEntry entry;
+        lock.lock();
+        try {
+            entry = registered.get(item.future());
+            if (closed.get() || entry == null || !entry.removed || entry.future.isDone()) { return false; }
+        } finally {
+            lock.unlock();
+        }
+        // Cache-index lookup and endpoint snapshots must not hold either scheduling queue lock.
+        return router.hasBetterResidentPrefix(item, entry.routingGroup);
+    }
+
+Map<String, PrefillTrafficTrend.Snapshot> prefillTrafficSnapshot() {
+        return shedding == null ? Map.of() : shedding.snapshot();
+    }
+
+private void migrateQueuedRequests(HotspotReleaseConfig release, boolean costOrdered) {
+        if (closed.get()) { return; }
+        if (registered.isEmpty()) {
+            migrationCursors.clear();
+            return;
+        }
+        int maxAttempts = release.getMaxQueuedMigrationAttempts();
+        var sources = router.queuedMigrationSources(release);
+        migrationCursors.keySet().retainAll(sources);
+        for (var source : sources) {
+            if (closed.get()) { return; }
+            var cursor = migrationCursors.computeIfAbsent(source, ignored -> new QueuedMigrationCandidates.Cursor());
+            ScheduledRequest candidate = QueuedMigrationCandidates.candidate(source, release.getQueuedRequestPolicy(),
+                    costOrdered, item -> {
+                // Global placement may still be publishing its first route when the source queue is sampled.
+                GlobalQueueEntry entry = registered.get(item.future());
+                return entry != null && entry.removed && lifecycle.canMigrateQueued(item, maxAttempts);
+            }, cursor);
+            if (candidate != null && lifecycle.tryMigrateQueued(candidate, maxAttempts,
+                    () -> router.selectQueuedMigration(candidate))) {
+                // One committed transfer across the fleet. Resample before moving another request.
+                migrationCursors.remove(source);
+                return;
+            }
+        }
+    }
+
+private final Map<PrefillEndpoint, QueuedMigrationCandidates.Cursor> migrationCursors =
+            new IdentityHashMap<>();
+
+private final ScheduledExecutorService queuedMigration;
+
+private final PrefillSheddingMonitor shedding;
 }

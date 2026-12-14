@@ -21,17 +21,30 @@
 
 namespace rtp_llm::test {
 
-// Used when canonical topology publication order is itself the assertion.
-inline std::vector<std::string> publishedGroupTags(const CacheTopology& topology) {
-    return topology.groupTags();
+inline std::shared_ptr<const CacheConfig> cacheConfigForModule(const CacheTopology& module,
+                                                               size_t               seq_size_per_block = 0) {
+    auto config       = std::make_shared<CacheConfig>();
+    config->layer_num = module.layers().size();
+    // Planner validation requires the config-level key token span to match the
+    // module spec's key coverage; callers can override for projection tests.
+    config->seq_size_per_block = seq_size_per_block != 0 ?
+                                     seq_size_per_block :
+                                     (module.groups().empty() ? 1 : module.groups().front().seqSizePerBlock());
+    config->setTopology(module.groups(), module.layers());
+    return config;
 }
 
-inline std::vector<CacheGroupType> publishedGroupTypes(const CacheTopology& topology) {
+template<typename Groups>
+inline std::vector<CacheGroupType> publishedGroupTypes(const Groups& groups) {
     std::vector<CacheGroupType> types;
-    for (const auto& group : topology.groups()) {
+    for (const GroupBase& group : groups) {
         types.push_back(group.policy.group_type);
     }
     return types;
+}
+
+inline std::vector<CacheGroupType> publishedGroupTypes(const CacheTopology& topology) {
+    return publishedGroupTypes(topology.groups());
 }
 
 // Single-rank acceptance tests confirm the local candidate without collectives.
@@ -54,7 +67,7 @@ inline std::shared_ptr<MHAKVCacheSpec> makeResolvedMhaSpec(rtp_llm::DataType  dt
                                                            uint32_t           local_head_num_kv,
                                                            uint32_t           size_per_head,
                                                            uint32_t           seq_size_per_block,
-                                                           const std::string& tag = "") {
+                                                           const std::string& spec_tag = "") {
     RTP_LLM_CHECK_WITH_INFO(local_head_num_kv > 0, "local_head_num_kv must be > 0");
     RTP_LLM_CHECK_WITH_INFO(size_per_head > 0, "size_per_head must be > 0");
     RTP_LLM_CHECK_WITH_INFO(seq_size_per_block > 0, "seq_size_per_block must be > 0");
@@ -67,7 +80,7 @@ inline std::shared_ptr<MHAKVCacheSpec> makeResolvedMhaSpec(rtp_llm::DataType  dt
     parallelism.tp_size = 1;
 
     KVCacheSpecDesc desc;
-    desc.tag        = tag.empty() ? "default" : tag;
+    desc.tag        = spec_tag.empty() ? "default" : spec_tag;
     desc.cache_type = KVCacheSpecType::MultiHeadAttention;
     desc.dtype      = dtype;
 
@@ -179,12 +192,12 @@ inline void configureIndexedTestGroups(CacheConfig&                         conf
 }
 
 inline void setTestGroupPolicies(CacheConfig& config, const std::vector<CacheGroupPolicy>& policies) {
-    RTP_LLM_CHECK_WITH_INFO(policies.size() == config.topology().groups().size(), "test policy size mismatch");
-    auto groups = config.topology().groups();
+    RTP_LLM_CHECK_WITH_INFO(policies.size() == config.moduleTopology(0).groups().size(), "test policy size mismatch");
+    auto groups = config.moduleTopology(0).groups();
     for (size_t gid = 0; gid < policies.size(); ++gid) {
         groups[gid].policy = policies[gid];
     }
-    config.setTopology(std::move(groups), config.topology().layers());
+    config.setTopology(std::move(groups), config.moduleTopology(0).layers());
 }
 
 inline size_t explicitPoolReserveBytes(const CacheConfig& config) {
@@ -192,7 +205,7 @@ inline size_t explicitPoolReserveBytes(const CacheConfig& config) {
     if (config.groupNums() == 0) {
         return reserve;
     }
-    for (const auto& group : config.groups()) {
+    for (const GroupBase& group : config.groups()) {
         const auto& policy = group.policy;
         if (policy.explicit_block_num > 0 && policy.charge_to_paged_budget) {
             reserve += static_cast<size_t>(group.block_num) * config.blockSizeBytesForGroup(group.tag);
@@ -205,7 +218,7 @@ inline std::shared_ptr<MLAKVCacheSpec> makeResolvedMlaSpec(rtp_llm::DataType  dt
                                                            uint32_t           kv_lora_rank,
                                                            uint32_t           rope_head_dim,
                                                            uint32_t           seq_size_per_block,
-                                                           const std::string& tag = "") {
+                                                           const std::string& spec_tag = "") {
     RTP_LLM_CHECK_WITH_INFO(kv_lora_rank > 0, "kv_lora_rank must be > 0");
     RTP_LLM_CHECK_WITH_INFO(rope_head_dim > 0, "rope_head_dim must be > 0");
     RTP_LLM_CHECK_WITH_INFO(seq_size_per_block > 0, "seq_size_per_block must be > 0");
@@ -215,7 +228,7 @@ inline std::shared_ptr<MLAKVCacheSpec> makeResolvedMlaSpec(rtp_llm::DataType  dt
     attn.rope_head_dim = static_cast<int>(rope_head_dim);
 
     KVCacheSpecDesc desc;
-    desc.tag        = tag.empty() ? "mla" : tag;
+    desc.tag        = spec_tag.empty() ? "mla" : spec_tag;
     desc.cache_type = KVCacheSpecType::MultiHeadLatentAttention;
     desc.dtype      = dtype;
 
@@ -236,7 +249,7 @@ makeResolvedLinearSpec(rtp_llm::DataType  dtype,
                        uint32_t           seq_size_per_block,
                        rtp_llm::DataType  ssm_state_dtype  = rtp_llm::DataType::TYPE_INVALID,
                        rtp_llm::DataType  conv_state_dtype = rtp_llm::DataType::TYPE_INVALID,
-                       const std::string& tag              = "") {
+                       const std::string& spec_tag         = "") {
     RTP_LLM_CHECK_WITH_INFO(local_num_k_heads > 0 && local_num_v_heads > 0, "linear head counts must be > 0");
     RTP_LLM_CHECK_WITH_INFO(head_k_dim > 0 && head_v_dim > 0, "linear head dims must be > 0");
     RTP_LLM_CHECK_WITH_INFO(conv_kernel_dim > 1, "conv_kernel_dim must be > 1");
@@ -253,7 +266,7 @@ makeResolvedLinearSpec(rtp_llm::DataType  dtype,
     parallelism.tp_size = 1;
 
     KVCacheSpecDesc desc;
-    desc.tag        = tag.empty() ? "linear" : tag;
+    desc.tag        = spec_tag.empty() ? "linear" : spec_tag;
     desc.cache_type = KVCacheSpecType::LinearAttention;
     desc.dtype      = dtype;
 
@@ -267,7 +280,7 @@ makeResolvedLinearSpec(rtp_llm::DataType  dtype,
 }
 
 inline KVCacheSpecPtr makeResolvedOpaqueSpec(bool               state_cache,
-                                             const std::string& tag,
+                                             const std::string& spec_tag,
                                              rtp_llm::DataType  dtype,
                                              size_t             block_bytes,
                                              uint32_t           seq_size_per_block) {
@@ -280,7 +293,7 @@ inline KVCacheSpecPtr makeResolvedOpaqueSpec(bool               state_cache,
     const auto block_elems = static_cast<uint32_t>(block_bytes / dtype_size);
 
     KVCacheSpecDesc desc;
-    desc.tag                         = tag.empty() ? "opaque" : tag;
+    desc.tag                         = spec_tag.empty() ? "opaque" : spec_tag;
     desc.cache_type                  = state_cache ? KVCacheSpecType::OpaqueState : KVCacheSpecType::OpaqueKV;
     desc.dtype                       = dtype;
     desc.entry_dtype                 = dtype;
@@ -300,13 +313,13 @@ inline std::shared_ptr<FixedStateCacheSpec> makeTestFixedStateSpec(uint32_t seq_
         true, "test_fixed_state", DataType::TYPE_FP32, 1024u * 128u * sizeof(float), seq_size_per_block));
 }
 
-inline KVCacheSpecDesc makeDsv4Desc(const std::string& tag,
+inline KVCacheSpecDesc makeDsv4Desc(const std::string& spec_tag,
                                     const std::string& kind,
                                     uint32_t           entry_elems,
                                     DataType           dtype,
                                     uint32_t           compression_ratio = 1) {
     KVCacheSpecDesc desc;
-    desc.tag         = tag;
+    desc.tag         = spec_tag;
     desc.dtype       = dtype;
     desc.entry_elems = entry_elems;
     desc.entry_dtype = dtype;
@@ -422,6 +435,12 @@ inline void setHybridAttentionKvCacheSpecs(ModelConfig& model_config) {
     }
 }
 
+inline constexpr char kDsv4DeviceWeights[] =
+    R"({"csa_kv":1,"hca_kv":1,"indexer_kv":1,"indexer_state":1,"csa_state":1,"swa_kv":1})";
+
+inline constexpr char kDsv4DeviceWeightsWithDynamicHcaState[] =
+    R"({"csa_kv":1,"hca_kv":1,"indexer_kv":1,"indexer_state":1,"csa_state":1,"swa_kv":1,"hca_state":1})";
+
 inline void setDsv4KvCacheSpecs(ModelConfig& model_config, const std::vector<int>& layer_compress_ratios) {
     const int layer_num = static_cast<int>(model_config.num_layers);
     model_config.hybrid_attention_config.hybrid_attention_types.assign(static_cast<size_t>(layer_num),
@@ -459,10 +478,10 @@ inline void setDsv4KvCacheSpecs(ModelConfig& model_config, const std::vector<int
     }
 }
 
-inline void setDsv4ExplicitPoolBlocks(ModelConfig& model_config, const std::string& tag, uint32_t block_num) {
+inline void setDsv4ExplicitPoolBlocks(ModelConfig& model_config, const std::string& spec_tag, uint32_t block_num) {
     for (auto& descs : model_config.kv_cache_spec_descs) {
         for (auto& desc : descs) {
-            if (desc.tag == tag) {
+            if (desc.tag == spec_tag) {
                 if (!desc.capacity.has_value()) {
                     desc.capacity = CacheCapacityPolicyDesc{};
                 }
@@ -473,7 +492,7 @@ inline void setDsv4ExplicitPoolBlocks(ModelConfig& model_config, const std::stri
     }
 }
 
-inline KVCacheSpecPtr makeMhaSpec(const std::string& tag,
+inline KVCacheSpecPtr makeMhaSpec(const std::string& spec_tag,
                                   size_t             tokens_per_block,
                                   rtp_llm::DataType  dtype,
                                   uint32_t           local_head_num_kv,
@@ -487,7 +506,7 @@ inline KVCacheSpecPtr makeMhaSpec(const std::string& tag,
     parallelism_config.tp_size = 1;
 
     KVCacheSpecDesc desc;
-    desc.tag        = tag;
+    desc.tag        = spec_tag;
     desc.cache_type = KVCacheSpecType::MultiHeadAttention;
     desc.dtype      = dtype;
 
@@ -499,7 +518,7 @@ inline KVCacheSpecPtr makeMhaSpec(const std::string& tag,
     return SpecBuilder::build(desc, ctx);
 }
 
-inline KVCacheSpecPtr makeLinearSpec(const std::string& tag,
+inline KVCacheSpecPtr makeLinearSpec(const std::string& spec_tag,
                                      size_t             tokens_per_block,
                                      rtp_llm::DataType  dtype,
                                      uint32_t           local_head_num_kv,
@@ -515,7 +534,7 @@ inline KVCacheSpecPtr makeLinearSpec(const std::string& tag,
     parallelism_config.tp_size = 1;
 
     KVCacheSpecDesc desc;
-    desc.tag        = tag;
+    desc.tag        = spec_tag;
     desc.cache_type = KVCacheSpecType::LinearAttention;
     desc.dtype      = dtype;
 
@@ -545,6 +564,34 @@ makeSingleGroupCacheConfig(KVCacheSpecPtr spec, CacheGroupType group_type, int l
 
 inline CacheConfig makeSingleLayerCacheConfig(KVCacheSpecPtr spec, CacheGroupType group_type, int block_num = 4) {
     return makeSingleGroupCacheConfig(std::move(spec), group_type, /*layer_num=*/1, block_num);
+}
+
+inline CacheConfig makeSparseOffloadTestConfig(const std::vector<std::string>& tags = {"default"}) {
+    CacheConfig config;
+    config.dtype              = TYPE_BF16;
+    config.layer_num          = 2;
+    config.seq_size_per_block = 8;
+    std::vector<KVCacheSpecPtr>   specs;
+    std::vector<CacheGroupPolicy> policies;
+    for (const auto& tag : tags) {
+        auto spec                       = makeResolvedMlaSpec(TYPE_BF16, 16, 8, 8, tag);
+        spec->kernel_seq_size_per_block = 4;
+        specs.push_back(spec);
+        CacheGroupPolicy policy;
+        policy.group_type = CacheGroupType::FULL;
+        policy.offload    = {true, 8};
+        policies.push_back(policy);
+    }
+    config.fromGroupedSpecs(specs,
+                            std::vector<std::vector<int>>(tags.size(), {0, 1}),
+                            std::vector<CacheGroupType>(tags.size(), CacheGroupType::FULL),
+                            tags,
+                            policies);
+    config.finalizeBlockNums(10, RuntimeConfig{});
+    for (const auto& tag : tags) {
+        config.tiered_cache_configs.emplace(tag, TieredCacheConfig{10, 5, 8});
+    }
+    return config;
 }
 
 inline CacheConfig makeSimpleMhaCacheConfig(int               layer_num,
@@ -625,12 +672,18 @@ inline CacheConfig makeSimpleHybridMhaCacheConfig(int               layer_num,
     return config;
 }
 
-inline CacheConfig makeFullSwaLinearCacheConfig(bool reuse_swa = true) {
-    auto       config              = makeSimpleHybridMhaCacheConfig(3, 128, 4, DataType::TYPE_FP16, 1, 1, 2);
-    const auto full                = makeMhaSpec("full", 4, DataType::TYPE_FP16, 1, 2);
-    const auto swa                 = makeMhaSpec("swa", 4, DataType::TYPE_FP16, 1, 2);
-    const auto linear              = makeLinearSpec("linear", 4, DataType::TYPE_FP16, 1, 2);
-    auto       swa_policy          = defaultCacheGroupPolicy(CacheGroupType::SWA);
+inline CacheConfig makeFullSwaLinearCacheConfig(bool reuse_swa = true, uint32_t cp_size = 1) {
+    auto       config = makeSimpleHybridMhaCacheConfig(3, 128, 4, DataType::TYPE_FP16, 1, 1, 2);
+    const auto full   = makeMhaSpec("full", 4, DataType::TYPE_FP16, 1, 2);
+    const auto swa    = makeMhaSpec("swa", 4, DataType::TYPE_FP16, 1, 2);
+    const auto linear = makeLinearSpec("linear", 4, DataType::TYPE_FP16, 1, 2);
+    if (cp_size > 1) {
+        config.local_kv_cache_sharded = true;
+        for (const auto& spec : {full, swa, linear}) {
+            spec->cache_key_token_stride = config.seq_size_per_block * cp_size;
+        }
+    }
+    auto swa_policy                = defaultCacheGroupPolicy(CacheGroupType::SWA);
     swa_policy.enable_prefix_reuse = reuse_swa;
     swa_policy.sliding_window_size = 8;
     config.fromGroupedSpecs(

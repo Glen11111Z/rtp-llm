@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import math
 import struct
 from unittest import TestCase, main
 from unittest.mock import patch
 
 import torch
 
+from rtp_llm.config.exceptions import FtRuntimeException
+from rtp_llm.config.generate_config import ReturnAllProbsMode
 from rtp_llm.dash_sc import codec
 from rtp_llm.dash_sc.client import build_model_infer_request
 from rtp_llm.dash_sc.codec import (
@@ -328,6 +331,51 @@ class DashScGrpcRequestTest(TestCase):
         sp = parse_sampling_params(req)
         self.assertEqual(sp.num_return_sequences, 1)
         self.assertEqual(sp.min_new_tokens, 2)
+
+    def test_logprobs_request_precedence_and_generate_config(self) -> None:
+        req = predict_v2_pb2.ModelInferRequest()
+        req.parameters["ds_header_attributes"].string_param = json.dumps(
+            {"parameters": {"logprobs": True, "top_logprobs": 2}}
+        )
+        sampling = parse_sampling_params(req)
+        self.assertTrue(sampling.logprobs)
+        self.assertEqual(sampling.top_logprobs, 2)
+        config = sampling.to_generate_config()
+        self.assertTrue(config.return_logprobs)
+        self.assertEqual(config.top_logprobs, 2)
+        self.assertEqual(config.return_all_probs, ReturnAllProbsMode.NONE)
+
+        req.parameters["logprobs"].bool_param = False
+        req.parameters["top_logprobs"].int64_param = 3
+        sampling = parse_sampling_params(req)
+        self.assertFalse(sampling.logprobs)
+        self.assertEqual(sampling.top_logprobs, 3)
+        config = sampling.to_generate_config()
+        self.assertFalse(config.return_logprobs)
+        self.assertEqual(config.top_logprobs, 0)
+
+        _add_tensor(req, "logprobs", "BOOL", [1], b"\x01")
+        _add_tensor(req, "top_logprobs", "INT32", [1], struct.pack("<i", 4))
+        sampling = parse_sampling_params(req)
+        self.assertTrue(sampling.logprobs)
+        self.assertEqual(sampling.top_logprobs, 4)
+        self.assertEqual(sampling.to_generate_config().top_logprobs, 4)
+
+    def test_logprobs_candidate_limit_is_validated_by_generate_config(self) -> None:
+        req = predict_v2_pb2.ModelInferRequest()
+        req.parameters["logprobs"].bool_param = True
+        for k in (0, 20):
+            with self.subTest(k=k):
+                req.parameters["top_logprobs"].int64_param = k
+                config = parse_sampling_params(req).to_generate_config()
+                config.validate()
+                self.assertEqual(config.top_logprobs, k)
+        for k in (-1, 21):
+            with self.subTest(k=k):
+                req.parameters["top_logprobs"].int64_param = k
+                config = parse_sampling_params(req).to_generate_config()
+                with self.assertRaisesRegex(FtRuntimeException, "between 0 and 20"):
+                    config.validate()
 
     def test_parse_sampling_response_format_parameters(self) -> None:
         req = predict_v2_pb2.ModelInferRequest()
@@ -719,6 +767,180 @@ class DashScGrpcRequestTest(TestCase):
         sp = parse_sampling_params(req)
         self.assertEqual(sp.to_generate_config().structural_tag, tag)
 
+    def test_parse_sampling_unified_structural_tag_and_think_prefix_flag(self) -> None:
+        tag = {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [
+                    {
+                        "type": "any_tokens",
+                        "exclude_tokens": ["<|open|>", "<|close|>", "[EOS]"],
+                    },
+                    {"type": "token", "token": "<|close|>"},
+                    {"type": "const_string", "value": "think"},
+                    {"type": "token", "token": "<|sep|>"},
+                ],
+            },
+        }
+
+        def _set_think_prefix_string(
+            req: predict_v2_pb2.ModelInferRequest, value: str
+        ) -> None:
+            req.parameters["structural_tag_has_think_prefix"].string_param = value
+
+        def _set_think_prefix_bool(
+            req: predict_v2_pb2.ModelInferRequest, value: bool
+        ) -> None:
+            req.parameters["structural_tag_has_think_prefix"].bool_param = value
+
+        def _set_think_prefix_int64(
+            req: predict_v2_pb2.ModelInferRequest, value: int
+        ) -> None:
+            req.parameters["structural_tag_has_think_prefix"].int64_param = value
+
+        prefix_cases = [
+            (
+                "string_list_true",
+                lambda r: _set_think_prefix_string(r, "[true]"),
+                True,
+            ),
+            (
+                "string_list_false",
+                lambda r: _set_think_prefix_string(r, "[false]"),
+                False,
+            ),
+            (
+                "string_plain_true",
+                lambda r: _set_think_prefix_string(r, "true"),
+                True,
+            ),
+            (
+                "string_blank",
+                lambda r: _set_think_prefix_string(r, "   "),
+                False,
+            ),
+            (
+                "string_invalid_json",
+                lambda r: _set_think_prefix_string(r, "not-json"),
+                False,
+            ),
+            (
+                "string_empty_list",
+                lambda r: _set_think_prefix_string(r, "[]"),
+                False,
+            ),
+            (
+                "string_non_list_json",
+                lambda r: _set_think_prefix_string(r, "{}"),
+                False,
+            ),
+            (
+                "bool_param_true",
+                lambda r: _set_think_prefix_bool(r, True),
+                True,
+            ),
+            (
+                "int64_param_1",
+                lambda r: _set_think_prefix_int64(r, 1),
+                True,
+            ),
+            ("omitted", lambda r: None, False),
+        ]
+        for label, set_flag, expected in prefix_cases:
+            with self.subTest(label=label):
+                req = predict_v2_pb2.ModelInferRequest()
+                req.parameters["unified_structural_tag"].string_param = json.dumps(
+                    [json.dumps(tag, ensure_ascii=False)], ensure_ascii=False
+                )
+                set_flag(req)
+
+                sp = parse_sampling_params(req)
+                self.assertEqual(json.loads(sp.structural_tag), tag)
+                self.assertIs(sp.structural_tag_has_think_prefix, expected)
+                self.assertEqual(sp.structural_tag_field_name, "unified_structural_tag")
+                config = sp.to_generate_config()
+                self.assertEqual(config.structural_tag, tag)
+                self.assertIsNone(config.response_format)
+
+    def test_parse_sampling_unified_structural_tag_overrides_other_grammars(
+        self,
+    ) -> None:
+        unified = {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [{"type": "const_string", "value": "ok"}],
+            },
+        }
+        req = predict_v2_pb2.ModelInferRequest()
+        req.parameters["unified_structural_tag"].string_param = json.dumps(unified)
+        req.parameters["tool_call_structural_tag"].string_param = json.dumps(
+            _tool_call_structural_tag()
+        )
+        req.parameters["response_format"].string_param = json.dumps(
+            {
+                "type": "json_schema",
+                "json_schema": {"name": "s", "schema": {"type": "object"}},
+            }
+        )
+        req.parameters["json_format"].bool_param = True
+        req.parameters["structural_tag_has_think_prefix"].string_param = "[true]"
+
+        sp = parse_sampling_params(req)
+        self.assertEqual(json.loads(sp.structural_tag), unified)
+        self.assertIsNone(sp.response_format)
+        self.assertFalse(sp.json_format)
+        self.assertTrue(sp.structural_tag_has_think_prefix)
+
+        config = sp.to_generate_config()
+        self.assertEqual(config.structural_tag, unified)
+        self.assertIsNone(config.response_format)
+
+    def test_parse_sampling_bad_or_empty_unified_structural_tag(self) -> None:
+        req = predict_v2_pb2.ModelInferRequest()
+        req.parameters["unified_structural_tag"].string_param = "not-json"
+        with self.assertRaisesRegex(DashScParameterError, "unified_structural_tag"):
+            parse_sampling_params(req)
+
+        empty_req = predict_v2_pb2.ModelInferRequest()
+        empty_req.parameters["unified_structural_tag"].string_param = "[]"
+        empty_req.parameters["structural_tag_has_think_prefix"].string_param = "[true]"
+        sp = parse_sampling_params(empty_req)
+        self.assertIsNone(sp.structural_tag)
+        self.assertFalse(sp.structural_tag_has_think_prefix)
+
+        # Empty unified_structural_tag falls back to legacy tool_call_structural_tag
+        # and still honors structural_tag_has_think_prefix.
+        fallback_req = predict_v2_pb2.ModelInferRequest()
+        fallback_req.parameters["unified_structural_tag"].string_param = "[]"
+        fallback_req.parameters["tool_call_structural_tag"].string_param = json.dumps(
+            _tool_call_structural_tag()
+        )
+        fallback_req.parameters["structural_tag_has_think_prefix"].string_param = (
+            "[true]"
+        )
+        sp_fallback = parse_sampling_params(fallback_req)
+        self.assertEqual(
+            json.loads(sp_fallback.structural_tag), _tool_call_structural_tag()
+        )
+        self.assertTrue(sp_fallback.structural_tag_has_think_prefix)
+        self.assertEqual(
+            sp_fallback.structural_tag_field_name, "tool_call_structural_tag"
+        )
+
+    def test_parse_sampling_unified_structural_tag_skips_legacy_wrapper_rewrite(
+        self,
+    ) -> None:
+        sequence_tag = _dashscope_sequence_tool_call_structural_tag()
+        req = predict_v2_pb2.ModelInferRequest()
+        req.parameters["unified_structural_tag"].string_param = json.dumps(
+            sequence_tag, ensure_ascii=False
+        )
+        sp = parse_sampling_params(req)
+        # Unlike legacy tool_call_structural_tag, unified_structural_tag is NOT rewritten.
+        self.assertEqual(json.loads(sp.structural_tag), sequence_tag)
+
     def test_build_model_infer_request_carries_tool_call_structural_tag(self) -> None:
         tag = _tool_call_structural_tag()
         req = build_model_infer_request(
@@ -952,6 +1174,22 @@ class DashScGrpcRequestTest(TestCase):
         op = parse_request_controls(req)
         self.assertEqual(op, DashScRequestControls(return_input_ids=False))
 
+    def test_request_can_disable_pd_separation(self) -> None:
+        req = build_model_infer_request(
+            request_id="local-prefill",
+            model_name="default",
+            input_ids=[100, 101],
+            sampling=SamplingParams(max_new_tokens=1),
+        )
+        req.parameters["can_use_pd_separation"].bool_param = False
+
+        _, sampling, other = parse_dash_sc_grpc_request(req)
+        self.assertIsNotNone(sampling)
+        self.assertIsNotNone(other)
+        self.assertFalse(
+            sampling.to_generate_config(request_controls=other).can_use_pd_separation
+        )
+
     def test_parse_request_controls_bool(self) -> None:
         req = predict_v2_pb2.ModelInferRequest()
         _add_tensor(req, "return_input_ids", "BOOL", [1], b"\x01")
@@ -975,6 +1213,8 @@ class DashScGrpcRequestTest(TestCase):
                 "x-ds-request-priority": "10",
                 "user_id": "u1",
                 "x-dashscope-apikeyid": "ak1",
+                "x-dashscope-inner-expected-max-ttl": 15000,
+                "x-dashscope-inner-requestreadytime": "1700000000000",
             }
         )
         _add_tensor(req, "max_new_think_tokens", "INT32", [1], struct.pack("<i", 0))
@@ -985,7 +1225,13 @@ class DashScGrpcRequestTest(TestCase):
         self.assertEqual(op.timeout_ms, 1_800_000)
         self.assertEqual(op.traffic_reject_priority, 10)
         self.assertEqual(
-            op.request_headers, {"user_id": "u1", "x-dashscope-apikeyid": "ak1"}
+            op.request_headers,
+            {
+                "user_id": "u1",
+                "x-dashscope-apikeyid": "ak1",
+                "x-dashscope-inner-expected-max-ttl": "15000",
+                "x-dashscope-inner-requestreadytime": "1700000000000",
+            },
         )
 
     def test_parse_request_controls_enable_thinking_only_from_parameter(self) -> None:
@@ -1443,6 +1689,128 @@ class DashScMultimodalRequestTest(TestCase):
 
 
 class BuildStreamResponseFromGenerateOutputsTest(TestCase):
+    def test_logprobs_multi_token_frames_and_template_reuse(self) -> None:
+        request = build_model_infer_request(
+            request_id="prob",
+            model_name="m",
+            input_ids=[7],
+            sampling=SamplingParams(logprobs=True, top_logprobs=1),
+        )
+        sampling = parse_sampling_params(request)
+        self.assertTrue(sampling.logprobs)
+        self.assertEqual(sampling.top_logprobs, 1)
+        builder = StreamResponseBuilder(
+            dash_sc_request_id="prob",
+            model_name="m",
+            request_log_tag="prob",
+            generate_config=sampling.to_generate_config(),
+        )
+        first = GenerateOutputs(
+            generate_outputs=[
+                GenerateOutput(
+                    output_ids=torch.tensor([0, 2]),
+                    token_logprobs=torch.tensor([math.log(0.3), 0.0]),
+                    top_logprob_token_ids=torch.tensor([[1], [2]], dtype=torch.int32),
+                    top_logprobs=torch.tensor([[math.log(0.6)], [0.0]]),
+                    logprobs_offset=0,
+                    logprobs_count=2,
+                    aux_info=AuxInfo(input_len=1),
+                )
+            ]
+        )
+        first_frame = builder.build(first).infer_response
+        first_rows = json.loads(first_frame.parameters["logprobs"].string_param)
+        self.assertEqual(_unpack_int32_le(first_frame.raw_output_contents[0]), [0, 2])
+        self.assertEqual(len(first_rows), 2)
+        self.assertEqual(set(first_rows[0]), {"0", "1"})
+        self.assertAlmostEqual(first_rows[0]["0"], math.log(0.3), places=6)
+        self.assertAlmostEqual(first_rows[0]["1"], math.log(0.6), places=6)
+        self.assertEqual(first_rows[1], {"2": 0.0})
+
+        unscored = builder.build(first, token_ids=[99], emit_logprobs=False)
+        self.assertNotIn("logprobs", unscored.infer_response.parameters)
+
+        second = GenerateOutputs(
+            generate_outputs=[
+                GenerateOutput(
+                    output_ids=torch.tensor([1]),
+                    token_logprobs=torch.tensor([math.log(0.8)]),
+                    top_logprob_token_ids=torch.tensor([[2]], dtype=torch.int32),
+                    top_logprobs=torch.tensor([[-math.inf]]),
+                    aux_info=AuxInfo(input_len=1),
+                )
+            ]
+        )
+        second_frame = builder.build(second).infer_response
+        second_rows = json.loads(second_frame.parameters["logprobs"].string_param)
+        self.assertEqual(_unpack_int32_le(second_frame.raw_output_contents[0]), [1])
+        self.assertEqual(len(second_rows), 1)
+        self.assertEqual(set(second_rows[0]), {"1"})
+        self.assertAlmostEqual(second_rows[0]["1"], math.log(0.8), places=6)
+
+    def test_logprobs_require_matching_engine_rows(self) -> None:
+        builder = StreamResponseBuilder(
+            dash_sc_request_id="prob",
+            model_name="m",
+            request_log_tag="prob",
+            generate_config=SamplingParams(logprobs=True).to_generate_config(),
+        )
+        output = GenerateOutput(
+            output_ids=torch.tensor([1, 2]),
+            token_logprobs=torch.tensor([-0.2]),
+            logprobs_offset=0,
+            logprobs_count=2,
+            aux_info=AuxInfo(input_len=1),
+        )
+        with self.assertRaisesRegex(RuntimeError, "cannot be aligned"):
+            builder.build(GenerateOutputs(generate_outputs=[output]))
+
+    def test_logprobs_compact_suffix_with_truncated_frame(self) -> None:
+        builder = StreamResponseBuilder(
+            dash_sc_request_id="prob",
+            model_name="m",
+            request_log_tag="prob",
+            generate_config=SamplingParams(logprobs=True).to_generate_config(),
+        )
+        output = GenerateOutput(
+            output_ids=torch.tensor([7, 8, 9]),
+            token_logprobs=torch.tensor([-0.25, -0.5]),
+            logprobs_offset=1,
+            logprobs_count=2,
+        )
+        go = GenerateOutputs(generate_outputs=[output])
+        for emitted_ids, expected in (
+            ([7, 8], [{"7": None}, {"8": -0.25}]),
+            ([7], [{"7": None}]),
+        ):
+            with self.subTest(emitted_ids=emitted_ids):
+                response = builder.build(go, token_ids=emitted_ids).infer_response
+                self.assertEqual(
+                    json.loads(response.parameters["logprobs"].string_param), expected
+                )
+
+    def test_logprobs_nonfinite_scores_serialize_as_strict_json(self) -> None:
+        builder = StreamResponseBuilder(
+            dash_sc_request_id="prob_nonfinite",
+            model_name="m",
+            request_log_tag="prob_nonfinite",
+            generate_config=SamplingParams(
+                logprobs=True, top_logprobs=2
+            ).to_generate_config(),
+        )
+        output = GenerateOutput(
+            output_ids=torch.tensor([11, 12]),
+            token_logprobs=torch.tensor([-math.inf, math.nan]),
+            top_logprob_token_ids=torch.tensor([[11, 21], [12, 22]], dtype=torch.int32),
+            top_logprobs=torch.tensor([[-math.inf, math.nan], [math.inf, -0.5]]),
+            aux_info=AuxInfo(input_len=1),
+        )
+        response = builder.build(
+            GenerateOutputs(generate_outputs=[output])
+        ).infer_response
+        rows = json.loads(response.parameters["logprobs"].string_param)
+        self.assertEqual(rows, [{"11": None}, {"22": -0.5, "12": None}])
+
     def test_empty_generate_outputs_raises(self) -> None:
         go = GenerateOutputs(generate_outputs=[])
         builder = StreamResponseBuilder(
@@ -1987,6 +2355,18 @@ class PrependToGeneratedIdsTensorTest(TestCase):
             for i in range(len(infer.outputs))
         }
         self.assertEqual(_unpack_int32_le(by_name["generated_ids"]), [7, 8, 9])
+
+    def test_prepend_keeps_logprobs_aligned_with_echoed_tokens(self) -> None:
+        infer = self._build_infer_with_generated_ids([7, 8])
+        generated_scores = [{"7": -0.1}, {"8": -0.2}]
+        infer.parameters["logprobs"].string_param = json.dumps(generated_scores)
+
+        self.assertTrue(prepend_to_generated_ids_tensor(infer, [1, 2]))
+        self.assertEqual(_unpack_int32_le(infer.raw_output_contents[0]), [1, 2, 7, 8])
+        self.assertEqual(
+            json.loads(infer.parameters["logprobs"].string_param),
+            [{"1": None}, {"2": None}, *generated_scores],
+        )
 
     def test_prepend_to_empty_tensor_noop(self) -> None:
         infer = self._build_infer_with_generated_ids([])

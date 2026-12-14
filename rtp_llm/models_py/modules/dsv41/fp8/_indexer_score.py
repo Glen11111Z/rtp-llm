@@ -36,6 +36,7 @@ from rtp_llm.models_py.modules.dsv41.fp8._indexer_quant_triton import (
     INDEXER_ENTRY_BYTES,
     INDEXER_HEAD_DIM,
 )
+from rtp_llm.models_py.utils import legacy_mqa
 
 # JIT paths are configured centrally by jit_cache_env before loading DeepGEMM.
 
@@ -43,8 +44,9 @@ from rtp_llm.models_py.modules.dsv41.fp8._indexer_quant_triton import (
 try:
     import deep_gemm as _deep_gemm
 
-    _HAS_DEEP_GEMM = hasattr(_deep_gemm, "fp8_paged_mqa_logits") and hasattr(
-        _deep_gemm, "get_paged_mqa_logits_metadata"
+    _HAS_DEEP_GEMM = hasattr(_deep_gemm, "fp8_paged_mqa_logits") and (
+        hasattr(_deep_gemm, "get_paged_mqa_logits_metadata")
+        or legacy_mqa.has_restored_api(_deep_gemm)
     )
     _HAS_DEEP_GEMM_MQA = hasattr(_deep_gemm, "fp8_mqa_logits")
     _HAS_DEEP_GEMM_FP4_MQA = hasattr(_deep_gemm, "fp8_fp4_mqa_logits")
@@ -101,10 +103,22 @@ def _mqa_accepts_logits_dtype(operation) -> bool:
     return "logits_dtype:" in (operation.__doc__ or "")
 
 
-def balanced_mqa_schedule_builder():
+def _mqa_accepts_schedule_meta(operation) -> bool:
+    return "schedule_meta:" in (operation.__doc__ or "")
+
+
+_cached_mqa_accepts_schedule_meta = lru_cache(maxsize=2)(_mqa_accepts_schedule_meta)
+
+
+def balanced_mqa_schedule_builder(*, cache_capability=False):
     try:
         operation = _deep_gemm.fp8_fp4_mqa_logits
-        if "schedule_meta:" in (operation.__doc__ or ""):
+        check = (
+            _cached_mqa_accepts_schedule_meta
+            if cache_capability
+            else _mqa_accepts_schedule_meta
+        )
+        if check(operation):
             return _deep_gemm.get_mqa_logits_metadata
     except AttributeError:
         pass
@@ -136,6 +150,7 @@ def fp8_fp4_mqa_indexer_score(
     max_seqlen_k: int = 0,
     return_bf16: bool = False,
     balance_kv_tiles: bool = False,
+    cache_schedule_capability: bool = False,
     schedule_cache: dict | None = None,
 ) -> torch.Tensor:
     """MX-mode FP4 prefill indexer logits via DeepGEMM.
@@ -166,7 +181,9 @@ def fp8_fp4_mqa_indexer_score(
     starts = cu_seqlen_ks.contiguous()
     ends = cu_seqlen_ke.contiguous()
     build_schedule = (
-        balanced_mqa_schedule_builder() if balance_kv_tiles and return_bf16 else None
+        balanced_mqa_schedule_builder(cache_capability=cache_schedule_capability)
+        if balance_kv_tiles and return_bf16
+        else None
     )
     if build_schedule is not None:
         options["schedule_meta"] = balanced_mqa_schedule(
@@ -326,9 +343,8 @@ def fp8_paged_indexer_score(
     kv_4d = kv_pool_uint8.view(num_blocks, block_size, 1, INDEXER_ENTRY_BYTES)
 
     num_sms = _get_num_sms(q_fp8.device)
-    schedule = _deep_gemm.get_paged_mqa_logits_metadata(
-        context_lens, block_size, num_sms
-    )
+    get_metadata = legacy_mqa.group128_metadata(_deep_gemm, q_fp8.device, block_size)
+    schedule = get_metadata(context_lens, block_size, num_sms)
     return _deep_gemm.fp8_paged_mqa_logits(
         q_fp8.contiguous(),
         kv_4d,

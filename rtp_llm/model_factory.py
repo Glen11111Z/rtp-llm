@@ -4,7 +4,7 @@ import logging
 import math
 import os
 import sys
-from typing import Any, Dict, Optional, Type, Union
+from typing import TYPE_CHECKING, Any, Dict, Optional, Union
 
 CUR_PATH = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.path.join(str(CUR_PATH), ".."))
@@ -36,6 +36,16 @@ from rtp_llm.ops import (
 from rtp_llm.utils.util import check_with_info
 from rtp_llm.utils.warmup import configure_warmup
 
+if TYPE_CHECKING:
+    from rtp_llm.models.base_model import BaseModel
+
+
+def _ckpt_cache_config(load_config: Any) -> Any:
+    try:
+        return load_config.ckpt_cache_config
+    except AttributeError:
+        return None
+
 
 class ModelFactory:
     @staticmethod
@@ -59,7 +69,7 @@ class ModelFactory:
         return model_cls.get_weight_cls()
 
     @staticmethod
-    def get_model_cls(model_type: str):
+    def get_model_cls(model_type: str) -> type["BaseModel"]:
         global _model_factory
         if not ensure_model_registered(model_type):
             raise KeyError(f"model type [{model_type}] is not registered")
@@ -103,6 +113,7 @@ class ModelFactory:
 
         model = model_cls.from_config(
             model_config=model_config,
+            runtime_config=engine_config.runtime_config,
             parallelism_config=engine_config.parallelism_config,
             hw_kernel_config=engine_config.hw_kernel_config,
             kv_cache_config=engine_config.kv_cache_config,
@@ -116,6 +127,10 @@ class ModelFactory:
             loader_recycle_handles=engine_config.load_config.loader_recycle_handles,
             moe_pure_tp_preshard=engine_config.load_config.moe_pure_tp_preshard,
             resident_weights_config=engine_config.load_config.resident_weights_config,
+            ckpt_cache_config=_ckpt_cache_config(engine_config.load_config),
+            repeat_layer_weights=ModelFactory._repeat_layer_weights(
+                engine_config.load_config
+            ),
         )
         return model
 
@@ -168,6 +183,9 @@ class ModelFactory:
                 )
                 engine_config.sp_config.type = SpeculativeType.MTP
                 sp_type = SpeculativeType.MTP
+            elif model_type == "glm_5_mtp":
+                engine_config.sp_config.type = SpeculativeType.EAGLE
+                sp_type = SpeculativeType.EAGLE
             elif model_type == "qwen_3_moe-mtp":
                 logging.warning(
                     f"create sp model type is {model_type}, so change the sp type to eagle3"
@@ -175,21 +193,6 @@ class ModelFactory:
                 engine_config.sp_config.type = SpeculativeType.EAGLE3
                 sp_type = SpeculativeType.EAGLE3
 
-            parallelism_config = engine_config.parallelism_config
-            if not is_last_stage(
-                parallelism_config.pp_rank, parallelism_config.pp_size
-            ):
-                return None
-
-            load_method = engine_config.load_config.load_method
-            if parallelism_config.pp_size > 1:
-                # Only the last PP stage loads draft weights, but fastsafetensors
-                # requires all WORLD ranks to participate in its collectives.
-                # Force SCRATCH here because AUTO may select fastsafetensors.
-                load_method = "scratch"
-
-            # Need to create GPT model for propose model
-            model_cls = ModelFactory.get_model_cls(propose_model_config.model_type)
             # propose model's max seq len must be equal to score model's max seq len
             propose_model_config.max_seq_len = model_config.max_seq_len
             if propose_model_config.model_type in ("deepseek_v4", "deepseek_v4_mtp"):
@@ -201,6 +204,27 @@ class ModelFactory:
                 )
             propose_model_config.gen_num_per_cycle = model_config.gen_num_per_cycle
 
+            parallelism_config = engine_config.parallelism_config
+            if not is_last_stage(
+                parallelism_config.pp_rank, parallelism_config.pp_size
+            ):
+                if sp_type == SpeculativeType.VANILLA:
+                    return None
+                return ProposeModel(
+                    sp_type,
+                    gen_num_per_circle,
+                    model_config=propose_model_config,
+                )
+
+            load_method = engine_config.load_config.load_method
+            if parallelism_config.pp_size > 1:
+                # Only the last PP stage loads draft weights, but fastsafetensors
+                # requires all WORLD ranks to participate in its collectives.
+                # Force SCRATCH here because AUTO may select fastsafetensors.
+                load_method = "scratch"
+
+            # Need to create GPT model for propose model
+            model_cls = ModelFactory.get_model_cls(propose_model_config.model_type)
             alias_names = ()
             if target_model is not None:
                 alias_names = tuple(
@@ -233,6 +257,7 @@ class ModelFactory:
             resident_config = engine_config.load_config.resident_weights_config
             gpt_model = model_cls.from_config(
                 model_config=propose_model_config,
+                runtime_config=engine_config.runtime_config,
                 parallelism_config=engine_config.parallelism_config,
                 hw_kernel_config=propose_hw_kernel_config,
                 kv_cache_config=engine_config.kv_cache_config,
@@ -246,8 +271,12 @@ class ModelFactory:
                 loader_recycle_handles=engine_config.load_config.loader_recycle_handles,
                 moe_pure_tp_preshard=engine_config.load_config.moe_pure_tp_preshard,
                 resident_weights_config=resident_config.with_role("draft"),
+                ckpt_cache_config=_ckpt_cache_config(engine_config.load_config),
                 weight_alias_owner=target_model if alias_names else None,
                 weight_alias_names=alias_names,
+                repeat_layer_weights=ModelFactory._repeat_layer_weights(
+                    engine_config.load_config
+                ),
             )
             aliased_local_bytes = 0
             for name in alias_names:
@@ -309,7 +338,7 @@ class ModelFactory:
         """
         # Set gen_num_per_cycle on model_config so it flows to AttentionConfigs
         # for RoPE cache sizing in speculative decoding
-        model_config.gen_num_per_cycle = engine_config.sp_config.gen_num_per_cycle
+        model_config.gen_num_per_cycle = engine_config.active_draft_tokens_per_cycle
 
         model = ModelFactory._create_model(
             model_config=model_config,
@@ -366,6 +395,8 @@ class ModelFactory:
         render_config: Optional[Any] = None,
         eplb_config: Optional[Any] = None,
         vit_config: Optional[VitConfig] = None,
+        *,
+        gen_num_per_cycle: int = 0,
     ) -> ModelConfig:
         """Create ModelConfig from configuration objects.
 
@@ -401,6 +432,7 @@ class ModelFactory:
             quantization_config=quantization_config,
             vit_config=vit_config,
         )
+        model_config.gen_num_per_cycle = gen_num_per_cycle
         model_cls._apply_kv_cache_config(model_config, kv_cache_config)
         model_cls._post_build_model_config(model_config)
 
@@ -453,6 +485,7 @@ class ModelFactory:
             role_type=engine_config.pd_sep_config.role_type,
             use_batch_decode_scheduler=engine_config.runtime_config.use_batch_decode_scheduler,
             seq_size_per_block=model_config.attn_config.tokens_per_block,
+            is_causal=model_config.attn_config.is_causal,
         )
         scheduler_config = engine_config.runtime_config.fifo_scheduler_config
         # Generic MoE executors allocate their fixed-capacity communication
@@ -467,6 +500,17 @@ class ModelFactory:
 
         # Set model_name to engine_config.runtime_config.model_name (for backward compatibility)
         engine_config.runtime_config.model_name = model_config.model_name
+
+        if model_config.model_type:
+            model_cls = ModelFactory.get_model_cls(model_config.model_type)
+            model_cls._validate_engine_config(engine_config, model_config)
+
+    @staticmethod
+    def _repeat_layer_weights(load_config) -> bool:
+        try:
+            return bool(load_config.repeat_layer_weights)
+        except AttributeError:
+            return False
 
     @staticmethod
     def create_propose_model_config(
@@ -535,18 +579,31 @@ class ModelFactory:
         if sp_config.type == SpeculativeType.DSPARK:
             propose_model_config.eplb_config = model_config.eplb_config
 
-        # Build propose model config (no finalize_scheduler_config for propose model)
+        # Build propose model config (no finalize_scheduler_config for propose model).
+        # --hack_layer_num scales the TARGET's layer count; the draft keeps its
+        # own (usually smaller) checkpoint-defined layer count, so applying the
+        # target's hack here would make apply_layer_num_override reject
+        # hack > draft_layers (e.g. hy_v4_flash_dfly: 5 draft layers vs an
+        # 8-layer hacked target). build_model_config reads ONLY hack_layer_num
+        # from the profiling config, so a fresh default (hack=0) object is
+        # equivalent for the draft build.
+        propose_profiling_config = ProfilingDebugLoggingConfig()
         build_model_config(
             model_config=propose_model_config,
             model_args=propose_model_args,
             kv_cache_config=engine_config.kv_cache_config,
-            profiling_debug_logging_config=engine_config.profiling_debug_logging_config,
+            profiling_debug_logging_config=propose_profiling_config,
             embedding_config=None,  # Propose model doesn't need embedding_config
         )
+        propose_model_config.gen_num_per_cycle = sp_config.gen_num_per_cycle
         propose_model_cls._apply_kv_cache_config(
             propose_model_config, engine_config.kv_cache_config
         )
         propose_model_cls._post_build_model_config(propose_model_config)
+        # Reuse the target's finalized scheduler limit for draft MoE buffers.
+        propose_model_config.moe_prefill_max_tokens_per_rank = (
+            model_config.moe_prefill_max_tokens_per_rank
+        )
 
         if sp_config.type == SpeculativeType.DSPARK:
             ModelFactory._setup_dspark_configs(
@@ -636,13 +693,13 @@ class ModelFactory:
             raise ValueError(
                 "DSpark confidence temperature must be positive and finite"
             )
-        try:
-            budget = sp_config.sp_dspark_verify_budget
-        except AttributeError:
-            budget = -1
-        verify_budget = int(budget)
-        if verify_budget < -1 or verify_budget > gamma:
-            raise ValueError("DSpark verify budget must be -1 or between 0 and gamma")
+        verify_budget = float(sp_config.sp_dspark_verify_budget)
+        if not math.isfinite(verify_budget) or (
+            verify_budget != -1 and not 0 <= verify_budget <= gamma
+        ):
+            raise ValueError(
+                "DSpark verify budget must be finite and either -1 or between 0 and gamma"
+            )
         if confidence_mode != "bounded" and verify_budget != -1:
             raise ValueError("DSpark verify budget requires bounded confidence mode")
         if verify_budget_mode == "adaptive" and (
@@ -651,6 +708,10 @@ class ModelFactory:
             raise ValueError(
                 "Adaptive DSpark verification requires bounded confidence mode, "
                 "packed verification and an explicit nonnegative cold-start budget"
+            )
+        if verify_budget_mode == "adaptive" and not verify_budget.is_integer():
+            raise ValueError(
+                "Adaptive DSpark verification requires an integer cold-start budget"
             )
         if verify_mode == "packed" and (
             confidence_mode != "bounded" or verify_budget < 0
@@ -759,7 +820,10 @@ class ModelFactory:
         layer_ids = [int(layer_id) for layer_id in layer_ids]
         if not layer_ids or layer_ids != sorted(set(layer_ids)):
             raise ValueError("dflash target layer ids must be unique and ordered")
-        if any(layer_id < 0 or layer_id >= model_config.num_layers for layer_id in layer_ids):
+        if any(
+            layer_id < 0 or layer_id >= model_config.num_layers
+            for layer_id in layer_ids
+        ):
             raise ValueError(
                 f"dflash target layer ids {layer_ids} are invalid for target layers={model_config.num_layers}"
             )
@@ -769,10 +833,15 @@ class ModelFactory:
                 "dflash layer_types count must equal draft num_layers: "
                 f"{len(layer_types)} != {propose_model_config.num_layers}"
             )
-        if any(layer_type not in ("sliding_attention", "full_attention") for layer_type in layer_types):
+        if any(
+            layer_type not in ("sliding_attention", "full_attention")
+            for layer_type in layer_types
+        ):
             raise ValueError(f"unsupported dflash layer types: {layer_types}")
         if "sliding_attention" in layer_types and (window is None or int(window) <= 0):
-            raise ValueError("dflash sliding_attention requires a positive sliding_window")
+            raise ValueError(
+                "dflash sliding_attention requires a positive sliding_window"
+            )
         if native_block_size is None:
             raise ValueError(
                 "sp_type dflash requires checkpoint dflash_native_block_size "
@@ -801,7 +870,9 @@ class ModelFactory:
                 "dflash requires input_vocab_size to match the target shared embedding: "
                 f"{input_vocab} != {target_input_vocab}"
             )
-        config_dtype = str(getattr(propose_model_config, "config_dtype", None) or "").lower()
+        config_dtype = str(
+            getattr(propose_model_config, "config_dtype", None) or ""
+        ).lower()
         effective_dtype = getattr(propose_model_config, "data_type", None)
         # The effective dtype is resolved by init_precision_config from
         # --act_type or the checkpoint dtype, so a checkpoint json without an
@@ -817,7 +888,11 @@ class ModelFactory:
                 "DFlash V1 supports BF16 draft weights and activations only, got "
                 f"config_dtype={config_dtype!r}, data_type={effective_dtype!r}"
             )
-        if getattr(propose_model_config, "quantization", None) not in (None, "", "none"):
+        if getattr(propose_model_config, "quantization", None) not in (
+            None,
+            "",
+            "none",
+        ):
             raise ValueError("DFlash V1 does not support quantized draft weights")
         if getattr(propose_model_config, "quant_config", None) is not None:
             raise ValueError("DFlash V1 does not support a draft quant_config")
@@ -826,15 +901,16 @@ class ModelFactory:
             raise ValueError("DFlash V1 does not support a quantized draft quant_algo")
         if not bool(getattr(propose_model_config, "qk_norm", False)):
             raise ValueError("DFlash V1 requires Qwen3 Q/K RMSNorm and RoPE")
-        # The draft reuses the target's full-attention cache pool through
-        # CacheConfig::mergeMTPModule's default-group alias, which requires a
-        # byte-identical target group (dtype, KV geometry, block token span).
-        # DFlash writer/attention kernels are BF16-only, so an FP8 target
-        # cache can never back the draft, and a geometry/span mismatch would
-        # likewise leave mergeMTPModule without a compatible target group.
-        # Both cases otherwise only fail deep inside engine construction
-        # (RTP_LLM_FAIL in CacheConfig::mergeMTPModule); fail here instead
-        # with an actionable message.
+        # The DFlash draft reuses the target's FULL cache pool geometry: the
+        # independent draft pool must stay byte-identical to the target group
+        # (dtype, KV geometry, block token span) because the draft's default
+        # cache group is backed by the same kernel pages. DFlash writer and
+        # attention kernels are BF16-only, so an FP8 target cache can never
+        # back the draft, and a geometry/span mismatch would likewise leave
+        # the draft pool without a compatible target layout. Both cases
+        # otherwise only fail deep inside engine construction (the cache
+        # topology consistency CHECKs in CacheConfigCreator); fail here
+        # instead with an actionable message.
         if model_config.attn_config.kv_cache_dtype != KvCacheDataType.BASE:
             raise ValueError(
                 "DFlash V1 requires the target KV cache dtype to be BASE (BF16); "
@@ -842,9 +918,7 @@ class ModelFactory:
                 "the target cannot back a BF16-only DFlash draft"
             )
         for geometry_field in ("kv_head_num", "size_per_head"):
-            draft_value = int(
-                getattr(propose_model_config.attn_config, geometry_field)
-            )
+            draft_value = int(getattr(propose_model_config.attn_config, geometry_field))
             target_value = int(getattr(model_config.attn_config, geometry_field))
             if draft_value != target_value:
                 raise ValueError(

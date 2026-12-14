@@ -187,3 +187,4 @@ RPC_RESPONSE_STATUS_CODE = "rpc.response.status_code"
 # The object may be a role-only chunk, so this is neither the engine first-token
 # timestamp nor client-observed TTFT. Non-streaming requests do not emit it.
 EVENT_FIRST_RESPONSE_CHUNK = "first_response_chunk"
+EVENT_FRONTEND_FIRST_VISIBLE_TOKEN = "frontend_first_visible_token"

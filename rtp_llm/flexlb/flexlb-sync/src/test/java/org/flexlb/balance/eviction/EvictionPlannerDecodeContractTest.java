@@ -57,24 +57,10 @@ class EvictionPlannerDecodeContractTest {
     }
 
     private static DecodeEndpointSnapshot endpoint(
-            long realKvAvailable,
-            long realKvTotal,
-            int engineLoad,
-            long concurrencyLimit,
-            List<DecodeRequestView> accepted) {
-        return new DecodeEndpointSnapshot(
-                null,
-                "decode-a",
-                new DecodeEndpoint.AdmissionCapacity(concurrencyLimit, 100L),
-                new DecodeEndpoint.CapacityUsage(
-                        engineLoad,
-                        realKvTotal,
-                        realKvAvailable,
-                        0L,
-                        Math.max(0L, realKvTotal - realKvAvailable)),
-                List.of(),
-                accepted,
-                List.of());
+            long realKvAvailable, long realKvTotal,
+            int engineRequests, long engineLimit,
+            List<DecodeRequestView> candidates) {
+        return endpoint(realKvAvailable, realKvTotal, engineRequests, engineLimit, 0, -1, candidates);
     }
 
     private static DecodeEvictionProposal plan(
@@ -146,18 +132,58 @@ class EvictionPlannerDecodeContractTest {
         @Test
         void equalPriorityCandidateNeverYields() {
             Map<String, String> f = new HashMap<>();
-            assertNull(
-                    plan(70, 0L, endpoint(1000L, 0L, 1, 1L, List.of(accepted(1L, 70, 128L))), f));
+            assertNull(plan(70, 0L,
+                    endpoint(1000L, 0L, 1, 1L, List.of(running(1L, 70, 128L))), f));
             assertEquals("insufficient_lower_priority_candidates", f.get("decode-a"));
         }
 
         @Test
         void noPriorityCandidateNeverYields() {
             Map<String, String> f = new HashMap<>();
-            assertNull(plan(70, 0L, endpoint(1000L, 0L, 1, 1L, List.of(accepted(1L, 0, 128L))), f));
+            assertNull(plan(70, 0L,
+                    endpoint(1000L, 0L, 1, 1L, List.of(running(1L, 0, 128L))), f));
             assertEquals("insufficient_lower_priority_candidates", f.get("decode-a"));
         }
-    }
+    
+@Test
+        void simultaneousLimitsReuseTheRunningVictimForBothDeficits() {
+            DecodeEvictionProposal proposal = plan(70, 0L, endpoint(1000L, 1000L, 3, 2L, 1, 1L,
+                    List.of(accepted(1L, 10, 128L), accepted(2L, 20, 128L), running(3L, 30, 128L))),
+                    new HashMap<>());
+            assertEquals(List.of("1", "3"), victimIds(proposal));
+        }
+
+@Test
+        void engineRequestLimitCanReclaimAnAcceptedSlotWithoutPreemptingRunningWork() {
+            DecodeEvictionProposal proposal = plan(70, 0L, endpoint(1000L, 1000L, 2, 2L, 1, 2L,
+                    List.of(accepted(2L, 30, 128L), running(1L, 30, 128L))), new HashMap<>());
+            assertEquals(List.of("2"), victimIds(proposal));
+            assertEquals(64L, proposal.totalCost());
+        }
+
+@Test
+        void previouslyRunningOwnerCannotFreeTheSlotOfAnUnattributedStream() {
+            var retained = new DecodeRequestView("2", 10, 128L, 128L, DecodeTaskPhase.RUNNING,
+                    true, 0L, false, false, false);
+            Map<String, String> failures = new HashMap<>();
+            assertNull(plan(70, 0L, endpoint(1000L, 1000L, 2, -1L, 1, 1L, List.of(retained)), failures));
+            assertEquals("insufficient_lower_priority_candidates", failures.get("decode-a"));
+        }
+
+@Test
+        void oneSlotDeficitEvictsRunningStreamEvenWhenAcceptedVictimCostsLess() {
+            // slotDeficit = max(0, 1+1-1) = 1; kvDeficit = 0 (realKvTotal=0).
+            Map<String, String> f = new HashMap<>();
+            DecodeEvictionProposal p = plan(70, 0L,
+                    endpoint(1000L, 0L, 2, -1L, 1, 1L,
+                            List.of(accepted(2L, 10, 128L), running(1L, 30, 128L))), f);
+            assertEquals(List.of("1"), victimIds(p));
+            assertEquals(DecodeEvictionProposal.CASE_SLOT, p.evictionCase());
+            // cost = H_SLOT * f(30) * g(RUNNING) = 4 * 1 * 64 = 256
+            assertEquals(256L, p.totalCost());
+            assertEquals(128L, p.freedKvTokens());
+        }
+}
 
     // ─── KV deficit ─────────────────────────────────────────────────────
 
@@ -226,5 +252,31 @@ class EvictionPlannerDecodeContractTest {
                             f));
             assertEquals("insufficient_releasable_kv", f.get("decode-a"));
         }
+    
+@Test
+        void freeingKvFromAnAcceptedStreamStillRequiresASeparateRunningSlot() {
+            DecodeEvictionProposal proposal = plan(70, 256L,
+                    endpoint(100L, 1000L, 2, -1L, 1, 1L,
+                            List.of(accepted(2L, 10, 256L), running(1L, 30, 32L))), new HashMap<>());
+            assertEquals(List.of("1", "2"), victimIds(proposal));
+            assertEquals(DecodeEvictionProposal.CASE_SLOT_AND_KV, proposal.evictionCase());
+        }
+}
+
+private static DecodeEndpointSnapshot endpoint(
+            long realKvAvailable, long realKvTotal, int engineRequests, long engineLimit,
+            int runningStreams, long runningLimit, List<DecodeRequestView> candidates) {
+        return new DecodeEndpointSnapshot(
+                null, "decode-a", new DecodeEndpoint.AdmissionCapacity(engineLimit, 100L, runningLimit),
+                new DecodeEndpoint.CapacityUsage(
+                        engineRequests, runningStreams, realKvTotal, realKvAvailable, 0L,
+                        Math.max(0L, realKvTotal - realKvAvailable)),
+                List.of(), candidates.stream().filter(v -> v.phase() == DecodeTaskPhase.ACCEPTED_NOT_RUNNING).toList(),
+                candidates.stream().filter(v -> v.phase() == DecodeTaskPhase.RUNNING).toList());
+    }
+
+private static DecodeRequestView running(long id, int priority, long kvTokens) {
+        return new DecodeRequestView(String.valueOf(id), priority, kvTokens, kvTokens, DecodeTaskPhase.RUNNING,
+                true, 0L, false, false);
     }
 }

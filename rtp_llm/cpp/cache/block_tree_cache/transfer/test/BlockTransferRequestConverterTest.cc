@@ -88,10 +88,8 @@ std::vector<GroupSetPtr> protectedGroupSets() {
     auto groups = makeGroupSets();
     for (const auto& group : groups) {
         group->initialize(group->groupSetId(),
-                          group->topologyPtr(),
-                          group->groupTags(),
-                          block_transfer_engine_test::makeTestBackingLayout(group->payloadBytes(), true),
-                          0);
+                          group->members(),
+                          block_transfer_engine_test::makeTestBackingLayout(group->payloadBytes(), true), std::nullopt);
     }
     return groups;
 }
@@ -399,9 +397,9 @@ TEST(BlockTransferRequestConverterTest, DecodeContinuesPastPartialOverlapToUniqu
     appendDeviceToHostItem(request, "group1");
     const auto& source  = groupSets()[1];
     auto        partial = makeTestGroupSet(
-        0, source->topologyPtr(), source->groupTags(), source->devicePools(), source->hostPool(), source->diskPool());
+        0, source->members(), source->groupTags(), source->devicePools(), source->hostPool(), source->diskPool());
     auto exact = makeTestGroupSet(
-        1, source->topologyPtr(), {"group1"}, {source->devicePools()[0]}, source->hostPool(), source->diskPool());
+        1, source->members(), {"group1"}, {source->devicePools()[0]}, source->hostPool(), source->diskPool());
 
     std::vector<TransferDescriptor> descriptors;
     ASSERT_TRUE(BlockTransferRequestConverter::decodeTransfer(request, descriptors, {partial, exact}));
@@ -414,9 +412,9 @@ TEST(BlockTransferRequestConverterTest, DecodeRejectsMultipleExactGroupSetMatche
     appendDeviceToHostItem(request, "group1");
     const auto& source = groupSets()[1];
     auto        first  = makeTestGroupSet(
-        0, source->topologyPtr(), {"group1"}, {source->devicePools()[0]}, source->hostPool(), source->diskPool());
+        0, source->members(), {"group1"}, {source->devicePools()[0]}, source->hostPool(), source->diskPool());
     auto second = makeTestGroupSet(
-        1, source->topologyPtr(), {"group1"}, {source->devicePools()[0]}, source->hostPool(), source->diskPool());
+        1, source->members(), {"group1"}, {source->devicePools()[0]}, source->hostPool(), source->diskPool());
 
     std::vector<TransferDescriptor> descriptors;
     EXPECT_FALSE(BlockTransferRequestConverter::decodeTransfer(request, descriptors, {first, second}));
@@ -437,8 +435,11 @@ TEST(BlockTransferRequestConverterTest, DecodeRejectsBatchContainingUnknownGroup
 TEST(BlockTransferRequestConverterTest, DecodePreservesOriginalItemIndicesWhenSkippingEmptyGroupSets) {
     auto        groups = makeGroupSets();
     const auto& empty  = groups.back();
-    const auto  stage  = CacheTopology::create(empty->topologyPtr()->groups(), {{0, {"group0", "group5"}}});
-    empty->initialize(empty->groupSetId(), stage, empty->groupTags(), {}, 0);
+    auto        members = empty->members();
+    for (auto& member : members) {
+        member.second.clear();
+    }
+    empty->initialize(empty->groupSetId(), std::move(members), {}, std::nullopt);
     MemoryOperationRequestPB request;
     appendDeviceToHostItem(request, "group6");
     appendDeviceToHostItem(request, "group0");
@@ -540,7 +541,7 @@ TEST(BlockTransferRequestConverterTest, ResolvesReorderedLocalGroupSetAndPoolSlo
 
     const auto&                     source   = groupSets()[2];
     auto                            receiver = makeTestGroupSet(0,
-                                     source->topologyPtr(),
+                                     source->members(),
                                                                 {"group4", "group3"},
                                                                 {source->devicePools()[1], source->devicePools()[0]},
                                      source->hostPool(),
@@ -648,16 +649,14 @@ TEST(BlockTransferRequestConverterTest, CrcRoutesReorderedGroupSetsAndMembersByT
     auto        sender_groups = protectedGroupSets();
     const auto& source        = sender_groups[2];
     auto        receiver      = makeTestGroupSet(0,
-                                     source->topologyPtr(),
+                                     source->members(),
                                                  {"group4", "group3"},
                                                  {source->devicePools()[1], source->devicePools()[0]},
                                      source->hostPool(),
                                      source->diskPool());
     receiver->initialize(0,
-                         receiver->topologyPtr(),
-                         receiver->groupTags(),
-                         block_transfer_engine_test::makeTestBackingLayout(receiver->payloadBytes(), true),
-                         0);
+                         receiver->members(),
+                         block_transfer_engine_test::makeTestBackingLayout(receiver->payloadBytes(), true), std::nullopt);
     const std::vector<TransferDescriptor> inputs{
         TransferDescriptor::deviceToHost(2, {11, 12}, 21),
         TransferDescriptor::hostToDevice(2, 21, {11, 12}),
@@ -723,7 +722,7 @@ TEST(BlockTransferRequestConverterTest, CrcRejectsMalformedSecondItemWithoutPubl
 TEST(BlockTransferRequestConverterTest, MixedGroupLayoutsRoundTripWithLocalCrcConfiguration) {
     auto        groups   = protectedGroupSets();
     const auto& ordinary = groups[2];
-    ordinary->initialize(2, ordinary->topologyPtr(), ordinary->groupTags(), {}, 0);
+    ordinary->initialize(2, ordinary->members(), {}, std::nullopt);
     const auto               first  = TransferDescriptor::hostToDevice(0, 21, {11});
     const auto               second = TransferDescriptor::hostToDevice(2, 22, {12, 13});
     MemoryOperationRequestPB request;

@@ -50,8 +50,6 @@ TransferOptions TransferOptions::parse(int& argc, char**& argv) {
             opts.disk_access_pattern = next();
         else if (key == "working-set-blocks")
             opts.working_set_blocks = parseUnsigned(key, next);
-        else if (key == "device-disk-staging-block-count")
-            opts.device_disk_staging_block_count = parseUnsigned(key, next);
         else
             return false;
         return true;
@@ -78,8 +76,6 @@ void TransferOptions::printHelp() {
         << "  --disk-io-mode=MODE          direct | buffered (default: direct)\n"
         << "  --disk-access-pattern=PAT    sequential | random (default: sequential)\n"
         << "  --working-set-blocks=N       Transfer pool size (0 = auto: concurrency*4, waves rotate)\n"
-        << "  --device-disk-staging-block-count=N  Device<->Disk staging buffers, passed through unchanged "
-           "(default: 128)\n"
         << "  --help                       Show this help\n";
 }
 

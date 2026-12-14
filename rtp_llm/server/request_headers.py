@@ -1,5 +1,8 @@
 from typing import Any, Dict, Mapping, Optional
 
+EXPECTED_MAX_TTL_HEADER = "x-dashscope-inner-expected-max-ttl"
+REQUEST_READY_TIME_HEADER = "x-dashscope-inner-requestreadytime"
+
 REQUEST_HEADER_NAMES = (
     "user_id",
     "x-dashscope-uid",
@@ -15,6 +18,8 @@ REQUEST_HEADER_NAMES = (
     "eagleeye-traceid",
     "x-b3-traceid",
     "x-dashscope-inner-qos-level",
+    EXPECTED_MAX_TTL_HEADER,
+    REQUEST_READY_TIME_HEADER,
 )
 CORRELATION_HEADER_NAMES = (
     "x-dashscope-request-id",

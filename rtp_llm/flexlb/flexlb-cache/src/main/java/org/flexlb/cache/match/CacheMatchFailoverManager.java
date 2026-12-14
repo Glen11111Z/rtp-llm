@@ -41,8 +41,13 @@ public class CacheMatchFailoverManager {
         this.kvcmEnabled = configuration.isKvcmEnabled();
         this.kvcmGrpcClient = kvcmGrpcClient;
         this.cacheMetricsReporter = cacheMetricsReporter;
+        org.flexlb.config.CacheMatchMode configuredMode = configuration.getConfiguredMode();
         CacheMatchSource initialSource =
-                kvcmEnabled ? CacheMatchSource.KVCM : CacheMatchSource.LOCAL_SYNC;
+                kvcmEnabled
+                        ? CacheMatchSource.KVCM
+                        : configuredMode == org.flexlb.config.CacheMatchMode.LOCAL_GLOBAL_CACHE
+                                ? CacheMatchSource.LOCAL_GLOBAL_CACHE
+                                : CacheMatchSource.LOCAL_SYNC;
         this.activeSource = new AtomicReference<>(initialSource);
         this.cacheMetricsReporter.reportActiveCacheMatchSource(initialSource);
         if (kvcmEnabled) {

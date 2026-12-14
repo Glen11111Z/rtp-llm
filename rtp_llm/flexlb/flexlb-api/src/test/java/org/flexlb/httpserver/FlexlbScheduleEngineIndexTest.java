@@ -3,7 +3,6 @@ package org.flexlb.httpserver;
 import io.grpc.stub.StreamObserver;
 import org.flexlb.cache.match.CacheAwareService;
 import org.flexlb.config.ConfigService;
-import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.consistency.LBStatusConsistencyService;
 import org.flexlb.dao.BalanceContext;
@@ -15,6 +14,7 @@ import org.flexlb.service.RouteService;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
 import org.flexlb.service.monitor.EngineHealthReporter;
 import org.flexlb.service.monitor.RequestSchedulerReporter;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -45,7 +45,7 @@ class FlexlbScheduleEngineIndexTest {
 
         ConfigService configService = mock(ConfigService.class);
         FlexlbConfig routingConfig = new FlexlbConfig();
-        routingConfig.setDispatcher(DispatcherConfig.nonBatch());
+        routingConfig.setDispatcher(PriorityQueueFixture.smoothCostOrderedNonBatch());
         when(configService.loadBalanceConfig()).thenReturn(routingConfig);
 
         CacheAwareService cacheAwareService = mock(CacheAwareService.class);

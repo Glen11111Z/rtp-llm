@@ -1,9 +1,17 @@
-load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test", "models_py_test")
 
-load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
-load("//rtp_llm/models_py/modules/dsv4/test:defs.bzl", "dsv4_sm100_py_test")
+load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test", "cuda13_sm100_py_test_group")
 
 exports_files(["mega_moe_routed_only_execution_test.py"])
+
+py_test(
+    name = "mega_moe_situ_test",
+    srcs = ["mega_moe_situ_test.py"],
+    deps = [
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py:modules",
+    ],
+)
 
 py_library(
     name = "fused_moe_executor_test_util",
@@ -14,22 +22,34 @@ py_library(
     ],
 )
 
-py_test (
-    name = "deepgemm_masked_executor_test",
-    srcs = ["deepgemm_masked_executor_test.py"],
+py_library(
+    name = "executors_base_tests",
+    testonly = True,
+    srcs = [
+        "deepgemm_masked_executor_test.py",
+        "deepep_normal_executor_test.py",
+    ],
     deps = [
         ":fused_moe_executor_test_util",
+        "//rtp_llm:config",
         "//rtp_llm:testlib",
+        "//rtp_llm/models_py:modules",
     ],
-    env = {"GPU_COUNT": "1"},
-    tags = [
-        "H20_CU13",
-        "open_skip",
+)
+
+models_py_merged_test(
+    name = "fused_moe_executors_h20_test",
+    srcs = [
+        "deepgemm_masked_executor_test.py",
+        "deepep_normal_executor_test.py",
     ],
-    exec_properties = {
-        "gpu": "H20_CU13",
-        "gpu_count": "1",
-    },
+    gpu = "H20_CU13",
+    tags = ["open_skip"],
+    deps = [
+        ":fused_moe_executor_test_util",
+        "//rtp_llm:config",
+        "//rtp_llm/models_py:modules",
+    ],
 )
 
 py_test (
@@ -73,45 +93,44 @@ py_test (
     },
 )
 
-py_test (
-    name = "deepgemm_masked_executor_sm120_test",
+models_py_merged_test(
+    name = "fused_moe_executors_sm120_test",
     srcs = [
         "deepgemm_masked_executor_sm120_test.py",
-        "deepgemm_masked_executor_test.py",
+        "deepep_normal_executor_sm120_test.py",
     ],
+    gpu = "RTX_5000_PRO_CU13",
+    tags = ["open_skip"],
     deps = [
+        ":executors_base_tests",
         ":fused_moe_executor_test_util",
         "//rtp_llm:config",
-        "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",
     ],
-    env = {"GPU_COUNT": "1"},
-    tags = [
-        "RTX_5000_PRO_CU13",
-        "open_skip",
-    ],
-    exec_properties = {
-        "gpu": "RTX_5000_PRO_CU13",
-        "gpu_count": "1",
-    },
 )
 
-py_test (
-    name = "triton_fp8_block_moe_sm120_test",
-    srcs = ["triton_fp8_block_moe_sm120_test.py"],
+# Intentionally runs in open-source CI: groups the non-open_skip SM120 MoE
+# executor correctness gates (Triton FP8/UE8M0 + CUDA Graph, small MoE GEMV,
+# CUTLASS NVFP4) into one RTX_5000_PRO_CU13 process to avoid redundant startup.
+models_py_merged_test(
+    name = "fused_moe_sm120_open_test",
+    srcs = [
+        "triton_fp8_block_moe_sm120_test.py",
+        "small_moe_gemv_test.py",
+        "cutlass_nvfp4_executor_test.py",
+    ],
+    gpu = "RTX_5000_PRO_CU13",
     deps = [
         "//rtp_llm:config",
-        "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",
+        "//rtp_llm/models_py/triton_kernels/moe/test:small_moe_test_support",
     ],
-    env = {"GPU_COUNT": "1"},
-    # Intentionally runs in open-source CI: this is the SM120 correctness gate
-    # for the production path, including packed UE8M0 and CUDA Graph replay.
-    tags = ["RTX_5000_PRO_CU13"],
-    exec_properties = {
-        "gpu": "RTX_5000_PRO_CU13",
-        "gpu_count": "1",
-    },
+)
+
+test_suite(
+    name = "triton_fp8_block_moe_sm120_test",
+    tests = [":fused_moe_sm120_open_test"],
+    visibility = ["//visibility:public"],
 )
 
 py_test (
@@ -134,25 +153,7 @@ py_test (
     },
 )
 
-py_test (
-    name = "deepep_normal_executor_test",
-    srcs = ["deepep_normal_executor_test.py"],
-    deps = [
-        ":fused_moe_executor_test_util",
-        "//rtp_llm:config",
-        "//rtp_llm:testlib",
-        "//rtp_llm/models_py:modules",
-    ],
-    env = {"GPU_COUNT": "1"},
-    tags = [
-        "H20_CU13",
-        "open_skip",
-    ],
-    exec_properties = {
-        "gpu": "H20_CU13",
-        "gpu_count": "1",
-    },
-)
+# Merged into fused_moe_executors_h20_test above.
 
 py_test (
     name = "deepep_normal_executor_sm100_test",
@@ -179,32 +180,41 @@ py_test (
     },
 )
 
-py_test (
-    name = "deepep_normal_executor_sm120_test",
-    srcs = [
-        "deepep_normal_executor_sm120_test.py",
-        "deepep_normal_executor_test.py",
-    ],
-    deps = [
-        ":fused_moe_executor_test_util",
-        "//rtp_llm:config",
-        "//rtp_llm:testlib",
-        "//rtp_llm/models_py:modules",
-    ],
-    env = {"GPU_COUNT": "1"},
-    tags = [
-        "RTX_5000_PRO_CU13",
-        "open_skip",
-    ],
-    exec_properties = {
-        "gpu": "RTX_5000_PRO_CU13",
-        "gpu_count": "1",
-    },
-)
+# Merged into fused_moe_executors_sm120_test above.
 
 py_test (
     name = "trtllm_fp4_executor_test",
+    timeout = "long",
     srcs = ["trtllm_fp4_executor_test.py"],
+    deps = [
+        "//rtp_llm:config",
+        "//rtp_llm:flashinfer-python",
+        "//rtp_llm:nvidia-cutlass-dsl",
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py:modules",
+    ],
+    env = {
+        "GPU_COUNT": "1",
+    },
+    tags = [
+        "SM103_CU13",
+        "open_skip",
+    ],
+    exec_properties = {
+        "gpu": "SM103_CU13",
+        "gpu_count": "1",
+    },
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
+    name = "trtllm_fp4_executor_test_arm",
+    timeout = "long",
+    srcs = ["trtllm_fp4_executor_test.py"],
+    main = "trtllm_fp4_executor_test.py",
     deps = [
         "//rtp_llm:config",
         "//rtp_llm:flashinfer-python",
@@ -223,11 +233,44 @@ py_test (
         "gpu": "SM100_ARM_CU13",
         "gpu_count": "1",
     },
+    target_compatible_with = select({
+        "@//:using_cuda13_arm": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 py_test (
     name = "cutedsl_fp4_executor_test",
     srcs = ["cutedsl_fp4_executor_test.py"],
+    deps = [
+        "//rtp_llm:config",
+        "//rtp_llm:flashinfer-python",
+        "//rtp_llm:nvidia-cutlass-dsl",
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py:modules",
+    ],
+    env = {
+        "GPU_COUNT": "1",
+        "FLASHINFER_DISABLE_VERSION_CHECK": "1",
+    },
+    tags = [
+        "SM103_CU13",
+        "open_skip",
+    ],
+    exec_properties = {
+        "gpu": "SM103_CU13",
+        "gpu_count": "1",
+    },
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
+    name = "cutedsl_fp4_executor_test_arm",
+    srcs = ["cutedsl_fp4_executor_test.py"],
+    main = "cutedsl_fp4_executor_test.py",
     deps = [
         "//rtp_llm:config",
         "//rtp_llm:flashinfer-python",
@@ -247,6 +290,10 @@ py_test (
         "gpu": "SM100_ARM_CU13",
         "gpu_count": "1",
     },
+    target_compatible_with = select({
+        "@//:using_cuda13_arm": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 py_test(
@@ -258,21 +305,16 @@ py_test(
     ],
 )
 
-cuda13_sm100_py_test(
-    name = "local_loop_cuda_test",
-    srcs = ["local_loop_cuda_test.py"],
+cuda13_sm100_py_test_group(
+    name = "executors_sm103_group_0",
+    srcs = [
+        "local_loop_cuda_test.py",
+        "grouped_moe_equivalence_test.py",
+        "mega_moe_input_pack_policy_test.py",
+    ],
     # DeepGEMM defaults to $HOME/.deep_gemm; Bazel otherwise clears HOME.
     env_inherit = ["HOME"],
-    deps = [
-        "//rtp_llm:testlib",
-        "//rtp_llm/models_py:modules",
-    ],
-)
-
-cuda13_sm100_py_test(
-    name = "grouped_moe_equivalence_test",
-    srcs = ["grouped_moe_equivalence_test.py"],
-    env_inherit = ["HOME"],
+    timeout = "long",
     deps = [
         "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",
@@ -282,14 +324,13 @@ cuda13_sm100_py_test(
 cuda13_sm100_py_test(
     name = "mega_moe_routed_only_execution_test",
     srcs = ["mega_moe_routed_only_execution_test.py"],
-    # DeepGEMM uses $HOME/.deep_gemm; reuse the existing per-user JIT cache.
-    env_inherit = ["HOME"],
     deps = [
         "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",
     ],
     timeout = "long",
     gpu_count = 2,
+    only_x86 = True,
 )
 
 cuda13_sm100_py_test(
@@ -316,6 +357,7 @@ cuda13_sm100_py_test(
         "GroupedFP4StrategyPerfTest.test_decode_and_cuda_graph_ab_performance",
         "GroupedFP4StrategyPerfTest.test_grouped_fp4_beats_local_loop",
     ],
+    only_arm = True,
     deps = [
         "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",
@@ -325,13 +367,12 @@ cuda13_sm100_py_test(
     visibility = ["//visibility:public"],
 )
 
-dsv4_sm100_py_test(
-    name = "test_grouped_fp4_strategy_cuda_graph",
-    src = "test_grouped_fp4_strategy_perf.py",
-    args = [
-        "-k",
-        "test_cuda_graph_capture_bs1_matches_eager",
-    ],
+cuda13_sm100_py_test(
+    name = "test_grouped_fp4_strategy_perf_x86",
+    main = "test_grouped_fp4_strategy_perf.py",
+    srcs = ["test_grouped_fp4_strategy_perf.py"],
+    env_inherit = ["HOME"],
+    only_x86 = True,
     deps = [
         "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",
@@ -339,39 +380,47 @@ dsv4_sm100_py_test(
     visibility = ["//visibility:public"],
 )
 
-py_test(
+test_suite(
+    name = "test_grouped_fp4_strategy_cuda_graph",
+    tests = [":test_grouped_fp4_strategy_perf_x86"],
+    visibility = ["//visibility:public"],
+)
+
+test_suite(
     name = "cutlass_nvfp4_executor_test",
-    srcs = ["cutlass_nvfp4_executor_test.py"],
-    deps = ["//rtp_llm/models_py/standalone:auto_model"],
-    env = {"GPU_COUNT": "1"},
-    tags = ["RTX_5000_PRO_CU13"],
-    exec_properties = {"gpu": "RTX_5000_PRO_CU13", "gpu_count": "1"},
+    tests = [":fused_moe_sm120_open_test"],
+    visibility = ["//visibility:public"],
 )
 
-models_py_test(
+test_suite(
     name = "small_moe_gemv_test",
-    src = "small_moe_gemv_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = [
-        "//rtp_llm/models_py/triton_kernels/moe/test:small_moe_test_support",
-    ],
+    tests = [":fused_moe_sm120_open_test"],
+    visibility = ["//visibility:public"],
 )
 
+# These tests resolve mock.patch targets on the real deep_gemm module, whose
+# import (_C.init -> cudaGetDevice) requires a working CUDA driver, so they
+# must be routed to a GPU pool: on CPU-only remote workers they fail with
+# cudaErrorInsufficientDriver before the first test runs.
 py_test(
     name = "mega_moe_backend_lifecycle_test",
     srcs = ["mega_moe_backend_lifecycle_test.py"],
     deps = ["//rtp_llm:testlib"],
+    tags = ["manual", "SM103_CU13"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
 )
 
 py_test(
     name = "mega_moe_common_execution_test",
     srcs = ["mega_moe_common_execution_test.py"],
     deps = ["//rtp_llm:testlib"],
+    tags = ["manual", "SM103_CU13"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
 )
 
 cuda13_sm100_py_test(
-    name = "mega_moe_input_pack_policy_test",
-    srcs = ["mega_moe_input_pack_policy_test.py"],
+    name = "mega_gate_sm100_test",
+    srcs = ["mega_gate_sm100_test.py"],
     deps = [
         "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",
@@ -402,4 +451,5 @@ cuda13_sm100_py_test(
         "//rtp_llm/resident_weights",
     ],
     timeout = "long",
+    only_x86 = True,
 )

@@ -12,44 +12,27 @@ TcpTransferService::TcpTransferService(const std::shared_ptr<TransferTaskStore>&
     task_store_(task_store), metrics_reporter_(metrics_reporter), cuda_copy_util_(std::make_unique<CudaCopyUtil>()) {}
 
 TcpTransferService::~TcpTransferService() {
-    if (wait_check_loop_thread_) {
-        wait_check_loop_thread_->stop();
-    }
-    std::list<std::shared_ptr<TcpTaskContext>> pending;
-    {
-        std::lock_guard<std::mutex> lock(wait_tasks_mutex_);
-        pending.swap(wait_tasks_);
-    }
-    for (const auto& ctx : pending) {
-        ctx->run(false, TransferErrorCode::CANCELLED, "TcpTransferService stopped");
-    }
+    matcher_.stop();
     if (worker_thread_pool_) {
         worker_thread_pool_->stop();
     }
 }
 
-bool TcpTransferService::init(int64_t wait_check_interval_us, int worker_thread_count) {
-    wait_check_loop_thread_ = autil::LoopThread::createLoopThread(
-        std::bind(&TcpTransferService::waitCheckProc, this), wait_check_interval_us, "TcpTransferServiceWaitCheck");
-    if (!wait_check_loop_thread_) {
-        RTP_LLM_LOG_ERROR("create wait check loop thread failed");
-        return false;
-    }
-
+bool TcpTransferService::init(int64_t /*wait_check_interval_us*/, int worker_thread_count) {
     worker_thread_pool_ = std::make_shared<autil::LockFreeThreadPool>(
         worker_thread_count, 20, nullptr, "TcpTransferServiceWorker", false);
     if (!worker_thread_pool_->start()) {
         RTP_LLM_LOG_ERROR("start worker thread pool failed");
         return false;
     }
-    return true;
+    return matcher_.start(task_store_, [this](const auto& ctx, const auto& task) { dispatchMatched(ctx, task); });
 }
 
 void TcpTransferService::transfer(::google::protobuf::RpcController*                  controller,
                                   const ::tcp_transfer::TcpLayerBlockTransferRequest* request,
                                   ::tcp_transfer::TcpLayerBlockTransferResponse*      response,
                                   ::google::protobuf::Closure*                        done) {
-    if (!wait_check_loop_thread_ || !worker_thread_pool_) {
+    if (!matcher_.started() || !worker_thread_pool_) {
         RTP_LLM_LOG_WARNING("TcpTransferService transfer failed: service not initialized");
         response->set_error_code(::tcp_transfer::TCP_TRANSFER_NOT_INITIALIZED);
         response->set_error_message("TcpTransferService not initialized");
@@ -61,62 +44,32 @@ void TcpTransferService::transfer(::google::protobuf::RpcController*            
         ctx->run(false, TransferErrorCode::TIMEOUT, "TCP transfer expired before matching");
         return;
     }
-    std::lock_guard<std::mutex> lock(wait_tasks_mutex_);
-    wait_tasks_.push_back(ctx);
+    matcher_.submit(ctx);
 }
 
-void TcpTransferService::waitCheckProc() {
-    using DoneEntry = std::pair<std::shared_ptr<TcpTaskContext>, std::shared_ptr<TransferTask>>;
-    std::vector<std::shared_ptr<TcpTaskContext>> ready_ctxs;
-    std::vector<std::shared_ptr<TcpTaskContext>> timeout_ctxs;
-    std::vector<DoneEntry>                       done_ctxs;
-    {
-        std::lock_guard<std::mutex> lock(wait_tasks_mutex_);
-        for (auto iter = wait_tasks_.begin(); iter != wait_tasks_.end();) {
-            auto ctx = *iter;
-            if (ctx->isTimeout()) {
-                timeout_ctxs.push_back(ctx);
-                iter = wait_tasks_.erase(iter);
-            } else if (auto task = task_store_->getTask(ctx->getUniqueKey())) {
-                ctx->setTask(task);
-                iter = wait_tasks_.erase(iter);
-                if (task->done()) {
-                    done_ctxs.push_back({ctx, task});
-                } else {
-                    ready_ctxs.push_back(ctx);
-                }
-            } else {
-                ++iter;
-            }
-        }
+void TcpTransferService::dispatchMatched(const std::shared_ptr<TcpTaskContext>& ctx,
+                                         const std::shared_ptr<TransferTask>& task) {
+    if (!task || ctx->isTimeout()) {
+        ctx->run(false, TransferErrorCode::TIMEOUT, "TCP transfer expired before matching");
+        return;
     }
-    for (auto& ctx : timeout_ctxs) {
-        ctx->run(
-            false, TransferErrorCode::TIMEOUT, "tcp transfer context timeout: no matching recv task within deadline");
+    ctx->setTask(task);
+    if (task->done()) {
+        const auto ec = task->errorCode();
+        ctx->run(ec == TransferErrorCode::OK, ec, task->errorMessage());
+        return;
     }
-    for (auto& [ctx, task] : done_ctxs) {
-        auto ec = task->errorCode();
-        if (ec == TransferErrorCode::OK) {
-            ctx->run(true);
-        } else {
-            ctx->run(false, ec, task->errorMessage());
-        }
+    if (ctx->isTimeout()) {
+        ctx->run(false, TransferErrorCode::TIMEOUT, "matched TCP transfer expired before worker enqueue");
+        return;
     }
-    for (auto& ctx : ready_ctxs) {
-        if (ctx->isTimeout()) {
-            ctx->run(false, TransferErrorCode::TIMEOUT, "matched TCP transfer expired before worker enqueue");
-            continue;
-        }
-        if (ctx->isCancelled()) {
-            ctx->run(false, TransferErrorCode::CANCELLED, "matched TCP transfer cancelled before worker enqueue");
-            continue;
-        }
-        auto ret = worker_thread_pool_->pushTask([this, ctx]() { this->transferViaTcp(ctx); });
-        if (ret != autil::ThreadPoolBase::ERROR_NONE) {
-            RTP_LLM_LOG_WARNING("TcpTransferService push transfer task to thread pool failed, unique_key: %s",
-                                ctx->getUniqueKey().c_str());
-            ctx->run(false, TransferErrorCode::QUEUE_REJECTED, "push transfer task to thread pool failed");
-        }
+    if (ctx->isCancelled()) {
+        ctx->run(false, TransferErrorCode::CANCELLED, "matched TCP transfer cancelled before worker enqueue");
+        return;
+    }
+    auto ret = worker_thread_pool_->pushTask([this, ctx]() { this->transferViaTcp(ctx); });
+    if (ret != autil::ThreadPoolBase::ERROR_NONE) {
+        ctx->run(false, TransferErrorCode::QUEUE_REJECTED, "push TCP task to thread pool failed");
     }
 }
 

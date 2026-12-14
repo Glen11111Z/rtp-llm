@@ -602,6 +602,7 @@ void QueryConverter::transResponse(GenerateOutputsPB*     outputs,
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
     outputs->set_request_id(responses->request_id);
     outputs->set_frontend_metric_only(responses->frontend_metric_only);
+    outputs->set_decode_first_token_enqueued_us(responses->decode_first_token_enqueued_us);
     if (responses->frontend_input_len.has_value()) {
         outputs->mutable_frontend_input_len()->set_value(responses->frontend_input_len.value());
     }

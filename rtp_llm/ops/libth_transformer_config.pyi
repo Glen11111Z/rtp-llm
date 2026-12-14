@@ -216,10 +216,12 @@ class CacheStoreConfig:
     rdma_max_block_pairs_per_connection: int
     p2p_transfer_not_done_resource_hold_ms: int
     p2p_lease_query_timeout_ms: int
+    p2p_kv_force_release_timeout_ms: int
     p2p_cancel_broadcast_timeout_ms: int
     p2p_cancelled_keys_ttl_ms: int
     cache_store_tcp_anet_rpc_thread_num: int
     cache_store_tcp_anet_rpc_queue_num: int
+    cache_store_tcp_client_queue_limit: int
     cache_store_tcp_worker_queue_size: int
     rdma_transfer_worker_thread_count: int
     rdma_transfer_worker_queue_size: int
@@ -465,6 +467,7 @@ class GrammarConfig:
 class FMHAConfig:
     absorb_opt_len: int
     deterministic_gemm: bool
+    indexer_native_mtp: bool
     disable_flashinfer_hybrid_prefill: bool
     disable_flashinfer_native: bool
     enable_flashinfer_trtllm_gen: bool
@@ -472,6 +475,7 @@ class FMHAConfig:
     enable_open_source_fmha: bool
     enable_paged_flashinfer_trt_fmha_v2: bool
     enable_xqa: bool
+    prefill_kv_workspace_budget_bytes: int
     use_aiter_pa: bool
     use_asm_pa: bool
     use_triton_pa: bool
@@ -598,6 +602,8 @@ class GrammarConfig:
     def to_string(self) -> str:
         ...
 class GrpcConfig:
+    grpc_keepalive_time_ms: int
+    grpc_keepalive_timeout_ms: int
     def __getstate__(self) -> tuple:
         ...
     @typing.overload
@@ -629,9 +635,14 @@ class HWKernelConfig:
     deterministic_attn: bool
     enable_cuda_graph: bool
     enable_cuda_graph_debug_mode: bool
+    indexer_fused_topk: bool
+    glm5_eh_fusion: bool
+    glm5_cmp_moe_dual_stream: bool
+    fused_router_pad: bool
     enable_fuse_kernels: bool
     enable_glm5_cmp: bool
     enable_stable_scatter_add: bool
+    glm5_cp_defer_padded_scatter: bool
     glm5_cp_opt: bool
     prefill_capture_seq_lens: list[int]
     generation_prefill_capture_token_buckets: list[int]
@@ -739,12 +750,15 @@ class KVCacheConfig:
     enable_memory_cache: bool
     enable_disk_cache: bool
     enable_remote_cache: bool
+    enable_synthetic_kv_cache: bool
+    synthetic_kv_cache_auth_token: str
     device_eviction_policy: str
     memory_eviction_policy: str
     disk_eviction_policy: str
     dsv4_fixed_pool_blocks: int
     dsv4_hca_state_pool_blocks: int
     block_tree_full_prefix_scan_interval_ms: int
+    btc_device_copy_backend: str
     block_tree_task_pool_size: int
     block_tree_transfer_worker_count: int
     block_tree_business_queue_max_size: int
@@ -767,9 +781,10 @@ class KVCacheConfig:
     swa_pool_blocks: int
     enable_linear_cache_reclaim: bool
     kv_cache_pool_block_weights: str
+    memory_cache_pool_block_weights: str
+    disk_cache_pool_block_weights: str
     max_block_size_per_item: int
     memory_cache_size_mb: int
-    memory_cache_swa_block_ratio: float
     dsv41_decoder_swa_pool_blocks: int
     device_host_timeout_ms: int
     disk_cache_paths: str
@@ -778,13 +793,9 @@ class KVCacheConfig:
     disk_to_device_timeout_ms: int
     host_to_disk_timeout_ms: int
     block_tree_last_tier_evict_strategy: str
-    device_cache_evict_max_pending_bytes: int
+    device_cache_evict_mib_per_sec: int
     memory_cache_max_descriptors_per_transfer_batch: int
-    host_cache_evict_max_pending_bytes: int
-    disk_cache_staging_block_count: int
-    disk_cache_full_staging_block_count: int | None
-    disk_cache_swa_staging_block_count: int | None
-    disk_cache_linear_staging_block_count: int | None
+    host_cache_evict_mib_per_sec: int
     multi_task_prompt: str
     multi_task_prompt_str: str
     multi_task_prompt_tokens: dict[str, list[int]]
@@ -842,6 +853,10 @@ class KVCacheConfig:
     kv_cache_event_snapshot_interval_ms: int
     ssm_state_dtype: str
     test_block_num: int
+    enable_sparse_kv_offload: bool
+    sparse_kv_offload_host_mb_per_rank: int
+    sparse_kv_offload_hot_rows: int
+    sparse_kv_offload_policy: str
     def __getstate__(self) -> tuple:
         ...
     def __init__(self) -> None:
@@ -1056,6 +1071,14 @@ class CacheCpPolicyDesc:
     prefill_slice_layout: typing.Any
     def __init__(self) -> None: ...
 
+class CacheOffloadPolicy:
+    enabled: bool
+    max_selected_rows: int
+    max_requests: int
+    eviction_policy: str
+    runtime_group: typing.Optional[int]
+    def __init__(self) -> None: ...
+
 class KVCacheSpecDesc:
     tp_transfer_mode: TpCacheTransferMode
     tag: str
@@ -1078,6 +1101,7 @@ class KVCacheSpecDesc:
     memory: typing.Any
     tail: typing.Any
     cp: typing.Any
+    offload: typing.Optional[CacheOffloadPolicy]
     def __init__(self) -> None: ...
 
 
@@ -1203,6 +1227,7 @@ class MoeConfig:
     ll_num_max_token: int
     masked_max_token_num: int
     moe_strategy: str
+    shared_expert_weight_shard: bool
     use_all_gather: bool
     use_deepep_internode: bool
     use_deepep_low_latency: bool
@@ -1655,6 +1680,9 @@ class RuntimeConfig:
     output_dispatcher_worker_count: int
     max_generate_batch_size: int
     model_name: str
+    prefill_progress_slot: str
+    torch_cuda_pool_prealloc_mb: int
+    torch_cuda_pool_prealloc_safety_mb: int
     reserve_runtime_mem_mb: int
     specify_gpu_arch: str
     use_batch_decode_scheduler: bool
@@ -1696,9 +1724,11 @@ class SpeculativeExecutionConfig:
     model_type: str
     quantization: str
     tree_decode_config: str
+    sp_dspark_mask_token_id: int
+    sp_dspark_sample_from_anchor: bool
     sp_dspark_confidence_mode: str
     sp_dspark_confidence_temperature: float
-    sp_dspark_verify_budget: int
+    sp_dspark_verify_budget: float
     sp_dspark_verify_mode: str
     sp_dspark_verify_budget_mode: str
     def __getstate__(self) -> tuple:
@@ -1731,6 +1761,7 @@ class SpeculativeType:
     
       DETERMINISTIC
     """
+    DSPARK: typing.ClassVar[SpeculativeType]
     DETERMINISTIC: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.DETERMINISTIC: 5>
     EAGLE: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.EAGLE: 4>
     EAGLE3: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.EAGLE3: 3>

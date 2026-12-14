@@ -107,6 +107,7 @@ _EXTRA_DATA = {
             "//rtp_llm/test/perf_test:aone_defs.bzl",
             "//rtp_llm/test/perf_test:perf_test_examples",
         ] + _EXTRA_DATA.get(module, []),
+        env = {"GPU_COUNT": "0"},
         deps = [":runtime_support" if module in _RUNTIME_SUPPORT_TESTS else ":support"] + deps,
     )
     for module, deps in _TESTS.items()

@@ -14,6 +14,12 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import java.nio.charset.StandardCharsets;
+
+import java.io.InputStreamReader;
+
+import java.io.BufferedReader;
+
 
 /**
  * Checks formula prediction parsing and batch execution estimates.
@@ -630,5 +636,24 @@ class FormulaPredictorTest {
 
     private static PrefillBatchFeatures.Item item(long seqLen, long hitCache) {
         return new PrefillBatchFeatures.Item(seqLen, hitCache);
+    }
+
+@Test
+    void matchesEngineBatchFormulaCases() throws Exception {
+        var features = batchFeatures(item(1100, 100), item(2200, 200));
+        try (var cases = new BufferedReader(new InputStreamReader(
+                getClass().getResourceAsStream("/prediction/prefill-batch-parity.tsv"), StandardCharsets.UTF_8))) {
+            String row;
+            while ((row = cases.readLine()) != null) {
+                var fields = row.split("\t", 2);
+                var expression = fields[1];
+                if (fields[0].equals("invalid")) {
+                    assertThrows(IllegalArgumentException.class, () -> new FormulaPredictor(expression), expression);
+                } else {
+                    assertEquals(Double.parseDouble(fields[0]), new FormulaPredictor(expression).predictBatchMs(features),
+                            expression);
+                }
+            }
+        }
     }
 }

@@ -1,3 +1,4 @@
+import copy
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -63,10 +64,11 @@ class DraftModelLoadingTest(unittest.TestCase):
                     num_layers=12,
                     max_seq_len=128,
                     model_name="target",
-                    attn_config=SimpleNamespace(tokens_per_block=16),
+                    model_type="",
+                    attn_config=SimpleNamespace(tokens_per_block=16, is_causal=True),
                     to_string=lambda: "target",
                 )
-                model_cls = MagicMock(__name__="TestTarget")
+                model_cls = MagicMock(spec=BaseModel, __name__="TestTarget")
                 model_cls._create_config.return_value = model
 
                 def apply_overrides(**kwargs):
@@ -118,7 +120,7 @@ class DraftModelLoadingTest(unittest.TestCase):
                     ckpt_path="draft",
                     tokenizer_path="",
                 )
-                model_cls = MagicMock()
+                model_cls = MagicMock(spec=BaseModel)
                 model_cls._create_config.return_value = draft
 
                 def check_draft_role(model_config, *_args, **_kwargs):
@@ -131,7 +133,10 @@ class DraftModelLoadingTest(unittest.TestCase):
                 model_cls._apply_kv_cache_config.side_effect = check_draft_role
                 model_cls._post_build_model_config.side_effect = check_draft_role
                 target_config = SimpleNamespace(
-                    num_layers=7, max_seq_len=128, eplb_config=SimpleNamespace()
+                    num_layers=7,
+                    max_seq_len=128,
+                    eplb_config=SimpleNamespace(),
+                    moe_prefill_max_tokens_per_rank=256,
                 )
                 with patch.object(
                     ModelFactory, "get_model_cls", return_value=model_cls
@@ -150,6 +155,7 @@ class DraftModelLoadingTest(unittest.TestCase):
                 self.assertIs(result, draft)
                 if sp_type == SpeculativeType.DSPARK:
                     self.assertIs(result.eplb_config, target_config.eplb_config)
+                self.assertEqual(result.moe_prefill_max_tokens_per_rank, 256)
                 check_draft_role(result)
                 build_config.assert_called_once()
                 model_cls._apply_kv_cache_config.assert_called_once()
@@ -204,9 +210,11 @@ class DraftModelLoadingTest(unittest.TestCase):
                         eplb_config=SimpleNamespace(),
                     )
                     draft_config = SimpleNamespace(
-                        model_type="test_draft", num_layers=2, is_mtp=True
+                        model_type="test_draft",
+                        num_layers=2,
+                        is_mtp=True,
                     )
-                    model_cls = MagicMock()
+                    model_cls = MagicMock(spec=BaseModel)
                     with patch.object(
                         ModelFactory, "get_model_cls", return_value=model_cls
                     ), patch("rtp_llm.model_factory.configure_warmup"):
@@ -219,17 +227,24 @@ class DraftModelLoadingTest(unittest.TestCase):
                     self.assertEqual(engine_config.sp_config.gen_num_per_cycle, 2)
                     self.assertEqual(engine_config.load_config.load_method, load_method)
                     if expected_method is None:
-                        self.assertIsNone(propose)
+                        self.assertIsNotNone(propose)
+                        self.assertIsNone(propose.model)
+                        self.assertIs(propose.model_config, draft_config)
                         model_cls.from_config.assert_not_called()
                         continue
                     model_cls.from_config.assert_called_once()
                     self.assertIs(propose.model, model_cls.from_config.return_value)
+                    self.assertIs(propose.model_config, propose.model.model_config)
                     self.assertEqual(propose.sp_type, sp_type)
                     self.assertEqual(propose.gen_num_per_circle, 2)
                     args = model_cls.from_config.call_args.kwargs
                     self.assertEqual(args["resident_weights_config"].verify, verify)
                     self.assertEqual(args["load_method"], expected_method)
                     self.assertIs(args["model_config"], draft_config)
+                    self.assertEqual(
+                        args["model_config"].gen_num_per_cycle,
+                        engine_config.sp_config.gen_num_per_cycle,
+                    )
                     self.assertEqual(
                         local_layer_range(draft_config, args["parallelism_config"]),
                         range(2),
@@ -260,11 +275,13 @@ class DraftModelLoadingTest(unittest.TestCase):
                     "rtp_llm.model_factory.configure_warmup"
                 ):
                     propose = ModelFactory.get_sp_model(
-                        SimpleNamespace(),
+                        SimpleNamespace(max_seq_len=128, gen_num_per_cycle=2),
                         SimpleNamespace(model_type=model_type),
                         engine_config,
                     )
-                self.assertIsNone(propose)
+                self.assertIsNone(propose.model)
+                self.assertEqual(propose.sp_type, expected)
+                self.assertEqual(propose.model_config.model_type, model_type)
                 factory.assert_not_called()
                 self.assertEqual(engine_config.sp_config.type, expected)
 

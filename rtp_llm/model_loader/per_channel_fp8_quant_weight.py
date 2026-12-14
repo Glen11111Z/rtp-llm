@@ -266,7 +266,9 @@ class W8A8Fp8PerChannelAtomicWeight(AtomicWeight):
         super().__init__(*args, **kwargs)
 
     def _get_split_func(self):
-        return self.gpt_style_tp_strategy[self.name]
+        if self.name in self.gpt_style_tp_strategy:
+            return self.gpt_style_tp_strategy[self.name]
+        return W.gpt_style_tp_strategy[self.name]
 
 
 class W8A8Fp8PerChannelAttnAtomicWeight(
@@ -787,6 +789,8 @@ class LoadQuantPerChannelFp8Weight(PerChannelFp8Weight):
     This class performs per-channel quantization during loading time, similar to
     vLLM's PTPC approach but with per-channel granularity instead of per-token.
     """
+
+    inline_fp8_mode = "per_channel"
 
     @classmethod
     def support(

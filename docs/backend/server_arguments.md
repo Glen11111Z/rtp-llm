@@ -55,6 +55,11 @@ The following legacy options and environment variables were removed and must no 
 | `--reuse-cache` | Activates KV Cache reuse mechanism. | False |
 | `--multi-task-prompt` | Multi-task prompt file path. | None |
 | `--multi-task-prompt-str` | Multi-task prompt JSON string. | None |
+| `--enable_sparse_kv_offload` | Enable sparse KV offload on supported P/D decode models (env: `ENABLE_SPARSE_KV_OFFLOAD`). See [sparse_kv_offload.md](../sparse_kv_offload.md). | False |
+| `--sparse_kv_offload_host_mb_per_rank` | Pinned host KV cache budget in MiB per rank (env: `SPARSE_KV_OFFLOAD_HOST_MB_PER_RANK`). | 0 |
+| `--sparse_kv_offload_hot_rows` | Hot KV positions per request/query; `0` auto-aligns to `indexer_topk` (env: `SPARSE_KV_OFFLOAD_HOT_ROWS`). | 2048 |
+| `--sparse_kv_offload_policy` | Hot KV eviction policy: `shared_rr` (global shared clock pool), `rr`, or `lru` (env: `SPARSE_KV_OFFLOAD_POLICY`). | `shared_rr` |
+| `--sparse_kv_offload_hbm_share_denominator` | Denominator for free HBM share allowed per new offload sequence before preferring Host blocks (`0` disables limit; `1` is invalid; env: `SPARSE_KV_OFFLOAD_HBM_SHARE_DENOMINATOR`). | 3 |
 
 ## Hardware/Kernel Optimization
 

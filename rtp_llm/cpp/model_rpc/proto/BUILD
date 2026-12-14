@@ -44,8 +44,6 @@ cc_library(
     name = "model_rpc_service_cc_proto",
     hdrs = ["model_rpc_service.pb.h",
             "model_rpc_service.grpc.pb.h"],
-    srcs = ["model_rpc_service.pb.cc",
-            "model_rpc_service.grpc.pb.cc"],
     deps = [
         ":grpc_buffer_list_link_fix",
         ":model_rpc_service_cc_impl",

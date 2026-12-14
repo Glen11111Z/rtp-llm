@@ -138,7 +138,7 @@ class PrefillStateSnapshotTest {
     void queuedAndImmediateRoutesUseOneCommitAndTerminalOwnership() {
         ScheduledRequest queued = item(1), immediate = item(2);
         enqueue(queued);
-        try (var queuedReservation = state.reserveRoute(queued, 30L).reservation();
+        try (var queuedReservation = state.reserveRoute(queued, 30L, 0L).reservation();
                 var immediateReservation =
                         state.reserveUnqueuedRoute(immediate, 40L, Long.MAX_VALUE).reservation()) {
             assertEquals(List.of(queued), waitingItems());
@@ -185,13 +185,6 @@ class PrefillStateSnapshotTest {
                             .work()
                             .materialize()
                             .knownRemainingWorkMsAt(System.currentTimeMillis()));
-            reservation.updatePrediction(immediate, 80L);
-            assertEquals(
-                    80L,
-                    capture()
-                            .work()
-                            .materialize()
-                            .knownRemainingWorkMsAt(System.currentTimeMillis()));
         }
         assertTrue(capture().work().materialize().requests().isEmpty());
         assertTrue(state.committedSnapshot().requests().isEmpty());
@@ -201,18 +194,18 @@ class PrefillStateSnapshotTest {
     void leaseRollbackRetainsQueuedWorkButReleasesUnqueuedAdmission() {
         ScheduledRequest queued = item(1), immediate = item(2);
         enqueue(queued);
-        state.reserveRoute(queued, 30L).reservation().close();
+        state.reserveRoute(queued, 30L, 0L).reservation().close();
         state.reserveUnqueuedRoute(immediate, 40L, Long.MAX_VALUE).reservation().close();
         assertEquals(List.of(queued), waitingItems());
         assertTrue(state.committedSnapshot().requests().isEmpty());
-        assertTrue(state.reserveRoute(queued, 35L).reservation() != null);
+        assertTrue(state.reserveRoute(queued, 35L, 0L).reservation() != null);
     }
 
     @Test
     void routeCommitRejectsMissingQueueIndexBeforeCommittingAnyMember() {
         ScheduledRequest queued = item(1), immediate = item(2);
         enqueue(queued);
-        try (var queuedReservation = state.reserveRoute(queued, 30L).reservation();
+        try (var queuedReservation = state.reserveRoute(queued, 30L, 0L).reservation();
                 var immediateReservation =
                         state.reserveUnqueuedRoute(immediate, 40L, Long.MAX_VALUE).reservation()) {
             assertTrue(waiting.remove(queued));
@@ -240,7 +233,10 @@ class PrefillStateSnapshotTest {
     @Test
     void retirementProjectsQueuedPreparedAndCommittedItemsWithoutModeExceptions() {
         ScheduledRequest queued = item(1), prepared = item(2), committed = item(3);
-        enqueue(queued);
+        var plan = state.tryPlanTokenWork(state.tokenWorkloadSnapshot().admissionVersion(), 100L, 5L);
+        when(queued.prefillTokenReservation()).thenReturn(plan); enqueue(queued);
+        assertEquals(100L, state.tokenWorkloadSnapshot().pendingTokens());
+        assertEquals(0L, state.tokenWorkloadSnapshot().plannedRequests() );
         var preparedReservation =
                 state.reserveUnqueuedRoute(prepared, 20L, Long.MAX_VALUE).reservation();
         var committedReservation =
@@ -253,8 +249,11 @@ class PrefillStateSnapshotTest {
             assertEquals(2, state.committedSnapshot().requests().size());
         }
         var retired = state.retireGenerationOwnership();
-        assertNull(retired.invariantFailure());
+        assertEquals(0L, state.tokenWorkloadSnapshot().pendingTokens());
+        plan.close(); assertNull(retired.invariantFailure());
         assertEquals(3, retired.ownedItems().size());
+        assertEquals(1, retired.retiredWaitingRequests());
+        assertEquals(100L, retired.retiredWaitingComputeTokens ());
         assertTrue(retired.ownedItems().containsAll(List.of(queued, prepared, committed)));
         preparedReservation.close();
         committedReservation.close();
@@ -268,8 +267,8 @@ class PrefillStateSnapshotTest {
         var reservation = state.reserveUnqueuedRoute(immediate, 40L, Long.MAX_VALUE).reservation();
         lock.lock();
         try {
-            assertTrue(state.terminalizeActiveRouteUnderLock(immediate, reservation));
-            assertFalse(state.terminalizeActiveRouteUnderLock(immediate, reservation));
+            assertTrue(state.terminalizeActiveUnderLock(immediate));
+            assertFalse(state.terminalizeActiveUnderLock(immediate));
         } finally {
             lock.unlock();
         }
@@ -530,5 +529,89 @@ class PrefillStateSnapshotTest {
         } finally {
             lock.unlock();
         }
+    }
+
+@Test
+    void queuedComputeTracksEachBatchMemberAcrossHandoffRunningAndRequeue() {
+        ScheduledRequest a = item(1), b = item(2), queued = item(3);
+        when(a.hitCache()).thenReturn(70L);
+        when(b.hitCache()).thenReturn(20L);
+        when(queued.hitCache()).thenReturn(50L);
+        assertTrue(state.queuedComputeTokens().isEmpty(), "await the first worker observation");
+        reconcile(Map.of(), Map.of(), unused -> 0L);
+        commitBatch(List.of(a, b), 300L);
+        enqueue(queued);
+        assertEquals(160L, state.queuedComputeTokens().orElseThrow(), "local wait and committed handoff");
+        var bWaiting = task(2, TaskPhase.KV_ALLOCATED, 0, 0);
+        var aRunning = task(1, TaskPhase.RUNNING, 0, 0);
+        reconcile(Map.of(), Map.of("1", aRunning, "2", bWaiting), unused -> 0L);
+        assertEquals(130L, state.queuedComputeTokens().orElseThrow(), "only one member started");
+        reconcile(Map.of(), Map.of("2", bWaiting), unused -> 0L);
+        assertEquals(130L, state.queuedComputeTokens().orElseThrow(), "retain the last confirmed phase");
+        var wrongBatch = task(2, TaskPhase.RECEIVED, 0, 0);
+        wrongBatch.setBatchId(99L);
+        reconcile(Map.of(), Map.of("2", wrongBatch), unused -> 0L);
+        assertTrue(state.queuedComputeTokens().isEmpty(), "conflicting attempt identity");
+        reconcile(Map.of(), Map.of("1", task(1, TaskPhase.RECEIVED, 0, 0)), unused -> 0L);
+        assertEquals(160L, state.queuedComputeTokens().orElseThrow(), "explicit worker requeue");
+        assertTrue(state.terminalizeCommittedItem(a));
+        assertEquals(130L, state.queuedComputeTokens().orElseThrow(), "local settlement cannot revive the last observation");
+        reconcile(Map.of("2", task(2, null, 0, 200)), Map.of("2", bWaiting), unused -> 0L);
+        assertEquals(50L, state.queuedComputeTokens().orElseThrow());
+    }
+
+    @Test
+    void foreignWorkTracksDetailedTasksAndRunningElapsedMs() {
+        TaskInfo queued = task(901L, TaskPhase.PENDING, 0, 0);
+        queued.setInputLength(500L);
+        queued.setPrefixLength(100L);
+        TaskInfo running = task(902L, TaskPhase.RUNNING, 0, 0);
+        running.setInputLength(800L);
+        running.setPrefixLength(200L);
+        TaskInfo zeroLen = task(903L, TaskPhase.RUNNING, 0, 0);
+        zeroLen.setInputLength(0L);
+
+        clock.set(1_000L);
+        reconcile(
+                Map.of(),
+                Map.of("901", queued, "902", running, "903", zeroLen),
+                unused -> 0L);
+
+        WorkSnapshot first = state.committedSnapshot();
+        assertEquals(
+                List.of(
+                        new WorkSnapshot.ForeignWork(
+                                "901", WorkSnapshot.Phase.ENGINE_QUEUED, 500L, 100L, 0L),
+                        new WorkSnapshot.ForeignWork(
+                                "902", WorkSnapshot.Phase.ENGINE_RUNNING, 800L, 200L, 0L)),
+                first.foreignRequests());
+
+        clock.set(1_040L);
+        reconcile(
+                Map.of(),
+                Map.of("901", queued, "902", running, "903", zeroLen),
+                unused -> 0L);
+
+        WorkSnapshot second = state.committedSnapshot();
+        assertEquals(
+                List.of(
+                        new WorkSnapshot.ForeignWork(
+                                "901", WorkSnapshot.Phase.ENGINE_QUEUED, 500L, 100L, 0L),
+                        new WorkSnapshot.ForeignWork(
+                                "902", WorkSnapshot.Phase.ENGINE_RUNNING, 800L, 200L, 40L)),
+                second.foreignRequests());
+
+        // When foreign running task disappears, its tracking entry is cleaned up.
+        reconcile(Map.of(), Map.of("901", queued), unused -> 0L);
+        clock.set(1_100L);
+        reconcile(Map.of(), Map.of("901", queued, "902", running), unused -> 0L);
+        WorkSnapshot restarted = state.committedSnapshot();
+        assertEquals(
+                0L,
+                restarted.foreignRequests().stream()
+                        .filter(f -> "902".equals(f.requestId()))
+                        .findFirst()
+                        .orElseThrow()
+                        .runningElapsedMs());
     }
 }

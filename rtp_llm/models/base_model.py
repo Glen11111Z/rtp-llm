@@ -13,18 +13,20 @@ from typing import (
     Sequence,
     Type,
     Union,
-    cast,
     runtime_checkable,
 )
 
 import torch
-
 from rtp_llm.config.generate_config import GenerateConfig
 from rtp_llm.config.grammar_tokenizer_info import build_grammar_tokenizer_info_json
 from rtp_llm.config.kv_cache_config import KVCacheConfig
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.output_vocab_config import load_output_vocab_ids
-from rtp_llm.config.py_config_modules import ResidentWeightsConfig, VitConfig
+from rtp_llm.config.py_config_modules import (
+    CkptCacheConfig,
+    ResidentWeightsConfig,
+    VitConfig,
+)
 from rtp_llm.frontend.tokenizer_factory.tokenizer_factory import (
     BaseTokenizer,
     TokenizerFactory,
@@ -41,6 +43,7 @@ from rtp_llm.ops import (
     KVCacheSpecType,
     MoeConfig,
     ParallelismConfig,
+    RuntimeConfig,
 )
 from rtp_llm.resident_weights import ResidentWeights, checkpoint_digest, vmm
 from rtp_llm.resident_weights.store import StoreSettings
@@ -85,6 +88,8 @@ class BaseModel(object):
     kv_cache_config: KVCacheConfig
     fmha_config: FMHAConfig
     moe_config: MoeConfig
+    repeat_layer_weights: bool = False
+    runtime_config: Optional[RuntimeConfig] = None
 
     def __init__(
         self,
@@ -102,6 +107,8 @@ class BaseModel(object):
         loader_recycle_handles: bool = False,
         moe_pure_tp_preshard: bool = False,
         resident_weights_config: Optional[ResidentWeightsConfig] = None,
+        ckpt_cache_config: Optional[CkptCacheConfig] = None,
+        repeat_layer_weights: bool = False,
     ) -> None:
         """Initialize BaseModel with independent configuration objects.
         Args:
@@ -114,6 +121,7 @@ class BaseModel(object):
             max_generate_batch_size: Maximum batch size for generation
             merge_lora: Whether to merge LoRA weights
         """
+        self.model_weights_loader: Optional[ModelLoader] = None
         self.model_config = model_config
         self.parallelism_config = parallelism_config
         self.hw_kernel_config = hw_kernel_config
@@ -128,10 +136,47 @@ class BaseModel(object):
         self.force_cpu_load_weights = force_cpu_load_weights
         self.loader_recycle_handles = loader_recycle_handles
         self.moe_pure_tp_preshard = moe_pure_tp_preshard
+        self.repeat_layer_weights = repeat_layer_weights
+        if self.repeat_layer_weights:
+            logging.warning(
+                "REPEAT_LAYER_WEIGHTS ENABLED (UNSAFE BENCHMARK MODE: outputs are invalid)"
+            )
         self.resident_weights_config = (
             resident_weights_config or ResidentWeightsConfig()
         )
+        self.ckpt_cache_config = ckpt_cache_config
         self._resident_weights: Optional[ResidentWeights] = None
+        if kv_cache_config.enable_sparse_kv_offload:
+            if kv_cache_config.sparse_kv_offload_host_mb_per_rank < 0:
+                raise ValueError(
+                    "sparse_kv_offload_host_mb_per_rank must be non-negative, "
+                    f"got {kv_cache_config.sparse_kv_offload_host_mb_per_rank}"
+                )
+            if kv_cache_config.sparse_kv_offload_policy not in (
+                "shared_rr",
+                "rr",
+                "lru",
+            ):
+                raise ValueError(
+                    "sparse_kv_offload_policy must be shared_rr, rr, or lru, "
+                    f"got {kv_cache_config.sparse_kv_offload_policy!r}"
+                )
+            if (
+                kv_cache_config.sparse_kv_offload_hbm_share_denominator < 0
+                or kv_cache_config.sparse_kv_offload_hbm_share_denominator == 1
+                or kv_cache_config.sparse_kv_offload_hbm_share_denominator > 2**32 - 1
+            ):
+                raise ValueError(
+                    "sparse_kv_offload_hbm_share_denominator must be 0 or in [2, 2**32 - 1], "
+                    f"got {kv_cache_config.sparse_kv_offload_hbm_share_denominator}"
+                )
+            if kv_cache_config.sparse_kv_offload_host_mb_per_rank == 0:
+                logging.warning(
+                    "enable_sparse_kv_offload=True with sparse_kv_offload_host_mb_per_rank=0 "
+                    "allocates 0 pinned host blocks; set --sparse_kv_offload_host_mb_per_rank > 0 "
+                    "to offload KV to host memory"
+                )
+            self._configure_sparse_kv_offload()
         self.weight = None
         self.weight_manager = None
         # Keep the owner alive for the complete lifetime of any non-owning
@@ -327,6 +372,11 @@ class BaseModel(object):
             self._resident_weights.finalize_after_initialize(self.py_model)
 
     def _create_resident_weights(self) -> Optional[ResidentWeights]:
+        if self.repeat_layer_weights:
+            logging.warning(
+                "resident weights disabled: not supported with repeat_layer_weights"
+            )
+            return None
         if not vmm.is_available(self.parallelism_config.local_rank):
             logging.warning(
                 "resident weights disabled: CUDA VMM with POSIX FD export is unavailable"
@@ -453,6 +503,31 @@ class BaseModel(object):
     ) -> None:
         """Optionally apply parsed KV-cache settings before the legacy hook."""
 
+    @staticmethod
+    def _sparse_kv_offload_max_selected_rows(
+        hot_rows: int, top_k: int, batch_size: int, gen_num_per_cycle: int
+    ) -> int:
+        """Size hot KV for all requests and queries without changing model top-k."""
+        if top_k <= 0:
+            raise ValueError(
+                f"sparse KV offload requires positive indexer_topk, got {top_k}"
+            )
+        resolved_hot_rows = top_k if hot_rows == 0 else hot_rows
+        if resolved_hot_rows <= 0 or resolved_hot_rows < top_k:
+            raise ValueError(
+                "sparse_kv_offload_hot_rows must be 0 (auto = indexer_topk) or at least "
+                f"indexer_topk ({top_k}), got {hot_rows}"
+            )
+        selected = batch_size * max(1, gen_num_per_cycle + 1) * resolved_hot_rows
+        if not 0 < selected <= 2**31 - 1:
+            raise ValueError(
+                "sparse KV offload max_selected_rows must fit positive int32"
+            )
+        return selected
+
+    def _configure_sparse_kv_offload(self) -> None:
+        raise ValueError(f"sparse KV offload is not supported by {type(self).__name__}")
+
     @classmethod
     def _post_build_model_config(cls, model_config: ModelConfig) -> None:
         if model_config.kv_cache_spec_descs:
@@ -468,6 +543,12 @@ class BaseModel(object):
         model_config.kv_cache_spec_descs = [
             [desc] for _ in range(model_config.num_layers)
         ]
+
+    @classmethod
+    def _validate_engine_config(
+        cls, engine_config: Any, model_config: ModelConfig
+    ) -> None:
+        """Optionally validate model-specific engine configuration constraints."""
 
     @classmethod
     def speculative_weight_alias_names(
@@ -500,8 +581,11 @@ class BaseModel(object):
         loader_recycle_handles: bool = False,
         moe_pure_tp_preshard: bool = False,
         resident_weights_config: Optional[ResidentWeightsConfig] = None,
+        ckpt_cache_config: Optional[CkptCacheConfig] = None,
         weight_alias_owner: Optional["BaseModel"] = None,
         weight_alias_names: Sequence[str] = (),
+        repeat_layer_weights: bool = False,
+        runtime_config: Optional[RuntimeConfig] = None,
     ) -> "BaseModel":
         """Create model from independent configuration objects.
 
@@ -531,7 +615,10 @@ class BaseModel(object):
             loader_recycle_handles=loader_recycle_handles,
             moe_pure_tp_preshard=moe_pure_tp_preshard,
             resident_weights_config=resident_weights_config,
+            ckpt_cache_config=ckpt_cache_config,
+            repeat_layer_weights=repeat_layer_weights,
         )
+        model.runtime_config = runtime_config
         if weight_alias_names and weight_alias_owner is None:
             raise ValueError(
                 "weight_alias_names require an explicit weight_alias_owner"
@@ -674,6 +761,7 @@ class BaseModel(object):
             self.model_config.ckpt_path,
             self.model_config.ptuning_path,
             recycle_handles=self.loader_recycle_handles,
+            ckpt_cache_config=self.ckpt_cache_config,
         )
         lora_infos = self.model_config.lora_infos
         static_lora: bool = len(lora_infos) == 1
@@ -684,6 +772,7 @@ class BaseModel(object):
 
         weights_info: ModelDeployWeightInfo = self.get_weight_cls()(
             moe_strategy=self.moe_config.moe_strategy,
+            shared_expert_weight_shard=self.moe_config.shared_expert_weight_shard,
             model_config=self.model_config,
             parallelism_config=self.parallelism_config,
             hw_kernel_config=self.hw_kernel_config,
@@ -702,4 +791,5 @@ class BaseModel(object):
             load_method=self.load_method,
             force_cpu_load_weights=self.force_cpu_load_weights,
             moe_pure_tp_preshard=self.moe_pure_tp_preshard,
+            repeat_layer_weights=self.repeat_layer_weights,
         )

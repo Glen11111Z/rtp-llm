@@ -7,6 +7,7 @@ do in production -- the restart gets back only what was published -- so a transf
 something it consumed last time fails here rather than in a model-level test.
 """
 
+import atexit
 import hashlib
 import os
 import unittest
@@ -82,8 +83,41 @@ def _digest(tensor: torch.Tensor) -> str:
     return hashlib.sha256(_bytes(tensor)).hexdigest()
 
 
+_SHARED_STORE_NAME: str | None = None
+
+
+def _ensure_shared_store() -> str:
+    global _SHARED_STORE_NAME
+    if _SHARED_STORE_NAME is None:
+        os.environ["RTP_LLM_RESIDENT_STORE"] = (
+            f"rtp_llm_resident_moe_test.{uuid.uuid4().hex}"
+        )
+        name = store.default_store_name()
+        store.ensure_running(name, owner_pid=os.getpid())
+        _SHARED_STORE_NAME = name
+    return _SHARED_STORE_NAME
+
+
+def _stop_shared_store() -> None:
+    global _SHARED_STORE_NAME
+    if _SHARED_STORE_NAME is not None:
+        name = _SHARED_STORE_NAME
+        _SHARED_STORE_NAME = None
+        try:
+            store.stop_store(name)
+        except ConnectionRefusedError:
+            pass
+
+
+atexit.register(_stop_shared_store)
+
+
+def tearDownModule() -> None:
+    _stop_shared_store()
+
+
 class _ResidentCase(unittest.TestCase):
-    """One private store per test, and the two halves of a restart in one process."""
+    """One shared store per module with isolated per-test target slots."""
 
     @classmethod
     def setUpClass(cls):
@@ -91,20 +125,12 @@ class _ResidentCase(unittest.TestCase):
             raise AssertionError("CUDA is required by this dedicated GPU Bazel target")
 
     def setUp(self):
-        os.environ["RTP_LLM_RESIDENT_STORE"] = (
-            f"rtp_llm_resident_moe_test.{uuid.uuid4().hex}"
-        )
-        self.store_name = store.default_store_name()
-        store.ensure_running(self.store_name, owner_pid=os.getpid())
-
-    def tearDown(self):
-        try:
-            store.stop_store(self.store_name)
-        except ConnectionRefusedError:
-            pass
+        self._target_name = f"target.{uuid.uuid4().hex}"
+        self.store_name = None
 
     def _manager(self) -> ResidentWeights:
-        manager = ResidentWeights("target", 0, dict(_FINGERPRINT), False)
+        self.store_name = _ensure_shared_store()
+        manager = ResidentWeights(self._target_name, 0, dict(_FINGERPRINT), False)
         self.assertTrue(manager.ensure_store_running())
         return manager
 
@@ -135,7 +161,7 @@ class _ResidentCase(unittest.TestCase):
 
     def _assert_published(self):
         self.assertIn(
-            f"{torch.cuda.get_device_properties(0).uuid}/target",
+            f"{torch.cuda.get_device_properties(0).uuid}/{self._target_name}",
             store.list_store(self.store_name).slots,
         )
 
@@ -407,8 +433,8 @@ def _mega_cfg() -> SimpleNamespace:
     """The configuration fields MegaMoE's two weight transforms read.
 
     Everything EP-related belongs to the second half of ``setup_weights``, which allocates the
-    symmetric buffer and needs more than one GPU; the transforms below take ``deep_gemm`` as an
-    argument and touch no distributed state at all.
+    symmetric buffer and needs more than one GPU. The transforms below touch
+    no distributed state.
     """
     return SimpleNamespace(
         dim=_MEGA_DIM,
@@ -486,7 +512,9 @@ def _run_mega_transforms(executor, layer_weights, deep_gemm, inter: int) -> list
     adapt_split_moe_weights(
         layer_weights, _MEGA_INTER, executor.cfg.n_shared_experts, _CHECKPOINT_NAMES
     )
-    executor._transform_routed_weights(layer_weights, deep_gemm, inter)
+    executor._transform_routed_weights(
+        layer_weights, deep_gemm.transform_weights_for_mega_moe, inter
+    )
     executor._setup_shared_expert_weights(layer_weights, deep_gemm, _MEGA_DIM, inter)
     return [
         executor._mega_l1_w,

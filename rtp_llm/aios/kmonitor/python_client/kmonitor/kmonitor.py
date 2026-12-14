@@ -1,12 +1,15 @@
 import logging
 from threading import Lock
-from typing import Dict
+from typing import Dict, Optional
 
 from rtp_llm.aios.kmonitor.python_client.kmonitor.metrics.metric_base import MetricBase
 from rtp_llm.aios.kmonitor.python_client.kmonitor.metrics.metric_factory import (
     MetricFactory,
 )
-from rtp_llm.aios.kmonitor.python_client.kmonitor.report_worker import report_worker
+from rtp_llm.aios.kmonitor.python_client.kmonitor.report_worker import (
+    ReportWorker,
+    report_worker,
+)
 
 
 class MetricTypes:
@@ -16,11 +19,16 @@ class MetricTypes:
 
 # this is the only class that user should import.
 class KMonitor(object):
-    def __init__(self, default_tags: Dict[str, str] = {}):
+    def __init__(
+        self,
+        default_tags: Optional[Dict[str, str]] = None,
+        worker: Optional[ReportWorker] = None,
+    ):
         super(KMonitor, self).__init__()
-        self.report_worker = report_worker
-        self.default_tags: Dict[str, str] = report_worker.init_tags
-        self.default_tags.update(default_tags)
+        self.report_worker = report_worker if worker is None else worker
+        self.default_tags: Dict[str, str] = self.report_worker.init_tags
+        if default_tags:
+            self.default_tags.update(default_tags)
         self.metrics: Dict[str, MetricBase] = {}
         self.lock: Lock = Lock()
 

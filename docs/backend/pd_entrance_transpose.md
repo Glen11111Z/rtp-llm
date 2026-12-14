@@ -22,7 +22,7 @@ Frontend、FlexLB master、Prefill、Decode 必须来自同一发布版本，使
 4. 流量按完整路由组切换到新版本，确保每个请求的 FE→Master→D→P 都留在同一版本组。禁止逐个替换在线 P/D、让另一侧继续使用旧协议。
 5. 旧组停止接收新请求后，等待在途请求、物理传输和资源持有全部结束，再回收旧实例。取消 ACK、RPC 超时或 Decode 本地终态都不能单独证明 Prefill 侧也已清理完成。
 
-新 Decode 发布取消终态的条件是本地生成结束、活动读取结束且 P2P 资源持有已释放；Prefill 不可达时，远端取消记录独立重试，并在本地安全终态后按现有 10 分钟保留期退出。到期只删除轻量控制记录，不把 Prefill 标为已清理；本地读取或资源持有未结束时不适用该回收规则。不得据此强制释放仍在传输的 KV。
+新 Decode 发布取消终态的条件是本地生成结束、活动读取结束且 P2P 资源持有已释放；Prefill 不可达时，远端取消记录独立重试，并在本地安全终态后按现有 10 分钟保留期退出。到期只删除轻量控制记录，不把 Prefill 标为已清理；本地读取或资源持有未结束时不适用该回收规则。全部 Decode worker 确认停写后立即归还目标块。到期仍未确认停写时，Decode 强制释放隔离引用。最后一个引用释放后物理块即可复用，迟到写可能覆盖新请求的 KV。默认 5 分钟的起算规则及广播提交失败时的实现差距见[目标 KV 回收取舍](p2p_timeout_lease_protection.md#decode-隔离-kv-的回收取舍)。
 
 取消注册表分别为业务请求记录和准入前取消记录设 1,048,576 条上限。业务额度已满时，新请求返回并发容量错误。提前取消额度已满时，无法登记新 ID 的 Cancel 返回 gRPC RESOURCE_EXHAUSTED。已有请求的取消和重复取消仍可执行。本地生命周期事件推进单条请求的清理，仍在等待本地物理清理的请求继续保留。Decode 通过共享 RPC 完成队列确认 Prefill 取消，每个 Decode Server 同时最多处理一轮远端确认。Prefill 批量入队时为等待 `StartLoad` 注册一次性定时器，及时挂接会撤销定时器。
 
@@ -49,12 +49,24 @@ CP 方法是角色相关配置：Prefill 使用实际通信方法（`ALL_GATHER`
 
 ## PD handoff 时间指标
 
+流式请求的 trace 可以按请求对齐以下墙钟事件。Decode RPC span 记录 Prefill 提交首 token（`prefill_first_token_committed`）、Decode 首个 token 输出成功入队（`decode_first_token_enqueued`）、Decode 所有参与 worker 完成 KV 物理传输（`decode_kv_complete`），以及 Decode 引擎提交第二个 token（`decode_second_token_committed`）。HTTP/Dash 入口 SERVER span 在首帧有效 token 即将交付时记录 `frontend_first_visible_token`。空帧和仅含角色的帧不触发该事件。全缓存命中时省略 KV 完成事件，只生成一个 token 时省略第二个 token 事件。跨机事件差值依赖时钟同步。
+
 Decode 每条成功 handoff 按事件时间上报以下微秒差值。
 
 | KMonitor 指标 | 计算口径 |
 | --- | --- |
 | `rtp_llm_p2p_connector_prefill_first_token_to_decode_receive_us` | Decode 收到 StartLoad 首 token 响应 − Prefill 提交首 token |
 | `rtp_llm_p2p_connector_prefill_first_token_to_decode_kv_complete_us` | Decode 全部目标 KV 物理传输完成 − Prefill 提交首 token |
+
+另外三个 KMonitor gauge 按同一请求的两个事件计算微秒差值，上报独立于 trace 采样。
+
+| KMonitor 指标 | 计算口径 |
+| --- | --- |
+| `rtp_llm_p2p_connector_prefill_first_token_to_decode_enqueue_us` | Decode 首个业务输出入队 − Prefill 提交首 token |
+| `rtp_llm_p2p_connector_decode_kv_complete_to_second_token_commit_us` | Decode 引擎提交第二个 token − 全部参与 worker 完成 KV 传输 |
+| `py_rtp_pd_decode_enqueue_to_frontend_first_visible_us` | HTTP/Dash 首次交付有效 token − 对应 Decode 首个业务输出入队 |
+
+只有两个事件都有时间戳才上报。HTTP 和 Dash 的 Frontend 差值跟随已有的 `--frontend_metrics_enable` 开关（默认关闭）。开启后，请求级指标从内部 RPC 响应读取 Decode 入队时间，首个有效输出触发上报。
 
 首 token 接收时间取 Decode gRPC Finish 事件开始处理时。KV 完成时间取参与传输的所有 Decode worker 中最后一次成功物理完成的时间，包括 RDMA staging 路径上的 H2D。三个事件使用微秒墙钟，直接相减，假设 Prefill 和各 Decode worker 的时钟已同步。跨机时钟偏差会直接进入差值。没有实际 KV 传输或任一有任务的 worker 缺少时间戳时，只上报可计算的首 token 差值。
 
@@ -83,9 +95,9 @@ Decode Stream 首次进入 RUNNING 时上报 `rtp_llm_p2p_connector_decode_hando
 | `P2P_LEASE_QUERY_TIMEOUT_MS` | 500 ms | Decode 单轮 lease 查询超时，可调低，内部上限为 500 ms |
 | `P2P_CANCEL_BROADCAST_TIMEOUT_MS` | 1000 ms | P2P 取消广播的 gRPC 超时 |
 | `P2P_CANCELLED_KEYS_TTL_MS` | 3600000 ms | 保留已取消请求的记录，用于拒绝迟到的传输 |
-| `CACHE_STORE_TCP_WORKER_QUEUE_SIZE` | 500 | TCP/RDMA 控制面的 worker 队列容量 |
+| `CACHE_STORE_TCP_WORKER_QUEUE_SIZE` | 5000 | TCP/RDMA 控制面的 worker 队列容量 |
 | `RDMA_TRANSFER_WORKER_THREAD_COUNT` | 16 | RDMA 传输 worker 线程数 |
-| `RDMA_TRANSFER_WORKER_QUEUE_SIZE` | 100 | RDMA 传输 worker 队列容量 |
+| `RDMA_TRANSFER_WORKER_QUEUE_SIZE` | 4096 | RDMA 传输 worker 队列容量 |
 | `P2P_RDMA_ENABLE_H2D_COPY` | false | 启用 pinned host staging 后再做 H2D copy |
 | `P2P_RDMA_STAGING_TOTAL_BYTES` | 0 | staging 容量，启用 H2D 时须至少容纳一个模型 KV block |
 | `P2P_PREFILL_SENDER_THREAD_COUNT` | 4 | Prefill 异步发送线程数 |
@@ -95,7 +107,7 @@ Decode Stream 首次进入 RUNNING 时上报 `rtp_llm_p2p_connector_decode_hando
 
 - 入口及 Prefill 等待：`DECODE_ENTRANCE`、`PREFILL_MAX_WAIT_TIMEOUT_MS`、`PREFILL_PREPARE_RESOURCE_POOL_SIZE`、`PREFILL_STOP_STREAM_WAIT_TIMEOUT_MS`。
 - 旧重试和轮询：`DECODE_RETRY_INTERVAL_MS`、`RDMA_CONNECT_RETRY_TIMES`、`DECODE_POLLING_KV_CACHE_STEP_MS`。
-- 旧 P2P 超时：`CACHE_STORE_RDMA_TRANSFER_WAIT_TIMEOUT_MS`、`P2P_READ_STEAL_BEFORE_DEADLINE_MS`、`P2P_READ_RETURN_BEFORE_DEADLINE_MS`、`P2P_RESOURCE_STORE_TIMEOUT_CHECK_INTERVAL_MS`、`P2P_LAYER_CACHE_BUFFER_STORE_TIMEOUT_MS`、`P2P_KV_FORCE_RELEASE_TIMEOUT_MS`。
+- 旧 P2P 超时：`CACHE_STORE_RDMA_TRANSFER_WAIT_TIMEOUT_MS`、`P2P_READ_STEAL_BEFORE_DEADLINE_MS`、`P2P_READ_RETURN_BEFORE_DEADLINE_MS`、`P2P_RESOURCE_STORE_TIMEOUT_CHECK_INTERVAL_MS`、`P2P_LAYER_CACHE_BUFFER_STORE_TIMEOUT_MS`。
 
 PR 早期版本的进程退出阈值 `P2P_KV_LEAK_EXIT_THRESHOLD_PERCENT`、`P2P_KV_LEAK_EXIT_THRESHOLD_MIN_PERCENT` 和 `P2P_KV_LEAK_EXIT_THRESHOLD_MAX_PERCENT` 已在后续提交中移除。
 

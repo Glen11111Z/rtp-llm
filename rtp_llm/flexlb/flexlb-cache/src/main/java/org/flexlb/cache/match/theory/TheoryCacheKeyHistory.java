@@ -22,6 +22,7 @@ public class TheoryCacheKeyHistory {
     private final long historyDurationMs;
     private final long configuredMaxKeyOccurrences;
     private RecentCacheKeyWindow historyWindow;
+    private long leadershipEpoch;
 
     public TheoryCacheKeyHistory(
             ConfigService configService, WorkerStatusProvider workerStatusProvider) {
@@ -34,7 +35,7 @@ public class TheoryCacheKeyHistory {
                         .getRecentKeyWindow();
         this.historyDurationMs = historyConfig.getDurationMs();
         this.configuredMaxKeyOccurrences =
-                Math.min(Integer.MAX_VALUE - 8L, historyConfig.getMaxKeyOccurrences());
+                Math.min(RecentCacheKeyWindow.MAX_CACHE_KEYS, historyConfig.getMaxKeyOccurrences());
     }
 
     /**
@@ -42,6 +43,11 @@ public class TheoryCacheKeyHistory {
      * History capacity and duration stay fixed until the Master restarts.
      */
     public RecentCacheKeyWindow.Snapshot record(List<Long> cacheKeys) {
+        return record(cacheKeys, 0L);
+    }
+
+    /** Records a request and invalidates pre-election history on entry to a new leadership term. */
+    public synchronized RecentCacheKeyWindow.Snapshot record(List<Long> cacheKeys, long epoch) {
         if (historyWindow == null) {
             OptionalLong estimatedHistoryCapacity = estimateHistoryCapacity();
             if (estimatedHistoryCapacity.isEmpty()) {
@@ -53,13 +59,27 @@ public class TheoryCacheKeyHistory {
                             estimatedHistoryCapacity.getAsLong(),
                             System::currentTimeMillis);
         }
+        if (leadershipEpoch != epoch) {
+            reset();
+            leadershipEpoch = epoch;
+        }
         return historyWindow.record(cacheKeys);
+    }
+
+    /** Invalidates the current history when recording is interrupted. */
+    public synchronized void reset() {
+        if (historyWindow != null) {
+            historyWindow.reset();
+        }
     }
 
     private OptionalLong estimateHistoryCapacity() {
         Collection<WorkerStatus> prefillWorkers =
                 workerStatusProvider.getWorkerStatuses(RoleType.PREFILL, null);
-        if (prefillWorkers.isEmpty()) {
+        if (prefillWorkers == null || prefillWorkers.isEmpty()) {
+            prefillWorkers = workerStatusProvider.getWorkerStatuses(RoleType.PDFUSION, null);
+        }
+        if (prefillWorkers == null || prefillWorkers.isEmpty()) {
             return OptionalLong.empty();
         }
         WorkerStatus representativePrefillWorker = prefillWorkers.iterator().next();
@@ -83,5 +103,11 @@ public class TheoryCacheKeyHistory {
         return estimatedHistoryKeyOccurrences > 0L
                 ? OptionalLong.of(estimatedHistoryKeyOccurrences)
                 : OptionalLong.empty();
+    }
+
+    /** A route may only use history recorded during its leadership term. */
+    public synchronized int prefixMatchBlocks(List<Long> keys, Long epoch) {
+        return historyWindow == null || (epoch != null && epoch.longValue() != leadershipEpoch)
+                ? 0 : historyWindow.prefixMatchBlocks(keys);
     }
 }

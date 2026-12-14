@@ -99,10 +99,11 @@ __global__ void per_token_group_quant_8bit_kernel(const T* __restrict__ input,
         y_s = exp2f(ceilf(log2f(fmaxf(y_s, 1e-10f))));
     }
 
-    // TODO can optimize
     scale_element_t y_s_quant;
     if constexpr (SCALE_UE8M0) {
-        y_s_quant = (uint8_t)(((int)log2f(y_s)) + 127);
+        // Extract the IEEE-754 exponent directly: exact for finite power-of-2
+        // scales and well-defined 0xFF (255) for +inf without float->int UB.
+        y_s_quant = static_cast<uint8_t>((__float_as_uint(y_s) >> 23) & 0xFF);
     } else {
         y_s_quant = y_s;
     }

@@ -288,18 +288,31 @@ public class LocalStandbyCacheManager {
     }
 
     private long calculateWorkerBlockCapacity(WorkerStatus workerStatus) {
-        if (workerStatus == null
-                || !workerStatus.isAlive()
-                || workerStatus.getCacheStatus() == null) {
+        if (workerStatus == null || !workerStatus.isAlive()) {
             return 0;
         }
 
+        long totalKvCache = 0L;
+        long blockSize = 0L;
+        WorkerStatus.EngineObservation observation = workerStatus.committedEngineObservation();
+        if (observation != null) {
+            totalKvCache = observation.totalKvCacheTokens();
+            blockSize = observation.blockSize();
+        }
         var cacheStatus = workerStatus.getCacheStatus();
-        if (cacheStatus.getTotalKvCache() <= 0 || cacheStatus.getBlockSize() <= 0) {
+        if (cacheStatus != null) {
+            if (totalKvCache <= 0L) {
+                totalKvCache = cacheStatus.getTotalKvCache();
+            }
+            if (blockSize <= 0L) {
+                blockSize = cacheStatus.getBlockSize();
+            }
+        }
+        if (totalKvCache <= 0L || blockSize <= 0L) {
             return 0;
         }
 
-        return divideRoundUp(cacheStatus.getTotalKvCache(), cacheStatus.getBlockSize());
+        return divideRoundUp(totalKvCache, blockSize);
     }
 
     private long divideRoundUp(long value, long divisor) {

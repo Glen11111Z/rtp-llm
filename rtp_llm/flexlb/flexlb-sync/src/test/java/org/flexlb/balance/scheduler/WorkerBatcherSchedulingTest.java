@@ -3,6 +3,8 @@ package org.flexlb.balance.scheduler;
 import org.flexlb.balance.delivery.CapacityBoundary;
 import org.flexlb.balance.delivery.DeliveryMetrics;
 import org.flexlb.balance.delivery.DeliveryStrategy;
+import org.flexlb.balance.delivery.RouteDispatchTiming;
+import org.flexlb.balance.delivery.RouteDispatchTiming.Stage;
 import org.flexlb.balance.endpoint.PrefillEndpoint;
 import org.flexlb.balance.prediction.PrefillTimePredictor;
 import org.flexlb.balance.projection.RouteProjection;
@@ -14,6 +16,7 @@ import org.flexlb.dao.loadbalance.Request;
 import org.flexlb.dao.loadbalance.Response;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.route.RoleType;
+import org.flexlb.testfixture.BatchSchedulingFixture;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -35,11 +38,17 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
@@ -56,6 +65,121 @@ class WorkerBatcherSchedulingTest {
         for (WorkerBatcher runtime : runtimes) {
             assertNull(runtime.stopAndAwait());
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @Timeout(10)
+    void recordsCapacityWaitAndReopenBeforeReselection(boolean decode) {
+        FlexlbConfig config = singleConfig();
+        config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
+        config.getDispatcher().setMaxWaitingSizePrefillWorker(-1);
+        PrefillEndpoint endpoint = stableEndpoint(stableStatus());
+        TestAvailability capacity = new TestAvailability();
+        TestAvailability parked = new TestAvailability();
+        AtomicInteger attempts = new AtomicInteger();
+        BoundaryDelivery delivery = new BoundaryDelivery() {
+            @Override
+            public Transaction prepare(List<ScheduledRequest> candidates, PrefillTimePredictor.Evaluator evaluator,
+                                       OptionalLong plannedPrediction) {
+                TestAvailability wait = attempts.getAndIncrement() == 0 ? capacity : parked;
+                CapacityBoundary boundary = decode
+                        ? CapacityBoundary.unavailable(wait, PrefillAdmissionResources.DECODE_BLOCK)
+                        : unavailable(wait);
+                return WorkerBatcherTestSupport.boundaryOnly(candidates.getFirst(), boundary);
+            }
+        };
+        WorkerBatcher runtime = runningRuntime(config, endpoint, delivery);
+        ScheduledRequest head = spy(item(config, endpoint, 1L, 50, System.currentTimeMillis()));
+        RouteDispatchTiming timing = spy(head.dispatchTiming());
+        when(head.dispatchTiming()).thenReturn(timing);
+        assertTrue(runtime.offer(head));
+        Stage waitStage = decode ? Stage.DECODE_CAPACITY : Stage.PREFILL_OTHER;
+        verify(timing, timeout(3000)).enter(eq(waitStage), anyLong());
+        capacity.release();
+        await(parked.subscribed);
+        var stages = inOrder(timing);
+        stages.verify(timing).enter(eq(waitStage), anyLong());
+        stages.verify(timing).enter(eq(Stage.REOPEN_TO_RESUME), anyLong());
+        stages.verify(timing).enter(eq(Stage.QUEUE_OR_RESELECTION), anyLong());
+        stages.verify(timing).enter(eq(Stage.DISPATCH_ATTEMPT), anyLong());
+    }
+
+    @Test
+    @Timeout(10)
+    void recordsPrefillKvWaitUntilTheNextSelection() {
+        FlexlbConfig config = singleConfig();
+        config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
+        WorkerStatus status = stableStatus();
+        WorkerStatus.EngineObservation empty = mock(WorkerStatus.EngineObservation.class);
+        when(empty.totalKvCacheTokens()).thenReturn(1000L);
+        AtomicBoolean kvAvailable = new AtomicBoolean();
+        when(status.committedEngineObservation()).thenAnswer(call -> kvAvailable.get() ? capacity() : empty);
+        PrefillEndpoint endpoint = stableEndpoint(status);
+        EventDrivenBlock delivery = new EventDrivenBlock();
+        WorkerBatcher runtime = runningRuntime(config, endpoint, delivery);
+        ScheduledRequest head = spy(item(config, endpoint, 1L, 50, System.currentTimeMillis()));
+        RouteDispatchTiming timing = spy(head.dispatchTiming());
+        when(head.dispatchTiming()).thenReturn(timing);
+        assertTrue(runtime.offer(head));
+        verify(timing, timeout(3000)).enter(eq(Stage.PREFILL_KV), anyLong());
+        kvAvailable.set(true);
+        runtime.signalSchedulingInputsChanged();
+        await(delivery.firstAttempt);
+        var stages = inOrder(timing);
+        stages.verify(timing).enter(eq(Stage.PREFILL_KV), anyLong());
+        stages.verify(timing).enter(eq(Stage.QUEUE_OR_RESELECTION), anyLong());
+        stages.verify(timing).enter(eq(Stage.DISPATCH_ATTEMPT), anyLong());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1,BATCH", "1,NON_BATCH", "2,BATCH"})
+    @Timeout(10)
+    void rechecksPreparedPriorityPrefixAtCommit(int count, String dispatch) throws Exception {
+        FlexlbConfig config = count == 1 ? singleConfig() : fixedConfig();
+        SchedulingTestConfig.usePriorityQueue(config);
+        if (dispatch.equals("NON_BATCH")) {
+            config.setDispatcher(org.flexlb.config.DispatcherConfig.nonBatch());
+        }
+        PrefillEndpoint endpoint = stableEndpoint(stableStatus());
+        PausedPreparation delivery = new PausedPreparation();
+        WorkerBatcher runtime = runningRuntime(config, endpoint, delivery);
+        long now = System.currentTimeMillis();
+        ScheduledRequest low = item(config, endpoint, 1L, 30, now);
+        ScheduledRequest middle = item(config, endpoint, 2L, 70, now);
+        ScheduledRequest high = item(config, endpoint, 3L, 90, now);
+        if (count == 2) {
+            assertTrue(runtime.offer(high));
+        }
+        assertTrue(runtime.offer(low));
+        try {
+            await(delivery.preparing);
+            assertEquals(count == 1 ? List.of(low) : List.of(high, low), delivery.original.items());
+            assertTrue(runtime.offer(middle));
+        } finally {
+            delivery.resume.countDown();
+        }
+        assertEquals(count == 1 ? List.of(middle) : List.of(high, middle),
+                delivery.retried.get(5, TimeUnit.SECONDS));
+        org.mockito.Mockito.verify(delivery.original, org.mockito.Mockito.never()).commitUnderLock();
+    }
+
+    @Test
+    @Timeout(10)
+    void readySuccessorCanProgressWhileHeadStaysBlocked() {
+        FlexlbConfig config = singleConfig();
+        PrefillEndpoint endpoint = stableEndpoint(stableStatus());
+        EventDrivenBlock delivery = new EventDrivenBlock();
+        WorkerBatcher runtime = runningRuntime(config, endpoint, delivery);
+        ScheduledRequest head = spy(item(config, endpoint, 1L, 50, System.currentTimeMillis()));
+        org.mockito.Mockito.doReturn(false).when(head).decodeReadyForDispatch();
+        ScheduledRequest next = item(config, endpoint, 2L, 50, System.currentTimeMillis());
+        assertTrue(runtime.offer(head));
+        await(delivery.firstCapacity.subscribed);
+        assertTrue(runtime.offer(next));
+        await(delivery.secondAttempt);
+        assertSame(next, delivery.secondCandidate);
+        assertFalse(delivery.firstCapacity.isAvailable());
     }
 
     @Test
@@ -128,27 +252,33 @@ class WorkerBatcherSchedulingTest {
         FlexlbConfig config = singleConfig();
         PrefillEndpoint endpoint = stableEndpoint(stableStatus());
         ProjectionCacheBlock delivery = new ProjectionCacheBlock();
+        delivery.firstCapacity.role = RoleType.DECODE;
+        delivery.parkedCapacity.role = RoleType.PREFILL;
         WorkerBatcher runtime = runningRuntime(config, endpoint, delivery);
-        ScheduledRequest head = item(config, endpoint, 11L, 50, System.currentTimeMillis());
+        ScheduledRequest head = item(
+                config, endpoint, 11L, 50, System.currentTimeMillis());
 
         try {
             assertTrue(runtime.offer(head));
             await(delivery.firstPrepareEntered);
-            assertNull(
-                    runtime.captureRouteProjectionInputs().queue().admissionBlock(),
+            assertNull(runtime.captureRouteProjectionInputs()
+                    .queue().admissionBlock(),
                     "cache is warmed before the delivery miss is published");
 
             delivery.allowFirstPrepare.countDown();
             await(delivery.firstCapacity.subscribed);
-            assertNotNull(
-                    runtime.captureRouteProjectionInputs().queue().admissionBlock(),
-                    "publishing the block must invalidate the warm cache");
+            assertEquals(RoleType.DECODE, head.capacityWaitRole());
+            assertEquals(RoleType.DECODE, runtime.captureRouteProjectionInputs().queue().admissionBlock().exhaustedRole());
 
             delivery.firstCapacity.release();
             await(delivery.secondPrepareEntered);
-            assertNull(
-                    runtime.captureRouteProjectionInputs().queue().admissionBlock(),
+            assertNull(head.capacityWaitRole(), "a resolved Decode block must not label the next placement attempt");
+            assertNull(runtime.captureRouteProjectionInputs()
+                    .queue().admissionBlock(),
                     "capacity wake must invalidate the cached block");
+            delivery.allowSecondPrepare.countDown();
+            await(delivery.parkedCapacity.subscribed);
+            assertEquals(RoleType.PREFILL, head.capacityWaitRole());
         } finally {
             delivery.allowFirstPrepare.countDown();
             delivery.allowSecondPrepare.countDown();
@@ -355,7 +485,7 @@ class WorkerBatcherSchedulingTest {
             throws Exception {
         FlexlbConfig config = singleConfig();
         if (dispatcher.equals("NON_BATCH")) {
-            config.setDispatcher(org.flexlb.config.DispatcherConfig.nonBatch());
+            config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
         }
         if (policy.equals("FIXED_WINDOW")) {
             var decision = SchedulingTestConfig.useFixedWindowDecision(config);
@@ -363,16 +493,6 @@ class WorkerBatcherSchedulingTest {
             decision.setMaxCollectionWaitMs(windowMs);
         }
         PrefillEndpoint endpoint = stableEndpoint(stableStatus());
-        when(endpoint.reserveRouteOwnership(
-                        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyLong()))
-                .thenAnswer(
-                        ignored ->
-                                new org.flexlb.balance.endpoint.PrefillState.ReservationResult<>(
-                                        org.flexlb.balance.endpoint.PrefillState.CapacityStatus
-                                                .ACQUIRED,
-                                        mock(
-                                                org.flexlb.balance.endpoint.PrefillState
-                                                        .RouteReservation.class)));
         DeliveryStrategy delivery = mock(DeliveryStrategy.class);
         Map<ScheduledRequest, org.flexlb.dao.pv.DecisionGroup> published =
                 new ConcurrentHashMap<>();
@@ -652,6 +772,29 @@ class WorkerBatcherSchedulingTest {
     /**
      * Blocks preparation until a test-controlled availability event occurs.
      */
+    /** Pause after choosing an exact prefix so a more urgent arrival can enter it. */
+    private static final class PausedPreparation extends BoundaryDelivery {
+        private final CountDownLatch preparing = new CountDownLatch(1);
+        private final CountDownLatch resume = new CountDownLatch(1);
+        private final CompletableFuture<List<ScheduledRequest>> retried = new CompletableFuture<>();
+        private final Transaction original = mock(Transaction.class);
+        private final TestAvailability parked = new TestAvailability();
+
+        @Override
+        public Transaction prepare(List<ScheduledRequest> candidates,
+                                   PrefillTimePredictor.Evaluator evaluator,
+                                   OptionalLong plannedPrediction) {
+            if (preparing.getCount() != 0) {
+                when(original.items()).thenReturn(List.copyOf(candidates));
+                preparing.countDown();
+                await(resume);
+                return original;
+            }
+            retried.complete(List.copyOf(candidates));
+            return WorkerBatcherTestSupport.boundaryOnly(candidates.getFirst(), unavailable(parked));
+        }
+    }
+
     private static final class EventDrivenBlock extends BoundaryDelivery {
         private final boolean deliveryOnly;
 
@@ -659,6 +802,7 @@ class WorkerBatcherSchedulingTest {
         private final TestAvailability parkedCapacity = new TestAvailability();
         private final AtomicInteger attempts = new AtomicInteger();
         private final CountDownLatch firstAttempt = new CountDownLatch(1);
+        private volatile ScheduledRequest secondCandidate;
         private final CountDownLatch secondAttempt = new CountDownLatch(1);
 
         private EventDrivenBlock() {
@@ -680,6 +824,7 @@ class WorkerBatcherSchedulingTest {
                 return WorkerBatcherTestSupport.boundaryOnly(
                         candidates.getFirst(), boundary(firstCapacity));
             }
+            secondCandidate = candidates.getFirst();
             secondAttempt.countDown();
             return WorkerBatcherTestSupport.boundaryOnly(
                     candidates.getFirst(), boundary(parkedCapacity));
@@ -794,5 +939,10 @@ class WorkerBatcherSchedulingTest {
             available.set(true);
             listeners.forEach(Runnable::run);
         }
-    }
+
+@Override
+        public RoleType exhaustedRole() { return role; }
+
+private RoleType role;
+}
 }

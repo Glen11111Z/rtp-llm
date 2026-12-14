@@ -9,6 +9,7 @@ import org.flexlb.config.ModelMetaConfig;
 import org.flexlb.dao.master.CacheStatus;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.master.WorkerStatusProvider;
+import org.flexlb.dao.master.WorkerStatusResponse;
 import org.flexlb.dao.route.Endpoint;
 import org.flexlb.dao.route.GroupRoleEndPoint;
 import org.flexlb.dao.route.KvcmConfig;
@@ -281,5 +282,54 @@ class LocalStandbyCacheManagerTest {
                     standby.setMaximumEntries(maximumEntries);
                     standby.setCapacityMultiplier(capacityMultiplier);
                 });
+    }
+
+    @Test
+    void capacityUsesWorkerStatusObservationWithoutCacheStatusPoll() {
+        WorkerStatus prefill =
+                WorkerStatus.createDiscovered(
+                        RoleType.PREFILL, "default", "10.0.0.1", 8080, 9090, "site");
+        WorkerStatusResponse resp = new WorkerStatusResponse();
+        resp.setRole(RoleType.PREFILL);
+        resp.setAlive(true);
+        resp.setStatusVersion(1L);
+        resp.setLatestFinishedVersion(0L);
+        resp.setTotalKvCacheTokens(16_384L);
+        resp.setAvailableKvCacheTokens(16_384L);
+        CacheStatus cs = new CacheStatus();
+        cs.setBlockSize(64L);
+        resp.setCacheStatus(cs);
+        resp.setRunningTaskInfo(Map.of());
+        resp.setFinishedTaskInfo(Map.of());
+        prefill.lock.lock();
+        try {
+            var obs = prefill.freezeStatusResponse(resp);
+            prefill.publishPreparedStatus(prefill.prepareNewStatus(obs));
+            prefill.recordSuccessfulPoll(true);
+            prefill.recordStatusApplied(System.nanoTime() / 1_000L);
+        } finally {
+            prefill.lock.unlock();
+        }
+        WorkerStatusProvider provider = mock(WorkerStatusProvider.class);
+        when(provider.getWorkerStatuses(RoleType.PREFILL, "default")).thenReturn(List.of(prefill));
+        when(provider.getWorkerStatuses(RoleType.DECODE, "default")).thenReturn(List.of());
+
+        LocalStandbyCacheManager manager =
+                new LocalStandbyCacheManager(
+                        configuration(60_000L, 10_000_000L, 10.0),
+                        provider,
+                        mock(CacheMetricsReporter.class));
+        try {
+            long capacity =
+                    (Long)
+                            org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                                    manager, "calculateWorkerBlockCapacity", prefill);
+            assertEquals(
+                    256L,
+                    capacity,
+                    "LocalStandby capacity must read totalKvCache/blockSize from GetWorkerStatus without polling GetCacheStatus");
+        } finally {
+            manager.shutdown();
+        }
     }
 }

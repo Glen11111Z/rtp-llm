@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
+#include "rtp_llm/cpp/config/StageLayerRange.h"
 #include "rtp_llm/cpp/cache/connector/Meta.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorMetrics.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PWriteWorkerUtil.h"
@@ -162,52 +163,6 @@ void reportPoolCacheMetrics(const kmonitor::MetricsReporterPtr& metrics_reporter
     metrics_reporter->report<RtpLLMCachePoolMetrics, RtpLLMCachePoolMetricsCollector>(&pool_tags, &pool_collector);
 }
 
-std::shared_ptr<const CacheTopology> projectTopology(const CacheTopology&       source,
-                                                     const std::vector<size_t>& global_layer_ids) {
-    std::vector<GroupBase> groups = source.groups();
-
-    std::vector<LayerBase> layers;
-    layers.reserve(global_layer_ids.size());
-    for (size_t local_layer_id = 0; local_layer_id < global_layer_ids.size(); ++local_layer_id) {
-        const auto& source_layer = source.layer(static_cast<int>(global_layer_ids[local_layer_id]));
-        LayerBase   layer;
-        layer.layer_id   = static_cast<int>(local_layer_id);
-        layer.group_tags = source_layer.group_tags;
-        layers.push_back(std::move(layer));
-    }
-    return CacheTopology::create(std::move(groups), std::move(layers));
-}
-
-GroupedCacheLayerLayout projectLayout(const GroupedCacheLayerLayout&       source,
-                                      std::shared_ptr<const CacheTopology> target_topology,
-                                      const std::vector<size_t>&           global_layer_ids) {
-    RTP_LLM_CHECK_WITH_INFO(target_topology != nullptr, "cache layout projection requires a target topology");
-    RTP_LLM_CHECK_WITH_INFO(target_topology->layers().size() == global_layer_ids.size(),
-                            "cache layout projection topology layers=%zu mapping size=%zu",
-                            target_topology->layers().size(),
-                            global_layer_ids.size());
-
-    GroupedCacheLayerLayout::GroupLayouts groups;
-    for (const auto& target_group : target_topology->groups()) {
-        std::vector<BlockBufferPtrInfo> layers(global_layer_ids.size());
-        const auto&                     source_group = source.group(target_group.tag);
-        for (int local_layer_id : target_topology->layerIdsForGroup(target_group.tag)) {
-            RTP_LLM_CHECK_WITH_INFO(local_layer_id >= 0
-                                        && static_cast<size_t>(local_layer_id) < global_layer_ids.size(),
-                                    "cache layout projection tag=%s invalid local layer=%d",
-                                    target_group.tag.c_str(),
-                                    local_layer_id);
-            const auto local  = static_cast<size_t>(local_layer_id);
-            const auto global = global_layer_ids[local];
-            if (source_group.hasLayer(global)) {
-                layers[local] = source_group.at(global);
-            }
-        }
-        groups.emplace(target_group.tag, CacheLayerLayout(std::move(layers)));
-    }
-    return GroupedCacheLayerLayout(std::move(target_topology), std::move(groups));
-}
-
 void reportCacheOperation(const kmonitor::MetricsReporterPtr&          metrics_reporter,
                           RtpLLMCacheOperationMetricsCollector::OpType operation_type,
                           int64_t                                      begin_time_us) {
@@ -249,14 +204,8 @@ KVCacheManager::KVCacheManager(const CacheConfig&                 config,
         && parallelism_config_.tp_rank == 0 && parallelism_config_.pp_rank == 0) {
         writeback_source_budget_ = std::make_shared<WritebackSourceBudget>();
     }
-    for (const auto& group : config_.topology().groups()) {
+    for (const GroupBase& group : config_.groups()) {
         RTP_LLM_CHECK_WITH_INFO(group.block_num > 0, "cache manager requires capacity-complete cache groups");
-    }
-    for (const auto& child : config_.mtp_sub_configs) {
-        RTP_LLM_CHECK_WITH_INFO(child != nullptr, "null MTP cache configuration");
-        for (const auto& group : child->topology().groups()) {
-            RTP_LLM_CHECK_WITH_INFO(group.block_num > 0, "cache manager requires capacity-complete MTP cache groups");
-        }
     }
 
     // Allocation, cache-store projection and PD loading share this local mapper.
@@ -331,16 +280,29 @@ bool KVCacheManager::prepare() {
         RTP_LLM_LOG_ERROR("remote cache executor thread count must be positive");
         return false;
     }
+    if (kv_cache_config_.enable_synthetic_kv_cache && kv_cache_config_.synthetic_kv_cache_auth_token.empty()) {
+        RTP_LLM_LOG_ERROR("synthetic_kv_cache_auth_token is required when enable_synthetic_kv_cache is enabled");
+        return false;
+    }
 
     coordinator_manager_ = std::make_shared<CoordinatorCacheManager>(config_,
                                                                      AllocationType::DEVICE,
                                                                      metrics_reporter_,
                                                                      kv_cache_config_.reserve_block_ratio,
-                                                                     pd_sep_config_.role_type);
+                                                                     pd_sep_config_.role_type,
+                                                                     isAllocatorOwner());
 
     if (use_device_malloc_block_pool_) {
         RTP_LLM_LOG_INFO("use raw device malloc KV cache block-pool backing");
         coordinator_manager_->setUseDeviceMallocBlockPool(true);
+    }
+    // Dedicated opt-in perf-test switch (default false). Prefill device KV
+    // pools with a finite non-zero byte so synthetic cache reuse never feeds
+    // all-zero blocks into attention kernels.
+    if (kv_cache_config_.enable_synthetic_kv_cache) {
+        RTP_LLM_LOG_INFO("prefill device block pool with finite non-zero byte 0x%02x for synthetic KV cache",
+                         static_cast<unsigned int>(kNonZeroPoolFillByte));
+        coordinator_manager_->setInitFillByte(kNonZeroPoolFillByte);
     }
 
     coordinator_manager_->setCPSlotMapper(cp_slot_mapper_);
@@ -359,8 +321,8 @@ void KVCacheManager::updateRuntimeEndpoints(const RuntimeConfig& runtime_config,
     RTP_LLM_CHECK_WITH_INFO(!block_tree_cache_, "cache endpoints can only be updated before cache services start");
     runtime_config_.worker_addrs      = runtime_config.worker_addrs;
     runtime_config_.worker_grpc_addrs = runtime_config.worker_grpc_addrs;
-    auto& endpoint = kv_cache_config_.kv_cache_event_host_ip_port;
-    const auto port = endpoint.rfind(':');
+    auto&      endpoint               = kv_cache_config_.kv_cache_event_host_ip_port;
+    const auto port                   = endpoint.rfind(':');
     if (kv_cache_config_.kv_cache_event_publisher_type == "kvcm" && port != std::string::npos && !pod_ip.empty()) {
         endpoint = pod_ip + endpoint.substr(port);
     }
@@ -386,8 +348,7 @@ bool KVCacheManager::startServices() {
     std::shared_ptr<StorageBackend> storage_backend;
     if (kv_cache_config_.enable_remote_cache) {
 #ifdef RTP_LLM_USE_REMOTE_KV_CACHE
-        storage_backend = std::make_shared<KVCMStorageBackend>(config_,
-                                                               kv_cache_config_,
+        storage_backend = std::make_shared<KVCMStorageBackend>(kv_cache_config_,
                                                                runtime_config_,
                                                                parallelism_config_,
                                                                sp_config_,
@@ -459,16 +420,6 @@ std::shared_ptr<BroadcastManager> KVCacheManager::createMultiRankBlockTransferMa
 
 const CacheConfig& KVCacheManager::cacheConfig() const {
     return config_;
-}
-
-const CacheConfig& KVCacheManager::getMTPModuleCacheConfig(int mtp_module_id) const {
-    RTP_LLM_CHECK_WITH_INFO(mtp_module_id >= 0 && static_cast<size_t>(mtp_module_id) < config_.mtp_sub_configs.size(),
-                            "Invalid mtp_module_id: %d, must be in range [0, %zu)",
-                            mtp_module_id,
-                            config_.mtp_sub_configs.size());
-    RTP_LLM_CHECK_WITH_INFO(
-        config_.mtp_sub_configs[mtp_module_id] != nullptr, "mtp_sub_configs[%d] is null", mtp_module_id);
-    return *config_.mtp_sub_configs[mtp_module_id];
 }
 
 // 显存管理和缓存分配
@@ -632,6 +583,126 @@ void KVCacheManager::dumpBatchPrivate() const {
     block_tree_cache_->dumpBatchPrivate();
 }
 
+namespace {
+
+bool constantTimeTokenEquals(const std::string& lhs, const std::string& rhs) {
+    size_t       difference = lhs.size() ^ rhs.size();
+    const size_t length     = std::max(lhs.size(), rhs.size());
+    for (size_t index = 0; index < length; ++index) {
+        const unsigned char left  = index < lhs.size() ? static_cast<unsigned char>(lhs[index]) : 0;
+        const unsigned char right = index < rhs.size() ? static_cast<unsigned char>(rhs[index]) : 0;
+        difference |= left ^ right;
+    }
+    return difference == 0;
+}
+
+}  // namespace
+
+absl::StatusOr<InsertKVCacheResult> KVCacheManager::insertKVCache(const std::vector<int32_t>& token_ids,
+                                                                  const std::string&          auth_token) {
+    RTP_LLM_PROFILE_FUNCTION();
+    if (!kv_cache_config_.enable_synthetic_kv_cache) {
+        return absl::PermissionDeniedError("insertKVCache requires enable_synthetic_kv_cache");
+    }
+    if (kv_cache_config_.synthetic_kv_cache_auth_token.empty()
+        || !constantTimeTokenEquals(auth_token, kv_cache_config_.synthetic_kv_cache_auth_token)) {
+        return absl::UnauthenticatedError("insertKVCache authentication failed");
+    }
+    if (!initialized()) {
+        return absl::FailedPreconditionError("KVCacheManager is not initialized");
+    }
+    if (!isAllocatorOwner()) {
+        return absl::FailedPreconditionError("insertKVCache must be called on allocator owner (tp_rank=0, pp_rank=0)");
+    }
+    if (parallelism_config_.pp_size > 1) {
+        return absl::UnimplementedError("insertKVCache does not support pipeline parallelism");
+    }
+    const auto& cache = blockTreeCache();
+    if (!kv_cache_config_.reuse_cache || !cache) {
+        return absl::FailedPreconditionError("insertKVCache requires reuse_cache with local BlockTreeCache");
+    }
+    if (!cache->isDeviceCacheEnabled()) {
+        return absl::FailedPreconditionError("insertKVCache requires local DEVICE KV cache");
+    }
+    if (kv_cache_config_.enable_remote_cache || cache->isRemoteCacheEnabled() || cache->storageBackend() != nullptr) {
+        return absl::FailedPreconditionError("insertKVCache is not supported when remote cache is enabled");
+    }
+    if (kv_cache_config_.enable_memory_cache || kv_cache_config_.enable_disk_cache || cache->isHostCacheEnabled()
+        || cache->isDiskCacheEnabled()) {
+        return absl::FailedPreconditionError(
+            "insertKVCache only supports local DEVICE KV cache (HOST/DISK cache must be disabled)");
+    }
+    if (token_ids.empty()) {
+        return absl::InvalidArgumentError("token_ids must not be empty");
+    }
+
+    const int reuse_unit_tokens =
+        cp_slot_mapper_ ? cp_slot_mapper_->reuseBlockTokens(config_) : config_.seq_size_per_block;
+    if (reuse_unit_tokens <= 0 || config_.seq_size_per_block <= 0) {
+        return absl::InternalError("invalid KV cache block size configuration");
+    }
+    const size_t aligned_len =
+        (token_ids.size() / static_cast<size_t>(reuse_unit_tokens)) * static_cast<size_t>(reuse_unit_tokens);
+    if (aligned_len == 0) {
+        return InsertKVCacheResult{};
+    }
+    if (aligned_len > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return absl::InvalidArgumentError("token_ids length exceeds INT_MAX");
+    }
+
+    auto generate_input        = std::make_shared<GenerateInput>();
+    generate_input->request_id = 0;
+    generate_input->input_ids =
+        torch::from_blob(const_cast<int32_t*>(token_ids.data()), {static_cast<int64_t>(aligned_len)}, torch::kInt32)
+            .clone();
+
+    const int seq_len            = static_cast<int>(aligned_len);
+    auto      complete_token_ids = std::make_shared<CompleteTokenIds>(/*batch_size=*/1,
+                                                                 /*max_batch_size=*/1,
+                                                                 /*max_seq_len=*/seq_len,
+                                                                 /*seq_size_per_block=*/config_.seq_size_per_block);
+    complete_token_ids->init(generate_input);
+
+    auto resource = std::make_shared<BatchKVCacheResource>();
+    resource->resetBatchSize(1);
+    resource->initGroups(config_);
+
+    MallocInfo malloc_info;
+    malloc_info.batch_kv_cache_resource      = resource;
+    malloc_info.complete_token_ids           = complete_token_ids;
+    malloc_info.reuse_cache                  = true;
+    malloc_info.enable_cache_lookup          = true;
+    malloc_info.enable_remove_skipped_blocks = false;
+    malloc_info.enable_storage_backend       = false;
+    malloc_info.linear_cache_policy          = LinearCachePolicy::KEEP_HISTORY;
+
+    const MallocResult malloc_result = malloc(malloc_info);
+    if (!malloc_result.success) {
+        return absl::ResourceExhaustedError("insertKVCache failed to allocate KV cache blocks for "
+                                            + std::to_string(aligned_len) + " tokens");
+    }
+    if (malloc_result.async_context != nullptr) {
+        malloc_result.async_context->waitDone();
+        if (!malloc_result.async_context->success()) {
+            cache->abortPendingLoad(malloc_result.async_context);
+            free(FreeInfo{resource, complete_token_ids});
+            return absl::InternalError("insertKVCache async cache load failed: "
+                                       + malloc_result.async_context->errorInfo().ToString());
+        }
+    }
+
+    size_t resident_prefix_length = 0;
+    insertIntoCache(InsertInfo{resource, complete_token_ids, /*is_resident=*/false, Tier::DEVICE},
+                    resident_prefix_length);
+    free(FreeInfo{resource, complete_token_ids});
+
+    InsertKVCacheResult result;
+    result.inserted_tokens       = aligned_len;
+    result.inserted_blocks       = aligned_len / static_cast<size_t>(config_.seq_size_per_block);
+    result.already_cached_tokens = static_cast<size_t>(std::max(0, malloc_result.reuse_len));
+    return result;
+}
+
 int KVCacheManager::singleBatchNeedBlocks(const BatchKVCacheResourcePtr& batch_kv_cache_resource,
                                           int                            seq_len,
                                           int                            reserve_step) const {
@@ -663,23 +734,40 @@ int KVCacheManager::estimatePeakNeedBlocks(const BatchKVCacheResourcePtr& batch_
 // 块操作相关
 
 void KVCacheManager::blockCopy(int src_block_index, int dest_block_index) {
-    return coordinator_manager_->blockCopy(src_block_index, dest_block_index);
+    const BlockIdPair mapping{src_block_index, dest_block_index};
+    blockBatchCopy(&mapping, &mapping + 1);
 }
 
 void KVCacheManager::blockBatchCopy(const std::vector<BlockIdPair>& copy_mapping) {
-    return coordinator_manager_->blockBatchCopy(copy_mapping);
+    blockBatchCopy(copy_mapping.data(), copy_mapping.data() + copy_mapping.size());
 }
 
 void KVCacheManager::blockBatchCopy(const torch::Tensor& copy_mapping) {
-    return coordinator_manager_->blockBatchCopy(copy_mapping);
+    RTP_LLM_CHECK_WITH_INFO(copy_mapping.device().is_cpu() && copy_mapping.scalar_type() == torch::kInt32
+                                && copy_mapping.is_contiguous() && copy_mapping.dim() == 2 && copy_mapping.size(1) == 2,
+                            "cache block copy mapping must be a contiguous CPU int32 [N,2] matrix");
+    const auto* begin = reinterpret_cast<const BlockIdPair*>(copy_mapping.data_ptr());
+    blockBatchCopy(begin, begin + copy_mapping.size(0));
 }
 
 void KVCacheManager::blockBatchCopy(const BlockIdPair* copy_mapping_begin, const BlockIdPair* copy_mapping_end) {
-    return coordinator_manager_->blockBatchCopy(copy_mapping_begin, copy_mapping_end);
+    coordinator_manager_->blockBatchCopy(copy_mapping_begin, copy_mapping_end);
+    if (hasSparseKvOffload()) {
+        BlockIndicesType targets;
+        for (auto it = copy_mapping_begin; it != copy_mapping_end; ++it) {
+            targets.push_back(it->dst);
+        }
+        for (const auto& tag : config_.groupTags()) {
+            markOffloadOverwrite(tag, targets);
+        }
+    }
 }
 
 void KVCacheManager::blockBatchCopyByGroup(const std::vector<TaggedBlockIdPair>& copy_mapping) {
-    return coordinator_manager_->blockBatchCopyByGroup(copy_mapping);
+    coordinator_manager_->blockBatchCopyByGroup(copy_mapping);
+    for (const auto& copy : copy_mapping) {
+        markOffloadOverwrite(copy.tag, {copy.dst});
+    }
 }
 
 void KVCacheManager::blockBatchCopyForForward(const torch::Tensor&            copy_mapping,
@@ -695,7 +783,91 @@ bool KVCacheManager::updateKVBlock(const BatchKVCacheResourcePtr&  batch_kv_cach
     RTP_LLM_PROFILE_FUNCTION();
     const bool updated = coordinator_manager_->updateKVBlock(
         batch_kv_cache_resource, block_src_batch, copy_last_block, block_update_mapping);
+    if (updated) {
+        for (const auto& copy : block_update_mapping) {
+            markOffloadOverwrite(copy.tag, {copy.dst});
+        }
+    }
     return updated;
+}
+
+void KVCacheManager::markOffloadOverwrite(const std::string& tag, const BlockIndicesType& blocks) {
+    if (!hasSparseKvOffload() || !isAllocatorOwner()) {
+        return;
+    }
+    const auto& tags = config_.groupTags();
+    const auto  it   = std::find(tags.begin(), tags.end(), tag);
+    RTP_LLM_CHECK_WITH_INFO(it != tags.end(), "unknown offload overwrite tag=%s", tag.c_str());
+    coordinator_manager_->groupBlockPools()[it - tags.begin()]->markOffloadOverwrite(blocks);
+}
+
+torch::Tensor KVCacheManager::takeOffloadVersionUpdates() {
+    RTP_LLM_CHECK_WITH_INFO(isAllocatorOwner(), "only TP0 may take offload version updates");
+    std::vector<std::vector<std::pair<BlockIdxType, int64_t>>> snapshots;
+    size_t                                                     count = 0;
+    for (const auto& pool : coordinator_manager_->groupBlockPools()) {
+        snapshots.push_back(pool->takeOffloadVersionUpdates());
+        RTP_LLM_CHECK_WITH_INFO(snapshots.back().size()
+                                    <= static_cast<size_t>(INT64_MAX / (3 * sizeof(int64_t))) - count,
+                                "offload version snapshot size overflow");
+        count += snapshots.back().size();
+    }
+    auto snapshot = torch::empty({static_cast<int64_t>(std::max<size_t>(count, 1)), 3},
+                                 torch::TensorOptions().dtype(torch::kInt64).pinned_memory(true))
+                        .narrow(0, 0, count);
+    auto* output = snapshot.data_ptr<int64_t>();
+    for (size_t group = 0; group < snapshots.size(); ++group) {
+        for (const auto& [block, version] : snapshots[group]) {
+            *output++ = group;
+            *output++ = block;
+            *output++ = version;
+        }
+    }
+    return snapshot;
+}
+
+void KVCacheManager::publishOffloadVersions(const torch::Tensor& updates, const std::vector<std::string>& group_tags) {
+    if (!updates.defined()) {
+        return;
+    }
+    RTP_LLM_CHECK_WITH_INFO(updates.device().is_cpu() && updates.scalar_type() == torch::kInt64
+                                && updates.is_contiguous() && updates.dim() == 2 && updates.size(1) == 3,
+                            "offload versions must be a contiguous CPU int64 [M,3] snapshot");
+    if (updates.numel() == 0) {
+        return;
+    }
+    const auto&                tags = config_.groupTags();
+    std::vector<torch::Tensor> generations(group_tags.size());
+    for (size_t row = 0; row < group_tags.size(); ++row) {
+        const auto it = std::find(tags.begin(), tags.end(), group_tags[row]);
+        RTP_LLM_CHECK_WITH_INFO(it != tags.end(), "unknown offload version tag=%s", group_tags[row].c_str());
+        const auto& storages = coordinator_manager_->groupBlockPools()[it - tags.begin()]->allLayerOffloadStorage();
+        if (!storages.empty()) {
+            generations[row] = storages.front()->generations;
+        }
+    }
+    const auto* rows = updates.data_ptr<int64_t>();
+    for (int64_t i = 0; i < updates.size(0); ++i) {
+        const auto tag   = rows[i * 3];
+        const auto block = rows[i * 3 + 1];
+        RTP_LLM_CHECK_WITH_INFO(tag >= 0 && static_cast<size_t>(tag) < generations.size() && generations[tag].defined()
+                                    && block > 0 && block < generations[tag].numel() && rows[i * 3 + 2] > 0,
+                                "invalid offload version update at row=%ld",
+                                i);
+    }
+    // Snapshot rows stay grouped by tag across TP row-label translation. One
+    // H2D copy and index_copy per tag update every owning layer's shared tensor.
+    auto payload = updates.to(generations[rows[0]].device(), /*non_blocking=*/true);
+    for (int64_t begin = 0; begin < updates.size(0);) {
+        const auto tag = rows[begin * 3];
+        int64_t    end = begin + 1;
+        while (end < updates.size(0) && rows[end * 3] == tag) {
+            ++end;
+        }
+        const auto values = payload.narrow(0, begin, end - begin);
+        generations[tag].index_copy_(0, values.select(1, 1), values.select(1, 2));
+        begin = end;
+    }
 }
 
 // 地址转换和缓冲区访问
@@ -727,41 +899,33 @@ std::vector<BlockInfo> KVCacheManager::convertIndexToBuffer(
     return coordinator_manager_->convertIndexToBuffer(layer_id, group_tag, block_id, partition_count, partition_id);
 }
 
-GroupedCacheLayerLayout KVCacheManager::allLayerCacheBase() const {
-    return coordinator_manager_->allLayerCacheBase();
-}
-
-GroupedCacheLayerLayout KVCacheManager::getMainModelGroupedCacheLayerLayout() const {
-    const auto          all_layout = coordinator_manager_->allLayerCacheBase();
-    std::vector<size_t> global_layer_ids(config_.layer_num);
-    std::iota(global_layer_ids.begin(), global_layer_ids.end(), 0);
-    auto main_topology = projectTopology(all_layout.topology(), global_layer_ids);
-    return projectLayout(all_layout, std::move(main_topology), global_layer_ids);
-}
-
-GroupedCacheLayerLayout KVCacheManager::getMTPModuleGroupedCacheLayerLayout(int mtp_module_id) const {
-    RTP_LLM_CHECK_WITH_INFO(mtp_module_id >= 0 && static_cast<size_t>(mtp_module_id) < config_.mtp_sub_configs.size(),
-                            "Invalid mtp_module_id: %d, must be in range [0, %zu)",
-                            mtp_module_id,
-                            config_.mtp_sub_configs.size());
-
-    const auto& mtp_sub_config = config_.mtp_sub_configs[mtp_module_id];
-    RTP_LLM_CHECK_WITH_INFO(mtp_sub_config != nullptr, "mtp_sub_configs[%d] is null", mtp_module_id);
-    const uint32_t      mtp_layer_num = mtp_sub_config->layer_num;
-    std::vector<size_t> global_layer_ids;
-    global_layer_ids.reserve(mtp_layer_num);
-    for (uint32_t local_layer_id = 0; local_layer_id < mtp_layer_num; ++local_layer_id) {
-        const auto global_layer_id = CacheConfig::mtpGlobalLayerId(
-            config_.layer_num, mtp_module_id, mtp_layer_num, static_cast<int>(local_layer_id));
-        RTP_LLM_CHECK_WITH_INFO(global_layer_id != std::numeric_limits<uint32_t>::max(),
-                                "invalid MTP global layer: main=%u module=%d module_layers=%u local=%u",
-                                config_.layer_num,
-                                mtp_module_id,
-                                mtp_layer_num,
-                                local_layer_id);
-        global_layer_ids.push_back(global_layer_id);
+GroupedCacheLayerLayout KVCacheManager::getGroupedCacheLayerLayout(size_t model_id) const {
+    auto layout = coordinator_manager_->moduleCacheBase(model_id);
+    if (model_id != 0 || config_.stage_layer_count == 0) {
+        return layout;
     }
-    return projectLayout(coordinator_manager_->allLayerCacheBase(), mtp_sub_config->topologyPtr(), global_layer_ids);
+    // The Python-side KVCache contract is model-local layer ids: project the
+    // global main topology back onto this stage's window so local ids start
+    // at zero. Draft modules keep module-local numbering already.
+    std::vector<LayerBase> local_layers;
+    local_layers.reserve(config_.stage_layer_count);
+    for (const auto& layer : config_.moduleTopology(0).layers()) {
+        if (config_.ownsLayer(static_cast<uint32_t>(layer.layer_id))) {
+            local_layers.push_back(LayerBase{static_cast<int>(local_layers.size()), layer.group_tags});
+        }
+    }
+    const size_t local_layer_count = local_layers.size();
+    auto         topology          = CacheTopology::create(layout.topology().groups(), std::move(local_layers));
+    const size_t global_begin      = static_cast<size_t>(config_.global_layer_begin);
+    GroupedCacheLayerLayout::GroupLayouts groups;
+    for (const auto& [tag, group_layout] : layout.groups()) {
+        std::vector<BlockBufferPtrInfo> layers(local_layer_count);
+        for (size_t local = 0; local < local_layer_count && global_begin + local < group_layout.size(); ++local) {
+            layers[local] = group_layout.at(global_begin + local);
+        }
+        groups.emplace(tag, CacheLayerLayout(std::move(layers)));
+    }
+    return GroupedCacheLayerLayout(std::move(topology), std::move(groups));
 }
 
 void KVCacheManager::initLinearReplayPool() {
@@ -770,19 +934,18 @@ void KVCacheManager::initLinearReplayPool() {
     }
     const auto& plan = config_.linear_replay;
     RTP_LLM_CHECK(plan.slotCount() > 0 && plan.maxSteps() > 0);
-    const auto layout = coordinator_manager_->allLayerCacheBase();
+    const auto layout = coordinator_manager_->moduleCacheBase(0);
     const auto slots  = plan.slotCount();
-    for (const int group_id : config_.linear_replay.group_ids) {
-        const auto& group = config_.groups().at(static_cast<size_t>(group_id));
-        auto& layers = linear_replay_by_tag_[group.tag];
+    for (const auto& tag : config_.linear_replay.group_tags) {
+        auto& layers = linear_replay_by_tag_[tag];
         layers.resize(config_.layer_num);
-        for (const int layer_id : config_.layerIdsForGroup(group.tag)) {
+        for (const int layer_id : config_.moduleTopology(0).layerIdsForGroup(tag)) {
             if (layer_id < 0 || layer_id >= static_cast<int>(config_.layer_num)) {
                 continue;
             }
-            const auto& base = layout.at(group.tag, static_cast<size_t>(layer_id)).kv_addr;
-            RTP_LLM_CHECK_WITH_INFO(base.defined(), "LINEAR replay layer %d tag=%s has no cache buffer",
-                                    layer_id, group.tag.c_str());
+            const auto& base = layout.at(tag, static_cast<size_t>(layer_id)).kv_addr;
+            RTP_LLM_CHECK_WITH_INFO(
+                base.defined(), "LINEAR replay layer %d tag=%s has no cache buffer", layer_id, tag.c_str());
             auto                              f32 = torch::TensorOptions().device(base.device()).dtype(torch::kFloat32);
             torch_ext::LinearReplayLayerCache replay;
             replay.k = torch::empty(c10::IntArrayRef(plan.k_shape.data(), plan.k_shape.size()), f32);
@@ -794,7 +957,7 @@ void KVCacheManager::initLinearReplayPool() {
             layers[static_cast<size_t>(layer_id)] = std::move(replay);
         }
     }
-    linear_replay_slots_ = std::make_shared<LinearReplaySlotPool>(static_cast<size_t>(slots));
+    linear_replay_slots_      = std::make_shared<LinearReplaySlotPool>(static_cast<size_t>(slots));
     linear_replay_retirement_ = std::make_shared<LinearReplayRetirementQueue>();
 }
 
@@ -812,13 +975,13 @@ std::shared_ptr<LinearReplayBlockHold> KVCacheManager::holdLinearReplayBlocks(co
         return nullptr;
     }
     std::vector<std::pair<DeviceBlockPoolPtr, BlockIndicesType>> held;
-    for (const int group_id : config_.linear_replay.group_ids) {
-        const auto& group = config_.groups().at(static_cast<size_t>(group_id));
-        const auto& pool = coordinator_manager_->groupBlockPools().at(static_cast<size_t>(group_id));
+    for (const auto& tag : config_.linear_replay.group_tags) {
+        const auto&                      group = config_.group(tag);
+        const auto&                      pool  = coordinator_manager_->groupBlockPool(tag);
         std::unordered_set<BlockIdxType> unique;
         for (int batch = 0; batch < resource->batchSize(); ++batch) {
-            const auto& blocks = resource->blocks(batch, group.tag);
-            size_t begin = resource->cacheResource(batch).linearReplayActiveBegin(group.tag, blocks.size());
+            const auto& blocks = resource->blocks(batch, tag);
+            size_t      begin  = resource->cacheResource(batch).linearReplayActiveBegin(tag, blocks.size());
             size_t      end    = blocks.size();
             if (state_token_position >= 0) {
                 begin = static_cast<size_t>(state_token_position) / group.seqSizePerBlock();
@@ -869,22 +1032,27 @@ bool KVCacheManager::makeLinearReplayTailsPrivate(
         }
     }
     struct Replacement {
-        int batch;
-        std::string tag;
-        size_t position;
-        BlockIdxType source;
-        BlockIdxType destination;
+        int                batch;
+        std::string        tag;
+        size_t             position;
+        BlockIdxType       source;
+        BlockIdxType       destination;
         DeviceBlockPoolPtr pool;
     };
     std::vector<Replacement> replacements;
-    struct ActiveBegin { int batch; std::string tag; size_t begin; };
+    struct ActiveBegin {
+        int         batch;
+        std::string tag;
+        size_t      begin;
+    };
     std::vector<ActiveBegin> active_begins;
-    for (const int group_id : config_.linear_replay.group_ids) {
-        const auto& group = config_.groups().at(static_cast<size_t>(group_id));
-        const auto& pool = coordinator_manager_->groupBlockPools().at(static_cast<size_t>(group_id));
+    for (const auto& tag : config_.linear_replay.group_tags) {
+        const auto& group      = config_.group(tag);
+        const auto  pool_index = config_.requestRow(tag);
+        const auto& pool       = coordinator_manager_->groupBlockPool(tag);
         for (int batch = 0; batch < resource->batchSize(); ++batch) {
-            const auto& blocks = resource->blocks(batch, group.tag);
-            size_t begin = blocks.size() > 2 ? blocks.size() - 2 : 0;
+            const auto& blocks = resource->blocks(batch, tag);
+            size_t      begin  = blocks.size() > 2 ? blocks.size() - 2 : 0;
             if (min_processed_length >= 0) {
                 // Capacity checks require two tail slots at seqLength (processed + 1).
                 // Proposal slots and previous reservations must not move that tail forward.
@@ -892,9 +1060,9 @@ bool KVCacheManager::makeLinearReplayTailsPrivate(
                     (static_cast<size_t>(min_processed_length) + group.seqSizePerBlock()) / group.seqSizePerBlock();
                 begin = std::min(begin, seq_slots > 2 ? seq_slots - 2 : 0);
             }
-            active_begins.push_back({batch, group.tag, begin});
+            active_begins.push_back({batch, tag, begin});
             for (size_t position = begin; position < blocks.size(); ++position) {
-                const auto source = blocks[position];
+                const auto source           = blocks[position];
                 uint32_t   owned_references = 1;
                 for (const auto* hold : owned_holds) {
                     owned_references += hold->contains(pool.get(), source);
@@ -907,7 +1075,7 @@ bool KVCacheManager::makeLinearReplayTailsPrivate(
                 }
                 auto destination = pool->malloc();
                 if (!destination) {
-                    coordinator_manager_->cacheGroups().at(static_cast<size_t>(group_id))->ensureFreeBlocks(1);
+                    coordinator_manager_->cacheGroups().at(pool_index)->ensureFreeBlocks(1);
                     if (source > 0 && pool->isExclusiveRequestBlock(source, owned_references)) {
                         continue;
                     }
@@ -916,15 +1084,19 @@ bool KVCacheManager::makeLinearReplayTailsPrivate(
                 if (!destination) {
                     RTP_LLM_LOG_WARNING("LINEAR replay tail copy failed tag=%s batch=%d position=%zu free=%zu "
                                         "total=%zu staged=%zu",
-                                        group.tag.c_str(), batch, position, pool->freeBlocksNum(),
-                                        pool->totalBlocksNum(), replacements.size());
+                                        tag.c_str(),
+                                        batch,
+                                        position,
+                                        pool->freeBlocksNum(),
+                                        pool->totalBlocksNum(),
+                                        replacements.size());
                     for (const auto& item : replacements) {
                         item.pool->decRef(item.destination);
                     }
                     return false;
                 }
                 pool->incRef(*destination);
-                replacements.push_back({batch, group.tag, position, source, *destination, pool});
+                replacements.push_back({batch, tag, position, source, *destination, pool});
             }
         }
     }
@@ -945,11 +1117,11 @@ void KVCacheManager::markLinearReplayStarted(const BatchKVCacheResourcePtr& reso
     if (!resource) {
         return;
     }
-    for (const int group_id : config_.linear_replay.group_ids) {
-        const auto& group = config_.groups().at(static_cast<size_t>(group_id));
+    for (const auto& tag : config_.linear_replay.group_tags) {
+        const auto&  group    = config_.group(tag);
         const size_t position = static_cast<size_t>(std::max(0, processed_length)) / group.seqSizePerBlock();
         for (int batch = 0; batch < resource->batchSize(); ++batch) {
-            resource->cacheResource(batch).restrictLinearReplayPrefix(group.tag, position);
+            resource->cacheResource(batch).restrictLinearReplayPrefix(tag, position);
         }
     }
 }
@@ -1077,7 +1249,7 @@ void KVCacheManager::failP2PPublication(int64_t            request_id,
     }
     p2p_connector_->rejectLayer(request_id, deadline_ms, 0, error);
     if (auto store = p2p_connector_->streamStore()) {
-        store->markTerminal(unique_key, deadline_ms, P2PConnectorResourceStore::TerminalReason::FAILED);
+        store->markTerminal(unique_key, deadline_ms, P2PConnectorResourceStore::TerminalReason::FAILED, error);
     }
 }
 
@@ -1125,6 +1297,11 @@ bool KVCacheManager::writeP2PLayer(size_t                               model_id
     if (chunk_id < 0) {
         return reject("P2P layer publication is missing chunk metadata");
     }
+    // Model-side callers publish model-local main layer ids; shift them into
+    // the global space the topology carries. Draft modules stay module-local.
+    if (model_id == 0) {
+        local_layer_id += static_cast<int>(config_.global_layer_begin);
+    }
     if (cache_keys.size() != block_ids.size()) {
         RTP_LLM_LOG_WARNING(
             "writeP2PLayer rejected invalid key/block pairs, request_id=%ld model_id=%zu local_layer_id=%d "
@@ -1138,9 +1315,9 @@ bool KVCacheManager::writeP2PLayer(size_t                               model_id
         return reject("P2P layer publication has mismatched key and block counts");
     }
 
-    const uint32_t global_layer_id = coordinator_manager_->convertToGlobalLayerId(model_id, local_layer_id);
-    if (global_layer_id == std::numeric_limits<uint32_t>::max()
-        || global_layer_id >= config_.topology().layers().size()) {
+    if ((model_id > 0 && !config_.ownsLocalDraft()) || local_layer_id < 0
+        || static_cast<size_t>(local_layer_id) >= config_.moduleTopology(model_id).layers().size()
+        || (model_id == 0 && !config_.ownsLayer(static_cast<uint32_t>(local_layer_id)))) {
         RTP_LLM_LOG_WARNING("writeP2PLayer failed to map layer, request_id=%ld model_id=%zu local_layer_id=%d tag=%s",
                             request_id,
                             model_id,
@@ -1149,29 +1326,29 @@ bool KVCacheManager::writeP2PLayer(size_t                               model_id
         return reject("P2P layer publication cannot map the local layer");
     }
 
-    const auto& layer = config_.topology().layer(static_cast<int>(global_layer_id));
+    const auto& layer = config_.moduleTopology(model_id).layer(local_layer_id);
     if (std::find(layer.group_tags.begin(), layer.group_tags.end(), tag) == layer.group_tags.end()) {
-        RTP_LLM_LOG_WARNING("writeP2PLayer rejected tag not owned by layer, request_id=%ld layer_id=%u tag=%s",
+        RTP_LLM_LOG_WARNING("writeP2PLayer rejected tag not owned by layer, request_id=%ld layer_id=%d tag=%s",
                             request_id,
-                            global_layer_id,
+                            local_layer_id,
                             tag.c_str());
         return reject("P2P layer publication tag does not belong to the layer");
     }
 
     auto layer_resource = std::make_shared<KVCacheResource>();
-    layer_resource->initGroups(config_.topologyPtr());
+    layer_resource->initGroups(config_);
     layer_resource->setCacheKeys(cache_keys);
-    layer_resource->mutableBlockIdsForLayer(static_cast<int>(global_layer_id), tag).assign(block_ids);
+    layer_resource->mutableBlockIds(tag).assign(block_ids);
 
     // Only rank 0 owns allocator bookkeeping. Keep its source blocks referenced
     // while an already-started sender is still copying after request cancellation.
     if (!cache_keys.empty() && isAllocatorOwner()) {
         for (size_t i = 0; i < block_ids.size(); ++i) {
             if (block_ids[i] <= 0) {
-                RTP_LLM_LOG_WARNING("writeP2PLayer invalid block, request_id=%ld layer_id=%u tag=%s "
+                RTP_LLM_LOG_WARNING("writeP2PLayer invalid block, request_id=%ld layer_id=%d tag=%s "
                                     "cache_key=%ld block_id=%d",
                                     request_id,
-                                    global_layer_id,
+                                    local_layer_id,
                                     tag.c_str(),
                                     cache_keys[i],
                                     block_ids[i]);
@@ -1179,24 +1356,20 @@ bool KVCacheManager::writeP2PLayer(size_t                               model_id
             }
         }
         layer_resource = coordinator_manager_->incrKVCacheRef(*layer_resource, cache_keys, true);
-        if (!layer_resource || layer_resource->cacheKeys() != cache_keys
-            || layer_resource->blocksForLayer(static_cast<int>(global_layer_id), tag) != block_ids) {
-            RTP_LLM_LOG_WARNING("writeP2PLayer failed to hold exact source blocks, request_id=%ld layer_id=%u tag=%s",
+        if (!layer_resource || layer_resource->cacheKeys() != cache_keys || layer_resource->blocks(tag) != block_ids) {
+            RTP_LLM_LOG_WARNING("writeP2PLayer failed to hold exact source blocks, request_id=%ld layer_id=%d tag=%s",
                                 request_id,
-                                global_layer_id,
+                                local_layer_id,
                                 tag.c_str());
             return reject("P2P layer publication could not retain the source KV blocks");
         }
     }
 
-    return p2p_connector_->writeByLayerTag(static_cast<int>(global_layer_id),
-                                           tag,
-                                           layer_resource,
-                                           request_id,
-                                           event,
-                                           deadline_ms,
-                                           deadline_clock_offset_ms,
-                                           chunk_id);
+    // P2P wire ids are global: main layers keep their topology ids and draft
+    // modules are offset past mainLayerNum().
+    const int wire_layer_id = local_layer_id + p2pLayerOffset(config_, model_id);
+    return p2p_connector_->writeByLayerTag(
+        wire_layer_id, tag, layer_resource, request_id, event, deadline_ms, deadline_clock_offset_ms, chunk_id);
 }
 
 // 异步连接器操作
@@ -1261,8 +1434,12 @@ bool KVCacheManager::executeFunction(const FunctionRequestPB& request, FunctionR
         return p2p_connector_ && p2p_connector_->executeFunction(request, response);
     }
     const int rank = parallelism_config_.pp_rank * parallelism_config_.tp_size + parallelism_config_.tp_rank;
-    return BlockTreeCache::executeFunction(block_tree_cache_.get(), rank, request, response,
-                                           std::chrono::steady_clock::time_point::max(), parallelism_config_.pp_size > 1);
+    return BlockTreeCache::executeFunction(block_tree_cache_.get(),
+                                           rank,
+                                           request,
+                                           response,
+                                           std::chrono::steady_clock::time_point::max(),
+                                           parallelism_config_.pp_size > 1);
 }
 
 void KVCacheManager::initCacheEventPublisher(std::shared_ptr<KVCacheEventReporter> reporter) {
@@ -1305,7 +1482,7 @@ void KVCacheManager::initCacheEventPublisher(std::shared_ptr<KVCacheEventReporte
             publish_cache_events = false;
         }
         std::vector<std::string> reuse_group_tags;
-        for (const auto& group : config_.topology().groups()) {
+        for (const GroupBase& group : config_.groups()) {
             if (!publish_cache_events || !cacheGroupPublishesEvents(group.policy)
                 || group.policy.memory_placement != CacheMemoryPlacement::DEVICE || group.tag == "csa_state"
                 || group.tag == "swa_kv") {
@@ -1489,31 +1666,48 @@ bool KVCacheManager::initP2PConnector() {
     const auto&       pc = parallelism_config_;
     P2PStageStartupPB startup;
     auto&             local_stage = *startup.mutable_layout();
+    // Main topology layers carry global ids; publish only this stage's window.
+    std::vector<const LayerBase*> main_layers;
+    for (const auto& layer : config_.moduleTopology(0).layers()) {
+        if (config_.ownsLayer(static_cast<uint32_t>(layer.layer_id))) {
+            main_layers.push_back(&layer);
+        }
+    }
     local_stage.set_main_layer_begin(config_.global_layer_begin);
-    local_stage.set_main_layer_count(config_.layer_num);
+    local_stage.set_main_layer_count(static_cast<int>(main_layers.size()));
     for (int lane = 0; lane < pc.tp_size; ++lane) {
         local_stage.add_worker_indices(pc.pp_rank * pc.tp_size + lane);
     }
-    const auto append_layout = [&](const CacheConfig& cfg, uint32_t layers, P2PShardLayoutPB* out) {
+    const auto append_layout = [&](const CacheTopology&                 topology,
+                                   const std::vector<const LayerBase*>& layers,
+                                   bool                                 use_mla,
+                                   P2PShardLayoutPB*                    out) {
         auto shards = ShardLayoutFactory::fromTopology(
-            cfg.topology(), pc, pd_sep_config_.role_type, cfg.seq_size_per_block, cfg.local_kv_cache_sharded);
+            topology, pc, pd_sep_config_.role_type, config_.seq_size_per_block, config_.local_kv_cache_sharded);
         shards.use_group_cache_transfer_policy = config_.usesGroupCacheTransferPolicy();
-        shards.use_mla                         = cfg.use_mla;
+        shards.use_mla                         = use_mla;
         encodeP2PShardLayout(shards, out);
-        for (uint32_t i = 0; i < layers; ++i) {
+        for (const auto* module_layer : layers) {
             auto* layer = local_stage.add_layers();
-            for (const auto& tag : cfg.topology().layer(i).group_tags) {
+            for (const auto& tag : module_layer->group_tags) {
                 layer->add_tags(tag);
             }
         }
     };
-    append_layout(config_, config_.layer_num, local_stage.mutable_main_shards());
-    if (!config_.mtp_sub_configs.empty()) {
+    append_layout(config_.moduleTopology(0), main_layers, config_.use_mla, local_stage.mutable_main_shards());
+    if (config_.ownsLocalDraft()) {
         // The active proposal module is shared across steps. Extra modules have no Prefill KV.
-        const auto& draft = *config_.mtp_sub_configs.front();
-        append_layout(draft, draft.layer_num, local_stage.mutable_draft_shards());
+        const auto& draft   = config_.moduleTopology(1);
+        const bool  use_mla = std::any_of(draft.groups().begin(), draft.groups().end(), [](const auto& group) {
+            return group.spec->type == KVCacheSpecType::MultiHeadLatentAttention;
+        });
+        std::vector<const LayerBase*> draft_layers;
+        for (const auto& layer : draft.layers()) {
+            draft_layers.push_back(&layer);
+        }
+        append_layout(draft, draft_layers, use_mla, local_stage.mutable_draft_shards());
     }
-    const bool decode                = pd_sep_config_.role_type == RoleType::DECODE;
+    const bool decode = pd_sep_config_.role_type == RoleType::DECODE;
     if (decode && cache_store_config_.p2p_writeback_enable && config_.local_kv_cache_sharded
         && parallelism_config_.tp_size > 1) {
         RTP_LLM_LOG_ERROR("KVCacheManager: p2p_writeback_enable does not support sharded local Decode KV cache "
@@ -1523,7 +1717,7 @@ bool KVCacheManager::initP2PConnector() {
     }
     const bool report_physical_bytes = decode || cache_store_config_.p2p_writeback_enable;
     if (report_physical_bytes) {
-        for (const auto& group : config_.topology().groups()) {
+        for (const GroupBase& group : config_.groups()) {
             // Capacity includes all allocated KV and scales, including extra draft modules.
             const auto bytes = config_.blockSizeBytesForGroup(group.tag);
             if (bytes > 0) {
@@ -1561,43 +1755,41 @@ bool KVCacheManager::initP2PConnector() {
                      cache_store_config_.cache_store_rdma_mode ? 1 : 0,
                      pd_sep_config_.cache_store_listen_port);
 
-    const auto topology =
-        cache_store_config_.p2p_writeback_enable ? config_.activeModelTopologyPtr() : config_.topologyPtr();
-    auto p2p_config                                             = P2PConnectorConfig::create(runtime_config_,
+    // Transfer layer upper bound in the global id space: the stage window end,
+    // capped to the target + first draft module when writeback only transfers
+    // the prefill-backed modules.
+    const size_t transfer_layer_end = cache_store_config_.p2p_writeback_enable && config_.moduleCount() > 2 ?
+                                          static_cast<size_t>(p2pLayerOffset(config_, 2)) :
+                                          static_cast<size_t>(config_.global_layer_begin) + config_.stage_layer_count;
+    const auto   cache_config =
+        std::shared_ptr<const CacheConfig>(coordinator_manager_, &coordinator_manager_->cacheConfig());
+    auto p2p_config                                  = P2PConnectorConfig::create(runtime_config_,
                                                  cache_store_config_,
                                                  parallelism_config_,
                                                  pd_sep_config_,
-                                                 static_cast<uint32_t>(topology->layers().size()),
+                                                 static_cast<uint32_t>(transfer_layer_end),
                                                  config_.totalGroupBlockSizeBytes());
-    p2p_config.scheduler_config.topology                        = topology;
-    p2p_config.scheduler_config.pipeline_layout                 = p2p_pipeline_layout_;
-    p2p_config.scheduler_config.use_group_cache_transfer_policy = config_.usesGroupCacheTransferPolicy();
-    p2p_config.scheduler_config.use_mla                         = config_.use_mla;
-    p2p_config.scheduler_config.local_full_page_rr              = config_.local_kv_cache_sharded;
-    p2p_config.worker_config.topology                           = topology;
-    p2p_config.worker_config.global_layer_begin                 = config_.global_layer_begin;
-    auto& linear_specs                                          = p2p_config.worker_config.linear_specs_by_layer;
-    linear_specs.resize(config_.topology().layers().size());
-    for (const auto& layer : config_.topology().layers()) {
-        for (const auto& tag : layer.group_tags) {
-            const auto& spec = config_.physicalGroupForLayer(layer.layer_id, tag).spec;
-            if (spec->tp_transfer.mode == TpCacheTransferMode::LINEAR_QKV) {
-                linear_specs[layer.layer_id].emplace(tag, spec);
+    p2p_config.scheduler_config.cache_config         = cache_config;
+    p2p_config.scheduler_config.transfer_layer_count = transfer_layer_end;
+    p2p_config.scheduler_config.pipeline_layout      = p2p_pipeline_layout_;
+    p2p_config.scheduler_config.local_full_page_rr   = config_.local_kv_cache_sharded;
+    p2p_config.worker_config.cache_config            = cache_config;
+    p2p_config.worker_config.global_layer_begin      = config_.global_layer_begin;
+    if (decode && config_.ownsLocalDraft() && config_.moduleCount() > 2) {
+        // Only the target and the first draft module have Prefill KV to transfer.
+        p2p_config.scheduler_config.decode_transfer_layer_end = static_cast<int>(p2pLayerOffset(config_, 2));
+    }
+    if (const auto it = config_.tier_pools.find(Tier::DEVICE); it != config_.tier_pools.end()) {
+        for (const auto& pool_config : it->second) {
+            if (pool_config.group_tags.size() > 1) {
+                for (const auto& tag : pool_config.group_tags) {
+                    p2p_config.scheduler_config.shared_device_pool_names.emplace(tag, pool_config.pool_name);
+                }
             }
         }
     }
-    if (decode) {
-        if (config_.mtp_sub_configs.size() > 1) {
-            // Both MTP executors reuse module 0 for all proposal steps. The
-            // extra allocated modules have no Prefill KV to transfer.
-            p2p_config.scheduler_config.decode_transfer_layer_end =
-                config_.layer_num + config_.mtp_sub_configs.front()->layer_num;
-        }
-    }
     p2p_config.scheduler_config.physical_block_bytes_by_group = std::move(instance_block_bytes);
-    p2p_config.scheduler_config.cache_key_tokens_per_block    = config_.seq_size_per_block;
-    p2p_config.scheduler_config.cache_key_hash_seed        = config_.cache_key_hash_seed;
-    p2p_config.worker_config.cache_key_tokens_per_block    = config_.seq_size_per_block;
+    p2p_config.scheduler_config.cache_key_hash_seed           = config_.cache_key_hash_seed;
     const int cp_size =
         parallelism_config_.prefill_cp_config.kv_cache_sharded ? static_cast<int>(parallelism_config_.tp_size) : 1;
     p2p_config.scheduler_config.cp_size = cp_size;
@@ -1750,19 +1942,27 @@ std::shared_ptr<AsyncContext> KVCacheManager::asyncWriteBack(const BatchKVCacheR
         if (!tokens->imageCacheIdentity(0, input_length).empty()) {
             return skip("unsupported_image_cache_identity");
         }
-        const size_t block_size    = config_.seq_size_per_block;
-        const size_t cp_size       = routing->prefill_cp_size;
-        const size_t ready_units   = kv_ready_token_count / block_size / cp_size;
-        const size_t prompt_units  = input_length / block_size / cp_size;
+        const size_t block_size   = config_.seq_size_per_block;
+        const size_t cp_size      = routing->prefill_cp_size;
+        const size_t ready_units  = kv_ready_token_count / block_size / cp_size;
+        const size_t prompt_units = input_length / block_size / cp_size;
         if (ready_units <= prompt_units) {
             return skip("no_complete_suffix");
         }
-        const size_t ready_tokens = ready_units * cp_size * block_size;
-        const auto   groups       = coordinator_manager_->cacheGroups();
+        // Replay only materializes its current anchor; later LINEAR slots are not reusable checkpoints.
+        for (const auto& tag : config_.linear_replay.group_tags) {
+            const auto& group = config_.group(tag);
+            if (cacheGroupParticipatesInBlockTree(group.policy)
+                && source.linearReplayPrefixLimit(tag) != std::numeric_limits<size_t>::max()) {
+                return skip("unsupported_linear_replay_state");
+            }
+        }
+        const size_t    ready_tokens = ready_units * cp_size * block_size;
+        const auto      groups       = coordinator_manager_->cacheGroups();
         KVCacheResource selected;
-        selected.initGroups(config_.topologyPtr());
+        selected.initGroups(config_);
         for (const auto& group : groups) {
-            selected.mutableBlockIds(group->tag()).assign(source.blocks(group->tag()));
+            selected.mutableBlockIds(group->config().tag).assign(source.blocks(group->config().tag));
         }
         const auto selected_error = p2p_connector_->selectWriteSource(selected, input_length, ready_tokens, *routing);
         if (selected_error.hasError()) {
@@ -1776,15 +1976,15 @@ std::shared_ptr<AsyncContext> KVCacheManager::asyncWriteBack(const BatchKVCacheR
         // Keep the reservation until the physical references have been returned.
         auto release = [groups, reservation = std::move(reservation)](KVCacheResource* resource) mutable {
             for (const auto& group : groups) {
-                group->unreference(resource->blocks(group->tag()));
+                group->unreference(resource->blocks(group->config().tag));
             }
             delete resource;
             reservation.reset();
         };
         KVCacheResourcePtr hold(new KVCacheResource, std::move(release));
-        hold->initGroups(config_.topologyPtr());
+        hold->initGroups(config_);
         for (const auto& group : groups) {
-            group->reference(hold->mutableBlockIds(group->tag()), selected.blocks(group->tag()));
+            group->reference(hold->mutableBlockIds(group->config().tag), selected.blocks(group->config().tag));
         }
         hold->setLastBlockAligned(true);
         const auto*      token_data = tokens->data(0);

@@ -32,6 +32,20 @@ import static org.flexlb.constant.MetricConstant.ROUTE_SUBMIT_TIME_MS;
 import static org.flexlb.constant.MetricConstant.ROUTING_QUEUE_LENGTH;
 import static org.flexlb.constant.MetricConstant.ROUTING_QUEUE_WAIT_TIME_MS;
 import static org.flexlb.constant.MetricConstant.TRACKED_REQUEST_COUNT;
+import static org.flexlb.constant.MetricConstant.ROUTE_DISPATCH_STAGE_MS;
+
+import static org.flexlb.constant.MetricConstant.PREFILL_QUEUE_FLOW_REQUESTS;
+
+import static org.flexlb.constant.MetricConstant.PREFILL_QUEUE_FLOW_COMPUTE_TOKENS;
+
+import static org.flexlb.constant.MetricConstant.PREFILL_QUEUED_COMPUTE_TOKENS_BY_STAGE;
+
+import static org.flexlb.constant.MetricConstant.PREFILL_QUEUED_COMPUTE_TOKENS;
+
+import static org.flexlb.constant.MetricConstant.PREFILL_LOCAL_QUEUE_REQUESTS;
+
+import org.flexlb.balance.scheduler.PrefillQueueFlow;
+
 
 /**
  * Batch scheduling metrics reporter for FlexLB batch dispatch path.
@@ -69,6 +83,7 @@ public class BatchSchedulerReporter {
         monitor.register(ROUTING_QUEUE_LENGTH, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
         monitor.register(
                 ROUTING_QUEUE_WAIT_TIME_MS, FlexMetricType.TIMER, FlexPriorityType.PRECISE);
+        monitor.register(ROUTE_DISPATCH_STAGE_MS , FlexMetricType.TIMER, FlexPriorityType.PRECISE);
 
         // Dispatch reason — independent metric for batch path
         monitor.register(
@@ -94,6 +109,11 @@ public class BatchSchedulerReporter {
 
         // Batcher queue size — per-engine pending batch request count (FlexLB batcher queue depth)
         monitor.register(BATCHER_QUEUE_SIZE, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
+        monitor.register(PREFILL_QUEUED_COMPUTE_TOKENS, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
+        monitor.register(PREFILL_QUEUED_COMPUTE_TOKENS_BY_STAGE, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
+        monitor.register(PREFILL_LOCAL_QUEUE_REQUESTS, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
+        monitor.register(PREFILL_QUEUE_FLOW_REQUESTS, FlexMetricType.QPS, FlexPriorityType.PRECISE);
+        monitor.register(PREFILL_QUEUE_FLOW_COMPUTE_TOKENS, FlexMetricType.QPS , FlexPriorityType.PRECISE);
 
         // Decode total load and inflight KV reserved — per decode worker (FlexLB scheduler view)
         monitor.register(DECODE_TOTAL_LOAD, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
@@ -126,7 +146,7 @@ public class BatchSchedulerReporter {
         // distribution)
         monitor.register(ACK_TO_RESPONSE_TIME_MS, FlexMetricType.TIMER, FlexPriorityType.PRECISE);
 
-        log.info("BatchSchedulerReporter initialized (20 metrics)");
+        log.info("BatchSchedulerReporter initialized");
     }
 
     // ==================== Queue metrics ====================
@@ -436,5 +456,39 @@ public class BatchSchedulerReporter {
     public void reportAckToResponseTimeMs(String role, String engineIp, long ackToResponseMs) {
         FlexMetricTags tags = FlexMetricTags.ofEngine(engineIp, "role", role);
         monitor.report(ACK_TO_RESPONSE_TIME_MS, tags, ackToResponseMs);
+    }
+
+public void reportPrefillQueueFlow(RoleType role, String engineIp, PrefillQueueFlow.Snapshot flow) {
+        for (var entry : flow.entries()) {
+            var tags = FlexMetricTags.ofEngine(engineIp, "role", role.name(), "event", entry.event().name());
+            monitor.report(PREFILL_QUEUE_FLOW_REQUESTS, tags, entry.requests());
+            monitor.report(PREFILL_QUEUE_FLOW_COMPUTE_TOKENS, tags, entry.computeTokens());
+        }
+    }
+
+public void reportPrefillLocalQueueRequests(RoleType role, String engineIp, double requests) {
+        monitor.report(PREFILL_LOCAL_QUEUE_REQUESTS, FlexMetricTags.ofEngine(engineIp, "role", role.name()), requests);
+    }
+
+private void reportPrefillComputeStage(RoleType role, String engineIp, String stage, double tokens) {
+        var tags = FlexMetricTags.ofEngine(engineIp, "role", role.name(), "stage", stage);
+        monitor.report(PREFILL_QUEUED_COMPUTE_TOKENS_BY_STAGE, tags, tokens);
+    }
+
+public void reportPrefillQueuedComputeTokensByStage(RoleType role, String engineIp,
+            double masterQueued, double dispatchedUnobserved, double workerWaiting) {
+        reportPrefillComputeStage(role, engineIp, "MASTER_QUEUED", masterQueued);
+        reportPrefillComputeStage(role, engineIp, "DISPATCHED_UNOBSERVED", dispatchedUnobserved);
+        reportPrefillComputeStage(role, engineIp, "WORKER_WAITING", workerWaiting);
+    }
+
+public void reportPrefillQueuedComputeTokens(RoleType role, String engineIp, double tokens) {
+        monitor.report(PREFILL_QUEUED_COMPUTE_TOKENS, FlexMetricTags.ofEngine(engineIp, "role", role.name()), tokens);
+    }
+
+public void reportRouteDispatchStage(String engineIp, int priority, String stage, long elapsedMs) {
+        FlexMetricTags tags = FlexMetricTags.ofEngine(engineIp, "role", "PREFILL",
+                "priority", String.valueOf(priority), "stage", stage);
+        monitor.report(ROUTE_DISPATCH_STAGE_MS, tags, elapsedMs);
     }
 }

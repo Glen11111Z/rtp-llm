@@ -246,8 +246,8 @@ final class ExpirationTimer implements AutoCloseable {
         if (lifecycle.isShuttingDown()) {
             return;
         }
-        long ttlMs =
-                config.loadBalanceConfig().getWorkerRegistry().getHealth().getStatusStaleAfterMs();
+        long ttlMs = java.util.concurrent.TimeUnit.MICROSECONDS.toMillis(
+                config.loadBalanceConfig().getWorkerRegistry().getHealth().staleTimeoutUs());
         long nowMs = clock.getAsLong();
         List<RequestSlot> exactSlots = List.of();
         Throwable failure = null;

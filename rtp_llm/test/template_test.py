@@ -1,3 +1,4 @@
+import functools
 import logging
 
 logging.basicConfig(level=logging.INFO)
@@ -309,6 +310,16 @@ class BaseRendererTestMixin(ABC):
         assert renderer_prompt == expected_prompt, "Step 3 prompt mismatch"
 
 
+@functools.lru_cache(maxsize=16)
+def _cached_base_tokenizer(tokenizer_path: str) -> BaseTokenizer:
+    return BaseTokenizer(tokenizer_path)
+
+
+@functools.lru_cache(maxsize=8)
+def _cached_qwen_tokenizer(tokenizer_path: str) -> QWenTokenizer:
+    return QWenTokenizer(tokenizer_path)
+
+
 class TemplateTest(TestCase):
     def __init__(self, *args: Any, **kwargs: Any):
         super().__init__(*args, **kwargs)
@@ -558,7 +569,7 @@ class TemplateTest(TestCase):
         self.assertEqual(kwargs_disabled_prompt, "disabled")
 
     def test_qwen_agent(self):
-        tokenizer = QWenTokenizer(
+        tokenizer = _cached_qwen_tokenizer(
             f"{self.test_data_path}/model_test/fake_test/testdata/qwen_7b/tokenizer/qwen.tiktoken"
         )
         render_params = RendererParams(
@@ -719,7 +730,7 @@ get_current_weather: Get the current weather in a given location. 输入参数�
         assert prompt == expected_prompt
 
     def test_qwen_agent_tool(self):
-        tokenizer = QWenTokenizer(
+        tokenizer = _cached_qwen_tokenizer(
             f"{self.test_data_path}/model_test/fake_test/testdata/qwen_7b/tokenizer/qwen.tiktoken"
         )
         render_params = RendererParams(
@@ -944,7 +955,7 @@ template ends here"""
             self.test_instance = test_instance
 
         def get_tokenizer(self):
-            return BaseTokenizer(
+            return _cached_base_tokenizer(
                 f"{self.test_instance.test_data_path}/model_test/fake_test/testdata/qwen3_30b/tokenizer/",
             )
 
@@ -972,7 +983,7 @@ template ends here"""
             self.test_instance = test_instance
 
         def get_tokenizer(self):
-            return BaseTokenizer(
+            return _cached_base_tokenizer(
                 f"{self.test_instance.test_data_path}/model_test/fake_test/testdata/qwen3_30b_thinking_0527/tokenizer/",
             )
 
@@ -1000,7 +1011,7 @@ template ends here"""
             self.test_instance = test_instance
 
         def get_tokenizer(self):
-            return BaseTokenizer(
+            return _cached_base_tokenizer(
                 f"{self.test_instance.test_data_path}/model_test/fake_test/testdata/kimi_k2/tokenizer/",
             )
 
@@ -1216,7 +1227,7 @@ template ends here"""
             self.test_instance = test_instance
 
         def get_tokenizer(self):
-            return BaseTokenizer(
+            return _cached_base_tokenizer(
                 f"{self.test_instance.test_data_path}/model_test/fake_test/testdata/qwen3_coder/tokenizer/",
             )
 
@@ -1244,7 +1255,7 @@ template ends here"""
             self.test_instance = test_instance
 
         def get_tokenizer(self):
-            return BaseTokenizer(
+            return _cached_base_tokenizer(
                 f"{self.test_instance.test_data_path}/model_test/fake_test/testdata/glm45/tokenizer/"
             )
 
@@ -1272,7 +1283,7 @@ template ends here"""
             self.test_instance = test_instance
 
         def get_tokenizer(self):
-            return BaseTokenizer(
+            return _cached_base_tokenizer(
                 f"{self.test_instance.test_data_path}/model_test/fake_test/testdata/deepseek_v31/tokenizer/",
             )
 

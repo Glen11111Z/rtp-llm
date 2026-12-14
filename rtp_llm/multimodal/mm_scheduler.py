@@ -9,8 +9,8 @@ import time
 import traceback
 from concurrent.futures import Future, InvalidStateError
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from contextlib import AbstractContextManager, nullcontext
-from typing import TYPE_CHECKING, Callable, List, Optional
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from typing import TYPE_CHECKING, Callable, Iterator, List, Optional
 
 import torch
 
@@ -152,10 +152,12 @@ class _EmbeddingRequest:
         "cancelled",
     )
 
-    def __init__(self, work_items: List[MMWorkItem]):
+    def __init__(
+        self, work_items: List[MMWorkItem], completion: Optional[Future[None]] = None
+    ):
         self.work_items = work_items
         self.n_images = sum(len(wi.mm_inputs) for wi in work_items)
-        self.future: Future[None] = Future()
+        self.future: Future[None] = Future() if completion is None else completion
         self.chunks: List[_EmbeddingChunk] = []
         self.next_chunk_index = 0
         self.remaining_chunks = 0
@@ -281,6 +283,8 @@ class MMScheduler:
         # Orders submit's (stopped-check + enqueue) against close's set-stopped
         # so a submission can't slip in after close has drained the queue.
         self._lock = threading.Lock()
+        self._reported_inflight_lock = threading.Lock()
+        self._reported_inflight_inputs = 0
 
         # Startup handshake: the executor binds the device before signaling ready,
         # so a bad device fails construction fast instead of stranding every
@@ -529,10 +533,37 @@ class MMScheduler:
         request.remaining_chunks = len(chunks)
         request.next_chunk_index = 1
 
+    def reported_inflight_inputs(self) -> int:
+        """Return tracked media inputs from preparation through scheduler completion."""
+        with self._reported_inflight_lock:
+            return self._reported_inflight_inputs
+
+    @contextmanager
+    def track_inflight_inputs(self, count: int) -> Iterator[Future[None]]:
+        """Start reporting inputs before preparation and hand completion to the scheduler."""
+        completion: Future[None] = Future()
+        completion.add_done_callback(lambda _: self._release_reported_inputs(count))
+        with self._reported_inflight_lock:
+            self._reported_inflight_inputs += count
+        try:
+            yield completion
+        finally:
+            # Preparation and admission failures leave the Future pending.
+            # If a forward started, only the scheduler can finish the Future.
+            completion.cancel()
+
+    def _release_reported_inputs(self, count: int) -> None:
+        with self._reported_inflight_lock:
+            self._reported_inflight_inputs -= count
+
     def submit_and_wait(
-        self, work_items: List[MMWorkItem], deadline: Optional[float] = None
+        self,
+        work_items: List[MMWorkItem],
+        deadline: Optional[float] = None,
+        *,
+        completion: Optional[Future[None]] = None,
     ) -> None:
-        req = _EmbeddingRequest(work_items)
+        req = _EmbeddingRequest(work_items, completion)
         self._build_chunks(req)
 
         # Synchronous callers retain the embedding-stage budget. Async callers
@@ -788,8 +819,7 @@ class MMScheduler:
                 self._report_queue_depth()
             if not first.request.cancelled.is_set():
                 break
-            first.request.chunks = []
-            first.request.work_items = []
+            self._discard_chunk(first)
         batch = [first]
         n_images = first.n_images
         batch_work = first.work_estimate
@@ -808,8 +838,7 @@ class MMScheduler:
                 continue
             self._report_queue_depth()
             if chunk.request.cancelled.is_set():
-                chunk.request.chunks = []
-                chunk.request.work_items = []
+                self._discard_chunk(chunk)
                 continue  # caller already timed out; don't spend budget on it
 
             image_overflow = n_images + chunk.n_images > self._max_batch_images
@@ -840,12 +869,21 @@ class MMScheduler:
             for chunk in batch:
                 req = chunk.request
                 if req.cancelled.is_set() or req.future.done():
-                    req.chunks = []
-                    req.work_items = []
+                    self._discard_chunk(chunk)
                     continue
                 if req.future.running() or req.future.set_running_or_notify_cancel():
                     claimed.append(chunk)
             return claimed
+
+    @staticmethod
+    def _discard_chunk(chunk: _EmbeddingChunk) -> None:
+        req = chunk.request
+        req.chunks = []
+        req.work_items = []
+        # A continuation's Future is already running and cannot be cancelled by
+        # the caller. No forward is active for it here, so finish it on discard.
+        if req.future.running():
+            req.future.set_result(None)
 
     def _execute_batch(self, batch: List[_EmbeddingChunk]) -> None:
         """Run the batched forward and write results back.

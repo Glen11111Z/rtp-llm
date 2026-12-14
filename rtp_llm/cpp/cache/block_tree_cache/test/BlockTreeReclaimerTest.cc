@@ -1,9 +1,11 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeReclaimer.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/IBlockPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/CompletionRpcTestServer.h"
 #include "rtp_llm/cpp/model_rpc/BroadcastManager.h"
 
 #include <array>
+#include <chrono>
 #include <future>
 #include <stdexcept>
 
@@ -40,6 +42,43 @@ BlockIdxType heldBlock(const std::shared_ptr<FrozenTestPool>& pool) {
     return *block;
 }
 
+TEST(BlockTreeReclaimerTest, AppliesConfiguredForceReleaseTimeoutToFrozenTargets) {
+    using namespace std::chrono_literals;
+    for (const int timeout_ms : {1000, 1200000, 0}) {
+        SCOPED_TRACE(timeout_ms);
+        BlockTreeReclaimer reclaimer;
+        reclaimer.configure(0, 0, 1000, timeout_ms, nullptr);
+        auto pool = makePool("force-release-timeout");
+        const auto block = pool->malloc();
+        ASSERT_TRUE(block.has_value());
+        const TransferCompletionKey trace{1};
+        ASSERT_TRUE(reclaimer.registerOnWorkerTaskWithTraceID(trace.trace_id));
+        ASSERT_TRUE(reclaimer.registerTask(trace, {false, 1}, {{pool, *block}}));
+        reclaimer.freezeTargetBlocksWithTraceIDAndStillIOWorkerID(trace, {0});
+        ASSERT_TRUE(pool->isFrozen(*block));
+
+        for (const auto elapsed : {2s, 600s, 1200s}) {
+            SCOPED_TRACE(elapsed.count());
+            auto task = reclaimer.frozen_.find(trace.trace_id);
+            if (task != reclaimer.frozen_.end()) {
+                task->second.frozen_at = std::chrono::steady_clock::now() - elapsed;
+            }
+            reclaimer.releaseExpired();
+            const bool should_remain_frozen = timeout_ms == 0 || elapsed < std::chrono::milliseconds(timeout_ms);
+            EXPECT_EQ(pool->isFrozen(*block), should_remain_frozen);
+            EXPECT_EQ(pool->isAllocated(*block), should_remain_frozen);
+        }
+        if (timeout_ms == 0) {
+            ASSERT_TRUE(reclaimer.ioFinishedOnWorkerWithTraceID(trace.trace_id));
+            reclaimer.queryFrozen();
+        }
+        reclaimer.drainForget();
+        EXPECT_EQ(reclaimer.localState(trace.trace_id), BlockTreeReclaimer::State::UNKNOWN);
+        EXPECT_FALSE(pool->isFrozen(*block));
+        EXPECT_FALSE(pool->isAllocated(*block));
+    }
+}
+
 TEST(BlockTreeReclaimerTest, OnlyTheLastPendingWorkerReleasesTheTrace) {
     BlockTreeReclaimer owner;
     auto pool = makePool("pending-workers");
@@ -63,16 +102,14 @@ TEST(BlockTreeReclaimerTest, ReleasesEachOwnedTargetOnceBeforeSubmittingForget) 
     BlockTreeReclaimer owner;
     auto primary = makePool("primary");
     auto secondary = makePool("secondary");
-    const auto shared = heldBlock(primary);
-    const auto unique = heldBlock(primary);
+    const auto first = heldBlock(primary);
     const auto other = heldBlock(secondary);
-    ASSERT_EQ(shared, other);
+    ASSERT_EQ(first, other);
     size_t notifications = 0;
     primary->setCapacityChangeCallback([&] {
         ++notifications;
         EXPECT_EQ(owner.forget_queue_.size(), 0u);
-        EXPECT_FALSE(primary->isAllocated(unique));
-        EXPECT_TRUE(primary->isFrozen(shared));
+        EXPECT_FALSE(primary->isAllocated(first));
         throw std::runtime_error("capacity notification failed");
     });
     secondary->setCapacityChangeCallback([&] {
@@ -80,20 +117,14 @@ TEST(BlockTreeReclaimerTest, ReleasesEachOwnedTargetOnceBeforeSubmittingForget) 
         EXPECT_EQ(owner.forget_queue_.size(), 0u);
         EXPECT_FALSE(secondary->isAllocated(other));
     });
-    ASSERT_TRUE(owner.registerTask(36, {false, 1}, {{primary, shared}, {primary, shared}, {primary, unique}, {secondary, other}}));
+    ASSERT_TRUE(owner.registerTask(36, {false, 1}, {{primary, first}, {primary, first}, {secondary, other}}));
     owner.freezeTargetBlocksWithTraceIDAndStillIOWorkerID(36, {0});
-    primary->setCapacityChangeCallback({});
-    ASSERT_TRUE(owner.registerTask(37, {false, 1}, {{primary, shared}}));
-    owner.freezeTargetBlocksWithTraceIDAndStillIOWorkerID(37, {0});
-    primary->decTreeRef({unique, shared}, BlockTreeRefType::CACHE);
+    primary->decTreeRef(first, BlockTreeRefType::CACHE);
     secondary->decTreeRef(other, BlockTreeRefType::CACHE);
     EXPECT_TRUE(owner.markWorkerSafe(36, 0));
     EXPECT_FALSE(owner.markWorkerSafe(36, 0));
     EXPECT_EQ(notifications, 2u);
     EXPECT_EQ(owner.forget_queue_.size(), 1u);
-    EXPECT_EQ(primary->treeRefCount(shared), 1u);
-    EXPECT_TRUE(owner.markWorkerSafe(37, 0));
-    EXPECT_FALSE(primary->isAllocated(shared));
 }
 
 void answerQuery(size_t rank, const FunctionRequestPB& request, FunctionResponsePB& response,
@@ -252,13 +283,14 @@ TEST(BlockTreeReclaimerTest, RemoteForgetRetriesOnlyUnconfirmedTraces) {
 }
 
 TEST(BlockTreeReclaimerTest, StopDuringQueryDiscardsReleaseAndWaitsForTheCallback) {
+    std::promise<void> entered;
+    std::promise<bool> release;
+    auto wait = release.get_future();
     BlockTreeReclaimer owner;
-    std::promise<void> entered, release;
-    auto wait = release.get_future().share();
+    block_tree_cache_detail::ScopeRollback cancel_query([&] { release.set_value(false); });
     ASSERT_TRUE(owner.registerOnWorkerTaskWithTraceID("51", [&](auto) {
         entered.set_value();
-        wait.wait_for(std::chrono::seconds(5));
-        return true;
+        return wait.get();
     }));
     ASSERT_TRUE(owner.registerTask(51, {false, 1}, {}));
     owner.freezeTargetBlocksWithTraceIDAndStillIOWorkerID(51, {0});
@@ -271,7 +303,8 @@ TEST(BlockTreeReclaimerTest, StopDuringQueryDiscardsReleaseAndWaitsForTheCallbac
         std::this_thread::yield();
     EXPECT_TRUE(owner.stopped_);
     EXPECT_EQ(stopped.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
-    release.set_value();
+    release.set_value(true);
+    cancel_query.dismiss();
     stopped.get();
     EXPECT_EQ(owner.frozen_.count("51"), 1u);
 }

@@ -29,6 +29,18 @@ void GenerateContext::synthesizeTracePhases(telemetry::PhaseRole role, bool exce
         return;
     }
     const auto             time_info = stream->getTimeInfo();
+    if (role == telemetry::PhaseRole::Decode) {
+        const auto& timing = time_info.pd_tokens;
+        const auto add_event = [&](const char* name, int64_t time_us) {
+            if (time_us > 0) {
+                trace_span_guard->addEvent(name, time_us);
+            }
+        };
+        add_event("prefill_first_token_committed", timing.prefill_first_token_us);
+        add_event("decode_first_token_enqueued", timing.decode_first_token_enqueued_us);
+        add_event("decode_kv_complete", timing.decode_kv_complete_us);
+        add_event("decode_second_token_committed", timing.decode_second_token_us);
+    }
     telemetry::PhaseTiming phase_timing;
     phase_timing.begin_time_us               = time_info.begin_time_us;
     phase_timing.running_started             = time_info.running_started;
@@ -223,6 +235,22 @@ void GenerateContext::collectBasicMetrics(RpcMetricsCollector& collector) {
     collector.retry_cost_time_ms = retry_cost_time_ms;
     if (stream_ && stream_->resourceContext().role_type == RoleType::DECODE && stream_->queryPdSep()) {
         const auto timing                 = stream_->getTimeInfo();
+        RTP_LLM_LOG_DEBUG("[PD-DIAG] request_id=%ld prefill_first_token_us=%ld decode_first_token_enqueued_us=%ld "
+                          "decode_kv_complete_us=%ld decode_second_token_us=%ld",
+                          request_id,
+                          timing.pd_tokens.prefill_first_token_us,
+                          timing.pd_tokens.decode_first_token_enqueued_us,
+                          timing.pd_tokens.decode_kv_complete_us,
+                          timing.pd_tokens.decode_second_token_us);
+        const auto& tokens = timing.pd_tokens;
+        if (tokens.prefill_first_token_us > 0 && tokens.decode_first_token_enqueued_us > 0) {
+            collector.prefill_first_token_to_decode_enqueue_us =
+                tokens.decode_first_token_enqueued_us - tokens.prefill_first_token_us;
+        }
+        if (tokens.decode_kv_complete_us > 0 && tokens.decode_second_token_us > 0) {
+            collector.decode_kv_complete_to_second_token_commit_us =
+                tokens.decode_second_token_us - tokens.decode_kv_complete_us;
+        }
         collector.allocate_resource_rt_us = timing.initial_kv_allocation_rt_us;
         if (timing.loading_cache_start_time_us > 0
             && timing.loading_cache_done_time_us >= timing.loading_cache_start_time_us) {

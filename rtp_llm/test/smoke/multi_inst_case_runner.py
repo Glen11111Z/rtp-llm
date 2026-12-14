@@ -150,8 +150,31 @@ class SeparatedCaseRunner(CaseRunner):
             type="Vipserver", address=f"127.0.0.1:{port}", protocol="http", path="/"
         )
 
-    def _start_master(self, endpoints: GroupEndPoint, port: int):
+    @staticmethod
+    def _start_master(
+        endpoints: GroupEndPoint,
+        port: int,
+        *,
+        scheduler_type: str = None,
+        queue_timeout_ms: int = None,
+        log_dir: Path = None,
+    ):
         """Start a local FlexLB master for the optional full-topology smoke."""
+        mode = (
+            scheduler_type or os.environ.get("SMOKE_FLEXLB_SCHEDULER_TYPE", "DIRECT")
+        ).strip().upper()
+        if mode not in ("DIRECT", "QUEUE"):
+            raise ValueError(
+                f"unsupported SMOKE_FLEXLB_SCHEDULER_TYPE: {mode!r} (expected DIRECT or QUEUE)"
+            )
+        timeout_ms = int(
+            queue_timeout_ms
+            if queue_timeout_ms is not None
+            else os.environ.get("SMOKE_FLEXLB_QUEUE_TIMEOUT_MS", "180000")
+        )
+        if timeout_ms <= 0:
+            raise ValueError(f"queue_timeout_ms must be positive, got {timeout_ms!r}")
+
         workspace = Path(os.environ.get("TEST_SRCDIR", "")) / os.environ.get(
             "TEST_WORKSPACE", ""
         )
@@ -195,10 +218,20 @@ class SeparatedCaseRunner(CaseRunner):
             "service_id": SMOKE_SERVICE_ID,
             "role_endpoints": [group],
         }
+        scheduler_cfg = (
+            {
+                "type": "QUEUE",
+                "queueTimeoutMs": timeout_ms,
+                "ordering": {"type": "PRIORITY"},
+                "decision": {"type": "SINGLE"},
+            }
+            if mode == "QUEUE"
+            else {"type": "DIRECT"}
+        )
         config = {
             "schemaVersion": 3,
             "requestLifecycle": {"request": {"timeoutMs": 180000}},
-            "scheduler": {"type": "DIRECT"},
+            "scheduler": scheduler_cfg,
             "dispatcher": {"type": "NON_BATCH"},
             "workerRegistry": {
                 "health": {
@@ -213,16 +246,21 @@ class SeparatedCaseRunner(CaseRunner):
                 },
             },
         }
-        log_dir = Path(os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR", os.getcwd()))
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / "flexlb-master.log"
+        resolved_log_dir = (
+            Path(log_dir)
+            if log_dir is not None
+            else Path(os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR", os.getcwd()))
+        )
+        resolved_log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = resolved_log_dir / "flexlb-master.log"
         stream = log_path.open("w")
         env = os.environ.copy()
         env.update(
             {
                 "JAVA_HOME": str(java.resolve().parent.parent),
                 "HIPPO_ROLE": "SMOKE_FLEXLB_MASTER",
-                "FLEXLB_LOG_PATH": str(log_dir),
+                "FLEXLB_LOG_PATH": str(resolved_log_dir),
+                "FLEXLB_LOG_APP_PATH": str(resolved_log_dir),
                 "FLEXLB_CONFIG": json.dumps(config),
                 "MODEL_SERVICE_CONFIG": json.dumps(route),
                 "FLEXLB_SYNC_CONSISTENCY_CONFIG": '{"needConsistency":false}',
@@ -236,12 +274,14 @@ class SeparatedCaseRunner(CaseRunner):
             [
                 str(java),
                 *compiler_args,
-                f"-XX:ErrorFile={log_dir / 'hs_err_pid%p.log'}",
+                f"-XX:ErrorFile={resolved_log_dir / 'hs_err_pid%p.log'}",
                 f"-Dserver.port={port}",
                 "-jar",
                 str(jar),
                 f"--server.port={port}",
                 f"--management.server.port={port + 1}",
+                f"--flexlb.log.path={resolved_log_dir}",
+                f"--flexlb.log.app-path={resolved_log_dir}",
                 "--spring.profiles.active=test",
             ],
             env=env,
@@ -277,7 +317,7 @@ class SeparatedCaseRunner(CaseRunner):
             process.terminate()
             process.wait(timeout=10)
             stream.close()
-            for diagnostic in [log_path, *sorted(log_dir.glob("hs_err_pid*.log"))]:
+            for diagnostic in [log_path, *sorted(resolved_log_dir.glob("hs_err_pid*.log"))]:
                 try:
                     with diagnostic.open("rb") as source:
                         source.seek(0, os.SEEK_END)

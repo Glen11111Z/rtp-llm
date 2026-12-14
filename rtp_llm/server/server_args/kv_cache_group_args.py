@@ -1,7 +1,20 @@
 import argparse
-import math
+import logging
 
 from rtp_llm.server.server_args.util import str2bool
+
+
+def _legacy_staging_count(name):
+    def parse(value):
+        count = int(value)
+        logging.warning(
+            "%s is deprecated and ignored. Each disk load worker reserves two batches "
+            "per physical disk pool, sized from the effective MEMORY_CACHE_MAX_DESCRIPTORS_PER_TRANSFER_BATCH.",
+            name,
+        )
+        return count
+
+    return parse
 
 
 def _frozen_recovery_ms(value, minimum, name):
@@ -44,20 +57,6 @@ def _pool_blocks(value):
             "pool blocks must be 0 or in [2, 2147483647], including block 0"
         )
     return count
-
-
-def _positive_finite_ratio(value):
-    try:
-        ratio = float(value)
-    except (TypeError, ValueError) as error:
-        raise argparse.ArgumentTypeError(
-            "SWA/full block ratio must be finite and positive"
-        ) from error
-    if not math.isfinite(ratio) or ratio <= 0:
-        raise argparse.ArgumentTypeError(
-            "SWA/full block ratio must be finite and positive"
-        )
-    return ratio
 
 
 def _decoder_pool_blocks(value):
@@ -107,6 +106,19 @@ def init_kv_cache_group_args(parser, kv_cache_config):
     # KV Cache 相关配置
     ##############################################################################################################
     kv_cache_group = parser.add_argument_group("KVCache")
+    for prefix in ("", "full_", "swa_", "linear_"):
+        name = f"disk_cache_{prefix}staging_block_count"
+        kv_cache_group.add_argument(
+            f"--{name}", type=_legacy_staging_count(name), default=None, help=argparse.SUPPRESS
+        )
+    kv_cache_group.add_argument(
+        "--btc_device_copy_backend",
+        env_name="BTC_DEVICE_COPY_BACKEND",
+        bind_to=(kv_cache_config, "btc_device_copy_backend"),
+        choices=["auto", "staged", "3d"],
+        default="auto",
+        help="本地 GPU KV 拷贝方式。staged 使用 gather/scatter，3d 使用 CUDA 13 批量 3D DMA。校验由 ENABLE_CRC 控制。",
+    )
     kv_cache_group.add_argument(
         "--enable_crc",
         env_name="ENABLE_CRC",
@@ -146,6 +158,22 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         type=str2bool,
         default=False,
         help="控制是否启用Remote Cache的机制。设置为 True 启用 , False 关闭",
+    )
+    kv_cache_group.add_argument(
+        "--enable_synthetic_kv_cache",
+        env_name="ENABLE_SYNTHETIC_KV_CACHE",
+        bind_to=(kv_cache_config, "enable_synthetic_kv_cache"),
+        type=str2bool,
+        default=False,
+        help="压测专用开关：启用 /insert_kv_cache 合成 KV 注入与非零 KV 池初始化，默认关闭；启用时必须同时配置 --synthetic_kv_cache_auth_token。",
+    )
+    kv_cache_group.add_argument(
+        "--synthetic_kv_cache_auth_token",
+        env_name="SYNTHETIC_KV_CACHE_AUTH_TOKEN",
+        bind_to=(kv_cache_config, "synthetic_kv_cache_auth_token"),
+        type=str,
+        default="",
+        help="启用 --enable_synthetic_kv_cache 时必填的鉴权令牌（HTTP Header: X-RTP-LLM-Synthetic-KV-Cache-Token 与内部 gRPC 请求校验）。",
     )
     kv_cache_group.add_argument(
         "--kv_cache_event_publisher_type",
@@ -264,19 +292,23 @@ def init_kv_cache_group_args(parser, kv_cache_config):
             "（未开启或不符合条件的请求与基线一致，按 active tail 折叠）。"
         ),
     )
-    kv_cache_group.add_argument(
-        "--kv_cache_pool_block_weights",
-        env_name="KV_CACHE_POOL_BLOCK_WEIGHTS",
-        bind_to=(kv_cache_config, "kv_cache_pool_block_weights"),
-        type=str,
-        default="",
-        help=(
-            "按 cache group tag 设置 pool block 数量权重的 JSON 对象，权重为正整数；"
-            "例如 {\"full\":8,\"linear\":1}。权重表示 block 数量比例而非显存比例，"
-            "PP>1 时各 stage 只需包含本 stage 拥有的 tag，其余 tag 自动忽略；"
-            "空字符串保持默认分配策略。"
-        ),
-    )
+    for field, tier in (
+        ("kv_cache_pool_block_weights", "DEVICE"),
+        ("memory_cache_pool_block_weights", "HOST"),
+        ("disk_cache_pool_block_weights", "DISK"),
+    ):
+        kv_cache_group.add_argument(
+            f"--{field}",
+            env_name=field.upper(),
+            bind_to=(kv_cache_config, field),
+            type=str,
+            default="",
+            help=(
+                f"{tier} 层可选的物理池配置。省略时使用独立池，DEVICE 沿用模型容量规则，"
+                "HOST 和 DISK 按各自布局的记录组等权分配。DEVICE 仅配置整数权重时，省略的动态组独立建池，权重为 1。其他显式配置须列全该层成员。"
+                '例如 {"kv_pool":{"group_tags":["full","linear"],"weight":2},"swa":1}。'
+            ),
+        )
     kv_cache_group.add_argument(
         "--ssm_state_dtype",
         env_name="SSM_STATE_DTYPE",
@@ -295,7 +327,48 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         bind_to=(kv_cache_config, "test_block_num"),
         type=int,
         default=0,
-        help="在测试时强制指定BLOCK的数量",
+        help="测试时指定最高权重的动态 DEVICE 池的物理块数（含保留的 0 号块），其他动态池按相对权重分配。",
+    )
+    kv_cache_group.add_argument(
+        "--enable_sparse_kv_offload",
+        env_name="ENABLE_SPARSE_KV_OFFLOAD",
+        bind_to=(kv_cache_config, "enable_sparse_kv_offload"),
+        type=str2bool,
+        default=False,
+        help="Enable sparse KV offload on supported P/D decode models.",
+    )
+    kv_cache_group.add_argument(
+        "--sparse_kv_offload_host_mb_per_rank",
+        env_name="SPARSE_KV_OFFLOAD_HOST_MB_PER_RANK",
+        bind_to=(kv_cache_config, "sparse_kv_offload_host_mb_per_rank"),
+        type=int,
+        default=0,
+        help="Pinned host KV budget in MiB per rank.",
+    )
+    kv_cache_group.add_argument(
+        "--sparse_kv_offload_hot_rows",
+        env_name="SPARSE_KV_OFFLOAD_HOT_ROWS",
+        bind_to=(kv_cache_config, "sparse_kv_offload_hot_rows"),
+        type=int,
+        default=2048,
+        help="Hot KV positions per request/query (0 auto-aligns to indexer_topk); multiplied by concurrency and speculative query count.",
+    )
+    kv_cache_group.add_argument(
+        "--sparse_kv_offload_policy",
+        env_name="SPARSE_KV_OFFLOAD_POLICY",
+        bind_to=(kv_cache_config, "sparse_kv_offload_policy"),
+        type=str,
+        choices=["shared_rr", "rr", "lru"],
+        default="shared_rr",
+        help="Hot KV eviction policy: shared_rr (global shared clock pool, default), rr (per-request isolated round-robin), or lru (per-request isolated LRU). Host reads remain deduplicated across the selection.",
+    )
+    kv_cache_group.add_argument(
+        "--sparse_kv_offload_hbm_share_denominator",
+        env_name="SPARSE_KV_OFFLOAD_HBM_SHARE_DENOMINATOR",
+        bind_to=(kv_cache_config, "sparse_kv_offload_hbm_share_denominator"),
+        type=int,
+        default=3,
+        help="Denominator for free HBM share allowed per new offload sequence before preferring Host blocks (0 disables share limit; 1 is invalid).",
     )
     kv_cache_group.add_argument(
         "--enable_memory_cache",
@@ -320,14 +393,6 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         type=int,
         default=0,
         help="单个 rank 的 Memory KVCache 容量，单位 MB",
-    )
-    kv_cache_group.add_argument(
-        "--memory_cache_swa_block_ratio",
-        env_name="MEMORY_CACHE_SWA_BLOCK_RATIO",
-        bind_to=(kv_cache_config, "memory_cache_swa_block_ratio"),
-        type=_positive_finite_ratio,
-        default=1.0,
-        help="HOST SWA/full 可用 block 数比例，默认 1.0；仅同时存在 FULL/SWA 时生效，不改变检查点间隔。",
     )
     kv_cache_group.add_argument(
         "--device_host_timeout_ms",
@@ -378,27 +443,6 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         help="HOST→DISK evict 传输超时，包含排队时间，默认 3000 毫秒。",
     )
     kv_cache_group.add_argument(
-        "--disk_cache_staging_block_count",
-        env_name="DISK_CACHE_STAGING_BLOCK_COUNT",
-        bind_to=(kv_cache_config, "disk_cache_staging_block_count"),
-        type=int,
-        default=128,
-        help="每个 rank 每种磁盘读回暂存池的默认块数，须为不小于 2 的偶数。块数均分给读 worker，余数分给前几个 worker。",
-    )
-    for group_type in ("full", "swa", "linear"):
-        name = f"disk_cache_{group_type}_staging_block_count"
-        kv_cache_group.add_argument(
-            f"--{name}",
-            env_name=name.upper(),
-            bind_to=(kv_cache_config, name),
-            type=int,
-            default=None,
-            help=(
-                f"每个 rank 的 {group_type.upper()} 磁盘读回暂存块数，须为正数，默认继承 DISK_CACHE_STAGING_BLOCK_COUNT。"
-                "仅为参与读回的类型建池，各池使用自己的最大对齐 stride。每个读 worker 的池须能容纳一个完整传输批次。"
-            ),
-        )
-    kv_cache_group.add_argument(
         "--block_tree_last_tier_evict_strategy",
         env_name="BLOCK_TREE_LAST_TIER_EVICT_STRATEGY",
         bind_to=(kv_cache_config, "block_tree_last_tier_evict_strategy"),
@@ -407,12 +451,12 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         help="末层 evict 策略。on_demand 在需要空间时 evict，watermark 按水位分批 evict。",
     )
     kv_cache_group.add_argument(
-        "--device_cache_evict_max_pending_bytes",
-        env_name="DEVICE_CACHE_EVICT_MAX_PENDING_BYTES",
-        bind_to=(kv_cache_config, "device_cache_evict_max_pending_bytes"),
+        "--device_cache_evict_mib_per_sec",
+        env_name="DEVICE_CACHE_EVICT_MIB_PER_SEC",
+        bind_to=(kv_cache_config, "device_cache_evict_mib_per_sec"),
         type=int,
-        default=kv_cache_config.device_cache_evict_max_pending_bytes,
-        help="DEVICE→HOST evict 的未完成字节上限，按 HOST 块 stride 计费（PP 取有本组数据的 stage 的平均值），同一源层各组共享。0 关闭字节限制。超大单块可独占提交。",
+        default=kv_cache_config.device_cache_evict_mib_per_sec,
+        help="DEVICE→HOST 水位淘汰的单 rank 写带宽（MiB/s），按记录长度计量，启用 CRC 时包含校验尾部，0 关闭。",
     )
     kv_cache_group.add_argument(
         "--memory_cache_max_descriptors_per_transfer_batch",
@@ -420,19 +464,15 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         bind_to=(kv_cache_config, "memory_cache_max_descriptors_per_transfer_batch"),
         type=int,
         default=kv_cache_config.memory_cache_max_descriptors_per_transfer_batch,
-        help="各层水位 evict 和本地传输共用的每批 descriptor 上限。必须大于 0，CRC 工作区容量可降低该 rank 的实际批次上限。",
+        help="各层水位 evict 和本地传输共用的每批 descriptor 上限。必须大于 0，CRC 工作区容量可降低该 rank 的实际批次上限。每个 load worker 为每个物理盘池预留两批暂存块。",
     )
     kv_cache_group.add_argument(
-        "--host_cache_evict_max_pending_bytes",
-        env_name="HOST_CACHE_EVICT_MAX_PENDING_BYTES",
-        bind_to=(kv_cache_config, "host_cache_evict_max_pending_bytes"),
+        "--host_cache_evict_mib_per_sec",
+        env_name="HOST_CACHE_EVICT_MIB_PER_SEC",
+        bind_to=(kv_cache_config, "host_cache_evict_mib_per_sec"),
         type=int,
-        default=kv_cache_config.host_cache_evict_max_pending_bytes,
-        help=(
-            "HOST->DISK 水位淘汰共享的未结算字节上限。PP=1 按本地落盘 stride 计费，"
-            "PP>1 按该组实际写盘的 stage 的平均落盘 stride 计费，向上取整到字节；"
-            "0 关闭字节限制，超大单块允许独占提交。"
-        ),
+        default=kv_cache_config.host_cache_evict_mib_per_sec,
+        help="HOST→DISK 水位淘汰的单 rank 写带宽（MiB/s），按实际写盘长度计量，包含写入的对齐填充。多 rank 共盘时叠加，0 关闭。",
     )
     kv_cache_group.add_argument(
         "--block_tree_frozen_force_release_timeout_ms",

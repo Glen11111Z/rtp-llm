@@ -5,6 +5,8 @@ import org.flexlb.balance.planner.GroupPlanner;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
+import org.flexlb.dao.route.RoleType;
+
 
 /**
  * Immutable scheduling inputs captured for a route-time what-if projection.
@@ -41,5 +43,9 @@ public record QueueSnapshot(
      * Null semantics mean the wait only limits delivery, not queue publication.
      */
     public record AdmissionBlock(
-            String requestId, long enqueueSeq, RouteProjection.AdmissionBlockSemantics semantics) {}
+            String requestId,
+            long enqueueSeq,
+            RouteProjection.AdmissionBlockSemantics semantics,
+            RoleType exhaustedRole,
+            boolean priorityOrdering) {}
 }

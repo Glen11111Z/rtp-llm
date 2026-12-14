@@ -188,9 +188,13 @@ scheduling expiration from the public configuration:
 expires_at_ms = flexlb_admission_time_ms + scheduler.queueTimeoutMs
 ```
 
-The deadline covers queueing, routing, and delivery acknowledgement. Prompt
-length, priority, queue movement, generation replanning, and preemption never
-extend or
+The deadline covers queueing, routing, and delivery acknowledgement. When the
+upstream caller supplies a positive `expected_max_ttl_ms`
+(`x-dashscope-inner-expected-max-ttl`), FlexLB subtracts any elapsed time since
+`request_ready_time_ms` (`x-dashscope-inner-requestreadytime`, clamped to `>= 0`
+against clock skew) and takes `min` with the configured deadline, so upstream
+budgets can only tighten (never extend) the absolute expiration. Prompt length,
+priority, queue movement, generation replanning, and preemption never extend or
 multiply it. DIRECT does not queue and therefore does not apply a scheduling
 timeout. The caller's protobuf `generate_timeout` remains a transport/engine
 field and does not control FlexLB scheduling. Consequently there are no SLO
@@ -224,14 +228,16 @@ accepted.
 FIFO has no additional fields. PRIORITY can optionally contain
 `scheduler.ordering.preemption`:
 
-| JSON path                                |   Default | Meaning                                                                            |
-| ---------------------------------------- | --------: | ---------------------------------------------------------------------------------- |
-| `allowedVictimStages`                    |   omitted | Non-empty subset of `PREFILL_QUEUED`, `DECODE_RESERVED`, and `DECODE_ENGINE_OWNED` |
-| `engineCancellation.ackTimeoutMs`        |   `50` ms | Cancel RPC acknowledgement bound                                                   |
-| `engineCancellation.completionTimeoutMs` | `1000` ms | Typed cancellation completion bound                                                |
+| JSON path                                |   Default | Meaning                                                                                         |
+| ---------------------------------------- | --------: | ----------------------------------------------------------------------------------------------- |
+| `allowedVictimStages`                    |   omitted | Defaults to `DECODE_RESERVED` and `DECODE_ENGINE_OWNED`. Use `[]` to disable Decode preemption. |
+| `engineCancellation.ackTimeoutMs`        |   `50` ms | Cancel RPC acknowledgement bound                                                                |
+| `engineCancellation.completionTimeoutMs` | `1000` ms | Typed cancellation completion bound                                                             |
 
 `engineCancellation` is required when `DECODE_ENGINE_OWNED` is allowed and is
-rejected otherwise. Omit the whole `preemption` object to disable preemption.
+rejected otherwise. Omitted `preemption` uses both Decode defaults. For rolling upgrades,
+`PREFILL_QUEUED` is accepted with a warning and removed from the active stages. A legacy
+list containing only `PREFILL_QUEUED` disables Decode preemption.
 
 Schema v2 gives every setting exactly one owner. `scheduler.decision` owns group
 formation and defaults to `FIXED_WINDOW`; it is independent of who delivers the
@@ -258,13 +264,9 @@ reported changes before deploying the resulting JSON:
   capacity release. Unknown fields, malformed numbers and conflicting field
   owners fail conversion.
 
-At the global outstanding bound, PRIORITY admission can transfer a lower-priority
-queued request's permit directly to the new request. Unplaced requests are eligible;
-placed requests also require the existing `PREFILL_QUEUED` victim-stage policy.
-Equal/lower priorities and FIFO never displace work. Delivery claims and in-progress
-admission mutations cannot yield their permits. Candidate lookup excludes delivered
-and terminal generations; endpoint cleanup and completion callbacks run outside the
-short admission critical section. Rejected submissions publish no lifecycle object.
+PRIORITY ordering still serves higher-priority queued requests first, with FIFO
+within each priority. NON_BATCH counts Prefill concurrency at delivery. Entering
+a Prefill queue no longer evicts lower-priority queued requests to make room.
 
 ### Dispatcher
 
@@ -368,7 +370,7 @@ A fuller PRIORITY example with explicit FIXED_WINDOW decision and BATCH delivery
       "type": "PRIORITY",
       "defaultPriority": 50,
       "preemption": {
-        "allowedVictimStages": ["PREFILL_QUEUED", "DECODE_RESERVED"]
+        "allowedVictimStages": ["DECODE_RESERVED"]
       }
     },
     "decision": {

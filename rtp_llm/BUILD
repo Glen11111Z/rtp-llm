@@ -34,6 +34,7 @@ if_rocm = _if_rocm
 flashinfer = [
     "apache-tvm-ffi",
     "flashinfer-python",
+    "ninja",
 ]
 
 flashinfer_with_cache = [
@@ -41,6 +42,7 @@ flashinfer_with_cache = [
     "flashinfer-python",
     "flashinfer-cubin",
     "nvidia-cutlass-dsl",
+    "ninja",
 ]
 
 # flashinfer-jit-cache is intentionally absent: the precompiled AOT modules
@@ -94,6 +96,8 @@ arch_with_version_dep = select({
 requirement([
     "quack-kernels",
     "flash-attn-4",
+    "cuda-linear-attention",
+    "flash-linear-attention",
     "sentencepiece",
     "transformers",
     "pynvml",
@@ -204,6 +208,7 @@ py_library(
         ":numa",
         ":torch",
         ":safetensors",
+        "//rtp_llm/resident_weights:ckpt_cache",
         #":decord",
         ":lru-dict",
         ":cpm_kernels",
@@ -439,6 +444,12 @@ py_library(
 )
 
 py_library(
+    name = "cuda_graph_config",
+    srcs = ["config/cuda_graph.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
     name = "config",
     srcs = glob([
         "config/*.py",
@@ -597,6 +608,7 @@ py_library(
         ":warmup",
         ":numa",
         ":jit_cache_manager_lib",
+        ":ninja",
         "//rtp_llm/models_py/kernel_tuning",
     ],
     data = jit_deps(),

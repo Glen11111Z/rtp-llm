@@ -259,15 +259,20 @@ class CutlassNvfp4ExecutorTest(unittest.TestCase):
         for _ in range(3):
             combined()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            got = combined()
-        for _ in range(3):
-            x.mul_(0.8)
-            ids.add_(1).remainder_(experts)
-            graph.replay()
-            torch.cuda.synchronize()
-            torch.testing.assert_close(got, combined(), atol=0, rtol=0)
-            torch.testing.assert_close(got, run(full).float(), atol=0.0005, rtol=0.02)
+        try:
+            with torch.cuda.graph(graph):
+                got = combined()
+            for _ in range(3):
+                x.mul_(0.8)
+                ids.add_(1).remainder_(experts)
+                graph.replay()
+                torch.cuda.synchronize()
+                torch.testing.assert_close(got, combined(), atol=0, rtol=0)
+                torch.testing.assert_close(
+                    got, run(full).float(), atol=0.0005, rtol=0.02
+                )
+        finally:
+            graph.reset()
 
     def test_tensor_parallel_selection_uses_format_and_rejects_ffn_tp_and_world_mismatch(
         self,
@@ -393,6 +398,8 @@ class CutlassNvfp4ExecutorTest(unittest.TestCase):
     def test_graph_replay_updates_tokens_and_global_expert_routes(self):
         torch.manual_seed(83)
         E, K, N, M, T = 512, 2560, 640, 8, 10
+        unique_experts = 19
+        expert_map = torch.arange(E, device="cuda") % unique_experts
         values = {}
         for wn, sn, an, ins, shape in [
             (W.moe_w1, W.moe_s1, W.moe_w1_s2, W.moe_w1_i_s, (2 * N, K)),
@@ -401,16 +408,19 @@ class CutlassNvfp4ExecutorTest(unittest.TestCase):
             q = []
             sf = []
             a = []
-            for _ in range(E):
+            for _ in range(unique_experts):
                 p, sc, alpha = quantize_expert_to_nvfp4(
                     torch.randn(shape, device="cuda", dtype=torch.bfloat16) * 0.02
                 )
                 q.append(p)
                 sf.append(sc)
                 a.append(alpha)
-            values[wn] = torch.stack(q)
-            values[sn] = CudaImpl.swizzle_blockscale(torch.stack(sf))
-            values[an] = torch.stack(a)
+            q_base = torch.stack(q)
+            sf_base = CudaImpl.swizzle_blockscale(torch.stack(sf))
+            a_base = torch.stack(a)
+            values[wn] = q_base.index_select(0, expert_map)
+            values[sn] = sf_base.index_select(0, expert_map.to(sf_base.device))
+            values[an] = a_base.index_select(0, expert_map)
             values[ins] = torch.full((E,), 32 / 2688.0, device="cuda")
         ex = CutlassNvfp4Executor(
             SimpleNamespace(
@@ -478,15 +488,18 @@ class CutlassNvfp4ExecutorTest(unittest.TestCase):
         for _ in range(3):
             run()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            got = run()
-        for _ in range(3):
-            x.mul_(0.9)
-            ids.add_(17).remainder_(E)
-            graph.replay()
-            torch.cuda.synchronize()
-            self.assertTrue(torch.isfinite(got).all())
-            torch.testing.assert_close(got, run(), rtol=0, atol=0)
+        try:
+            with torch.cuda.graph(graph):
+                got = run()
+            for _ in range(3):
+                x.mul_(0.9)
+                ids.add_(17).remainder_(E)
+                graph.replay()
+                torch.cuda.synchronize()
+                self.assertTrue(torch.isfinite(got).all())
+                torch.testing.assert_close(got, run(), rtol=0, atol=0)
+        finally:
+            graph.reset()
 
     @unittest.skipUnless(
         torch.cuda.is_available()

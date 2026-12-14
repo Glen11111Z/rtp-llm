@@ -123,7 +123,6 @@ def init_cache_store_group_args(parser, cache_store_config):
         default=10000,
         help=(
             "RDMA 传输超时后，若物理传输仍未完成，等待该时长再尝试关闭相关连接（毫秒，默认 10000）。"
-            "Decode 确认所有 rank 停止写入后才释放目标 KV。"
         ),
     )
     cache_store_group.add_argument(
@@ -135,6 +134,15 @@ def init_cache_store_group_args(parser, cache_store_config):
         help="Decode：单轮 lease 查询的超时上限（毫秒），内部最多等待 500ms；未确认停止则继续持有 KV 并重试。",
     )
 
+    cache_store_group.add_argument(
+        "--p2p_kv_force_release_timeout_ms",
+        env_name="P2P_KV_FORCE_RELEASE_TIMEOUT_MS",
+        bind_to=(cache_store_config, "p2p_kv_force_release_timeout_ms"),
+        type=int,
+        default=cache_store_config.p2p_kv_force_release_timeout_ms,
+        help="Decode 首次提交 CANCEL_READ 广播后，目标 KV 隔离至强制释放的等待时间（正整数毫秒，默认 300000）。"
+        "TCP 至少 60000 毫秒，RDMA 至少为断连宽限期。所有 rank 提前确认停写即可释放；到期仍未确认则强制释放。",
+    )
     cache_store_group.add_argument(
         "--p2p_cancel_broadcast_timeout_ms",
         env_name="P2P_CANCEL_BROADCAST_TIMEOUT_MS",
@@ -164,16 +172,24 @@ def init_cache_store_group_args(parser, cache_store_config):
         env_name="CACHE_STORE_TCP_ANET_RPC_QUEUE_NUM",
         bind_to=(cache_store_config, "cache_store_tcp_anet_rpc_queue_num"),
         type=int,
-        default=100,
+        default=4096,
         help="P2P TCP 控制面 ANetRPCServer queueNum。",
+    )
+    cache_store_group.add_argument(
+        "--cache_store_tcp_client_queue_limit",
+        env_name="CACHE_STORE_TCP_CLIENT_QUEUE_LIMIT",
+        bind_to=(cache_store_config, "cache_store_tcp_client_queue_limit"),
+        type=int,
+        default=cache_store_config.cache_store_tcp_client_queue_limit,
+        help="Maximum pending RPC requests per P2P client channel (TCP and RDMA). Must be positive.",
     )
     cache_store_group.add_argument(
         "--cache_store_tcp_worker_queue_size",
         env_name="CACHE_STORE_TCP_WORKER_QUEUE_SIZE",
         bind_to=(cache_store_config, "cache_store_tcp_worker_queue_size"),
         type=int,
-        default=500,
-        help="P2P TCP/RDMA 控制面 worker 线程池（tcp_server_rpc_threadpool）队列深度，默认 500。",
+        default=5000,
+        help="P2P TCP/RDMA 控制面 worker 线程池（tcp_server_rpc_threadpool）队列深度，默认 5000。",
     )
     cache_store_group.add_argument(
         "--rdma_transfer_worker_thread_count",
@@ -188,8 +204,8 @@ def init_cache_store_group_args(parser, cache_store_config):
         env_name="RDMA_TRANSFER_WORKER_QUEUE_SIZE",
         bind_to=(cache_store_config, "rdma_transfer_worker_queue_size"),
         type=int,
-        default=100,
-        help="RDMA 传输 worker 线程池（RdmaTransferServiceWorker）队列深度，默认 100。",
+        default=4096,
+        help="RDMA 传输 worker 线程池（RdmaTransferServiceWorker）队列深度，默认 4096。",
     )
     cache_store_group.add_argument(
         "--p2p_rdma_enable_h2d_copy",

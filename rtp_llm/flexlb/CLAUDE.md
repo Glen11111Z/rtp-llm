@@ -275,7 +275,7 @@ FlexLB reads configuration from environment variables:
 The parser is strict: fields belonging to an inactive scheduler, ordering, or dispatcher
 variant are rejected. Missing `FLEXLB_CONFIG` fails startup. The online loader
 accepts only schema 3; no legacy-schema converter or old-field aliases are provided.
-`dispatcher.maxInflightPerPrefillWorker` is a positive integer, default 2 in every
+`dispatcher.maxInflightPerPrefillWorker` is a positive integer, default 128 in every
 mode. It counts batches in BATCH and requests in NON_BATCH / DIRECT.
 `router.roles.decode.costEstimator.expression` must be non-empty and parse as a valid
 Decode formula. An expression using `max_running_size` requires a positive
@@ -331,7 +331,7 @@ captures; writers publish status through the endpoint lifecycle transaction.
 ### Queue Concurrency
 
 `RequestRegistry` owns request lifecycle. `dispatcher.maxInflightPerPrefillWorker`
-limits batches in BATCH and requests in NON_BATCH / DIRECT, default 2.
+limits batches in BATCH and requests in NON_BATCH / DIRECT, default 128.
 `decision.maxRequests` only controls group size. DIRECT has no queue timer.
 The global queue has no request-count cap; TTL bounds queue residence.
 Reservation and release paths must remain idempotent across

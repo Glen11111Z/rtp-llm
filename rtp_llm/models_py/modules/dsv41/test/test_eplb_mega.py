@@ -6,9 +6,12 @@ checks are bounded floating-point comparisons, not a claim of bitwise equality
 or a real-checkpoint/full-model precision result.
 """
 
+import gc
 import hashlib
 import os
+import queue
 import tempfile
+import traceback
 import unittest
 from datetime import timedelta
 from types import SimpleNamespace
@@ -129,7 +132,7 @@ def _assert_kernel_counts(moe, x, ids, counts):
     assert counts[:_LAYER].count_nonzero().item() == 0
 
 
-def _worker(rank, rendezvous, strategy, shared_block, gate_pack):
+def _run_worker_body(rank, device, strategy, shared_block, gate_pack):
     # The explicit private strategy must not be superseded by a worker's env.
     for key in (
         "DSV4_MOE_STRATEGY",
@@ -141,16 +144,8 @@ def _worker(rank, rendezvous, strategy, shared_block, gate_pack):
     os.environ["MOEDBG"] = "0"
     os.environ["DSV4_MEGA_GATE"] = "0"
     os.environ["DSV41_MEGA_SHARED_EXPERT"] = "0" if strategy == "mega" else "1"
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
-    dist.init_process_group(
-        backend="nccl",
-        init_method=f"file://{rendezvous}",
-        rank=rank,
-        world_size=_WORLD,
-        device_id=device,
-        timeout=timedelta(seconds=180),
-    )
+
+    graph = None
     try:
         torch.manual_seed(20261022)
         canonical = _make_global_weights(device, include_shared=True)
@@ -280,28 +275,154 @@ def _worker(rank, rendezvous, strategy, shared_block, gate_pack):
             eager = moe(x, ids, expert_load=None).clone()
             _assert_close(eager, after, 0.01)
     finally:
+        if graph is not None:
+            torch.cuda.synchronize(device)
+            graph.reset()
+
+
+def _worker(rank, rendezvous, strategy, shared_block, gate_pack):
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        backend="nccl",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=_WORLD,
+        device_id=device,
+        timeout=timedelta(seconds=180),
+    )
+    try:
+        _run_worker_body(rank, device, strategy, shared_block, gate_pack)
+    finally:
         dist.destroy_process_group()
 
 
+def _persistent_eplb_worker(rank, rendezvous, task_queue, result_queue):
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        backend="nccl",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=_WORLD,
+        device_id=device,
+        timeout=timedelta(seconds=180),
+    )
+    try:
+        while True:
+            task = task_queue.get()
+            if task is None:
+                break
+            strategy, shared_block, gate_pack = task
+            try:
+                _run_worker_body(rank, device, strategy, shared_block, gate_pack)
+            except BaseException:
+                result_queue.put(("err", traceback.format_exc()))
+                break
+            else:
+                torch.cuda.synchronize(device)
+                gc.collect()
+                torch.cuda.empty_cache()
+                result_queue.put(("ok", None))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
 class EplbPrivateMegaTest(unittest.TestCase):
+    _pool_procs = []
+    _pool_task_queues = []
+    _pool_result_queues = []
+    _pool_tmpdir = None
+
     @classmethod
     def setUpClass(cls):
         if not torch.cuda.is_available() or torch.cuda.device_count() < _WORLD:
             raise AssertionError("V4.1 EPLB Mega tests require two CUDA GPUs")
 
-    def _run(self, strategy, shared_block, gate_pack=True):
-        with tempfile.TemporaryDirectory(dir=os.environ.get("TEST_TMPDIR")) as tmp:
-            mp.spawn(
-                _worker,
+    @classmethod
+    def _ensure_pool(cls):
+        if cls._pool_procs:
+            return
+        ctx = mp.get_context("spawn")
+        cls._pool_tmpdir = tempfile.TemporaryDirectory(
+            dir=os.environ.get("TEST_TMPDIR")
+        )
+        rendezvous = os.path.join(cls._pool_tmpdir.name, "rendezvous")
+        cls._pool_task_queues = [ctx.Queue() for _ in range(_WORLD)]
+        cls._pool_result_queues = [ctx.Queue() for _ in range(_WORLD)]
+        cls._pool_procs = []
+        for rank in range(_WORLD):
+            proc = ctx.Process(
+                target=_persistent_eplb_worker,
                 args=(
-                    os.path.join(tmp, "rendezvous"),
-                    strategy,
-                    shared_block,
-                    gate_pack,
+                    rank,
+                    rendezvous,
+                    cls._pool_task_queues[rank],
+                    cls._pool_result_queues[rank],
                 ),
-                nprocs=_WORLD,
-                join=True,
             )
+            proc.start()
+            cls._pool_procs.append(proc)
+
+    @classmethod
+    def _teardown_pool(cls, terminate=False):
+        if not terminate:
+            for q in cls._pool_task_queues:
+                try:
+                    q.put(None)
+                except Exception:
+                    pass
+        for proc in cls._pool_procs:
+            if terminate and proc.is_alive():
+                proc.terminate()
+            proc.join(timeout=30)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=10)
+        for q in cls._pool_task_queues + cls._pool_result_queues:
+            try:
+                q.close()
+                q.join_thread()
+            except Exception:
+                pass
+        cls._pool_procs = []
+        cls._pool_task_queues = []
+        cls._pool_result_queues = []
+        if cls._pool_tmpdir is not None:
+            cls._pool_tmpdir.cleanup()
+            cls._pool_tmpdir = None
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._teardown_pool()
+
+    def _run(self, strategy, shared_block, gate_pack=True):
+        self._ensure_pool()
+        for q in self._pool_task_queues:
+            q.put((strategy, shared_block, gate_pack))
+        errors = []
+        for rank, (proc, rq) in enumerate(
+            zip(self._pool_procs, self._pool_result_queues)
+        ):
+            result = None
+            for _ in range(60):
+                try:
+                    result = rq.get(timeout=5)
+                    break
+                except queue.Empty:
+                    if not proc.is_alive():
+                        errors.append(
+                            f"rank {rank} exited unexpectedly (code={proc.exitcode})"
+                        )
+                        break
+            if result is None and not errors:
+                errors.append(f"rank {rank} timed out waiting for EPLB Mega worker")
+            elif result is not None and result[0] != "ok":
+                errors.append(f"rank {rank} failed:\n{result[1]}")
+        if errors:
+            self._teardown_pool(terminate=True)
+            raise AssertionError("\n".join(errors))
 
     def test_native32_shared_standalone_materialized_gate(self):
         self._run("mega", 32, gate_pack=False)

@@ -121,8 +121,8 @@ protected:
     };
 
     static double captureMetricValue(const kmonitor::MetricsReporterPtr& reporter,
-                                     kmonitor::MutableMetric* metric,
-                                     bool require_sample = false) {
+                                     kmonitor::MutableMetric*            metric,
+                                     bool                                require_sample = false) {
         auto  tags  = kmonTagsWithServiceStatus(&reporter->getTags());
         auto* value = metric->DeclareMetric(&tags);
         if (!value) {
@@ -233,7 +233,6 @@ protected:
 class OutputDispatchTest: public NormalBatchStreamProcessorTest, public ::testing::WithParamInterface<int> {};
 
 INSTANTIATE_TEST_SUITE_P(SerialAndParallel, OutputDispatchTest, ::testing::Values(0, 2));
-
 
 TEST_P(OutputDispatchTest, testDispatchPreservesCpuProfilingAndAsyncDisableGuard) {
     namespace tap = torch::autograd::profiler;
@@ -353,7 +352,7 @@ TEST_P(OutputDispatchTest, testExecutorUsesGatheredCaptureAndLmHeadModes) {
         bool expected_capture_hidden_states = false;
         bool fail_forward                   = false;
 
-        int  forward_count         = 0;
+        int forward_count = 0;
     };
 
     struct TestCase {
@@ -435,7 +434,7 @@ TEST_P(OutputDispatchTest, testExecutorUsesGatheredCaptureAndLmHeadModes) {
     };
     for (const auto& test_case : cases) {
         SCOPED_TRACE(test_case.name);
-        auto           params = makeExecutorParams(GetParam());
+        auto params = makeExecutorParams(GetParam());
         params.model_config_.hidden_state_capture_layer_ids =
             test_case.capture_configured ? std::vector<int64_t>{0} : std::vector<int64_t>{};
         NormalExecutor executor(params, nullptr);
@@ -446,9 +445,9 @@ TEST_P(OutputDispatchTest, testExecutorUsesGatheredCaptureAndLmHeadModes) {
                                                                                 CacheConfig(),
                                                                                 false,
                                                                                 GetParam()));
-        auto  model                  = std::make_unique<CaptureModel>();
-        auto* observed_model         = model.get();
-        model->expected_prefill_only = test_case.expected_prefill_only;
+        auto  model                           = std::make_unique<CaptureModel>();
+        auto* observed_model                  = model.get();
+        model->expected_prefill_only          = test_case.expected_prefill_only;
         model->expected_capture_hidden_states = test_case.expected_capture_hidden_states;
         model->fail_forward                   = test_case.fail_forward;
 
@@ -457,17 +456,17 @@ TEST_P(OutputDispatchTest, testExecutorUsesGatheredCaptureAndLmHeadModes) {
         ResourceContext resource_context;
         int64_t         next_request_id = 1000;
         auto            make_stream     = [&](int max_new_tokens, int num_return_sequences) {
-            auto query                             = make_shared<GenerateInput>();
+            auto query                                    = make_shared<GenerateInput>();
             query->request_id                             = next_request_id++;
-            query->input_ids                       = hostIntBuffer({1, 2});
-            query->generate_config                 = make_shared<GenerateConfig>();
-            query->generate_config->max_new_tokens = max_new_tokens;
+            query->input_ids                              = hostIntBuffer({1, 2});
+            query->generate_config                        = make_shared<GenerateConfig>();
+            query->generate_config->max_new_tokens        = max_new_tokens;
             query->generate_config->capture_hidden_states = test_case.capture_hidden_states;
             query->generate_config->reuse_cache = test_case.capture_hidden_states ? test_case.reuse_cache : true;
             query->generate_config->num_return_sequences = num_return_sequences;
-            query->generate_config->top_k          = 1;
-            query->generate_config->aux_info       = true;
-            auto stream                            = make_shared<NormalGenerateStream>(
+            query->generate_config->top_k                = 1;
+            query->generate_config->aux_info             = true;
+            auto stream                                  = make_shared<NormalGenerateStream>(
                 query, params.model_config_, params.runtime_config, resource_context, nullptr);
             stream->generate_status_->status = StreamState::RUNNING;
             return stream;
@@ -548,13 +547,13 @@ TEST_F(NormalBatchStreamProcessorTest, RpcCancelAfterSchedulePreservesReservedCa
     // the model's actual IDs and lengths, not by the order or lengths expected by the test.
     struct CaptureModel: ModelBase {
         std::map<int64_t, torch::Tensor> payloads;
-        GptModelOutputs forward(const GptModelInputs& inputs) override {
+        GptModelOutputs                  forward(const GptModelInputs& inputs) override {
             EXPECT_TRUE(inputs.skip_lm_head);
             EXPECT_TRUE(inputs.capture_hidden_states);
             if (inputs.capture_hidden_states) {
-                auto ids = toVec<int64_t>(inputs.request_id);
+                auto ids     = toVec<int64_t>(inputs.request_id);
                 auto lengths = toVec<int64_t>(inputs.input_lengths.to(torch::kInt64));
-                auto rows = inputs.combo_tokens.cpu().reshape({-1, 1}).split_with_sizes(lengths);
+                auto rows    = inputs.combo_tokens.cpu().reshape({-1, 1}).split_with_sizes(lengths);
                 EXPECT_EQ(ids.size(), rows.size());
                 for (size_t i = 0; i < ids.size(); ++i) {
                     EXPECT_TRUE(payloads.emplace(ids[i], rows.at(i)).second);
@@ -564,40 +563,44 @@ TEST_F(NormalBatchStreamProcessorTest, RpcCancelAfterSchedulePreservesReservedCa
         }
     };
 
-    auto params = makeExecutorParams(0);
-    params.model_config_.hidden_state_capture_layer_ids = {0};
-    params.runtime_config.max_generate_batch_size = 2;
+    auto params                                                       = makeExecutorParams(0);
+    params.model_config_.hidden_state_capture_layer_ids               = {0};
+    params.runtime_config.max_generate_batch_size                     = 2;
     params.runtime_config.fifo_scheduler_config.max_batch_tokens_size = 16;
-    params.pd_sep_config.role_type = RoleType::PDFUSION;
+    params.pd_sep_config.role_type                                    = RoleType::PDFUSION;
     ResourceContext context;
-    context.cache_manager = std::make_shared<KVCacheManager>(test::makeSimpleMhaCacheConfig(1, 16, 2, DataType::TYPE_FP16));
+    context.cache_manager =
+        std::make_shared<KVCacheManager>(test::makeSimpleMhaCacheConfig(1, 16, 2, DataType::TYPE_FP16));
     ASSERT_TRUE(context.cache_manager->init());
     NormalExecutor executor(params, context.cache_manager);
-    auto model = std::make_unique<CaptureModel>();
-    auto* captured = model.get();
+    auto           model    = std::make_unique<CaptureModel>();
+    auto*          captured = model.get();
     executor.setModel(std::move(model));
 
     std::vector<int> releases(2, 0);
     {
-        FIFOScheduler scheduler(params.runtime_config, params.model_config_, params.pd_sep_config,
-                                params.parallelism_config, context.cache_manager);
-        auto admit = [&](int id, std::vector<int32_t> tokens) {
-            auto query = std::make_shared<GenerateInput>();
-            query->request_id = id;
-            query->input_ids = hostIntBuffer(tokens);
-            query->generate_config = std::make_shared<GenerateConfig>();
-            query->generate_config->max_new_tokens = 0;
+        FIFOScheduler scheduler(params.runtime_config,
+                                params.model_config_,
+                                params.pd_sep_config,
+                                params.parallelism_config,
+                                context.cache_manager);
+        auto          admit = [&](int id, std::vector<int32_t> tokens) {
+            auto query                                    = std::make_shared<GenerateInput>();
+            query->request_id                             = id;
+            query->input_ids                              = hostIntBuffer(tokens);
+            query->generate_config                        = std::make_shared<GenerateConfig>();
+            query->generate_config->max_new_tokens        = 0;
             query->generate_config->capture_hidden_states = true;
-            query->generate_config->reuse_cache = false;
-            auto stream = std::make_shared<NormalGenerateStream>(
+            query->generate_config->reuse_cache           = false;
+            auto stream                                   = std::make_shared<NormalGenerateStream>(
                 query, params.model_config_, params.runtime_config, context, nullptr);
             EXPECT_TRUE(stream->isHiddenStateCaptureCandidate());
-            stream->setHiddenStateCaptureReservation(std::make_shared<HiddenStateCaptureReservation>(
-                [&, id]() noexcept { ++releases[id]; }));
+            stream->setHiddenStateCaptureReservation(
+                std::make_shared<HiddenStateCaptureReservation>([&, id]() noexcept { ++releases[id]; }));
             return stream;
         };
         auto cancelled = admit(0, {11});
-        auto healthy = admit(1, {21, 22, 23});
+        auto healthy   = admit(1, {21, 22, 23});
         ASSERT_TRUE(scheduler.enqueue(cancelled).ok());
         ASSERT_TRUE(scheduler.enqueue(healthy).ok());
         auto scheduled = scheduler.schedule();
@@ -632,35 +635,42 @@ TEST_F(NormalBatchStreamProcessorTest, RpcCancelAfterSchedulePreservesReservedCa
 TEST_F(NormalBatchStreamProcessorTest, CaptureBatchCancellationCountsOnlyLiveReservations) {
     ScopedServingMetrics serving_metrics;
     struct Case {
-        int admitted;
+        int  admitted;
         bool owner;
         bool warmup;
         bool configured;
     };
-    for (const auto& test_case : {Case{2, true, false, true}, Case{1, true, false, true},
-                                 Case{0, true, false, true}, Case{2, false, false, true},
-                                 Case{2, true, true, true}, Case{2, true, false, false}}) {
+    for (const auto& test_case : {Case{2, true, false, true},
+                                  Case{1, true, false, true},
+                                  Case{0, true, false, true},
+                                  Case{2, false, false, true},
+                                  Case{2, true, true, true},
+                                  Case{2, true, false, false}}) {
         SCOPED_TRACE(::testing::Message() << "admitted=" << test_case.admitted << " owner=" << test_case.owner
-                                         << " warmup=" << test_case.warmup << " configured=" << test_case.configured);
+                                          << " warmup=" << test_case.warmup << " configured=" << test_case.configured);
         auto params = makeExecutorParams(0);
-        params.model_config_.hidden_state_capture_layer_ids = test_case.configured ? std::vector<int64_t>{0} :
-                                                                                   std::vector<int64_t>{};
+        params.model_config_.hidden_state_capture_layer_ids =
+            test_case.configured ? std::vector<int64_t>{0} : std::vector<int64_t>{};
         auto reporter = std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags{});
-        NormalBatchStreamProcessor processor(params.model_config_, params.pd_sep_config,
-                                              params.profiling_debug_logging_config, CacheConfig(), test_case.warmup,
-                                              0, test_case.owner ? reporter : nullptr);
-        ResourceContext resource_context;
-        int cancellations = 0;
+        NormalBatchStreamProcessor   processor(params.model_config_,
+                                             params.pd_sep_config,
+                                             params.profiling_debug_logging_config,
+                                             CacheConfig(),
+                                             test_case.warmup,
+                                             0,
+                                             test_case.owner ? reporter : nullptr);
+        ResourceContext              resource_context;
+        int                          cancellations = 0;
         std::list<GenerateStreamPtr> streams;
         for (int i = 0; i < 3; ++i) {
-            auto query = std::make_shared<GenerateInput>();
-            query->request_id = i + 1;
-            query->input_ids = hostIntBuffer({1, 2});
-            query->generate_config = std::make_shared<GenerateConfig>();
-            query->generate_config->max_new_tokens = 1;
+            auto query                                    = std::make_shared<GenerateInput>();
+            query->request_id                             = i + 1;
+            query->input_ids                              = hostIntBuffer({1, 2});
+            query->generate_config                        = std::make_shared<GenerateConfig>();
+            query->generate_config->max_new_tokens        = 1;
             query->generate_config->capture_hidden_states = true;
-            query->generate_config->reuse_cache = false;
-            auto stream = std::make_shared<NormalGenerateStream>(
+            query->generate_config->reuse_cache           = false;
+            auto stream                                   = std::make_shared<NormalGenerateStream>(
                 query, params.model_config_, params.runtime_config, resource_context, nullptr);
             stream->generate_status_->status = StreamState::RUNNING;
             if (i < test_case.admitted) {
@@ -669,14 +679,15 @@ TEST_F(NormalBatchStreamProcessorTest, CaptureBatchCancellationCountsOnlyLiveRes
             }
             streams.push_back(std::move(stream));
         }
-        auto* metrics = reporter->getMetricsGroup<RtpLLMHiddenStateCaptureMetrics>();
-        const int expected = test_case.owner && !test_case.warmup && test_case.configured ? test_case.admitted : 0;
+        auto*        metrics  = reporter->getMetricsGroup<RtpLLMHiddenStateCaptureMetrics>();
+        const int    expected = test_case.owner && !test_case.warmup && test_case.configured ? test_case.admitted : 0;
         TensorHolder holder;
         for (int attempt = 0; attempt < 2; ++attempt) {
             auto input = processor.gatherModelInput(StreamGroups(streams), holder);
             ASSERT_TRUE(input.ok());
             EXPECT_FALSE(input->capture_hidden_states);
-            EXPECT_EQ(captureMetricValue(reporter, metrics->batch_cancelled_requests_metric), attempt == 0 ? expected : 0);
+            EXPECT_EQ(captureMetricValue(reporter, metrics->batch_cancelled_requests_metric),
+                      attempt == 0 ? expected : 0);
             EXPECT_EQ(captureMetricValue(reporter, metrics->admission_rejected_qps_metric), 0);
             EXPECT_EQ(captureMetricValue(reporter, metrics->eligibility_skip_qps_metric), 0);
             EXPECT_EQ(cancellations, test_case.admitted);
@@ -691,25 +702,29 @@ TEST_F(NormalBatchStreamProcessorTest, CaptureBatchCancellationCountsOnlyLiveRes
 TEST_F(NormalBatchStreamProcessorTest, CaptureMetricsReportAdmissionReasonsAndZeroQuota) {
     ScopedServingMetrics serving_metrics;
     using Collector = RtpLLMHiddenStateCaptureMetricsCollector;
-    auto reporter = std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags{});
-    auto* metrics = reporter->getMetricsGroup<RtpLLMHiddenStateCaptureMetrics>();
-    for (auto reason : {Collector::SkipReason::CAPACITY, Collector::SkipReason::CONFIG, Collector::SkipReason::UNAVAILABLE}) {
+    auto  reporter  = std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags{});
+    auto* metrics   = reporter->getMetricsGroup<RtpLLMHiddenStateCaptureMetrics>();
+    for (auto reason :
+         {Collector::SkipReason::CAPACITY, Collector::SkipReason::CONFIG, Collector::SkipReason::UNAVAILABLE}) {
         Collector collector;
         collector.admission_rejected_qps = true;
-        collector.skip_reason = reason;
+        collector.skip_reason            = reason;
         reporter->report<RtpLLMHiddenStateCaptureMetrics, Collector>(nullptr, &collector);
         EXPECT_EQ(captureMetricValue(reporter, metrics->admission_rejected_qps_metric), 1);
-        EXPECT_EQ(captureMetricValue(reporter, metrics->skip_capacity_qps_metric), reason == Collector::SkipReason::CAPACITY);
-        EXPECT_EQ(captureMetricValue(reporter, metrics->skip_config_qps_metric), reason == Collector::SkipReason::CONFIG);
-        EXPECT_EQ(captureMetricValue(reporter, metrics->skip_unavailable_qps_metric), reason == Collector::SkipReason::UNAVAILABLE);
+        EXPECT_EQ(captureMetricValue(reporter, metrics->skip_capacity_qps_metric),
+                  reason == Collector::SkipReason::CAPACITY);
+        EXPECT_EQ(captureMetricValue(reporter, metrics->skip_config_qps_metric),
+                  reason == Collector::SkipReason::CONFIG);
+        EXPECT_EQ(captureMetricValue(reporter, metrics->skip_unavailable_qps_metric),
+                  reason == Collector::SkipReason::UNAVAILABLE);
         EXPECT_EQ(captureMetricValue(reporter, metrics->eligibility_skip_qps_metric), 0);
     }
     for (int64_t occupied : {int64_t{2}, int64_t{0}}) {
         Collector collector;
-        collector.has_quota = true;
+        collector.has_quota     = true;
         collector.quota_samples = occupied;
-        collector.quota_bytes = occupied * 1024;
-        collector.quota_tokens = occupied * 16;
+        collector.quota_bytes   = occupied * 1024;
+        collector.quota_tokens  = occupied * 16;
         reporter->report<RtpLLMHiddenStateCaptureMetrics, Collector>(nullptr, &collector);
         EXPECT_EQ(metrics->quota_samples_metric->GetMetricType(), kmonitor::MetricType::GAUGE);
         EXPECT_EQ(captureMetricValue(reporter, metrics->quota_samples_metric, true), occupied);
@@ -720,20 +735,20 @@ TEST_F(NormalBatchStreamProcessorTest, CaptureMetricsReportAdmissionReasonsAndZe
 }
 
 TEST_P(OutputDispatchTest, CaptureFailureIsAttributedPerRequestInMixedOptInBatch) {
-    auto params = makeExecutorParams(GetParam());
+    auto                       params = makeExecutorParams(GetParam());
     NormalBatchStreamProcessor processor(params.model_config_,
-                                          params.pd_sep_config,
-                                          params.profiling_debug_logging_config,
-                                          CacheConfig(),
-                                          false,
-                                          GetParam());
-    auto required = makeLogprobsStream(params.model_config_, 0, false);
-    auto bare = makeLogprobsStream(params.model_config_, 0, false);
+                                         params.pd_sep_config,
+                                         params.profiling_debug_logging_config,
+                                         CacheConfig(),
+                                         false,
+                                         GetParam());
+    auto                       required               = makeLogprobsStream(params.model_config_, 0, false);
+    auto                       bare                   = makeLogprobsStream(params.model_config_, 0, false);
     required->generateConfig()->capture_hidden_states = true;
     required->setHiddenStateCaptureReservation(std::make_shared<HiddenStateCaptureReservation>([]() noexcept {}));
     bare->setHiddenStateCaptureReservation(std::make_shared<HiddenStateCaptureReservation>([]() noexcept {}));
     const std::list<GenerateStreamPtr> streams{bare, required};
-    StreamGroups groups(streams);
+    StreamGroups                       groups(streams);
     NormalExecutor::reportHiddenStateCaptureError(streams, {ErrorCode::EXECUTION_EXCEPTION, "current capture failed"});
     ASSERT_TRUE(processor.dispatchPrefillOnly(groups).ok());
     auto failed = required->nextOutput();
@@ -783,12 +798,12 @@ TEST_P(NormalCaptureOutcomeTest, CurrentForwardOutcomeDoesNotPublishFalseSuccess
         }
         ErrorInfo             error;
         bool                  expected_capture = false;
-        bool                  fatal = false;
+        bool                  fatal            = false;
         std::function<void()> on_forward;
     };
 
-    const auto& test_case = std::get<1>(GetParam());
-    auto params = makeExecutorParams(std::get<0>(GetParam()));
+    const auto& test_case                               = std::get<1>(GetParam());
+    auto        params                                  = makeExecutorParams(std::get<0>(GetParam()));
     params.model_config_.hidden_state_capture_layer_ids = {0};
     NormalExecutor executor(params, nullptr);
     executor.setBatchProcessor(std::make_unique<NormalBatchStreamProcessor>(params.model_config_,
@@ -797,23 +812,23 @@ TEST_P(NormalCaptureOutcomeTest, CurrentForwardOutcomeDoesNotPublishFalseSuccess
                                                                             CacheConfig(),
                                                                             false,
                                                                             std::get<0>(GetParam())));
-    auto model = std::make_unique<CaptureModel>();
+    auto  model          = std::make_unique<CaptureModel>();
     auto* observed_model = model.get();
     if (test_case.error[0]) {
         model->error = {ErrorCode::EXECUTION_EXCEPTION, test_case.error};
     }
     model->expected_capture = test_case.explicit_capture || test_case.max_new_tokens == 0;
-    model->fatal = test_case.fatal;
+    model->fatal            = test_case.fatal;
     executor.setModel(std::move(model));
 
     auto make_stream = [&] {
         auto stream = makeLogprobsStream(params.model_config_, test_case.max_new_tokens, false);
         stream->generateConfig()->capture_hidden_states = test_case.explicit_capture;
-        stream->generateConfig()->reuse_cache = false;
-        stream->generateConfig()->top_k = 1;
+        stream->generateConfig()->reuse_cache           = false;
+        stream->generateConfig()->top_k                 = 1;
         return stream;
     };
-    auto stream = make_stream();
+    auto stream             = make_stream();
     auto cancellation_count = std::make_shared<int>(0);
     stream->setHiddenStateCaptureReservation(
         std::make_shared<HiddenStateCaptureReservation>([cancellation_count]() noexcept { ++*cancellation_count; }));
@@ -830,7 +845,7 @@ TEST_P(NormalCaptureOutcomeTest, CurrentForwardOutcomeDoesNotPublishFalseSuccess
     }
     ASSERT_TRUE(executor.process(ScheduleOutput{{stream}}).ok());
     const bool required_failure = test_case.explicit_capture && test_case.max_new_tokens == 0 && test_case.error[0];
-    auto output = stream->nextOutput();
+    auto       output           = stream->nextOutput();
     if (test_case.existing_error || required_failure) {
         ASSERT_FALSE(output.ok());
         EXPECT_EQ(output.status().code(),
@@ -849,9 +864,9 @@ TEST_P(NormalCaptureOutcomeTest, CurrentForwardOutcomeDoesNotPublishFalseSuccess
     stream->cancelHiddenStateCapture();
 
     // Reuse the executor, but a new forward with no error must not inherit the old outcome.
-    observed_model->error = ErrorInfo{};
+    observed_model->error      = ErrorInfo{};
     observed_model->on_forward = {};
-    auto next = make_stream();
+    auto next                  = make_stream();
     next->setHiddenStateCaptureReservation(std::make_shared<HiddenStateCaptureReservation>([]() noexcept {}));
     ASSERT_TRUE(executor.process(ScheduleOutput{{next}}).ok());
     EXPECT_TRUE(next->nextOutput().ok());
@@ -910,7 +925,7 @@ TEST_F(NormalBatchStreamProcessorTest, testWarmUpWithoutCacheManager) {
     EXPECT_EQ(processor.model_input_gatherer_config_.kv_cache_group_nums, 0);
     EXPECT_TRUE(processor.model_input_gatherer_config_.kv_cache_group_types.empty());
     ASSERT_EQ(stream->kvCache().groupNums(), 1);
-    EXPECT_EQ(stream->kvCache().cacheResource().soleGroupTagForLayer(0), "__warmup__");
+    EXPECT_EQ(stream->kvCache().cacheResource().groupTags(), (std::vector<std::string>{"__warmup__"}));
     TensorHolder holder;
     auto         model_input = processor.gatherModelInput(stream_groups, holder);
     ASSERT_TRUE(model_input.ok());
@@ -921,18 +936,6 @@ TEST_F(NormalBatchStreamProcessorTest, testWarmUpWithoutCacheManager) {
 }
 
 TEST_F(NormalBatchStreamProcessorTest, PrefillRetainsHostMetadataWithDeviceInputEnabled) {
-    const char* previous = std::getenv("RTP_LLM_DEVICE_INPUT");
-    struct RestoreDeviceInputEnv {
-        std::optional<std::string> previous;
-        ~RestoreDeviceInputEnv() {
-            if (previous.has_value()) {
-                setenv("RTP_LLM_DEVICE_INPUT", previous->c_str(), 1);
-            } else {
-                unsetenv("RTP_LLM_DEVICE_INPUT");
-            }
-        }
-    } restore{previous ? std::optional<std::string>(previous) : std::nullopt};
-    setenv("RTP_LLM_DEVICE_INPUT", "1", 1);
 
     ModelConfig model_config;
     model_config.max_seq_len      = 128;
@@ -958,7 +961,7 @@ TEST_F(NormalBatchStreamProcessorTest, PrefillRetainsHostMetadataWithDeviceInput
                 query, model_config, RuntimeConfig{}, ResourceContext{}, nullptr);
             BatchKVCacheResource cache;
             cache.resetBatchSize(1);
-            cache.initGroups(cache_config.topologyPtr());
+            cache.initGroups(cache_config);
             cache.setBatchBlocks(0, "default", blocks);
             stream->setKVCache(cache);
             stream->setReuseLength(reuse);
@@ -1087,7 +1090,7 @@ TEST_P(OutputDispatchTest, testExecutorPassesFinalGraphWidthOnlyWithLayout) {
     FactoryResetGuard factory_reset_guard;
 
     {
-        NormalExecutor executor(params, manager, false, false, 0, nullptr, nullptr);
+        NormalExecutor executor(params, manager, false, false, nullptr, nullptr);
         EXPECT_EQ(captured_width, 9);
         EXPECT_TRUE(captured_has_layout);
         EXPECT_EQ(captured_layer_ids, (std::vector<int64_t>{0}));
@@ -1097,14 +1100,14 @@ TEST_P(OutputDispatchTest, testExecutorPassesFinalGraphWidthOnlyWithLayout) {
     // would inflate this NormalExecutor capture to 17 blocks.
     params.sp_config.gen_num_per_cycle = 16;
     {
-        NormalExecutor executor(params, manager, false, false, 0);
+        NormalExecutor executor(params, manager, false, false);
         EXPECT_EQ(captured_width, 11);
         EXPECT_TRUE(captured_has_layout);
         EXPECT_EQ(captured_layer_ids, (std::vector<int64_t>{0}));
     }
 
     {
-        NormalExecutor executor(params, nullptr, false, false, 0, nullptr, nullptr);
+        NormalExecutor executor(params, nullptr, false, false, nullptr, nullptr);
         EXPECT_EQ(captured_width, 0);
         EXPECT_FALSE(captured_has_layout);
         EXPECT_EQ(captured_layer_ids, (std::vector<int64_t>{0}));
@@ -1350,7 +1353,7 @@ TEST_F(NormalBatchStreamProcessorTest, testCacheKeyWidthIndependentOfBlockTable)
 
     BatchKVCacheResource resource;
     resource.resetBatchSize(2);
-    resource.initGroups(cache_config.topologyPtr());
+    resource.initGroups(cache_config);
     resource.setBatchBlocks(0, "default", {1, 2});
     resource.setBatchBlocks(1, "default", {3, 4});
     resource.setBatchCacheKeys(0, CacheKeysType{101, 102, 103});
@@ -1400,10 +1403,8 @@ TEST_F(NormalBatchStreamProcessorTest, testModelKernelPageIgnoresLargerStatePool
         EXPECT_EQ(processor.model_input_gatherer_config_.seq_size_per_block, 256u);
         EXPECT_EQ(processor.model_input_gatherer_config_.kernel_seq_size_per_block, 0u);
         EXPECT_EQ(processor.model_input_gatherer_config_.kernel_blocks_per_kv_block, 2u);
-
-        const auto topology = cache_config.topologyPtr();
-        EXPECT_EQ(CudaGraphRunner::captureKernelBlockTableWidth(*topology, 513, 0), 6);
-        EXPECT_EQ(CudaGraphRunner::captureKernelBlockTableWidth(*topology, 1), 2);
+        EXPECT_EQ(CudaGraphRunner::captureKernelBlockTableWidth(cache_config.moduleTopology(0), 513, 0), 6);
+        EXPECT_EQ(CudaGraphRunner::captureKernelBlockTableWidth(cache_config.moduleTopology(0), 1), 2);
     }
 }
 
@@ -1455,10 +1456,8 @@ TEST_F(NormalBatchStreamProcessorTest, testDistinctKernelPagesRemainGroupLocal) 
         EXPECT_EQ(processor.model_input_gatherer_config_.kernel_seq_size_per_block, 0u);
         EXPECT_EQ(config.groupForLayer(0, "first").kernelSeqSizePerBlock(), 64u);
         EXPECT_EQ(config.groupForLayer(0, "second").kernelSeqSizePerBlock(), 128u);
-
-        const auto topology = config.topologyPtr();
-        EXPECT_EQ(CudaGraphRunner::captureKernelBlockTableWidth(*topology, 513, 0), 12);
-        EXPECT_EQ(CudaGraphRunner::captureKernelBlockTableWidth(*topology, 1), 4);
+        EXPECT_EQ(CudaGraphRunner::captureKernelBlockTableWidth(config.moduleTopology(0), 513, 0), 12);
+        EXPECT_EQ(CudaGraphRunner::captureKernelBlockTableWidth(config.moduleTopology(0), 1), 4);
     }
 }
 
@@ -1468,12 +1467,10 @@ TEST_F(NormalBatchStreamProcessorTest, testSingleGroupGraphUsesSpecGeometry) {
     config.seq_size_per_block = 256;  // tokens/cache-key block
     auto spec                 = std::make_shared<MHAKVCacheSpec>("attention", 512, 64, 1);
     config.fromGroupedSpecs({spec}, {{0}}, {CacheGroupType::FULL});
-
-    const auto topology = config.topologyPtr();
-    EXPECT_EQ(CudaGraphRunner::captureKernelBlockTableWidth(*topology, 513, 0), 16);
-    EXPECT_EQ(CudaGraphRunner::captureKernelBlockTableWidth(*topology, 1), 8);
+    EXPECT_EQ(CudaGraphRunner::captureKernelBlockTableWidth(config.moduleTopology(0), 513, 0), 16);
+    EXPECT_EQ(CudaGraphRunner::captureKernelBlockTableWidth(config.moduleTopology(0), 1), 8);
     config.seq_size_per_block = 384;  // Cache-key granularity does not determine graph table width.
-    EXPECT_EQ(CudaGraphRunner::captureKernelBlockTableWidth(*topology, 513, 0), 16);
+    EXPECT_EQ(CudaGraphRunner::captureKernelBlockTableWidth(config.moduleTopology(0), 513, 0), 16);
 }
 
 TEST_F(NormalBatchStreamProcessorTest, testMixedGroupBlockWidthsGatherCompleteRows) {
@@ -1486,11 +1483,11 @@ TEST_F(NormalBatchStreamProcessorTest, testMixedGroupBlockWidthsGatherCompleteRo
             model_config.num_layers  = 2;
             CacheConfig cache_config;
             cache_config.layer_num = 2;
-            auto      full         = std::make_shared<MHAKVCacheSpec>("full", 128, 128 / full_bpk, 1);
-            auto      swa          = std::make_shared<MHAKVCacheSpec>("swa", 128, 128, 1);
+            auto full              = std::make_shared<MHAKVCacheSpec>("full", 128, 128 / full_bpk, 1);
+            auto swa               = std::make_shared<MHAKVCacheSpec>("swa", 128, 128, 1);
             // Topology and payload tags are canonical for either input order.
-            const int full_gid     = 0;
-            const int swa_gid      = 1;
+            const int full_gid = 0;
+            const int swa_gid  = 1;
             if (full_first) {
                 cache_config.fromGroupedSpecs(
                     {full, swa}, {{0}, {1}}, {CacheGroupType::FULL, CacheGroupType::SWA}, {"full", "swa"});
@@ -1516,7 +1513,7 @@ TEST_F(NormalBatchStreamProcessorTest, testMixedGroupBlockWidthsGatherCompleteRo
                     query, model_config, runtime_config, resource_context, nullptr);
                 BatchKVCacheResource resource;
                 resource.resetBatchSize(1);
-                resource.initGroups(resource_config.topologyPtr());
+                resource.initGroups(resource_config);
                 resource.mutableBlockIds(0, "full").assign({10 + batch * 2, NULL_BLOCK_IDX, 11 + batch * 2});
                 resource.mutableBlockIds(0, "swa").assign({20 + batch, 30 + batch, 40 + batch, 50 + batch, 60 + batch});
                 stream->setKVCache(resource);
@@ -1605,6 +1602,35 @@ TEST_F(NormalBatchStreamProcessorTest, testMixedGroupBlockWidthsGatherCompleteRo
                 EXPECT_EQ(toVec<int32_t>((*snapshot_kernel)[row][1]),
                           toVec<int32_t>(snapshot_inputs->kv_cache_kernel_block_id[1 - row][1]));
             }
+
+            // Deferred gather skips host pinned page-table allocation only when
+            // every stream in a decode-only batch carries a device snapshot.
+            auto mixed_deferred =
+                gatherer.gather(snapshot_groups, holder, /*record_lengths=*/false, /*defer_page_tables=*/true);
+            ASSERT_TRUE(mixed_deferred.ok());
+            EXPECT_TRUE(mixed_deferred->kv_cache_block_id.defined());
+            EXPECT_TRUE(mixed_deferred->kv_cache_kernel_block_id.defined());
+
+            StreamGroups all_snapshot_groups({steady});
+            auto eager_all_snapshot =
+                gatherer.gather(all_snapshot_groups, holder, /*record_lengths=*/false, /*defer_page_tables=*/false);
+            ASSERT_TRUE(eager_all_snapshot.ok());
+            EXPECT_TRUE(eager_all_snapshot->kv_cache_block_id.defined());
+            EXPECT_TRUE(eager_all_snapshot->kv_cache_kernel_block_id.defined());
+
+            auto deferred_all_snapshot =
+                gatherer.gather(all_snapshot_groups, holder, /*record_lengths=*/false, /*defer_page_tables=*/true);
+            ASSERT_TRUE(deferred_all_snapshot.ok());
+            EXPECT_FALSE(deferred_all_snapshot->kv_cache_block_id.defined());
+            EXPECT_FALSE(deferred_all_snapshot->kv_cache_kernel_block_id.defined());
+
+            auto all_snapshot_kernel = gatherer.gatherKvCacheKernelBlockId(all_snapshot_groups, reversed_tags, holder);
+            ASSERT_TRUE(all_snapshot_kernel.ok());
+            ASSERT_TRUE(all_snapshot_kernel->is_cuda());
+            EXPECT_EQ(toVec<int32_t>((*all_snapshot_kernel)[0][0]),
+                      toVec<int32_t>(state.next_kv_cache_kernel_block_id_gpu[1][0]));
+            EXPECT_EQ(toVec<int32_t>((*all_snapshot_kernel)[1][0]),
+                      toVec<int32_t>(state.next_kv_cache_kernel_block_id_gpu[0][0]));
         }
     }
 }
@@ -1634,7 +1660,7 @@ TEST_F(NormalBatchStreamProcessorTest, testMixedEmptyAndNonEmptyOrdinaryResource
 
     BatchKVCacheResource full_resource;
     full_resource.resetBatchSize(1);
-    full_resource.initGroups(config.topologyPtr());
+    full_resource.initGroups(config);
     full_resource.setBatchBlocks(0, "default", {1, 2, 3});
 
     auto         empty_stream = make_stream(std::move(empty_resource));
@@ -1681,7 +1707,7 @@ TEST_F(NormalBatchStreamProcessorTest, testGatherDistinguishesEmptyAndUnknownGro
     stream->generate_status_->status = StreamState::RUNNING;
     BatchKVCacheResource resource;
     resource.resetBatchSize(1);
-    resource.initGroups(config.topologyPtr());
+    resource.initGroups(config);
     resource.mutableBlockIds(0, "full").assign({7});
     stream->setKVCache(resource);
     StreamGroups groups({stream});
@@ -1695,7 +1721,7 @@ TEST_F(NormalBatchStreamProcessorTest, testGatherDistinguishesEmptyAndUnknownGro
     CacheConfig wrong_config;
     wrong_config.layer_num = 2;
     wrong_config.fromGroupedSpecs({full, unknown}, {{0}, {1}}, {CacheGroupType::FULL, CacheGroupType::SWA});
-    resource.initGroups(wrong_config.topologyPtr());
+    resource.initGroups(wrong_config);
     resource.mutableBlockIds(0, "full").assign({7});
     stream->setKVCache(resource);
     StreamGroups wrong_groups({stream});
@@ -1745,9 +1771,9 @@ class ChunkedPrefillBatchStreamProcessorTest: public NormalBatchStreamProcessorT
 protected:
     void SetUp() override {
         DeviceTestBase::SetUp();
-        model_config_.max_seq_len            = 2048;
-        model_config_.vocab_size             = 2048;
-        model_config_.num_layers             = 1;
+        model_config_.max_seq_len             = 2048;
+        model_config_.vocab_size              = 2048;
+        model_config_.num_layers              = 1;
         model_config_.has_positional_encoding = true;
         initFullCacheConfig(cache_config_, model_config_.num_layers);
         processor_ = make_unique<NormalBatchStreamProcessor>(
@@ -1775,7 +1801,7 @@ protected:
     void setKvCacheBlocks(const GenerateStreamPtr& stream, std::vector<int> blocks) {
         BatchKVCacheResource kv_cache;
         kv_cache.resetBatchSize(1);
-        kv_cache.initGroups(cache_config_.topologyPtr());
+        kv_cache.initGroups(cache_config_);
         kv_cache.setBatchBlocks(0, "default", blocks);
         stream->setKVCache(kv_cache);
     }
@@ -1822,8 +1848,7 @@ TEST_F(NormalBatchStreamProcessorTest, testSimpleAssemble) {
     ProfilingDebugLoggingConfig profiling_debug_logging_config;
     CacheConfig                 cache_config;
     initFullCacheConfig(cache_config, model_config.num_layers);
-    rtp_llm::test::setGroupBlockLayout(
-        cache_config, {"default"}, {cache_config.group("default").block_num}, {4096}, {256});
+    rtp_llm::test::setGroupBlockLayout(cache_config, {"default"}, {64}, {4096}, {256});
 
     RuntimeConfig              runtime_config;
     NormalBatchStreamProcessor processor(
@@ -1837,7 +1862,7 @@ TEST_F(NormalBatchStreamProcessorTest, testSimpleAssemble) {
     query1->input_ids = hostIntBuffer({1});
     BatchKVCacheResource addr1;
     addr1.resetBatchSize(1);
-    addr1.initGroups(cache_config.topologyPtr());
+    addr1.initGroups(cache_config);
     addr1.setBatchBlocks(0, "default", {1, 2, 3, 4});
     stream1->setKVCache(addr1);
     stream1->setIsContextStream(false);
@@ -1850,7 +1875,7 @@ TEST_F(NormalBatchStreamProcessorTest, testSimpleAssemble) {
     query2->input_ids = hostIntBuffer({1, 2});
     BatchKVCacheResource addr2;
     addr2.resetBatchSize(1);
-    addr2.initGroups(cache_config.topologyPtr());
+    addr2.initGroups(cache_config);
     addr2.setBatchBlocks(0, "default", {5, 6, 7, 8});
     stream2->setKVCache(addr2);
     stream2->setIsContextStream(false);
@@ -1862,7 +1887,7 @@ TEST_F(NormalBatchStreamProcessorTest, testSimpleAssemble) {
         make_shared<NormalGenerateStream>(query3, model_config, runtime_config, resource_context, nullptr);
     BatchKVCacheResource addr3;
     addr3.resetBatchSize(1);
-    addr3.initGroups(cache_config.topologyPtr());
+    addr3.initGroups(cache_config);
     addr3.setBatchBlocks(0, "default", {9, 10});
     stream3->setKVCache(addr3);
 
@@ -1873,7 +1898,7 @@ TEST_F(NormalBatchStreamProcessorTest, testSimpleAssemble) {
         make_shared<NormalGenerateStream>(query4, model_config, runtime_config, resource_context, nullptr);
     BatchKVCacheResource addr4;
     addr4.resetBatchSize(1);
-    addr4.initGroups(cache_config.topologyPtr());
+    addr4.initGroups(cache_config);
     addr4.setBatchBlocks(0, "default", {11, 12, 13, 14});
     stream4->setKVCache(addr4);
     stream4->setReuseLength(1);
@@ -1909,8 +1934,8 @@ TEST_F(NormalBatchStreamProcessorTest, testSimpleAssemble) {
         EXPECT_EQ(model_input.record_lengths->q_tokens, (std::vector<int32_t>{1, 1, 3, 3}));
         EXPECT_EQ(model_input.record_lengths->kv_tokens_before, (std::vector<int32_t>{1, 2, 0, 1}));
         EXPECT_EQ(kv_cache_block_id, toVec<int>(model_input.kv_cache_block_id));
-        EXPECT_EQ(model_input.kv_block_stride_bytes, cache_config.groups().front().kvBlockStrideBytes());
-        EXPECT_EQ(model_input.kv_scale_stride_bytes, cache_config.groups().front().kvScaleStrideBytes());
+        EXPECT_EQ(model_input.kv_block_stride_bytes, cache_config.groups().front().get().kvBlockStrideBytes());
+        EXPECT_EQ(model_input.kv_scale_stride_bytes, cache_config.groups().front().get().kvScaleStrideBytes());
         EXPECT_FALSE(model_input.all_input_token_ids.has_value());
         EXPECT_FALSE(model_input.request_is_multimodal.has_value());
     }
@@ -1942,7 +1967,6 @@ TEST_F(NormalBatchStreamProcessorTest, testSimpleAssemble) {
 }
 
 TEST_F(NormalBatchStreamProcessorTest, testRecordedDeviceLengthsUseCpuMirror) {
-    autil::EnvGuard device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     const auto      model_config = makeLogprobsModelConfig(128);
     auto            processor    = makeLogprobsProcessor(model_config);
     auto            stream       = makeLogprobsStream(model_config, 8, true);
@@ -1969,7 +1993,6 @@ TEST_F(NormalBatchStreamProcessorTest, testRecordedDeviceLengthsUseCpuMirror) {
 }
 
 TEST_F(NormalBatchStreamProcessorTest, testDeviceLengthsAllowMissingCpuMirror) {
-    autil::EnvGuard device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     const auto      model_config = makeLogprobsModelConfig(128);
     auto            processor    = makeLogprobsProcessor(model_config);
     auto            stream       = makeLogprobsStream(model_config, 8, true);
@@ -1996,7 +2019,6 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceLengthsAllowMissingCpuMirror) {
 }
 
 TEST_F(NormalBatchStreamProcessorTest, testEngramDeviceStatePlanRejectsUnsafeWindowOrPendingKvMapping) {
-    ScopedEnvVar device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ModelConfig  model_config;
     model_config.max_seq_len                         = 128;
     model_config.vocab_size                          = 128;
@@ -2052,7 +2074,6 @@ TEST_F(NormalBatchStreamProcessorTest, testEngramDeviceStatePlanRejectsUnsafeWin
 }
 
 TEST_F(NormalBatchStreamProcessorTest, testEngramGatherKeepsSelectedDeviceSnapshotAcrossStreams) {
-    ScopedEnvVar device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ModelConfig  model_config;
     model_config.max_seq_len                         = 128;
     model_config.vocab_size                          = 128;
@@ -2143,7 +2164,6 @@ TEST_F(NormalBatchStreamProcessorTest, EngramDeviceHistoryAdvancesWithoutHostBoo
 }
 
 TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathWaitsForBlockingLogitsProcessorState) {
-    ScopedEnvVar    device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ResourceContext resource_context;
     ModelConfig     model_config;
     model_config.max_seq_len = 128;
@@ -2186,7 +2206,6 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathWaitsForBlockingLo
 }
 
 TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathAllowsAsyncLogitsProcessorState) {
-    ScopedEnvVar    device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ResourceContext resource_context;
     ModelConfig     model_config;
     model_config.max_seq_len = 128;
@@ -2223,7 +2242,6 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathAllowsAsyncLogitsP
 }
 
 TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathRejectsPendingKvCacheMapping) {
-    ScopedEnvVar    device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ResourceContext resource_context;
     ModelConfig     model_config;
     model_config.max_seq_len = 128;
@@ -2278,7 +2296,6 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStatePlanRejectsIneligibleBatch
         {"malformed_numel", 1, 1, InvalidState::BAD_NUMEL},
     };
 
-    ScopedEnvVar    device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ResourceContext resource_context;
     ModelConfig     model_config;
     model_config.max_seq_len = 128;
@@ -2344,8 +2361,9 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStatePlanRejectsIneligibleBatch
     EXPECT_TRUE(processor.prepareDeviceStateInputs({valid_stream, invalid_stream}).empty());
 
     {
-        ScopedEnvVar disabled_device_input("RTP_LLM_DEVICE_INPUT", "0");
-        EXPECT_TRUE(processor.prepareDeviceStateInputs({valid_stream}).empty());
+        NormalBatchStreamProcessor disabled_processor(
+            model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false, 0, nullptr, false);
+        EXPECT_TRUE(disabled_processor.prepareDeviceStateInputs({valid_stream}).empty());
     }
 }
 
@@ -2362,7 +2380,6 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathFallsBackWhenPosit
     // this conservative fallback check.
     const PositionIdCase cases[] = {{"absolute_position_encoding", PositionIdsStyle::DEFAULT, true, 1}};
 
-    ScopedEnvVar device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     for (const auto& test_case : cases) {
         SCOPED_TRACE(test_case.name);
         ResourceContext resource_context;
@@ -2420,7 +2437,6 @@ TEST_F(NormalBatchStreamProcessorTest, testMropeDeviceSnapshotKeepsDecodeRowsCoh
     // Host histories are one output step behind (token 3), while the normal
     // device snapshots already describe the next decode rows. The selected
     // plan supplies one epoch to both StreamGroups and gather.
-    ScopedEnvVar    device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ResourceContext resource_context;
     ModelConfig     model_config;
     model_config.max_seq_len                           = 128;
@@ -2510,21 +2526,21 @@ TEST_F(NormalBatchStreamProcessorTest, testMropeDeviceSnapshotKeepsDecodeRowsCoh
 struct ProcessOverlapProbe {
     std::mutex              mutex;
     std::condition_variable cv;
-    bool                    forward_entered    = false;
-    bool                    sampler_entered    = false;
-    bool                    worker_started     = false;
-    bool                    release_worker     = false;
+    bool                    forward_entered = false;
+    bool                    sampler_entered = false;
+    bool                    worker_started  = false;
+    bool                    release_worker  = false;
     // Deterministic ordering evidence: the release_worker value observed at the
     // FIRST entry into forward/sampler. Wall-clock windows only prove "not yet
     // within N ms"; these flags make a wrong-order regression fail regardless
     // of machine speed.
-    bool                    forward_entered_after_release = false;
-    bool                    sampler_entered_after_release = false;
-    int                     worker_iter_count  = -1;
-    int                     sampler_iter_count = -1;
-    std::vector<int>        combo_tokens;
-    std::vector<int>        sequence_lengths;
-    std::vector<int>        combo_position_ids;
+    bool             forward_entered_after_release = false;
+    bool             sampler_entered_after_release = false;
+    int              worker_iter_count             = -1;
+    int              sampler_iter_count            = -1;
+    std::vector<int> combo_tokens;
+    std::vector<int> sequence_lengths;
+    std::vector<int> combo_position_ids;
 };
 
 class SnapshotRecordingModel final: public ModelBase {
@@ -2541,7 +2557,7 @@ public:
             if (!probe_->forward_entered) {
                 probe_->forward_entered_after_release = probe_->release_worker;
             }
-            probe_->forward_entered    = true;
+            probe_->forward_entered = true;
         }
         probe_->cv.notify_all();
         GptModelOutputs outputs;
@@ -2607,9 +2623,7 @@ static void checkProcessOverlapsMropeSnapshotButJoinsBeforeSampler() {
     // A real previous-worker task is held on NormalExecutor's AsyncRunner.
     // Snapshot decode may reach model forward before release; it still must
     // join at the pre-sampler boundary, where host sampler metadata is read.
-    ScopedEnvVar    device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ScopedEnvVar    stream_async_env("RTP_LLM_STREAM_ASYNC", "1");
-    ScopedEnvVar    drop_broad_sync_env("RTP_LLM_DROP_BROAD_SYNC", "1");
     ResourceContext resource_context;
     ModelConfig     model_config;
     model_config.max_seq_len                           = 128;
@@ -2729,9 +2743,7 @@ static void checkProcessJoinsBeforeFallbackGatherWithoutMropeAnchor() {
     // The no-anchor case cannot derive a safe snapshot position. It must not
     // enter model forward while the previous worker is blocked; after release
     // it follows ordinary host gather and reaches the controlled sampler stop.
-    ScopedEnvVar    device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ScopedEnvVar    stream_async_env("RTP_LLM_STREAM_ASYNC", "1");
-    ScopedEnvVar    drop_broad_sync_env("RTP_LLM_DROP_BROAD_SYNC", "1");
     ResourceContext resource_context;
     ModelConfig     model_config;
     model_config.max_seq_len                           = 128;
@@ -2855,7 +2867,7 @@ TEST_P(OutputDispatchTest, testSoftmaxProbs) {
         make_shared<NormalGenerateStream>(query1, model_config, runtime_config, resource_context, nullptr);
     BatchKVCacheResource addr1;
     addr1.resetBatchSize(1);
-    addr1.initGroups(cache_config.topologyPtr());
+    addr1.initGroups(cache_config);
     addr1.setBatchBlocks(0, "default", {1});
     stream1->setKVCache(addr1);
 
@@ -3638,7 +3650,7 @@ TEST_P(OutputDispatchTest, testLoss) {
         make_shared<NormalGenerateStream>(query1, model_config, runtime_config, resource_context, nullptr);
     BatchKVCacheResource addr1;
     addr1.resetBatchSize(1);
-    addr1.initGroups(cache_config.topologyPtr());
+    addr1.initGroups(cache_config);
     addr1.setBatchBlocks(0, "default", {1});
     stream1->setKVCache(addr1);
 
@@ -3652,7 +3664,7 @@ TEST_P(OutputDispatchTest, testLoss) {
         make_shared<NormalGenerateStream>(query3, model_config, runtime_config, resource_context, nullptr);
     BatchKVCacheResource addr3;
     addr3.resetBatchSize(1);
-    addr3.initGroups(cache_config.topologyPtr());
+    addr3.initGroups(cache_config);
     addr3.setBatchBlocks(0, "default", {9});
     stream3->setKVCache(addr3);
 
@@ -3664,7 +3676,7 @@ TEST_P(OutputDispatchTest, testLoss) {
         make_shared<NormalGenerateStream>(query4, model_config, runtime_config, resource_context, nullptr);
     BatchKVCacheResource addr4;
     addr4.resetBatchSize(1);
-    addr4.initGroups(cache_config.topologyPtr());
+    addr4.initGroups(cache_config);
     addr4.setBatchBlocks(0, "default", {11, 12});
     stream4->setKVCache(addr4);
 
@@ -3741,7 +3753,7 @@ TEST_P(OutputDispatchTest, testCustomOutputDispatch) {
         }
         BatchKVCacheResource addr;
         addr.resetBatchSize(stream->currentBatchSize());
-        addr.initGroups(cache_config.topologyPtr());
+        addr.initGroups(cache_config);
         for (int i = 0; i < stream->currentBatchSize(); ++i) {
             addr.setBatchBlocks(i, "default", {1, 2});
         }
@@ -3980,6 +3992,222 @@ TEST_F(NormalBatchStreamProcessorTest, testPartiallyReusedMultimodalFeatureIsNor
     EXPECT_TRUE(torch::equal(stream2->multimodalFeatures()[1], feature));
 }
 
+TEST_F(NormalBatchStreamProcessorTest, testMultimodalGatherUsesTheGrantedWindowForEverySequence) {
+    ModelConfig model_config;
+    model_config.max_seq_len                   = 2048;
+    model_config.vocab_size                    = 2048;
+    model_config.num_layers                    = 2;
+    model_config.mm_model_config.is_multimodal = true;
+    CacheConfig cache_config;
+    initFullCacheConfig(cache_config, model_config.num_layers);
+    NormalBatchStreamProcessor processor(
+        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config, false);
+
+    auto                        first        = torch::arange(12, torch::kFloat32).reshape({6, 2});
+    auto                        second       = torch::arange(6, torch::kFloat32).reshape({3, 2}) + 100;
+    auto                        first_stack  = torch::arange(24, torch::kFloat32).reshape({2, 6, 2});
+    auto                        second_stack = torch::arange(12, torch::kFloat32).reshape({2, 3, 2}) + 100;
+    const vector<int>           mask{1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1};
+    const vector<int>           feature_locations{1, 10};
+    const vector<torch::Tensor> features{first, second};
+    const vector<torch::Tensor> stacks{first_stack, second_stack};
+
+    // Exercise both image edges, a future image exactly at the window end,
+    // a partially reused image, and a text-only tail. Fanout repeats each
+    // window in the model batch without repeating future image rows.
+    for (const auto& window : vector<pair<int, int>>{{0, 4}, {2, 4}, {6, 4}, {6, 6}, {10, 4}, {14, 2}}) {
+        const auto [start, length] = window;
+        SCOPED_TRACE("start=" + std::to_string(start));
+        auto query             = make_shared<GenerateInput>();
+        query->input_ids       = hostIntBuffer({1, -1, -1, -1, -1, -1, -1, 1, 1, 1, -1, -1, -1, 1, 1, 1});
+        query->generate_config = make_shared<GenerateConfig>();
+        query->generate_config->num_return_sequences = 3;
+        query->mm_locs                               = hostIntBuffer(feature_locations);
+        query->text_tokens_mask                      = hostIntBuffer(mask);
+        query->multimodal_features                   = features;
+        query->mm_extra_input = vector<torch::Tensor>{first_stack.flatten(), second_stack.flatten()};
+        auto stream =
+            make_shared<NormalGenerateStream>(query, model_config, RuntimeConfig{}, ResourceContext{}, nullptr);
+        stream->generate_status_->status = StreamState::RUNNING;
+        stream->setReuseLength(start);
+        stream->setChunkSize(length);
+
+        // Fail before gathering on the old code: it would copy the remaining
+        // prompt mask past the current chunk's allocated host buffer.
+        ASSERT_EQ(stream->textTokensMask().size(), length);
+        StreamGroups groups(std::list<GenerateStreamPtr>{stream});
+        TensorHolder holder;
+        auto         result = processor.gatherModelInput(groups, holder);
+        ASSERT_TRUE(result.ok());
+        const auto& input = result.value();
+        ASSERT_EQ(input.combo_tokens.numel(), 3 * length);
+        EXPECT_EQ(toVec<int>(input.input_lengths), (vector<int>{length, length, length}));
+        vector<int> expected_mask;
+        for (int row = 0; row < 3; ++row) {
+            expected_mask.insert(expected_mask.end(), mask.begin() + start, mask.begin() + start + length);
+        }
+        EXPECT_EQ(toVec<int>(input.text_tokens_mask), expected_mask);
+
+        vector<int> expected_locations;
+        vector<int64_t> expected_spans;
+        size_t      feature_index = 0;
+        for (int row = 0; row < 3; ++row) {
+            for (size_t i = 0; i < features.size(); ++i) {
+                const int begin = std::max(start, feature_locations[i]);
+                const int end = std::min(start + length, feature_locations[i] + static_cast<int>(features[i].size(0)));
+                if (begin >= end) {
+                    continue;
+                }
+                const int offset = begin - feature_locations[i];
+                expected_locations.push_back(row * length + begin - start);
+                expected_spans.insert(expected_spans.end(), {row, begin, end});
+                ASSERT_TRUE(input.multimodal_features.has_value());
+                ASSERT_LT(feature_index, input.multimodal_features->size());
+                EXPECT_TRUE(torch::equal(input.multimodal_features->at(feature_index).cpu(),
+                                         features[i].slice(0, offset, offset + end - begin)));
+                ASSERT_TRUE(input.mm_extra_input.has_value());
+                EXPECT_TRUE(torch::equal(input.mm_extra_input->at(feature_index).cpu(),
+                                         stacks[i].slice(1, offset, offset + end - begin).contiguous().flatten()));
+                EXPECT_LE(expected_locations.back() + end - begin, (row + 1) * length);
+                ++feature_index;
+            }
+        }
+        EXPECT_EQ(toVec<int>(input.mm_features_locs), expected_locations);
+        EXPECT_EQ(toVec<int64_t>(input.mm_features_spans), expected_spans);
+        EXPECT_EQ(input.multimodal_features.has_value() ? input.multimodal_features->size() : 0, feature_index);
+        EXPECT_TRUE(torch::equal(stream->multimodalFeatures()[0], first));
+        EXPECT_TRUE(torch::equal(stream->multimodalFeatures()[1], second));
+    }
+}
+
+TEST_F(NormalBatchStreamProcessorTest, testMultimodalChunksConsumeEachImageRowOnceAndKeepPromptPositions) {
+    // One image spans three chunks; the next image starts exactly at a chunk boundary.
+    const vector<int32_t> tokens{1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 2, -1, -1, 3, 4};
+    const vector<int>     mask{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1};
+    for (const auto style : {PositionIdsStyle::DEFAULT, PositionIdsStyle::MMWITHTAG, PositionIdsStyle::MROPE}) {
+        for (const auto role : {RoleType::PREFILL, RoleType::PDFUSION}) {
+            for (const int initial_reuse : {0, 4}) {
+                SCOPED_TRACE(testing::Message()
+                             << "style=" << style << " role=" << static_cast<int>(role) << " reuse=" << initial_reuse);
+                ModelConfig model;
+                model.max_seq_len                           = 2048;
+                model.vocab_size                            = 2048;
+                model.num_layers                            = 1;
+                model.has_positional_encoding               = true;
+                model.mm_model_config.is_multimodal         = true;
+                model.mm_model_config.mm_position_ids_style = style;
+                model.attn_config.rope_config.index_factor  = style == PositionIdsStyle::MROPE ? 3 : 1;
+                CacheConfig cache;
+                initFullCacheConfig(cache, 1);
+                NormalBatchStreamProcessor processor(model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache, false);
+                auto                       first        = torch::arange(20, torch::kFloat32).reshape({10, 2});
+                auto                       second       = torch::arange(4, torch::kFloat32).reshape({2, 2}) + 100;
+                auto                       first_stack  = torch::arange(40, torch::kFloat32).reshape({2, 10, 2});
+                auto                       second_stack = torch::arange(8, torch::kFloat32).reshape({2, 2, 2}) + 100;
+                auto                       query        = make_shared<GenerateInput>();
+                query->input_ids                        = hostIntBuffer(tokens);
+                query->generate_config                  = make_shared<GenerateConfig>();
+                query->generate_config->is_streaming    = true;
+                query->generate_config->max_new_tokens  = 2;
+                query->mm_locs                          = hostIntBuffer({1, 12});
+                query->text_tokens_mask                 = hostIntBuffer(mask);
+                query->multimodal_features              = vector<torch::Tensor>{first, second};
+                query->mm_extra_input = vector<torch::Tensor>{first_stack.flatten(), second_stack.flatten()};
+                vector<int> expected_positions;
+                int         position_width  = 1;
+                int         decode_position = 16;
+                if (style == PositionIdsStyle::DEFAULT) {
+                    expected_positions = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+                } else if (style == PositionIdsStyle::MMWITHTAG) {
+                    query->mm_position_ids =
+                        vector<torch::Tensor>{hostIntBuffer({0, 1, 1, 1, 1, 1, 1, 1, 1, 2}), hostIntBuffer({0, 0})};
+                    expected_positions = {0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 4, 5, 5, 6, 7};
+                    decode_position    = 8;
+                } else {
+                    position_width  = 3;
+                    decode_position = 11;
+                    query->mm_position_ids =
+                        vector<torch::Tensor>{hostIntBuffer({0, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0, 4,
+                                                             0, 1, 0, 0, 1, 1, 0, 1, 2, 0, 1, 3, 0, 1, 4})
+                                                  .reshape({10, 3}),
+                                              hostIntBuffer({0, 0, 0, 0, 0, 1}).reshape({2, 3})};
+                    expected_positions = {0, 0, 0, 1, 1, 1, 1, 1, 2, 1, 1, 3, 1, 1, 4, 1, 1, 5, 1, 2, 1, 1,  2,  2,
+                                          1, 2, 3, 1, 2, 4, 1, 2, 5, 6, 6, 6, 7, 7, 7, 7, 7, 8, 9, 9, 9, 10, 10, 10};
+                }
+                RuntimeConfig runtime;
+                runtime.fifo_scheduler_config.prefill_chunk_size = 4;
+                ResourceContext resource;
+                resource.role_type = role;
+                auto stream        = make_shared<NormalGenerateStream>(query, model, runtime, resource, nullptr);
+                ASSERT_FALSE(stream->hasError()) << stream->stopReason();
+                ASSERT_TRUE(stream->chunkedPrefillEnabled());
+                stream->setReuseLength(initial_reuse);
+                stream->setInitialReuseLength(initial_reuse);
+                stream->generate_status_->status = StreamState::RUNNING;
+                vector<torch::Tensor> consumed_first;
+                for (int start = initial_reuse; start < 16; start += 4) {
+                    ASSERT_TRUE(stream->isContextStream());
+                    EXPECT_EQ(stream->prefixLength(), start);
+                    EXPECT_EQ(stream->contextLength(), 4);
+                    StreamGroups groups({stream});
+                    TensorHolder holder;
+                    auto         gathered = processor.gatherModelInput(groups, holder);
+                    ASSERT_TRUE(gathered.ok()) << gathered.status().ToString();
+                    const auto& input = gathered.value();
+                    EXPECT_EQ(toVec<int>(input.combo_tokens),
+                              (vector<int>(tokens.begin() + start, tokens.begin() + start + 4)));
+                    EXPECT_EQ(toVec<int>(input.text_tokens_mask),
+                              (vector<int>(mask.begin() + start, mask.begin() + start + 4)));
+                    EXPECT_EQ(toVec<int>(input.combo_position_ids),
+                              (vector<int>(expected_positions.begin() + start * position_width,
+                                           expected_positions.begin() + (start + 4) * position_width)));
+                    EXPECT_EQ(toVec<int>(input.prefix_lengths), (vector<int>{start}));
+                    ASSERT_TRUE(input.multimodal_features.has_value());
+                    ASSERT_EQ(input.multimodal_features->size(), 1);
+                    ASSERT_TRUE(input.mm_extra_input.has_value());
+                    ASSERT_EQ(input.mm_extra_input->size(), 1);
+                    if (start < 12) {
+                        const int local_start = start == 0 ? 0 : start - 1;
+                        const int local_end   = start == 0 ? 3 : (start == 4 ? 7 : 10);
+                        auto      part        = input.multimodal_features->at(0).cpu();
+                        consumed_first.push_back(part);
+                        EXPECT_TRUE(torch::equal(part, first.slice(0, local_start, local_end)));
+                        EXPECT_TRUE(torch::equal(input.mm_extra_input->at(0).cpu(),
+                                                 first_stack.slice(1, local_start, local_end).contiguous().flatten()));
+                        EXPECT_EQ(toVec<int>(input.mm_features_locs), (vector<int>{start == 0 ? 1 : 0}));
+                        EXPECT_EQ(toVec<int64_t>(input.mm_features_spans),
+                                  (vector<int64_t>{0, start == 0 ? 1 : start, start == 8 ? 11 : start + 4}));
+                    } else {
+                        EXPECT_TRUE(torch::equal(input.multimodal_features->at(0).cpu(), second));
+                        EXPECT_TRUE(torch::equal(input.mm_extra_input->at(0).cpu(), second_stack.flatten()));
+                        EXPECT_EQ(toVec<int>(input.mm_features_locs), (vector<int>{0}));
+                        EXPECT_EQ(toVec<int64_t>(input.mm_features_spans), (vector<int64_t>{0, 12, 14}));
+                    }
+                    MergedOutput output;
+                    output.sampler_output.token_ids = hostIntBuffer({42}).reshape({1, 1});
+                    output.sampler_output.success   = torch::tensor({true}, torch::kBool);
+                    ASSERT_TRUE(processor.dispatch(groups, output).ok());
+                    EXPECT_EQ(stream->hasOutput(), start == 12);
+                    EXPECT_EQ(stream->seqLength(), start == 12 ? 17 : 16);
+                    EXPECT_TRUE(torch::equal(stream->multimodalFeatures()[0], first));
+                    EXPECT_TRUE(torch::equal(stream->multimodalFeatures()[1], second));
+                }
+                EXPECT_TRUE(torch::equal(torch::cat(consumed_first), first.slice(0, initial_reuse == 0 ? 0 : 3)));
+                EXPECT_EQ(stream->initialReuseLength(), initial_reuse);
+                ASSERT_FALSE(stream->isContextStream());
+                auto output = stream->nextOutput(100);
+                ASSERT_TRUE(output.ok());
+                EXPECT_EQ(output.value().generate_outputs[0].output_ids.item<int32_t>(), 42);
+                TensorHolder holder;
+                auto         decode = processor.gatherModelInput(StreamGroups({stream}), holder);
+                ASSERT_TRUE(decode.ok());
+                EXPECT_EQ(toVec<int>(decode->combo_tokens), (vector<int>{42}));
+                EXPECT_EQ(toVec<int>(decode->combo_position_ids), vector<int>(position_width, decode_position));
+            }
+        }
+    }
+}
+
 TEST_F(NormalBatchStreamProcessorTest, testMisalignedMultimodalExtraInputIsRejected) {
     ResourceContext resource_context;
     ModelConfig     model_config;
@@ -4065,7 +4293,7 @@ TEST_F(ChunkedPrefillBatchStreamProcessorTest, testAllAttentionChunkInputsPreser
             cache_config.layer_num          = 1;
             cache_config.seq_size_per_block = 128;
             cache_config.fromGroupedSpecs({attention.spec}, {{0}}, {attention.type}, {attention.tag});
-            auto group                       = cache_config.groups().front();
+            auto group                       = cache_config.groups().front().get();
             group.block_num                  = 256;
             group.policy.shared_chunk_state  = attention.shared;
             group.policy.enable_prefix_reuse = !attention.shared;
@@ -4198,7 +4426,6 @@ TEST_F(ChunkedPrefillBatchStreamProcessorTest, testChunkedPrefillSamplerInputSki
 }
 
 TEST_F(ChunkedPrefillBatchStreamProcessorTest, testMiddleChunkDoesNotAdvanceNormalDeviceState) {
-    autil::EnvGuard device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     auto stream = makeRunningStream({1, 2, 3, 4, 5, 6, 7, 8});
     stream->setChunkSize(4);
     setKvCacheBlocks(stream, {1});
@@ -4206,8 +4433,8 @@ TEST_F(ChunkedPrefillBatchStreamProcessorTest, testMiddleChunkDoesNotAdvanceNorm
     EngineInitParams params;
     params.model_config_                         = model_config_;
     params.model_config_.has_positional_encoding = false;
-    params.py_model                             = py::none();
-    NormalExecutor executor(params, nullptr, true);
+    params.py_model                              = py::none();
+    NormalExecutor             executor(params, nullptr, true);
     NormalBatchStreamProcessor processor(
         params.model_config_, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config_, false);
     MergedOutput outputs;
@@ -4240,9 +4467,9 @@ TEST_F(ChunkedPrefillBatchStreamProcessorTest, testMiddleChunkDoesNotAdvanceNorm
 }
 
 TEST_F(ChunkedPrefillBatchStreamProcessorTest, testMiddleChunkPreservesNormalDeviceStateAndSamplerRowOrder) {
-    auto middle_stream = makeMiddleChunkStream({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18});
-    auto plain_stream  = makeRunningStream({1, 2, 3});
-    const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    auto       middle_stream = makeMiddleChunkStream({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18});
+    auto       plain_stream  = makeRunningStream({1, 2, 3});
+    const auto cuda_i32      = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
     middle_stream->setNormalAsyncDeviceState(GenerateStream::NormalAsyncDeviceState{
         .last_sample_token_gpu = torch::full({1}, 41, cuda_i32),
         .next_seq_len_gpu      = torch::full({1}, 10, cuda_i32),
@@ -4254,7 +4481,7 @@ TEST_F(ChunkedPrefillBatchStreamProcessorTest, testMiddleChunkPreservesNormalDev
     params.model_config_ = model_config_;
     params.py_model      = py::none();
     NormalExecutor executor(params, nullptr, true);
-    SamplerOutput outputs;
+    SamplerOutput  outputs;
     outputs.token_ids = torch::tensor({42, 43}, torch::kInt32).reshape({2, 1}).cuda();
     executor.publishNormalDeviceState(StreamGroups({middle_stream, plain_stream}), outputs);
 

@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Literal, Optional, Union
 from pydantic import (
     BaseModel,
     Field,
+    StrictFloat,
     StrictInt,
     StrictStr,
     field_validator,
@@ -244,6 +245,7 @@ def get_tool_choice_function_name(tool_choice: Optional[ToolChoice]) -> Optional
 
 class ThinkingConfig(BaseModel):
     type: Literal["enabled", "disabled"]
+    effort: Optional[Union[StrictInt, StrictStr]] = None
 
 
 class ChatCompletionRequest(BaseModel):
@@ -253,7 +255,7 @@ class ChatCompletionRequest(BaseModel):
     tools: Optional[List[GPTToolDefinition]] = None
     tool_choice: Optional[ToolChoice] = None
     parallel_tool_calls: Optional[bool] = None
-    reasoning_effort: Optional[Union[StrictInt, StrictStr]] = None
+    reasoning_effort: Optional[Union[StrictInt, StrictFloat, StrictStr]] = None
     thinking: Optional[ThinkingConfig] = None
     temperature: Optional[float] = 0.7
     top_p: Optional[float] = 1.0

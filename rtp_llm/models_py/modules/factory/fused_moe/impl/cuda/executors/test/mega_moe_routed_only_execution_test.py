@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import os
+import queue
 import tempfile
+import traceback
 import unittest
 from datetime import timedelta
 
@@ -26,6 +30,9 @@ from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer imp
 from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer import (
     resolve_moe_max_tokens_per_rank,
     synchronized_moe_chunk_plan,
+)
+from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.mega_gate import (
+    prepare_capture_stream_barrier,
 )
 from rtp_llm.utils.model_weight import W
 
@@ -51,6 +58,70 @@ def _assert_outputs_do_not_alias(expected: torch.Tensor, actual: torch.Tensor) -
     assert not expected.is_set_to(actual)
     if expected.numel() and actual.numel():
         assert expected.data_ptr() != actual.data_ptr()
+
+
+def _assert_graph_has_no_memops(graph: torch.cuda.CUDAGraph) -> None:
+    cudart = ctypes.CDLL("libcudart.so")
+    cudart.cudaGraphGetNodes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    cudart.cudaGraphNodeGetType.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    raw, count = ctypes.c_void_p(graph.raw_cuda_graph()), ctypes.c_size_t(0)
+    assert cudart.cudaGraphGetNodes(raw, None, ctypes.byref(count)) == 0
+    nodes = (ctypes.c_void_p * count.value)()
+    assert cudart.cudaGraphGetNodes(raw, nodes, ctypes.byref(count)) == 0
+    node_types = []
+    for node in nodes:
+        ntype = ctypes.c_int(-1)
+        assert cudart.cudaGraphNodeGetType(node, ctypes.byref(ntype)) == 0
+        node_types.append(ntype.value)
+    # cudaGraphNodeTypeMemcpy=1, cudaGraphNodeTypeMemset=2
+    assert (
+        1 not in node_types and 2 not in node_types
+    ), f"unexpected memops: {node_types}"
+
+
+def _verify_cuda_graph(mega, reference, device: torch.device, seed_base: int) -> None:
+    torch.manual_seed(seed_base)
+    graph_x = torch.randn(2, _DIM, dtype=torch.bfloat16, device=device)
+    graph_ids = torch.arange(2, dtype=torch.long, device=device)
+    with torch.inference_mode():
+        reference(graph_x, input_ids=graph_ids, expert_load=None)
+        _sync_ranks_for_mega(device)
+        mega(graph_x, input_ids=graph_ids, expert_load=None)
+    torch.cuda.synchronize(device)
+    capture_stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(capture_stream):
+        prepare_capture_stream_barrier(device)
+    _sync_ranks_for_mega(device)
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.inference_mode(), torch.cuda.graph(graph, stream=capture_stream):
+        graph_actual = mega(graph_x, input_ids=graph_ids, expert_load=None)
+    _assert_graph_has_no_memops(graph)
+    torch.manual_seed(seed_base + 100)
+    graph_x.copy_(torch.randn_like(graph_x))
+    graph_ids.copy_(torch.arange(1, -1, -1, dtype=torch.long, device=device))
+    with torch.inference_mode():
+        graph_expected = reference(
+            graph_x, input_ids=graph_ids, expert_load=None
+        ).clone()
+        graph_actual.fill_(float("nan"))
+    assert torch.isnan(graph_actual).all()
+    _sync_ranks_for_mega(device)
+    graph.replay()
+    torch.cuda.synchronize(device)
+    dist.barrier()
+    assert torch.isfinite(graph_actual).all()
+    _assert_outputs_do_not_alias(graph_expected, graph_actual)
+    graph_error = (graph_actual.float() - graph_expected.float()).abs()
+    graph_baseline = graph_expected.float().abs().mean().item() + 1e-6
+    assert graph_error.mean().item() / graph_baseline < 0.05
+    graph.reset()
 
 
 def _ue8m0_ones(*shape: int, device: torch.device) -> torch.Tensor:
@@ -179,6 +250,151 @@ def _make_moe(
     )
 
 
+def _run_worker_body(
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    tokens_per_rank: tuple[int, int],
+    run_graph: bool,
+    include_shared: bool = False,
+    hash_routing: bool = False,
+    num_layers: int = 1,
+    cp_request_lengths: tuple[int, ...] = (),
+) -> None:
+    capacity = _MAX_TOKENS
+    if cp_request_lengths:
+        capacity = resolve_moe_max_tokens_per_rank(
+            max(cp_request_lengths),
+            sum(cp_request_lengths),
+            world_size,
+            8,
+            max_context_batch_size=len(cp_request_lengths),
+            chunking_enabled=False,
+        )
+        assert capacity == tokens_per_rank[rank] > 4096
+    torch.manual_seed(20260901)
+    global_weights = _make_global_weights(
+        device,
+        include_shared=include_shared,
+        hash_routing=hash_routing,
+    )
+    local_start = rank * (_EXPERTS // world_size)
+    local_end = local_start + (_EXPERTS // world_size)
+    mega_weights = {
+        W.moe_gate: global_weights[W.moe_gate],
+        W.moe_gate_bias: global_weights[W.moe_gate_bias],
+    }
+    if hash_routing:
+        mega_weights[W.moe_gate_tid2eid] = global_weights[W.moe_gate_tid2eid]
+    for key in (
+        W.moe_w1,
+        W.moe_s1,
+        W.moe_w2,
+        W.moe_s2,
+    ):
+        mega_weights[key] = global_weights[key][local_start:local_end].clone()
+    if include_shared:
+        for key in (
+            W.ffn_w13,
+            W.ffn_s13,
+            W.ffn_w2,
+            W.ffn_s2,
+        ):
+            mega_weights[key] = global_weights[key].clone()
+
+    # Routed-only uses the production default. The shared-expert variant
+    # explicitly selects ordinary MegaMoE to exercise the production
+    # fallback used when MegaMoE-SE is unavailable.
+    def clone_weights(weights: dict) -> dict:
+        return {key: value.clone() for key, value in weights.items()}
+
+    mega_layers = [
+        _make_moe(
+            clone_weights(mega_weights),
+            ep_size=world_size,
+            ep_rank=rank,
+            strategy="mega_moe" if include_shared else None,
+            n_shared_experts=int(include_shared),
+            hash_routing=hash_routing,
+            layer_id=7 + layer,
+            max_tokens_per_rank=capacity,
+            chunking_enabled=not cp_request_lengths,
+        )
+        for layer in range(num_layers)
+    ]
+    reference_layers = [
+        _make_moe(
+            clone_weights(global_weights),
+            ep_size=1,
+            ep_rank=0,
+            strategy="local_loop",
+            n_shared_experts=int(include_shared),
+            hash_routing=hash_routing,
+            layer_id=7 + layer,
+            max_tokens_per_rank=capacity,
+            chunking_enabled=not cp_request_lengths,
+        )
+        for layer in range(num_layers)
+    ]
+    mega = mega_layers[0]
+    reference = reference_layers[0]
+    assert isinstance(mega.fused_moe.fused_experts, MegaMoeExecutor)
+    assert isinstance(reference.fused_moe.fused_experts, LocalLoopExecutor)
+    if include_shared:
+        assert not mega.fused_moe.includes_shared_expert
+        assert mega._moe.shared_experts is not None
+        assert mega._moe._shared_executor is not None
+    else:
+        assert not mega.fused_moe.includes_shared_expert
+        assert mega._moe.shared_experts is None
+        assert mega._moe._shared_executor is None
+
+    tokens = tokens_per_rank[rank]
+    torch.manual_seed(20261000 + rank)
+    x = torch.randn(tokens, _DIM, dtype=torch.bfloat16, device=device)
+    input_ids = torch.arange(tokens, dtype=torch.long, device=device)
+    with synchronized_moe_chunk_plan(mega_layers, tokens, device):
+        with torch.inference_mode():
+            actual = x
+            expected = x
+            for reference_layer, mega_layer in zip(reference_layers, mega_layers):
+                # Compare each discontinuous top-k layer from exactly the
+                # same input. The MegaMoE output still feeds the next
+                # layer, so this remains a real multi-layer stack while
+                # avoiding meaningless error amplification when tiny FP4
+                # differences select a different next-layer expert.
+                layer_input = actual
+                expected = reference_layer(
+                    layer_input, input_ids=input_ids, expert_load=None
+                ).clone()
+                _sync_ranks_for_mega(device)
+                actual = mega_layer(
+                    layer_input, input_ids=input_ids, expert_load=None
+                ).clone()
+    torch.cuda.synchronize(device)
+    dist.barrier()
+
+    _assert_outputs_do_not_alias(expected, actual)
+    assert actual.shape == x.shape
+    assert torch.isfinite(actual).all()
+    if tokens:
+        error = (actual.float() - expected.float()).abs()
+        baseline = expected.float().abs().mean().item() + 1e-6
+        relative_error = error.mean().item() / baseline
+        assert relative_error < 0.05, (
+            f"rank={rank} MegaMoE relative error {relative_error:.6f} "
+            "exceeds the local-loop baseline"
+        )
+
+    # Capture and replay the routed-only production path at a fixed
+    # decode shape. This catches allocations or host-side decisions that
+    # would make the n_shared_experts=0 branch graph-unsafe.
+    if not run_graph:
+        return
+    assert num_layers == 1, "CUDA Graph coverage uses one production layer"
+    _verify_cuda_graph(mega, reference, device, 20261100 + rank)
+
+
 def _worker(
     rank: int,
     world_size: int,
@@ -202,170 +418,135 @@ def _worker(
         timeout=timedelta(seconds=120),
     )
     try:
-        capacity = _MAX_TOKENS
-        if cp_request_lengths:
-            capacity = resolve_moe_max_tokens_per_rank(
-                max(cp_request_lengths),
-                sum(cp_request_lengths),
-                world_size,
-                8,
-                max_context_batch_size=len(cp_request_lengths),
-                chunking_enabled=False,
-            )
-            assert capacity == tokens_per_rank[rank] > 4096
-        torch.manual_seed(20260901)
-        global_weights = _make_global_weights(
+        _run_worker_body(
+            rank,
+            world_size,
             device,
+            tokens_per_rank,
+            run_graph,
             include_shared=include_shared,
             hash_routing=hash_routing,
+            num_layers=num_layers,
+            cp_request_lengths=cp_request_lengths,
         )
-        local_start = rank * (_EXPERTS // world_size)
-        local_end = local_start + (_EXPERTS // world_size)
-        mega_weights = {
-            W.moe_gate: global_weights[W.moe_gate],
-            W.moe_gate_bias: global_weights[W.moe_gate_bias],
-        }
-        if hash_routing:
-            mega_weights[W.moe_gate_tid2eid] = global_weights[W.moe_gate_tid2eid]
-        for key in (
-            W.moe_w1,
-            W.moe_s1,
-            W.moe_w2,
-            W.moe_s2,
-        ):
-            mega_weights[key] = global_weights[key][local_start:local_end].clone()
-        if include_shared:
-            for key in (
-                W.ffn_w13,
-                W.ffn_s13,
-                W.ffn_w2,
-                W.ffn_s2,
-            ):
-                mega_weights[key] = global_weights[key].clone()
-
-        # Routed-only uses the production default. The shared-expert variant
-        # explicitly selects ordinary MegaMoE to exercise the production
-        # fallback used when MegaMoE-SE is unavailable.
-        def clone_weights(weights: dict) -> dict:
-            return {key: value.clone() for key, value in weights.items()}
-
-        mega_layers = [
-            _make_moe(
-                clone_weights(mega_weights),
-                ep_size=world_size,
-                ep_rank=rank,
-                strategy="mega_moe" if include_shared else None,
-                n_shared_experts=int(include_shared),
-                hash_routing=hash_routing,
-                layer_id=7 + layer,
-                max_tokens_per_rank=capacity,
-                chunking_enabled=not cp_request_lengths,
-            )
-            for layer in range(num_layers)
-        ]
-        reference_layers = [
-            _make_moe(
-                clone_weights(global_weights),
-                ep_size=1,
-                ep_rank=0,
-                strategy="local_loop",
-                n_shared_experts=int(include_shared),
-                hash_routing=hash_routing,
-                layer_id=7 + layer,
-                max_tokens_per_rank=capacity,
-                chunking_enabled=not cp_request_lengths,
-            )
-            for layer in range(num_layers)
-        ]
-        mega = mega_layers[0]
-        reference = reference_layers[0]
-        assert isinstance(mega.fused_moe.fused_experts, MegaMoeExecutor)
-        assert isinstance(reference.fused_moe.fused_experts, LocalLoopExecutor)
-        if include_shared:
-            assert not mega.fused_moe.includes_shared_expert
-            assert mega._moe.shared_experts is not None
-            assert mega._moe._shared_executor is not None
-        else:
-            assert not mega.fused_moe.includes_shared_expert
-            assert mega._moe.shared_experts is None
-            assert mega._moe._shared_executor is None
-
-        tokens = tokens_per_rank[rank]
-        torch.manual_seed(20261000 + rank)
-        x = torch.randn(tokens, _DIM, dtype=torch.bfloat16, device=device)
-        input_ids = torch.arange(tokens, dtype=torch.long, device=device)
-        with synchronized_moe_chunk_plan(mega_layers, tokens, device):
-            with torch.inference_mode():
-                actual = x
-                expected = x
-                for reference_layer, mega_layer in zip(reference_layers, mega_layers):
-                    # Compare each discontinuous top-k layer from exactly the
-                    # same input. The MegaMoE output still feeds the next
-                    # layer, so this remains a real multi-layer stack while
-                    # avoiding meaningless error amplification when tiny FP4
-                    # differences select a different next-layer expert.
-                    layer_input = actual
-                    expected = reference_layer(
-                        layer_input, input_ids=input_ids, expert_load=None
-                    ).clone()
-                    _sync_ranks_for_mega(device)
-                    actual = mega_layer(
-                        layer_input, input_ids=input_ids, expert_load=None
-                    ).clone()
-        torch.cuda.synchronize(device)
-        dist.barrier()
-
-        _assert_outputs_do_not_alias(expected, actual)
-        assert actual.shape == x.shape
-        assert torch.isfinite(actual).all()
-        if tokens:
-            error = (actual.float() - expected.float()).abs()
-            baseline = expected.float().abs().mean().item() + 1e-6
-            relative_error = error.mean().item() / baseline
-            assert relative_error < 0.05, (
-                f"rank={rank} MegaMoE relative error {relative_error:.6f} "
-                "exceeds the local-loop baseline"
-            )
-
-        # Capture and replay the routed-only production path at a fixed
-        # decode shape. This catches allocations or host-side decisions that
-        # would make the n_shared_experts=0 branch graph-unsafe.
-        if not run_graph:
-            return
-        assert num_layers == 1, "CUDA Graph coverage uses one production layer"
-        torch.manual_seed(20261100 + rank)
-        graph_x = torch.randn(2, _DIM, dtype=torch.bfloat16, device=device)
-        graph_ids = torch.arange(2, dtype=torch.long, device=device)
-        with torch.inference_mode():
-            reference(graph_x, input_ids=graph_ids, expert_load=None)
-            _sync_ranks_for_mega(device)
-            mega(graph_x, input_ids=graph_ids, expert_load=None)
-        torch.cuda.synchronize(device)
-        _sync_ranks_for_mega(device)
-        graph = torch.cuda.CUDAGraph()
-        with torch.inference_mode(), torch.cuda.graph(graph):
-            graph_actual = mega(graph_x, input_ids=graph_ids, expert_load=None)
-        torch.manual_seed(20261200 + rank)
-        graph_x.copy_(torch.randn_like(graph_x))
-        graph_ids.copy_(torch.arange(1, -1, -1, dtype=torch.long, device=device))
-        with torch.inference_mode():
-            graph_expected = reference(
-                graph_x, input_ids=graph_ids, expert_load=None
-            ).clone()
-            graph_actual.fill_(float("nan"))
-        assert torch.isnan(graph_actual).all()
-        _sync_ranks_for_mega(device)
-        graph.replay()
-        torch.cuda.synchronize(device)
-        dist.barrier()
-        assert torch.isfinite(graph_actual).all()
-        _assert_outputs_do_not_alias(graph_expected, graph_actual)
-        graph_error = (graph_actual.float() - graph_expected.float()).abs()
-        graph_baseline = graph_expected.float().abs().mean().item() + 1e-6
-        assert graph_error.mean().item() / graph_baseline < 0.05
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
+
+
+def _run_se_worker_body(
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    tokens_per_rank: tuple[int, int],
+    run_graph: bool,
+    cp_request_lengths: tuple[int, ...] = (),
+) -> None:
+    capacity = _MAX_TOKENS
+    if cp_request_lengths:
+        capacity = resolve_moe_max_tokens_per_rank(
+            max(cp_request_lengths),
+            sum(cp_request_lengths),
+            world_size,
+            8,
+            max_context_batch_size=len(cp_request_lengths),
+            chunking_enabled=False,
+        )
+        assert capacity == tokens_per_rank[rank] > 4096
+    torch.manual_seed(20263001)
+    n_shared_experts = 2
+    global_weights = _make_global_weights(
+        device, include_shared=True, n_shared_experts=n_shared_experts
+    )
+    local_start = rank * (_EXPERTS // world_size)
+    local_end = local_start + (_EXPERTS // world_size)
+    mega_se_weights = {
+        W.moe_gate: global_weights[W.moe_gate],
+        W.moe_gate_bias: global_weights[W.moe_gate_bias],
+        W.ffn_w13: global_weights[W.ffn_w13].clone(),
+        W.ffn_s13: global_weights[W.ffn_s13].clone(),
+        W.ffn_w2: global_weights[W.ffn_w2].clone(),
+        W.ffn_s2: global_weights[W.ffn_s2].clone(),
+    }
+    for key in (
+        W.moe_w1,
+        W.moe_s1,
+        W.moe_w2,
+        W.moe_s2,
+    ):
+        mega_se_weights[key] = global_weights[key][local_start:local_end].clone()
+
+    # The production default must consume the shared weights in the
+    # fused MegaMoESE strategy. The independent EP=1 reference executes
+    # the same shared expert through the standalone path.
+    mega_se = _make_moe(
+        mega_se_weights,
+        ep_size=world_size,
+        ep_rank=rank,
+        strategy=None,
+        n_shared_experts=n_shared_experts,
+        max_tokens_per_rank=capacity,
+        chunking_enabled=not cp_request_lengths,
+    )
+    reference = _make_moe(
+        dict(global_weights),
+        ep_size=1,
+        ep_rank=0,
+        strategy="local_loop",
+        n_shared_experts=n_shared_experts,
+        max_tokens_per_rank=capacity,
+        chunking_enabled=not cp_request_lengths,
+    )
+    # DeepGEMM 2.8 removed the fused shared_recipe API: when the wheel
+    # still provides it, auto selects MegaMoE-SE; otherwise the strategy
+    # degrades to ordinary MegaMoE plus the standalone shared expert
+    # (same weights and quantization), which the numerical comparison
+    # below covers either way.
+    from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.mega_moe_se import (
+        _mega_moe_se_available,
+    )
+
+    if _mega_moe_se_available():
+        assert isinstance(mega_se.fused_moe.fused_experts, MegaMoeSEExecutor)
+        assert mega_se.fused_moe.includes_shared_expert
+        assert mega_se._moe.shared_experts is None
+        assert mega_se._moe._shared_executor is None
+    else:
+        assert isinstance(mega_se.fused_moe.fused_experts, MegaMoeExecutor)
+        assert not mega_se.fused_moe.includes_shared_expert
+        assert mega_se._moe.shared_experts is not None
+        assert mega_se._moe._shared_executor is not None
+    assert isinstance(reference.fused_moe.fused_experts, LocalLoopExecutor)
+    assert reference.shared_experts is not None
+    assert reference._moe._shared_executor is not None
+
+    tokens = tokens_per_rank[rank]
+    torch.manual_seed(20263100 + rank)
+    x = torch.randn(tokens, _DIM, dtype=torch.bfloat16, device=device)
+    input_ids = torch.arange(tokens, dtype=torch.long, device=device)
+    with torch.inference_mode():
+        expected = reference(x, input_ids=input_ids, expert_load=None).clone()
+    _sync_ranks_for_mega(device)
+    with torch.inference_mode():
+        actual = mega_se(x, input_ids=input_ids, expert_load=None)
+    torch.cuda.synchronize(device)
+    dist.barrier()
+
+    _assert_outputs_do_not_alias(expected, actual)
+    assert actual.shape == x.shape
+    assert torch.isfinite(actual).all()
+    if tokens:
+        error = (actual.float() - expected.float()).abs()
+        baseline = expected.float().abs().mean().item() + 1e-6
+        relative_error = error.mean().item() / baseline
+        assert relative_error < 0.05, (
+            f"rank={rank} MegaMoESE relative error {relative_error:.6f} "
+            "exceeds the standalone baseline"
+        )
+
+    if not run_graph:
+        return
+    _verify_cuda_graph(mega_se, reference, device, 20263200 + rank)
 
 
 def _se_worker(
@@ -388,146 +569,69 @@ def _se_worker(
         timeout=timedelta(seconds=120),
     )
     try:
-        capacity = _MAX_TOKENS
-        if cp_request_lengths:
-            capacity = resolve_moe_max_tokens_per_rank(
-                max(cp_request_lengths),
-                sum(cp_request_lengths),
-                world_size,
-                8,
-                max_context_batch_size=len(cp_request_lengths),
-                chunking_enabled=False,
-            )
-            assert capacity == tokens_per_rank[rank] > 4096
-        torch.manual_seed(20263001)
-        n_shared_experts = 2
-        global_weights = _make_global_weights(
-            device, include_shared=True, n_shared_experts=n_shared_experts
+        _run_se_worker_body(
+            rank,
+            world_size,
+            device,
+            tokens_per_rank,
+            run_graph,
+            cp_request_lengths=cp_request_lengths,
         )
-        local_start = rank * (_EXPERTS // world_size)
-        local_end = local_start + (_EXPERTS // world_size)
-        mega_se_weights = {
-            W.moe_gate: global_weights[W.moe_gate],
-            W.moe_gate_bias: global_weights[W.moe_gate_bias],
-            W.ffn_w13: global_weights[W.ffn_w13].clone(),
-            W.ffn_s13: global_weights[W.ffn_s13].clone(),
-            W.ffn_w2: global_weights[W.ffn_w2].clone(),
-            W.ffn_s2: global_weights[W.ffn_s2].clone(),
-        }
-        for key in (
-            W.moe_w1,
-            W.moe_s1,
-            W.moe_w2,
-            W.moe_s2,
-        ):
-            mega_se_weights[key] = global_weights[key][local_start:local_end].clone()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
-        # The production default must consume the shared weights in the
-        # fused MegaMoESE strategy. The independent EP=1 reference executes
-        # the same shared expert through the standalone path.
-        mega_se = _make_moe(
-            mega_se_weights,
-            ep_size=world_size,
-            ep_rank=rank,
-            strategy=None,
-            n_shared_experts=n_shared_experts,
-            max_tokens_per_rank=capacity,
-            chunking_enabled=not cp_request_lengths,
-        )
-        reference = _make_moe(
-            dict(global_weights),
-            ep_size=1,
-            ep_rank=0,
-            strategy="local_loop",
-            n_shared_experts=n_shared_experts,
-            max_tokens_per_rank=capacity,
-            chunking_enabled=not cp_request_lengths,
-        )
-        # DeepGEMM 2.8 removed the fused shared_recipe API: when the wheel
-        # still provides it, auto selects MegaMoE-SE; otherwise the strategy
-        # degrades to ordinary MegaMoE plus the standalone shared expert
-        # (same weights and quantization), which the numerical comparison
-        # below covers either way.
-        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.mega_moe_se import (
-            _mega_moe_se_available,
-        )
 
-        if _mega_moe_se_available():
-            assert isinstance(mega_se.fused_moe.fused_experts, MegaMoeSEExecutor)
-            assert mega_se.fused_moe.includes_shared_expert
-            assert mega_se._moe.shared_experts is None
-            assert mega_se._moe._shared_executor is None
-        else:
-            assert isinstance(mega_se.fused_moe.fused_experts, MegaMoeExecutor)
-            assert not mega_se.fused_moe.includes_shared_expert
-            assert mega_se._moe.shared_experts is not None
-            assert mega_se._moe._shared_executor is not None
-        assert isinstance(reference.fused_moe.fused_experts, LocalLoopExecutor)
-        assert reference.shared_experts is not None
-        assert reference._moe._shared_executor is not None
-
-        tokens = tokens_per_rank[rank]
-        torch.manual_seed(20263100 + rank)
-        x = torch.randn(tokens, _DIM, dtype=torch.bfloat16, device=device)
-        input_ids = torch.arange(tokens, dtype=torch.long, device=device)
-        with torch.inference_mode():
-            expected = reference(x, input_ids=input_ids, expert_load=None).clone()
-        _sync_ranks_for_mega(device)
-        with torch.inference_mode():
-            actual = mega_se(x, input_ids=input_ids, expert_load=None)
-        torch.cuda.synchronize(device)
-        dist.barrier()
-
-        _assert_outputs_do_not_alias(expected, actual)
-        assert actual.shape == x.shape
-        assert torch.isfinite(actual).all()
-        if tokens:
-            error = (actual.float() - expected.float()).abs()
-            baseline = expected.float().abs().mean().item() + 1e-6
-            relative_error = error.mean().item() / baseline
-            assert relative_error < 0.05, (
-                f"rank={rank} MegaMoESE relative error {relative_error:.6f} "
-                "exceeds the standalone baseline"
-            )
-
-        if not run_graph:
-            return
-        torch.manual_seed(20263200 + rank)
-        graph_x = torch.randn(2, _DIM, dtype=torch.bfloat16, device=device)
-        graph_ids = torch.arange(2, dtype=torch.long, device=device)
-        with torch.inference_mode():
-            reference(graph_x, input_ids=graph_ids, expert_load=None)
-            _sync_ranks_for_mega(device)
-            mega_se(graph_x, input_ids=graph_ids, expert_load=None)
-        torch.cuda.synchronize(device)
-        _sync_ranks_for_mega(device)
-        graph = torch.cuda.CUDAGraph()
-        with torch.inference_mode(), torch.cuda.graph(graph):
-            graph_actual = mega_se(graph_x, input_ids=graph_ids, expert_load=None)
-        torch.manual_seed(20263300 + rank)
-        graph_x.copy_(torch.randn_like(graph_x))
-        graph_ids.copy_(torch.arange(1, -1, -1, dtype=torch.long, device=device))
-        with torch.inference_mode():
-            graph_expected = reference(
-                graph_x, input_ids=graph_ids, expert_load=None
-            ).clone()
-            graph_actual.fill_(float("nan"))
-        assert torch.isnan(graph_actual).all()
-        _sync_ranks_for_mega(device)
-        graph.replay()
-        torch.cuda.synchronize(device)
-        dist.barrier()
-        assert torch.isfinite(graph_actual).all()
-        _assert_outputs_do_not_alias(graph_expected, graph_actual)
-        graph_error = (graph_actual.float() - graph_expected.float()).abs()
-        graph_baseline = graph_expected.float().abs().mean().item() + 1e-6
-        assert graph_error.mean().item() / graph_baseline < 0.05
+def _persistent_mega_worker(
+    rank: int,
+    world_size: int,
+    rendezvous_path: str,
+    task_queue,
+    result_queue,
+) -> None:
+    os.environ["MODEL_WARM_UP"] = "0"
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        backend="nccl",
+        init_method=f"file://{rendezvous_path}",
+        rank=rank,
+        world_size=world_size,
+        device_id=device,
+        timeout=timedelta(seconds=120),
+    )
+    try:
+        while True:
+            task = task_queue.get()
+            if task is None:
+                break
+            kind, args = task
+            try:
+                if kind == "worker":
+                    _run_worker_body(rank, world_size, device, *args)
+                elif kind == "se_worker":
+                    _run_se_worker_body(rank, world_size, device, *args)
+                else:
+                    raise ValueError(f"Unknown task kind: {kind}")
+            except BaseException:
+                result_queue.put(("err", traceback.format_exc()))
+                break
+            else:
+                torch.cuda.synchronize(device)
+                gc.collect()
+                torch.cuda.empty_cache()
+                result_queue.put(("ok", None))
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
 
 
 class RoutedOnlyMegaMoEExecutionTest(unittest.TestCase):
+    _pool_procs: list = []
+    _pool_task_queues: list = []
+    _pool_result_queues: list = []
+    _pool_tmpdir = None
+
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
@@ -538,16 +642,97 @@ class RoutedOnlyMegaMoEExecutionTest(unittest.TestCase):
                 f"{_WORLD_SIZE} GPUs are required by this dedicated target"
             )
 
-    def _spawn(self, worker, *args) -> None:
-        test_tmpdir = os.environ.get("TEST_TMPDIR")
-        with tempfile.TemporaryDirectory(dir=test_tmpdir) as tmpdir:
-            rendezvous_path = os.path.join(tmpdir, "torch_dist_rendezvous")
-            mp.spawn(
-                worker,
-                args=(_WORLD_SIZE, rendezvous_path, *args),
-                nprocs=_WORLD_SIZE,
-                join=True,
+    @classmethod
+    def _ensure_pool(cls) -> None:
+        if cls._pool_procs:
+            return
+        ctx = mp.get_context("spawn")
+        cls._pool_tmpdir = tempfile.TemporaryDirectory(
+            dir=os.environ.get("TEST_TMPDIR")
+        )
+        rendezvous_path = os.path.join(cls._pool_tmpdir.name, "torch_dist_rendezvous")
+        cls._pool_task_queues = [ctx.Queue() for _ in range(_WORLD_SIZE)]
+        cls._pool_result_queues = [ctx.Queue() for _ in range(_WORLD_SIZE)]
+        cls._pool_procs = []
+        for rank in range(_WORLD_SIZE):
+            proc = ctx.Process(
+                target=_persistent_mega_worker,
+                args=(
+                    rank,
+                    _WORLD_SIZE,
+                    rendezvous_path,
+                    cls._pool_task_queues[rank],
+                    cls._pool_result_queues[rank],
+                ),
             )
+            proc.start()
+            cls._pool_procs.append(proc)
+
+    @classmethod
+    def _teardown_pool(cls, terminate: bool = False) -> None:
+        if not terminate:
+            for q in cls._pool_task_queues:
+                try:
+                    q.put(None)
+                except Exception:
+                    pass
+        for proc in cls._pool_procs:
+            if terminate and proc.is_alive():
+                proc.terminate()
+            proc.join(timeout=30)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=10)
+        for q in cls._pool_task_queues + cls._pool_result_queues:
+            try:
+                q.close()
+                q.join_thread()
+            except Exception:
+                pass
+        cls._pool_procs = []
+        cls._pool_task_queues = []
+        cls._pool_result_queues = []
+        if cls._pool_tmpdir is not None:
+            cls._pool_tmpdir.cleanup()
+            cls._pool_tmpdir = None
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._teardown_pool()
+        super().tearDownClass()
+
+    def _spawn(self, worker, *args) -> None:
+        if worker is _worker:
+            kind = "worker"
+        elif worker is _se_worker:
+            kind = "se_worker"
+        else:
+            raise ValueError(f"Unsupported worker function: {worker}")
+        self._ensure_pool()
+        for q in self._pool_task_queues:
+            q.put((kind, args))
+        errors = []
+        for rank, (proc, rq) in enumerate(
+            zip(self._pool_procs, self._pool_result_queues)
+        ):
+            result = None
+            for _ in range(60):
+                try:
+                    result = rq.get(timeout=5)
+                    break
+                except queue.Empty:
+                    if not proc.is_alive():
+                        errors.append(
+                            f"rank {rank} exited unexpectedly (code={proc.exitcode})"
+                        )
+                        break
+            if result is None and not errors:
+                errors.append(f"rank {rank} timed out waiting for MegaMoE worker")
+            elif result is not None and result[0] != "ok":
+                errors.append(f"rank {rank} failed:\n{result[1]}")
+        if errors:
+            self._teardown_pool(terminate=True)
+            raise AssertionError("\n".join(errors))
 
     def test_two_rank_default_handles_empty_rank(self):
         self._spawn(_worker, (8, 0), False)

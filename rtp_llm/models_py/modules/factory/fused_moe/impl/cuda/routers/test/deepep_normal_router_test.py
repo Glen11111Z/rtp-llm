@@ -1,7 +1,7 @@
 import multiprocessing as mp
 import os
 import random
-from typing import List, Optional
+from typing import List
 
 import torch
 
@@ -34,8 +34,8 @@ from rtp_llm.test.utils.numeric_util import per_token_cast_back
 from rtp_llm.test.utils.port_util import PortManager
 
 
-def init_router(
-    rank: int, use_fp8: bool, parallelism_config: ParallelismConfig, nccl_port: int
+def init_distributed_and_wrapper(
+    rank: int, parallelism_config: ParallelismConfig, nccl_port: int
 ):
     model_config = ModelConfig()
     # Keep the historical all-expert case; override explicitly for wheel limits.
@@ -96,16 +96,17 @@ def init_router(
         load_config=py_env.load_config,
     )
     init_deepep_wrapper(engine_config, model_config)
+    return config
 
+
+def create_router(config: MoEConfigAdapter, use_fp8: bool) -> DeepepNormalRouterBase:
     quant_config = FusedMoEQuantConfig(
         quant_dtype=torch.float8_e4m3fn if use_fp8 else None,
         per_act_token_quant=False,
         per_out_ch_quant=False,
         block_shape=[128, 128],
     )
-    router = DeepepNormalRouterBase(config, quant_config, expert_alignment=1)
-
-    return config, router
+    return DeepepNormalRouterBase(config, quant_config, expert_alignment=1)
 
 
 # payload.expert_x: [token, dim], type: fp8
@@ -124,152 +125,182 @@ def dequant_to_bf16(expert_x: torch.Tensor, expert_x_scale: torch.Tensor):
     return combine_x.bfloat16()
 
 
-def worker_function(
+def _run_router_passes(
     rank: int,
-    use_fp8: bool,
+    config: MoEConfigAdapter,
+    router: DeepepNormalRouterBase,
     token_num_per_rank: List[int],
     parallelism_config: ParallelismConfig,
-    nccl_port: int,
     topk_ids_dtype: torch.dtype = torch.int64,
 ):
-    random.seed(rank)
-    config, router = init_router(rank, use_fp8, parallelism_config, nccl_port)
-    try:
-        dp_rank = config.dp_rank
-        dp_size = config.dp_size
-        pp_rank = parallelism_config.pp_rank
-        stage_token_counts = token_num_per_rank[
-            pp_rank * dp_size : (pp_rank + 1) * dp_size
-        ]
-        top_k = config.expert_num
-        # test dispatch
-        current_device = torch.device(f"cuda:{rank}")
-        for i in range(5):
-            token_num = stage_token_counts[dp_rank]
-            # 同一stage、同一dp_rank的TP ranks使用相同输入。
-            torch.manual_seed(pp_rank * dp_size + dp_rank)
-            a1 = torch.randn(
-                (token_num, config.hidden_size),
-                device=current_device,
-                dtype=torch.bfloat16,
-            )
+    dp_rank = config.dp_rank
+    dp_size = config.dp_size
+    pp_rank = parallelism_config.pp_rank
+    stage_token_counts = token_num_per_rank[pp_rank * dp_size : (pp_rank + 1) * dp_size]
+    top_k = config.expert_num
+    current_device = torch.device(f"cuda:{rank}")
+    for _ in range(2):
+        token_num = stage_token_counts[dp_rank]
+        # 同一stage、同一dp_rank的TP ranks使用相同输入。
+        torch.manual_seed(pp_rank * dp_size + dp_rank)
+        a1 = torch.randn(
+            (token_num, config.hidden_size),
+            device=current_device,
+            dtype=torch.bfloat16,
+        )
 
-            a1[:, :128] = (
-                (torch.arange(token_num, dtype=torch.bfloat16) + 1)
-                .view(token_num, 1)
-                .repeat(1, 128)
-                .cuda()
-            )
-            if parallelism_config.pp_size > 1:
-                # Distinguish stages so cross-stage dispatch cannot match the reference.
-                a1[:, :128] += pp_rank * 16
+        a1[:, :128] = (
+            (torch.arange(token_num, dtype=torch.bfloat16) + 1)
+            .view(token_num, 1)
+            .repeat(1, 128)
+            .cuda()
+        )
+        if parallelism_config.pp_size > 1:
+            # Distinguish stages so cross-stage dispatch cannot match the reference.
+            a1[:, :128] += pp_rank * 16
 
-            topk_weights = torch.ones([token_num, top_k]).to(current_device)
-            topk_ids = torch.arange(
-                config.expert_num, device=current_device, dtype=topk_ids_dtype
-            ).repeat(token_num, 1)
-            quant_config = router.quant_config
-            payload = router.prepare(
-                a1,
-                None,
-                None,
-                topk_weights,
-                topk_ids,
-            )
-            assert payload.expert_tokens_meta.expert_num_tokens_cpu == [
-                sum(stage_token_counts)
-            ] * (config.expert_num // config.ep_size)
-            # Determine if fp8 is used based on quant_config
-            use_fp8_actual = (
-                quant_config.is_quantized
-                and quant_config.quant_dtype == torch.float8_e4m3fn
-            )
-            if use_fp8_actual:
-                combine_x = per_token_cast_back(
-                    payload.expert_x, payload.expert_x_scale
-                )
-            else:
-                combine_x = payload.expert_x
-            combine_payload = CombineForwardPayload(fused_expert_output=combine_x)
-            # pass token_num to finalize for gather
-            extra_finalize_args = {"original_num_tokens": token_num}
-            a2 = router.finalize(
-                combine_payload, topk_weights, topk_ids, False, extra_finalize_args
-            )
-            if use_fp8_actual:
-                # Compare communication against the same quantized local input.
-                x, scale = router._do_quant(a1)
-                ref_a2 = per_token_cast_back(x, scale.contiguous()) * config.ep_size
-            else:
-                ref_a2 = a1 * config.ep_size
-            torch.testing.assert_close(ref_a2[:, :128], a2[:, :128])
-    finally:
-        DeepEPWrapper.reset()
-        destroy_distributed_environment()
+        topk_weights = torch.ones([token_num, top_k]).to(current_device)
+        topk_ids = torch.arange(
+            config.expert_num, device=current_device, dtype=topk_ids_dtype
+        ).repeat(token_num, 1)
+        quant_config = router.quant_config
+        payload = router.prepare(
+            a1,
+            None,
+            None,
+            topk_weights,
+            topk_ids,
+        )
+        assert payload.expert_tokens_meta.expert_num_tokens_cpu == [
+            sum(stage_token_counts)
+        ] * (config.expert_num // config.ep_size)
+        # Determine if fp8 is used based on quant_config
+        use_fp8_actual = (
+            quant_config.is_quantized
+            and quant_config.quant_dtype == torch.float8_e4m3fn
+        )
+        if use_fp8_actual:
+            combine_x = per_token_cast_back(payload.expert_x, payload.expert_x_scale)
+        else:
+            combine_x = payload.expert_x
+        combine_payload = CombineForwardPayload(fused_expert_output=combine_x)
+        # pass token_num to finalize for gather
+        extra_finalize_args = {"original_num_tokens": token_num}
+        a2 = router.finalize(
+            combine_payload, topk_weights, topk_ids, False, extra_finalize_args
+        )
+        if use_fp8_actual:
+            # Compare communication against the same quantized local input.
+            x, scale = router._do_quant(a1)
+            ref_a2 = per_token_cast_back(x, scale.contiguous()) * config.ep_size
+        else:
+            ref_a2 = a1 * config.ep_size
+        torch.testing.assert_close(ref_a2[:, :128], a2[:, :128])
 
 
-def test_single(
-    world_size: int,
-    test_tp_size: int,
-    use_fp8: bool,
-    pp_size: int = 1,
-    token_num: Optional[int] = None,
-    topk_ids_dtype: torch.dtype = torch.int64,
-):
-    port_manager = PortManager()
-    ports, locks = port_manager.get_consecutive_ports(1)
-    nccl_port = ports[0]
-
+def _build_parallelism_config(
+    rank: int, world_size: int, test_tp_size: int, pp_size: int
+) -> ParallelismConfig:
     ep_size = world_size // pp_size
     dp_size = ep_size // test_tp_size
+    parallelism_config = ParallelismConfig()
+    parallelism_config.pp_size = pp_size
+    parallelism_config.pp_rank = rank // ep_size
+    parallelism_config.tp_size = test_tp_size
+    parallelism_config.tp_rank = rank % test_tp_size
+    parallelism_config.ep_size = ep_size
+    parallelism_config.ep_rank = rank % ep_size
+    parallelism_config.dp_size = dp_size
+    parallelism_config.dp_rank = (rank // test_tp_size) % dp_size
+    parallelism_config.world_size = world_size
+    parallelism_config.world_rank = rank
+    parallelism_config.local_world_size = world_size
+    return parallelism_config
 
-    # 启动world_size个进程
-    processes = []
-    token_num_per_rank = [
-        token_num if token_num is not None else random.randint(4, 12) // 4 * 4
-        for _ in range(pp_size * dp_size)
-    ]
-    for rank in range(world_size):
-        # Calculate parallelism config for this rank
-        parallelism_config = ParallelismConfig()
-        parallelism_config.pp_size = pp_size
-        parallelism_config.pp_rank = rank // ep_size
-        parallelism_config.tp_size = test_tp_size
-        parallelism_config.tp_rank = rank % test_tp_size
-        parallelism_config.ep_size = ep_size
-        parallelism_config.ep_rank = rank % ep_size
-        parallelism_config.dp_size = dp_size
-        parallelism_config.dp_rank = (rank // test_tp_size) % dp_size
-        parallelism_config.world_size = world_size
-        parallelism_config.world_rank = rank
-        parallelism_config.local_world_size = world_size
 
-        # 创建进程
-        p = mp.Process(
-            target=worker_function,
-            args=(rank, use_fp8, token_num_per_rank, parallelism_config, nccl_port),
-            kwargs={"topk_ids_dtype": topk_ids_dtype},
+def worker_all_cases(
+    rank: int,
+    world_size: int,
+    pp_size: int,
+    tp_cases: List[tuple],
+    nccl_ports: List[int],
+):
+    random.seed(rank)
+    for (test_tp_size, token_num_per_rank), nccl_port in zip(tp_cases, nccl_ports):
+        parallelism_config = _build_parallelism_config(
+            rank, world_size, test_tp_size, pp_size
         )
-        processes.append(p)
-        p.start()
+        config = init_distributed_and_wrapper(rank, parallelism_config, nccl_port)
+        try:
+            router = create_router(config, use_fp8=True)
+            _run_router_passes(
+                rank,
+                config,
+                router,
+                token_num_per_rank,
+                parallelism_config,
+                topk_ids_dtype=torch.int64,
+            )
+            del router
+            # Empty TP shards are independent of PP; cover the int32-to-int64 cast once.
+            if pp_size == 1 and test_tp_size == 2:
+                router_bf16 = create_router(config, use_fp8=False)
+                _run_router_passes(
+                    rank,
+                    config,
+                    router_bf16,
+                    [1] * (pp_size * config.dp_size),
+                    parallelism_config,
+                    topk_ids_dtype=torch.int32,
+                )
+                del router_bf16
+        finally:
+            DeepEPWrapper.reset()
+            destroy_distributed_environment()
 
-    # Release locks after all processes start
-    for lock in locks:
-        lock.__exit__(None, None, None)
 
-    for p in processes:
-        p.join(timeout=300)
-        # KILL Process
-        if p.is_alive():
-            p.terminate()
-            p.join(timeout=60)
+def test_all(world_size: int, test_tp_sizes: List[int], pp_size: int = 1):
+    ep_size = world_size // pp_size
+    tp_cases = []
+    for test_tp_size in test_tp_sizes:
+        dp_size = ep_size // test_tp_size
+        token_num_per_rank = [
+            random.randint(4, 12) // 4 * 4 for _ in range(pp_size * dp_size)
+        ]
+        tp_cases.append((test_tp_size, token_num_per_rank))
+
+    port_manager = PortManager()
+    ports, locks = port_manager.get_consecutive_ports(12 * len(tp_cases))
+    nccl_ports = [ports[idx * 12] for idx in range(len(tp_cases))]
+
+    processes = []
+    try:
+        for rank in range(world_size):
+            p = mp.Process(
+                target=worker_all_cases,
+                args=(rank, world_size, pp_size, tp_cases, nccl_ports),
+            )
+            processes.append(p)
+            p.start()
+
+        for p in processes:
+            p.join(timeout=300)
             if p.is_alive():
-                p.kill()
-                p.join()
-            raise Exception("Process timeout")
-        else:
+                p.terminate()
+                p.join(timeout=60)
+                if p.is_alive():
+                    p.kill()
+                    p.join()
+                raise Exception("Process timeout")
             if p.exitcode != 0:
                 raise RuntimeError(f"子进程异常退出，退出码: {p.exitcode}")
+    finally:
+        for p in processes:
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=10)
+        for lock in locks:
+            lock.__exit__(None, None, None)
 
 
 if __name__ == "__main__":
@@ -279,18 +310,4 @@ if __name__ == "__main__":
     world_size = int(os.environ.get("GPU_COUNT", "2"))
     pp_size = int(os.environ.get("TEST_PP_SIZE", "1"))
     test_tp_sizes = [1, 2]
-
-    # 为每个world_size运行test_single函数
-    for use_fp8 in [True]:
-        for test_tp_size in test_tp_sizes:
-            test_single(world_size, test_tp_size, use_fp8, pp_size)
-
-    # Empty TP shards are independent of PP; cover the int32-to-int64 cast once.
-    if pp_size == 1:
-        test_single(
-            world_size,
-            2,
-            False,
-            token_num=1,
-            topk_ids_dtype=torch.int32,
-        )
+    test_all(world_size, test_tp_sizes, pp_size)

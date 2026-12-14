@@ -119,13 +119,15 @@ class DelayedHCCudaGraphTest(unittest.TestCase):
             warmup.warmup_v41_hc_jit(root, max_m=maximum, device=device)
             warming = False
             # The old wrapper adds 0x1000; TF32 MMA discards the low 13 bits.
-            reference_fn = ((weights[0][0].view(torch.int32) + 0x1000) & -8192).view(
-                torch.float32
+            reference_fn = (
+                ((weights[0][0].view(torch.int32) + 0x1000) & -8192)
+                .view(torch.float32)
+                .to(device=device, dtype=torch.float64)
             )
             for tokens in sorted(set(reps) | {160, 192, maximum}):
                 with self.subTest(tokens=tokens):
-                    x = torch.randn(1, tokens, 4, 5120, dtype=torch.bfloat16)
-                    static = x.to(device)
+                    x = torch.randn(1, tokens, 4, 5120, dtype=torch.bfloat16).to(device)
+                    static = x.clone()
 
                     def run():
                         return ops.mhc_pre_norm_fn(
@@ -154,14 +156,14 @@ class DelayedHCCudaGraphTest(unittest.TestCase):
                                     captured, legacy, rtol=0, atol=0
                                 )
                             flat64 = changed.flatten(-2).double()
-                            oracle = (flat64 @ reference_fn.double().T) * torch.rsqrt(
+                            oracle = (flat64 @ reference_fn.T) * torch.rsqrt(
                                 flat64.square().mean(-1, keepdim=True) + 1e-6
                             )
                             # Long-K S1 itself fails the former scalar CPU check.
                             # Require split-K to preserve or improve BOTH error
                             # measures against the same independent FP64 oracle.
-                            error = captured.cpu().double() - oracle
-                            legacy_error = legacy.cpu().double() - oracle
+                            error = captured.double() - oracle
+                            legacy_error = legacy.double() - oracle
                             self.assertTrue(torch.isfinite(error).all().item())
                             self.assertTrue(torch.isfinite(legacy_error).all().item())
                             self.assertLessEqual(

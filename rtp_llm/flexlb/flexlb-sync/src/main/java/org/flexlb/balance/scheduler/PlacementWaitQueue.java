@@ -20,7 +20,7 @@ import java.util.function.Consumer;
  */
 final class PlacementWaitQueue {
     private final PlacementAvailability availability;
-    private final Comparator<GlobalQueueEntry> order;
+    
     private final Map<PlacementKey, Domain> domains = new HashMap<>();
     private final Map<GlobalQueueEntry, Domain> waiting = new IdentityHashMap<>();
     private final Map<GlobalQueueEntry, Domain> retrying = new IdentityHashMap<>();
@@ -28,17 +28,8 @@ final class PlacementWaitQueue {
 
     PlacementWaitQueue(boolean priorityOrdering, PlacementAvailability availability) {
         this.availability = Objects.requireNonNull(availability, "availability");
-        Comparator<GlobalQueueEntry> fifo = Comparator.comparingLong(entry -> entry.sequence);
-        order =
-                priorityOrdering
-                        ? Comparator.<GlobalQueueEntry>comparingInt(entry -> entry.priority)
-                                .reversed()
-                                .thenComparing(fifo)
-                        : fifo;
-        ready =
-                new TreeSet<>(
-                        (left, right) ->
-                                order.compare(left.entries.first(), right.entries.first()));
+        entryOrder = OrderedRequestQueue.entryOrder(priorityOrdering);
+        ready = new TreeSet<>(Comparator.comparing(domain -> domain.entries.first(), entryOrder));
     }
 
     boolean isWaiting(GlobalQueueEntry entry) {
@@ -83,14 +74,7 @@ final class PlacementWaitQueue {
 
     void resumeReady(int limit, Consumer<GlobalQueueEntry> resume) {
         for (int count = 0; count < limit && !ready.isEmpty(); count++) {
-            Domain domain = ready.pollFirst();
-            GlobalQueueEntry entry = domain.entries.pollFirst();
-            domain.active = true;
-            domain.available = false;
-            waiting.remove(entry);
-            retrying.put(entry, domain);
-            // Even completed entries need an owner-side cleanup opportunity.
-            resume.accept(entry);
+            resume.accept(resumeHead(ready.first()));
         }
     }
 
@@ -162,7 +146,7 @@ final class PlacementWaitQueue {
      */
     private final class Domain {
         private final PlacementKey key;
-        private final NavigableSet<GlobalQueueEntry> entries = new TreeSet<>(order);
+        private final NavigableSet<GlobalQueueEntry> entries = new TreeSet<>(entryOrder);
         private boolean available;
         private boolean active;
 
@@ -170,4 +154,16 @@ final class PlacementWaitQueue {
             this.key = key;
         }
     }
+
+private GlobalQueueEntry resumeHead(Domain domain) {
+        ready.remove(domain);
+        GlobalQueueEntry entry = domain.entries.pollFirst();
+        domain.active = true;
+        domain.available = false;
+        waiting.remove(entry);
+        retrying.put(entry, domain);
+        return entry;
+    }
+
+private final Comparator<GlobalQueueEntry> entryOrder;
 }

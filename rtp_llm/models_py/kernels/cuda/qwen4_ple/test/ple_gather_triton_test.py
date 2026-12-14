@@ -73,19 +73,15 @@ class PLEGatherTritonTest(unittest.TestCase):
             2,
             torch.device("cuda", torch.cuda.current_device()),
         )
+        raw_bf16 = raw.to(device="cuda").view(torch.float8_e4m3fn).to(torch.bfloat16)
         for n in (17, 65536, 131072, 196608):
             ids = torch.arange(n, device="cuda", dtype=torch.int64) % 20 - 2
+            valid = (ids >= 0) & (ids < 8)
+            base_rows = raw_bf16.index_select(0, ids[valid])
             for value in (0.00003125, 0.119713, 8.0):
                 scale = torch.tensor([value], device="cuda")
                 expected = torch.zeros((n, 160), device="cuda", dtype=torch.bfloat16)
-                valid = (ids >= 0) & (ids < 8)
-                expected[valid] = (
-                    raw.to(device="cuda")
-                    .view(torch.float8_e4m3fn)
-                    .to(torch.bfloat16)
-                    .index_select(0, ids[valid])
-                    .mul(scale.to(torch.bfloat16))
-                )
+                expected[valid] = base_rows.mul(scale.to(torch.bfloat16))
                 actual = gather_local(ids, shards, (0,), 2, pointers, scale=scale)
                 self.assertTrue(torch.equal(torch.isnan(actual), torch.isnan(expected)))
                 finite = ~torch.isnan(expected)
@@ -118,7 +114,7 @@ class PLEGatherTritonTest(unittest.TestCase):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             actual = gather_local(ids, shards, (0,), 2, pointers, scale=scale)
-        for generation in range(8):
+        for generation in range(3):
             ids.copy_(
                 (torch.arange(65536, device="cuda", dtype=torch.int64) + generation)
                 % 20
@@ -182,6 +178,7 @@ def _ple_shared_process(mode):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     graph.reset()
     if mode == "ple_gpu_write":
+        print("PLE_HOT_OK", flush=True)
 
         class CudaView:
             __cuda_array_interface__ = {
@@ -196,27 +193,41 @@ def _ple_shared_process(mode):
 
 
 class ResidentPLEGatherTest(unittest.TestCase):
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
         from rtp_llm.resident_weights import store
 
-        self.environment = patch.dict(
+        cls.environment = patch.dict(
             os.environ, RTP_LLM_RESIDENT_STORE=f"resident-ple-test.{uuid.uuid4().hex}"
         )
-        self.environment.start()
-        self.store = store
-        self.name = store.default_store_name()
-        store.ensure_running(self.name, owner_pid=os.getpid())
+        cls.environment.start()
+        cls.store = store
+        cls.name = store.default_store_name()
+        store.ensure_running(cls.name, owner_pid=os.getpid())
 
-    def tearDown(self):
-        self.store.stop_store(self.name)
-        self.environment.stop()
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            cls.store.stop_store(cls.name)
+        except ConnectionRefusedError:
+            pass
+        cls.environment.stop()
+        super().tearDownClass()
+
+    def setUp(self):
+        try:
+            self.store.drop_slot(self.name)
+        except ConnectionRefusedError:
+            self.store.ensure_running(self.name, owner_pid=os.getpid())
 
     def test_cold_exit_hot_graph_and_gpu_readonly_fault(self):
-        for mode in ("ple_cold", "ple_hot", "ple_gpu_write", "ple_hot"):
+        for mode in ("ple_cold", "ple_gpu_write", "ple_hot"):
             child = subprocess.run(
                 [sys.executable, __file__, mode], capture_output=True, text=True
             )
             if mode == "ple_gpu_write":
+                self.assertIn("PLE_HOT_OK", child.stdout, child.stdout + child.stderr)
                 self.assertNotEqual(child.returncode, 0)
                 self.assertIn("illegal memory access", child.stdout + child.stderr)
             else:

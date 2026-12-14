@@ -7,6 +7,10 @@ from typing import Any, Dict, List, Tuple
 from .common import CI_STATUS_URL, PIPELINE_ID, PROJECT_ID, GateError, log
 
 
+class BranchNotFoundError(GateError):
+    """The CI service confirmed that the internal branch does not exist."""
+
+
 def ci_service_request(payload, security, context, url=CI_STATUS_URL):
     # type: (Dict[str, Any], str, str, str) -> Any
     from .common import http_json
@@ -60,7 +64,11 @@ def get_branch_info(branch_name, repo, commit_id, security):
             raise GateError("::error::Branch info response is not a JSON object")
         if body.get("success") is not True:
             error_code = body.get("errorCode")
-            error_msg = "Branch not found" if error_code == "SYSTEM_NOT_FOUND_ERROR" else body.get("errorMsg", "unknown")
+            if error_code == "SYSTEM_NOT_FOUND_ERROR":
+                raise BranchNotFoundError(
+                    "Error: Internal branch %s not found" % branch_name
+                )
+            error_msg = body["errorMsg"] if "errorMsg" in body else "unknown"
             raise GateError("Error: Failed to query branch info - %s" % error_msg)
         info_raw = body.get("internal_branch_info")
         if info_raw and info_raw != "UNKNOWN":

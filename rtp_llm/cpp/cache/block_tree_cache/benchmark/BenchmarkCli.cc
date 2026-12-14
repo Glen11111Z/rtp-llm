@@ -19,8 +19,7 @@ void validateTransferOptions(const TransferOptions& options) {
         throw std::runtime_error("WorkLoop queue budget Q must be >= worker count");
     if (options.group_set.empty() || options.transfer_directions.empty())
         throw std::runtime_error("transfer group set and directions must not be empty");
-    if (options.transfer_operation_count == 0 || options.transfer_concurrency == 0 || options.min_measured_seconds == 0
-        || options.device_disk_staging_block_count == 0) {
+    if (options.transfer_operation_count == 0 || options.transfer_concurrency == 0 || options.min_measured_seconds == 0) {
         throw std::runtime_error("transfer count, concurrency and duration options must be positive");
     }
     if (options.disk_io_mode != "direct" && options.disk_io_mode != "buffered")

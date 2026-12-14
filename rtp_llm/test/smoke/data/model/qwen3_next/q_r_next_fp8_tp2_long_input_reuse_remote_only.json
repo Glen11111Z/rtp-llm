@@ -86,7 +86,8 @@
           "pd_sep": false,
           "softmax_probs": []
         }
-      }
+      },
+      "sleep_after": 0
     },
     {
       "query": {

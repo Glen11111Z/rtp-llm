@@ -58,6 +58,8 @@ public:
         py_model_inputs_.expert_token_counts                       = inputs.expert_token_counts;
         py_model_inputs_.combo_position_ids                        = inputs.combo_position_ids;
 
+        py_model_inputs_.attention_inputs.valid_token_mask       = inputs.attention_inputs.valid_token_mask;
+
         // for spec
         py_model_inputs_.input_hiddens                            = inputs.input_hiddens;
         py_model_inputs_.attention_inputs.cu_seqlens_device       = inputs.attention_inputs.cu_seqlens_device;
@@ -113,6 +115,8 @@ public:
     CaptureMemoryHold               mem_hold_;
     rtp_llm::CudaGraphPrepareReplay prepare_replay_;
     rtp_llm::CudaGraphPrepareReplay metadata_replay_;
+    bool                            requires_uniform_verify_lengths = false;
+    bool                            skip_host_prepare_cuda_graph_{false};
 };
 
 class CudaGraphStreamLife {

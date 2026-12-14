@@ -30,6 +30,30 @@ import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import static org.flexlb.constant.MetricConstant.PREFILL_QUEUE_FLOW_REQUESTS;
+
+import static org.flexlb.constant.MetricConstant.PREFILL_QUEUE_FLOW_COMPUTE_TOKENS;
+
+import static org.flexlb.constant.MetricConstant.PREFILL_QUEUED_COMPUTE_TOKENS_BY_STAGE;
+
+import static org.flexlb.constant.MetricConstant.PREFILL_QUEUED_COMPUTE_TOKENS;
+
+import static org.flexlb.constant.MetricConstant.PREFILL_LOCAL_QUEUE_REQUESTS;
+
+import java.util.List;
+
+import org.flexlb.metric.MicrometerFlexMonitor;
+
+import org.flexlb.config.WhitelistMetricsFilterConfig;
+
+import org.flexlb.balance.scheduler.PrefillQueueFlow;
+
+import io.micrometer.prometheus.PrometheusMeterRegistry;
+
+import io.micrometer.prometheus.PrometheusConfig;
+
 
 /**
  * Checks batching metric registration, priority tags and avoidance of duplicate accounting.
@@ -174,7 +198,11 @@ class BatchSchedulerReporterTest {
                         DECODE_INPUT_KV_RESERVED_TOKENS,
                         FlexMetricType.GAUGE,
                         FlexPriorityType.PRECISE);
-    }
+    verify(monitor).register(PREFILL_QUEUED_COMPUTE_TOKENS, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
+        verify(monitor).register(PREFILL_QUEUED_COMPUTE_TOKENS_BY_STAGE, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
+        verify(monitor).register(PREFILL_LOCAL_QUEUE_REQUESTS, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
+        verify(monitor).register(PREFILL_QUEUE_FLOW_REQUESTS, FlexMetricType.QPS, FlexPriorityType.PRECISE);
+        verify(monitor).register(PREFILL_QUEUE_FLOW_COMPUTE_TOKENS, FlexMetricType.QPS, FlexPriorityType.PRECISE); }
 
     @Test
     void should_report_inflight_max_age_with_role_and_engine_tags() {
@@ -248,5 +276,53 @@ class BatchSchedulerReporterTest {
                         "engineIp", "10.0.0.2",
                         "role", "DECODE");
         verify(monitor).report(DECODE_INPUT_KV_RESERVED_TOKENS, tags, 8_192.0);
+    }
+
+@Test
+    void prometheusExposesPerWorkerQueuedComputeAndUnknownValues() {
+        String series = "flexlb_app_flexlb_prefill_queued_compute_tokens";
+        var whitelist = new WhitelistMetricsFilterConfig(series);
+        var registry = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
+        try {
+            whitelist.init();
+            registry.config().meterFilter(whitelist.whitelistMetricsFilter());
+            var exporter = new BatchSchedulerReporter(new MicrometerFlexMonitor(registry));
+            exporter.init();
+            exporter.reportPrefillQueuedComputeTokens(RoleType.PREFILL, "p", 12);
+            exporter.reportPrefillQueuedComputeTokens(RoleType.PDFUSION, "f", Double.NaN);
+            exporter.reportPrefillQueuedComputeTokensByStage(RoleType.PREFILL, "p", 5, 0, Double.NaN);
+
+            String scrape = registry.scrape();
+            assertTrue(scrape.lines().anyMatch(line -> line.startsWith(series + "{")
+                    && line.contains("engineIp=\"p\"") && line.contains("role=\"PREFILL\"") && line.endsWith(" 12.0")));
+            assertTrue(scrape.lines().anyMatch(line -> line.startsWith(series + "{")
+                    && line.contains("engineIp=\"f\"") && line.contains("role=\"PDFUSION\"") && line.endsWith(" NaN")));
+            assertTrue(scrape.lines().anyMatch(line -> line.startsWith(series + "_by_stage{")
+                    && line.contains("engineIp=\"p\"") && line.contains("stage=\"MASTER_QUEUED\"")
+                    && line.endsWith(" 5.0")));
+            assertTrue(scrape.lines().anyMatch(line -> line.startsWith(series + "_by_stage{")
+                    && line.contains("stage=\"DISPATCHED_UNOBSERVED\"") && line.endsWith(" 0.0")));
+            assertTrue(scrape.lines().anyMatch(line -> line.startsWith(series + "_by_stage{")
+                    && line.contains("stage=\"WORKER_WAITING\"") && line.endsWith(" NaN")));
+        } finally {
+            registry.close();
+            MicrometerFlexMonitor.setAllowedMetrics(null);
+        }
+    }
+
+@Test
+    void reportsQueueFlowAsIncrementsTaggedByEndpointAndEvent() {
+        var flow = new PrefillQueueFlow.Snapshot(List.of(
+                new PrefillQueueFlow.Entry(PrefillQueueFlow.Event.ENQUEUE, 2, 80),
+                new PrefillQueueFlow.Entry(PrefillQueueFlow.Event.EXPIRED, 1, 30)));
+
+        reporter.reportPrefillQueueFlow(RoleType.PREFILL, "p", flow);
+
+        var enqueued = FlexMetricTags.ofEngine("p", "role", "PREFILL", "event", "ENQUEUE");
+        var expired = FlexMetricTags.ofEngine("p", "role", "PREFILL", "event", "EXPIRED");
+        verify(monitor).report(PREFILL_QUEUE_FLOW_REQUESTS, enqueued, 2.0);
+        verify(monitor).report(PREFILL_QUEUE_FLOW_COMPUTE_TOKENS, enqueued, 80.0);
+        verify(monitor).report(PREFILL_QUEUE_FLOW_REQUESTS, expired, 1.0);
+        verify(monitor).report(PREFILL_QUEUE_FLOW_COMPUTE_TOKENS, expired, 30.0);
     }
 }

@@ -352,10 +352,26 @@ torch::Tensor FusedRopeKVCacheDecodeOp::forward(const torch::Tensor& qkv,
 
     RTP_LLM_CHECK_WITH_INFO(params->sequence_lengths.is_cuda() || params->sequence_lengths.is_pinned(),
                             "sequence_lengths must be CUDA or pinned host memory");
-    const int* position_ids_ptr =
-        (params->position_ids.defined() && params->position_ids.numel() > 0)
-            ? static_cast<const int*>(params->position_ids.data_ptr())
-            : static_cast<const int*>(params->sequence_lengths.data_ptr());
+    RopeConfig effective_rope_config = attn_configs_.rope_config;
+    const bool has_position_ids      = params->position_ids.defined() && params->position_ids.numel() > 0;
+    const int* position_ids_ptr      = nullptr;
+    if (has_position_ids) {
+        RTP_LLM_CHECK_WITH_INFO(params->position_ids.is_cuda() || params->position_ids.is_pinned(),
+                                "position_ids must be CUDA or pinned host memory");
+        const int64_t required_pos_numel =
+            static_cast<int64_t>(batch_size) * std::max(1, effective_rope_config.index_factor);
+        RTP_LLM_CHECK_WITH_INFO(params->position_ids.numel() >= required_pos_numel,
+                                "position_ids numel %lld is smaller than required %lld (batch_size=%d, index_factor=%d)",
+                                static_cast<long long>(params->position_ids.numel()),
+                                static_cast<long long>(required_pos_numel),
+                                batch_size,
+                                effective_rope_config.index_factor);
+        position_ids_ptr = static_cast<const int*>(params->position_ids.data_ptr());
+    } else {
+        // sequence_lengths stores one scalar per request, so falling back to it requires stride 1.
+        effective_rope_config.index_factor = 1;
+        position_ids_ptr                   = static_cast<const int*>(params->sequence_lengths.data_ptr());
+    }
     StreamType stream = GET_CURRENT_STREAM();
     DISPATCH_CUDA_FUNCTION_DATA_TYPE(
         torchDTypeToDataType(qkv.dtype()),
@@ -374,7 +390,7 @@ torch::Tensor FusedRopeKVCacheDecodeOp::forward(const torch::Tensor& qkv,
         local_head_num,
         local_head_num_kv,
         size_per_head,
-        attn_configs_.rope_config,
+        effective_rope_config,
         attn_configs_.use_logn_attn,
         true,   // store_q,
         false,  // store_kv,

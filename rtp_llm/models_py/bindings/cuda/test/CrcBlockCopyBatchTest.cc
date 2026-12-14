@@ -1,4 +1,5 @@
 #include "rtp_llm/models_py/bindings/CrcBlockCopy.h"
+#include "rtp_llm/models_py/bindings/common/kernels/CopyTileKernel.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/CrcDumpWriter.h"
 
 #include <algorithm>
@@ -272,6 +273,180 @@ protected:
     std::filesystem::path       dump_root_;
     std::vector<CrcCopyFailure> failures_;
 };
+
+TEST_F(CrcBatchTest, CopyBackendAndChecksumAreIndependentInBothDirections) {
+    for (auto backend : {DeviceCopyBackend::Staged, DeviceCopyBackend::Copy3D}) {
+        for (bool checksum : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "backend=" << int(backend) << " checksum=" << checksum);
+            Block            block(769);
+            CrcCopyWorkspace copy(0, 1, block.bytes, 4, nullptr, backend, checksum);
+            const auto       usage = CrcCopyWorkspace::memoryUsage(1, block.bytes, 4, backend, checksum);
+            EXPECT_EQ(copy.deviceMemoryBytes(), usage.device_bytes);
+            EXPECT_EQ(copy.hostMemoryBytes(), usage.host_bytes);
+            if (backend == DeviceCopyBackend::Copy3D && !checksum) {
+                EXPECT_EQ(usage.device_bytes, 0u);
+                EXPECT_EQ(usage.host_bytes, 0u);
+            }
+            auto item = block.item();
+            // Chronologically ordered host rows come from permuted, pitched device tiles.
+            item.tiles          = {{block.device, 0, 192, block.device},
+                                   {block.device + 384, 192, 192, block.device},
+                                   {block.device + 192, 384, 192, block.device},
+                                   {block.device + 576, 576, 193, block.device}};
+            item.capacity_bytes = checksum ? block.encoded : block.bytes;
+            auto too_small      = item;
+            --too_small.capacity_bytes;
+            EXPECT_EQ(copy.trySubmit({too_small}, CrcCopyDirection::EVICT), CrcCopyState::INVALID_ARGS);
+            EXPECT_EQ(copy.trySubmit({too_small}, CrcCopyDirection::LOAD), CrcCopyState::INVALID_ARGS);
+            std::vector<uint8_t> expected;
+            for (const auto& tile : item.tiles) {
+                const auto off = static_cast<uint8_t*>(tile.device) - block.device;
+                expected.insert(
+                    expected.end(), block.expected.begin() + off, block.expected.begin() + off + tile.bytes);
+            }
+            std::vector<CrcCopyFailure> failures;
+            cudaCheck(cudaDeviceSynchronize());
+            ASSERT_EQ(copy.trySubmit({item}, CrcCopyDirection::EVICT), CrcCopyState::PENDING);
+            while (copy.poll() == CrcCopyState::PENDING)
+                std::this_thread::yield();
+            ASSERT_EQ(copy.finish(), CrcCopyState::OK);
+            EXPECT_TRUE(std::equal(expected.begin(), expected.end(), block.host));
+            if (checksum)
+                EXPECT_EQ(crc32c(expected.data(), expected.size()), block.footer());
+            else
+                EXPECT_TRUE(std::all_of(
+                    block.host + block.bytes, block.host + block.encoded, [](auto b) { return b == 0x6b; }));
+            cudaCheck(cudaMemset(block.device, 0, block.bytes));
+            cudaCheck(cudaDeviceSynchronize());
+            ASSERT_EQ(copy.load({item}, failures), CrcCopyState::OK);
+            EXPECT_EQ(block.readDevice(), block.expected);
+            block.host[13] ^= 1;
+            ASSERT_EQ(copy.load({item}, failures), checksum ? CrcCopyState::CRC_MISMATCH : CrcCopyState::OK);
+            if (checksum) {
+                ASSERT_EQ(failures.size(), 1u);
+                EXPECT_EQ(failures.front().expected, block.footer());
+                EXPECT_EQ(failures.front().actual, crc32c(block.host, block.bytes));
+            } else {
+                EXPECT_EQ(block.readDevice()[13], uint8_t(block.expected[13] ^ 1));
+            }
+        }
+    }
+}
+
+TEST(CrcBlockCopyLayoutTest, FourGiBRecordCapacityByBackendAndChecksum) {
+    if (!CrcCopyWorkspace::available())
+        GTEST_SKIP() << "requires CUDA13 backend";
+    constexpr size_t four_gib = size_t{1} << 32;
+    constexpr size_t tiles = 3, descriptors = tiles * sizeof(CopyTile);
+    for (auto backend : {DeviceCopyBackend::Staged, DeviceCopyBackend::Copy3D}) {
+        for (const size_t bytes : {four_gib - 1, four_gib, four_gib + 1}) {
+            SCOPED_TRACE(::testing::Message() << "backend=" << int(backend) << " bytes=" << bytes);
+            const auto plain  = CrcCopyWorkspace::memoryUsage(1, bytes, tiles, backend, false);
+            const bool staged = backend == DeviceCopyBackend::Staged;
+            EXPECT_EQ(plain.device_bytes, staged ? ((bytes + 15) & ~size_t{15}) + descriptors : 0u);
+            EXPECT_EQ(plain.host_bytes, staged ? descriptors : 0u);
+            if (bytes < four_gib) {
+                EXPECT_NO_THROW(CrcCopyWorkspace::memoryUsage(1, bytes, tiles, backend, true));
+            } else {
+                EXPECT_THROW(CrcCopyWorkspace::memoryUsage(1, bytes, tiles, backend, true), std::invalid_argument);
+            }
+        }
+    }
+    EXPECT_THROW(
+        CrcCopyWorkspace::memoryUsage(2, std::numeric_limits<size_t>::max() / 2, 1, DeviceCopyBackend::Staged, false),
+        std::overflow_error);
+}
+
+TEST_F(CrcBatchTest, StagedWithoutCrcAllocatesOnlyPayloadAndDescriptors) {
+    constexpr size_t items = 64, payload = 1025, tiles = items * 3;
+    const size_t     descriptors = tiles * sizeof(CopyTile);
+    // Cross both a tile and an item boundary; there is no CRC metadata prefix.
+    CrcCopyWorkspace copy(0, items, payload, tiles, nullptr, DeviceCopyBackend::Staged, false);
+    const auto       plan = CrcCopyWorkspace::memoryUsage(items, payload, tiles, DeviceCopyBackend::Staged, false);
+    EXPECT_EQ(plan.host_bytes, descriptors);
+    EXPECT_EQ(plan.device_bytes, items * 1040 + descriptors);
+    EXPECT_EQ(copy.hostMemoryBytes(), plan.host_bytes);
+    EXPECT_EQ(copy.deviceMemoryBytes(), plan.device_bytes);
+    auto blocks = makeGuardedBlocks(items, {payload, 31, 63});
+    auto batch  = itemsFor(blocks, items);
+    for (auto& item : batch)
+        item.capacity_bytes = item.payload_bytes;
+    ASSERT_EQ(copy.evict(batch, failures_), CrcCopyState::OK);
+    for (auto& block : blocks) {
+        ASSERT_TRUE(std::equal(block->expected.begin(), block->expected.end(), block->host));
+        ASSERT_TRUE(std::all_of(block->host + block->bytes, block->host + block->encoded, [](uint8_t v) {
+            return v == GuardedBlock::kHostGuard;
+        }));
+        block->resetDevice(false);
+    }
+    ASSERT_EQ(copy.load(batch, failures_), CrcCopyState::OK);
+    for (const auto& block : blocks)
+        block->expectDevice(true);
+}
+
+TEST_F(CrcBatchTest, Copy3DCrcBudgetExcludesPayload) {
+    constexpr size_t batch = 64, mib = size_t{1} << 20;
+    const auto       usage = [&](size_t payload) {
+        return CrcCopyWorkspace::memoryUsage(batch, payload, batch, DeviceCopyBackend::Copy3D, true);
+    };
+    // Same number of CRC shift levels. Increasing payload capacity cannot grow staging.
+    EXPECT_EQ(usage(mib).device_bytes, usage(2 * mib - 1).device_bytes);
+    EXPECT_LT(usage(mib).device_bytes, mib);
+    CrcCopyWorkspace copy(0, batch, mib, batch, nullptr, DeviceCopyBackend::Copy3D, true);
+    EXPECT_EQ(copy.deviceMemoryBytes(), usage(mib).device_bytes);
+}
+
+TEST_F(CrcBatchTest, Copy3DCompactTailsRoundTripAllPaddingLengthsAndDumpFailedFooter) {
+    std::vector<size_t> lengths;
+    for (size_t bytes = 64; bytes < 80; ++bytes)
+        lengths.push_back(bytes);
+    auto             blocks = makeGuardedBlocks(lengths.size(), lengths);
+    auto             items  = itemsFor(blocks, blocks.size());
+    CrcCopyWorkspace copy(
+        0, blocks.size(), lengths.back(), blocks.size() * 3, makeDumpWriter(), DeviceCopyBackend::Copy3D, true);
+    ASSERT_EQ(copy.evict(items, failures_), CrcCopyState::OK);
+    for (auto& block : blocks) {
+        block->expectRecord(true);
+        block->resetDevice(false);
+        block->writeCpuRecord();  // Nonzero padding must be preserved and excluded from CRC.
+    }
+    ASSERT_EQ(copy.load(items, failures_), CrcCopyState::OK);
+    for (const auto& block : blocks) {
+        block->expectRecord(false);
+        block->expectDevice(true);
+    }
+
+    // Nonzero slot, maximum 19-byte tail; the other fifteen records must still pass.
+    auto& bad = *blocks[13];
+    ASSERT_EQ(bad.encoded - bad.bytes, 19u);
+    bad.host[bad.encoded - 1] ^= 0x80;
+    ASSERT_EQ(copy.load(items, failures_), CrcCopyState::CRC_MISMATCH);
+    ASSERT_EQ(failures_.size(), 1u);
+    EXPECT_EQ(failures_[0].item_index, 13u);
+    const auto paths = dumps();
+    ASSERT_EQ(paths.size(), 1u);
+    EXPECT_EQ(readDump(paths[0] / "gpu_staging.bin"), bad.expected);
+    EXPECT_EQ(readDump(paths[0] / "gpu_staging_footer.bin"),
+              std::vector<uint8_t>(bad.host + bad.encoded - 4, bad.host + bad.encoded));
+}
+
+TEST_F(CrcBatchTest, Copy3DCompactTailsEvictToPageableHost) {
+    Block                a(76, 1), b(77, 2);
+    auto                 items = std::vector<CrcCopyItem>{a.item(), b.item()};
+    std::vector<uint8_t> first(a.encoded, 0x71), second(b.encoded, 0x71);
+    items[0].host = first.data();
+    items[1].host = second.data();
+    CrcCopyWorkspace copy(0, 2, b.bytes, 2, nullptr, DeviceCopyBackend::Copy3D, true);
+    ASSERT_EQ(copy.evict(items, failures_), CrcCopyState::OK);
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& block = i == 0 ? a : b;
+        const auto& host  = i == 0 ? first : second;
+        EXPECT_TRUE(std::equal(block.expected.begin(), block.expected.end(), host.begin()));
+        EXPECT_TRUE(std::all_of(host.begin() + block.bytes, host.end() - 4, [](uint8_t v) { return v == 0; }));
+        const auto expected_crc = crc32c(block.expected.data(), block.bytes);
+        EXPECT_EQ(std::memcmp(host.data() + block.encoded - 4, &expected_crc, 4), 0);
+    }
+}
 
 TEST(CrcBlockCopyLayoutTest, EncodedSizeIsCheckedAndAligned) {
     EXPECT_EQ(CrcCopyWorkspace::encodedBytes(4080), 4096u);

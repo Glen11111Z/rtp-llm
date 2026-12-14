@@ -147,7 +147,7 @@ Decode P2PConnectorAsyncWriteContext
 - 端到端写回（含非对称 PP、CP、TP、SWA/LINEAR/Hybrid、GPU fence、TP2 rank step）：`//rtp_llm/cpp/cache/connector/p2p/test:decode_writeback_integration_test`
 - CP Sharded Attention 算子数值精度：`//rtp_llm/models_py/modules/factory/attention/cuda_cp_impl/test:test_allgather_cp_impl`
 
-### 2. H20 Smoke Test（`rtp_llm/test/smoke/suites_h20_oss.bzl`）
+### 2. P2P Smoke Test（`rtp_llm/test/smoke/suites_kv_cache_p2p.bzl`）
 
 基于 `Qwen2.5-0.5B-Instruct`（BF16、TCP、贪婪解码）验证冷热输出逐 token 一致与 Prefill 复用命中，覆盖 3 组 TP 拓扑：
 - `p2p_tp2_to_tp2_bf16_decode_writeback`

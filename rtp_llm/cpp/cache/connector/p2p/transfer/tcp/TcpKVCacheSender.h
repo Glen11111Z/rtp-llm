@@ -23,6 +23,7 @@ public:
 public:
     /// @brief 初始化 TCP client；idle_ttl_ms 为 0 时关闭 idle 淘汰，sweep_interval_calls 为 0 时仅 miss 路径清扫
     bool init(int                       io_thread_count,
+              int                       queue_limit,
               std::chrono::milliseconds channel_idle_ttl     = std::chrono::milliseconds::zero(),
               std::uint64_t             sweep_interval_calls = 0);
 

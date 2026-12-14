@@ -70,7 +70,10 @@ BATCH 模式下，`EnqueueBatch` 无法接纳的请求走直接路由交付，�
   乐观释放。
 - `getRequestState()` 同时查询活跃 inflight 和最近终态快照；gRPC 转发也带
   单跳 fence，避免跟随者间循环代理。
-- `queueTimeoutMs`（默认 3600000）给 QUEUE 所有权提供上界；
+- `queueTimeoutMs`（默认 60000）给 QUEUE 所有权提供上界；上游若同时携带正值
+  `expected_max_ttl_ms`（`x-dashscope-inner-expected-max-ttl`），则会以
+  `request_ready_time_ms`（`x-dashscope-inner-requestreadytime`）起算扣减网关至
+  FlexLB 之间的已耗时长，并与配置超时取最小值，仅提前收紧不延长；
   `RequestLifecycleConfig` 另外约束 stale inflight 和已交付未确认请求。
 
 ## Decode 抢占指令交付
@@ -85,7 +88,7 @@ Master 不发起此次抢占的 Cancel RPC，也不等待取消完成才返回�
 
 ## 默认配置
 
-- scheduler：`QUEUE` + `FIFO`，`queueTimeoutMs=3600000`，
+- scheduler：`QUEUE` + `FIFO`，`queueTimeoutMs=60000`，
   `maxOutstandingRequestsGlobal=100000`。
 - dispatcher：`BATCH`，`maxRequests=8`，`maxCollectionWaitMs=300`，
   `maxWaitingRequestsPerPrefillWorker=1024`，`enqueueRpcTimeoutMs=5000`。

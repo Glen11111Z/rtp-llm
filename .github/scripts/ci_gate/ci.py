@@ -1,15 +1,48 @@
 """CI status checking, waiting, and triggering subcommands."""
 
 import argparse
+import os
 import time
 
 from .common import BRANCH_REF, CI_TRIGGER_URL, PIPELINE_ID, PROJECT_ID, GateError, log, write_output
-from .ci_service import ci_service_request, get_branch_info, parse_ci_status, retrieve_task_status
+from .ci_service import (
+    BranchNotFoundError,
+    branch_commit_id,
+    ci_service_request,
+    get_branch_info,
+    parse_ci_status,
+    retrieve_task_status,
+)
+from .github import github_get
+from .review import AI_REVIEW_RECEIPT_ENV, matches_ai_ci_review
 
 
 def _write_pre_check_action(args, action):
     # type: (argparse.Namespace, str) -> None
     write_output("ci_action", action, getattr(args, "output_file", ""))
+
+
+def _reuse_ci(args, action):
+    # CI status is keyed by the GitHub SHA. The same SHA may already have CI
+    # results even though this PR has no internal integration branch yet.
+    if args.pr_number is not None:
+        branch = "open_merge/%d" % args.pr_number
+        try:
+            info = get_branch_info(
+                branch, args.repository, args.commit_id, args.security
+            )
+        except BranchNotFoundError:
+            log("Internal branch %s is missing; starting CI to create it" % branch)
+            _write_pre_check_action(args, "trigger")
+            return 1
+        except GateError as exc:
+            raise GateError(
+                "Could not verify internal branch %s: %s" % (branch, exc), 2
+            ) from exc
+        if branch_commit_id(info) in ("", "UNKNOWN"):
+            raise GateError("Internal branch %s has no confirmed commit" % branch, 2)
+    _write_pre_check_action(args, action)
+    return 0
 
 
 def pre_check_status(args):
@@ -42,9 +75,7 @@ def pre_check_status(args):
 
         if main_status == "DONE":
             log("CI already completed successfully for this commit")
-            log("Skipping CI trigger")
-            _write_pre_check_action(args, "done")
-            return 0
+            return _reuse_ci(args, "done")
         if main_status == "FAILED":
             log("CI has already failed or been canceled for this commit")
             log("Will re-trigger CI")
@@ -57,9 +88,8 @@ def pre_check_status(args):
     log("")
     log("=== Final Result ===")
     if main_status == "RUNNING":
-        log("CI is RUNNING for this commit after %d checks, skipping trigger but waiting for result" % max_attempts)
-        _write_pre_check_action(args, "wait")
-        return 0
+        log("CI is RUNNING for this commit after %d checks" % max_attempts)
+        return _reuse_ci(args, "wait")
     if main_status == "PENDING":
         log("CI stuck in PENDING after %d checks, will re-trigger" % max_attempts)
         _write_pre_check_action(args, "trigger")
@@ -117,6 +147,48 @@ def wait_status(args):
         time.sleep(20)
 
 
+def _require_mergeable_main_pr(args):
+    token = os.getenv("GITHUB_TOKEN")
+    if not token:
+        raise GateError("GitHub token is required to verify the current PR", 2)
+    pr = github_get(
+        args.repository,
+        "/pulls/%s" % args.github_pr_id,
+        "checking the current PR before CI dispatch",
+        token,
+    )
+    try:
+        current = (
+            pr["state"] == "open"
+            and pr["draft"] is False
+            and pr["base"]["ref"] == "main"
+            and pr["head"]["sha"] == args.commit_id
+            and pr["head"]["repo"]["clone_url"] == args.github_source_repo
+            and pr["mergeable"] is True
+        )
+    except (KeyError, TypeError):
+        current = False
+    if not current:
+        raise GateError(
+            "PR #%s changed or is not confirmed mergeable into main" % args.github_pr_id
+        )
+    review_id = os.getenv(AI_REVIEW_RECEIPT_ENV)
+    if review_id:
+        if not review_id.isascii() or not review_id.isdecimal():
+            raise GateError("Invalid AI Review CI receipt id", 2)
+        review = github_get(
+            args.repository,
+            "/pulls/%s/reviews/%s" % (args.github_pr_id, review_id),
+            "rechecking AI Review CI readiness",
+            token,
+        )
+        if (
+            not matches_ai_ci_review(review, args.github_pr_id, args.commit_id)
+            or review["id"] != int(review_id)
+        ):
+            raise GateError("AI Review CI readiness was withdrawn before dispatch")
+
+
 def trigger_ci(args):
     # type: (argparse.Namespace) -> int
     github_repository = args.repository
@@ -124,9 +196,12 @@ def trigger_ci(args):
     current_internal_commit_id = "UNKNOWN"
     try:
         branch_info = get_branch_info(branch_name, github_repository, args.commit_id, args.security)
-        current_internal_commit_id = str(((branch_info.get("commit") or {}).get("id")) or "UNKNOWN")
+        current_internal_commit_id = branch_commit_id(branch_info) or "UNKNOWN"
     except GateError as exc:
         log("Branch info query failed for %s: %s — will send CREATE-TASK with UNKNOWN commit id" % (branch_name, exc))
+
+    if args.verify_main_pr:
+        _require_mergeable_main_pr(args)
 
     payload = {
         "type": "CREATE-TASK",

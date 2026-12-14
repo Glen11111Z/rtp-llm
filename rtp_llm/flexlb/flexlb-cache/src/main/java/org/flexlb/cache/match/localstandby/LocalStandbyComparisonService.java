@@ -182,7 +182,10 @@ public class LocalStandbyComparisonService {
                                         : -1)
                         : null;
         CacheHitComparisonResult.CachePrediction localSyncPrediction =
-                source == CacheMatchSource.LOCAL_SYNC ? selectedSourcePrediction : null;
+                source == CacheMatchSource.LOCAL_SYNC
+                                || source == CacheMatchSource.LOCAL_GLOBAL_CACHE
+                        ? selectedSourcePrediction
+                        : null;
         CacheHitComparisonResult.CachePrediction effectiveLocalStandbyPrediction =
                 source == CacheMatchSource.LOCAL_STANDBY
                         ? selectedSourcePrediction

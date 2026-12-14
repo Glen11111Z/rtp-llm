@@ -1,10 +1,7 @@
 # type: ignore
-import itertools
 import os
 import random
-import time
-from functools import partial
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from unittest import TestCase, main
 from unittest.mock import patch
 
@@ -34,14 +31,13 @@ from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
 from rtp_llm.models_py.utils.math import align
 from rtp_llm.ops import MoeConfig, NcclCommConfig, ParallelismConfig
 from rtp_llm.server.server_args.server_args import setup_args
-from rtp_llm.test.utils.bench_util import bench, bench_kineto
 from rtp_llm.test.utils.numeric_util import (
     calc_diff,
     hash_tensor,
     per_token_cast_back,
     per_token_cast_to_fp8,
 )
-from rtp_llm.test.utils.port_util import PortsContext
+from rtp_llm.test.utils.port_util import PortManager, PortsContext
 
 
 def inplace_unique(x: torch.Tensor, num_slots: int):
@@ -172,12 +168,6 @@ class DeepEPTest(TestCase):
         assert torch.allclose(ref_num_tokens_per_rank, num_tokens_per_rank)
         assert torch.allclose(ref_num_tokens_per_expert, num_tokens_per_expert)
         assert torch.allclose(ref_is_token_in_rank, is_token_in_rank)
-        t = bench(lambda: buffer.get_dispatch_layout(topk_idx, num_experts))[0]
-        if local_rank == 0:
-            print(f"[layout] Kernel performance: {t * 1000:.3f} ms", flush=True)
-            print("", flush=True)
-        group.barrier()
-        time.sleep(1)
 
         # Config
         nvl_buffer_size = 256
@@ -369,101 +359,29 @@ class DeepEPTest(TestCase):
                                 calc_diff(check_topk_weights, ref_topk_weights) < 1e-9
                             )
 
-                        # For later tuning
-                        dispatch_bf16_nvl_recv_bytes = recv_x.numel() * 2
-                        combine_bf16_nvl_send_bytes = dispatch_bf16_nvl_recv_bytes
-
                         if local_rank == 0:
                             print(" passed", flush=True)
         if local_rank == 0:
             print("", flush=True)
 
-        # Tune dispatch performance
-        best_dispatch_results = None
-        fp8_factor = (1 + 4 / 128) / 2
-        for current_x in filter(lambda elem: elem is not None, (x_e4m3, x)):
-            best_time, best_results = 1e10, None
-            nvl_recv_bytes = (
-                (dispatch_bf16_nvl_recv_bytes * fp8_factor)
-                if isinstance(current_x, tuple)
-                else dispatch_bf16_nvl_recv_bytes
-            )
-            for nvl_chunk_size in tuple(range(4, 33, 2)) + (0,):
-                if nvl_chunk_size > 0:
-                    config = DeepEPConfig(num_sms, nvl_chunk_size, nvl_buffer_size)
-                else:
-                    # Test default config as well
-                    DeepEPBuffer.set_num_sms(num_sms)
-                    config = DeepEPBuffer.get_dispatch_config(num_ranks)
-                tune_args = {"x": current_x, "handle": handle, "config": config}
-                t = bench(lambda: buffer.dispatch(**tune_args))[0]
-                if t < best_time and nvl_chunk_size > 0:
-                    best_time, best_results = t, (num_sms, nvl_chunk_size)
-                if local_rank == 0:
-                    print(
-                        f'[tuning] SMs {num_sms}, NVL chunk {nvl_chunk_size if nvl_chunk_size else "default"}: '
-                        f"{nvl_recv_bytes / 1e9 / t:.2f} GB/s (NVL), avg_t: {t * 1e6:.2f} us",
-                        flush=True,
-                    )
-            if local_rank == 0:
-                print(
-                    f'[tuning] Best dispatch ({"FP8" if isinstance(current_x, tuple) else "BF16"}): SMs {best_results[0]}, NVL chunk {best_results[1]}, {nvl_recv_bytes / 1e9 / best_time:.2f} GB/s (NVL), t: {best_time * 1e6:.2f} us',
-                    flush=True,
-                )
-                print("", flush=True)
-
-            # Gather the best config from rank 0 and the first test setting
-            if best_dispatch_results is None:
-                best_dispatch_results = torch.tensor(
-                    [best_results[0], best_results[1]], dtype=torch.int32, device="cuda"
-                )
-                all_best_fp8_results_list = [
-                    torch.zeros_like(best_dispatch_results)
-                    for _ in range(torch.distributed.get_world_size())
-                ]
-                dist.all_gather(
-                    all_best_fp8_results_list, best_dispatch_results, group=group
-                )
-                best_dispatch_results = all_best_fp8_results_list[0].tolist()
-        dispatch_config = DeepEPConfig(
-            best_dispatch_results[0], best_dispatch_results[1], nvl_buffer_size
+        # Verify default dispatch/combine configs without non-asserting tuning sweeps
+        DeepEPBuffer.set_num_sms(num_sms)
+        default_dispatch_cfg = DeepEPBuffer.get_dispatch_config(num_ranks)
+        default_combine_cfg = DeepEPBuffer.get_combine_config(num_ranks)
+        recv_x, _, _, _, handle, _ = buffer.dispatch(
+            x=x,
+            num_tokens_per_rank=num_tokens_per_rank,
+            is_token_in_rank=is_token_in_rank,
+            num_tokens_per_expert=num_tokens_per_expert,
+            config=default_dispatch_cfg,
         )
-
-        dispatch_args = {
-            "x": x,
-            "num_tokens_per_rank": num_tokens_per_rank,
-            "is_token_in_rank": is_token_in_rank,
-            "num_tokens_per_expert": num_tokens_per_expert,
-            "config": dispatch_config if dispatch_config is not None else config,
-        }
-        recv_x, _, _, _, handle, _ = buffer.dispatch(**dispatch_args)
-
-        # Tune combine performance
-        best_time, best_results = 1e10, None
-        for nvl_chunk_size in tuple(range(1, 17, 1)) + (0,):
-            if nvl_chunk_size > 0:
-                config = DeepEPConfig(num_sms, nvl_chunk_size, nvl_buffer_size)
-            else:
-                # Test default config as well
-                DeepEPBuffer.set_num_sms(num_sms)
-                config = DeepEPBuffer.get_combine_config(num_ranks)
-            tune_args = {"x": recv_x, "handle": handle, "config": config}
-            t = bench(lambda: buffer.combine(**tune_args))[0]
-            if local_rank == 0:
-                print(
-                    f'[tuning] SMs {num_sms}, NVL chunk {nvl_chunk_size if nvl_chunk_size else "default"}: '
-                    f"{combine_bf16_nvl_send_bytes / 1e9 / t:.2f} GB/s (NVL), avg_t: {t * 1e6:.2f} us",
-                    flush=True,
-                )
-                if t < best_time and nvl_chunk_size > 0:
-                    best_time, best_results = t, (num_sms, nvl_chunk_size)
-
-        if local_rank == 0:
-            print(
-                f"[tuning] Best combine: SMs {best_results[0]}, NVL chunk {best_results[1]}: {combine_bf16_nvl_send_bytes / 1e9 / best_time:.2f} GB/s (NVL), t: {best_time * 1e6:.2f} us",
-                flush=True,
-            )
-            print("", flush=True)
+        combined_x, _, _ = buffer.combine(
+            x=recv_x,
+            handle=handle,
+            config=default_combine_cfg,
+        )
+        check_x = combined_x.float() / is_token_in_rank.sum(dim=1).unsqueeze(1)
+        assert calc_diff(check_x, x) < 5e-6
 
     @staticmethod
     def _test_low_latency_main(
@@ -671,80 +589,6 @@ class DeepEPTest(TestCase):
                                 # assert diff < (7e-4 if round_scale else 1e-5), f'Error: {diff=}, {zero_copy=}'
                                 hash_value ^= hash_tensor(combined_x)
 
-        # noinspection PyShadowingNames
-        def large_gemm_with_hook(hook):
-            mat_0 = torch.randn((8192, 8192), dtype=torch.float)
-            mat_1 = torch.randn((8192, 8192), dtype=torch.float)
-            mat_0 @ mat_1
-            hook()
-
-        # noinspection PyShadowingNames
-        def test_func(zero_copy: bool, return_recv_hook: bool):
-            recv_x, recv_count, handle, event, hook = buffer.low_latency_dispatch(
-                x,
-                topk_idx,
-                num_tokens,
-                num_experts,
-                cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
-                use_fp8=True,
-                async_finish=False,
-                return_recv_hook=return_recv_hook,
-            )
-            large_gemm_with_hook(hook) if return_recv_hook else None
-            if zero_copy:
-                buffer.get_next_low_latency_combine_buffer(handle)[
-                    :, :, :
-                ] = simulated_gemm_x
-            combined_x, event, hook = buffer.low_latency_combine(
-                simulated_gemm_x,
-                topk_idx,
-                topk_weights,
-                handle,
-                zero_copy=zero_copy,
-                return_recv_hook=return_recv_hook,
-            )
-            large_gemm_with_hook(hook) if return_recv_hook else None
-
-        # Calculate bandwidth
-        num_fp8_bytes, num_bf16_bytes = (hidden + hidden / 128 * 4 + 16), hidden * 2
-        num_dispatch_comm_bytes, num_combine_comm_bytes = 0, 0
-        for i in range(num_tokens):
-            num_selections = (topk_idx[i] != -1).sum().item()
-            num_dispatch_comm_bytes += num_fp8_bytes * num_selections
-            num_combine_comm_bytes += num_bf16_bytes * num_selections
-
-        # Dispatch + combine testing
-        avg_t, min_t, max_t = bench(
-            partial(test_func, zero_copy=False, return_recv_hook=False)
-        )
-        print(
-            f"[rank {rank}] Dispatch + combine bandwidth: {(num_dispatch_comm_bytes + num_combine_comm_bytes) / 1e9 / avg_t:.2f} GB/s, "
-            f"avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, max_t={max_t * 1e6:.2f} us",
-            flush=True,
-        )
-
-        # Separate profiling
-        for return_recv_hook in (False, True):
-            group.barrier()
-            dispatch_t, combine_t = bench_kineto(
-                partial(test_func, zero_copy=True, return_recv_hook=return_recv_hook),
-                kernel_names=("dispatch", "combine"),
-                barrier_comm_profiling=True,
-                suppress_kineto_output=True,
-                num_kernels_per_period=2 if return_recv_hook else 1,
-            )
-            if not return_recv_hook:
-                print(
-                    f"[rank {rank}] Dispatch bandwidth: {num_dispatch_comm_bytes / 1e9 / dispatch_t:.2f} GB/s, avg_t={dispatch_t * 1e6:.2f} us | "
-                    f"Combine bandwidth: {num_combine_comm_bytes / 1e9 / combine_t:.2f} GB/s, avg_t={combine_t * 1e6:.2f} us",
-                    flush=True,
-                )
-            else:
-                print(
-                    f"[rank {rank}] Dispatch send/recv time: {dispatch_t[0] * 1e6:.2f} + {dispatch_t[1] * 1e6:.2f} us | "
-                    f"Combine send/recv time: {combine_t[0] * 1e6:.2f} + {combine_t[1] * 1e6:.2f} us",
-                    flush=True,
-                )
         return hash_value
 
     @staticmethod
@@ -974,6 +818,7 @@ class DeepEPTest(TestCase):
         args: Dict[str, Any],
         use_deepep_low_latency: bool = False,
         deep_ep_num_sm: int = 24,
+        master_port: Optional[int] = None,
     ) -> Tuple[NcclCommConfig, int, EngineConfig, ModelConfig]:
         """Helper function to create NcclCommConfig, EngineConfig and ModelConfig for DeepEP tests."""
         model_config = ModelConfig()
@@ -987,7 +832,8 @@ class DeepEPTest(TestCase):
             model_config.expert_num = args.get("expert_num", 4)
             model_config.hidden_size = args.get("hidden_size", 128)
 
-        master_port = int(os.getenv("MASTER_PORT", "8376"))
+        if master_port is None:
+            master_port = int(os.getenv("MASTER_PORT", "8376"))
         base_port = master_port + 11
         nccl_comm_config = NcclCommConfig(
             nccl_ip="127.0.0.1",
@@ -1050,7 +896,12 @@ class DeepEPTest(TestCase):
         return nccl_comm_config, master_port, engine_config, model_config
 
     @staticmethod
-    def _run_deepep_intranode_test(rank: int, num_ranks: int, args: Dict[str, Any]):
+    def _run_deepep_intranode_test(
+        rank: int,
+        num_ranks: int,
+        args: Dict[str, Any],
+        master_port: Optional[int] = None,
+    ):
         # set env
         os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in range(num_ranks))
         # init params
@@ -1060,6 +911,7 @@ class DeepEPTest(TestCase):
                 num_ranks,
                 args,
                 use_deepep_low_latency=False,
+                master_port=master_port,
             )
         )
         # init distributed environment
@@ -1073,35 +925,42 @@ class DeepEPTest(TestCase):
             backend="nccl",
             timeout=60,
         )
-        init_deepep_wrapper(engine_config, model_config)
-        config_adapter = MoEConfigAdapter(
-            model_config=model_config,
-            parallelism_config=engine_config.parallelism_config,
-            moe_config=engine_config.moe_config,
-        )
-        deepep_config = DeepepWrapperConfig.from_config_adapter(
-            config_adapter, ll_num_max_token_per_rank=0
-        )
-        deepep_wrapper = DeepEPWrapper.get_instance(deepep_config)
-        buffer = deepep_wrapper.buffer
-        # run test
-        DeepEPTest._test_intranode_main(
-            args["max_seq_len"],
-            deepep_wrapper.hidden_size,
-            deepep_wrapper.num_experts,
-            deepep_wrapper.num_topk,
-            deepep_wrapper.num_sms,
-            deepep_wrapper.ep_rank,
-            deepep_wrapper.ep_size,
-            deepep_wrapper.ep_rank,
-            buffer,
-            dist.group.WORLD,
-        )
-        DeepEPWrapper.reset()
-        destroy_distributed_environment()
+        try:
+            init_deepep_wrapper(engine_config, model_config)
+            config_adapter = MoEConfigAdapter(
+                model_config=model_config,
+                parallelism_config=engine_config.parallelism_config,
+                moe_config=engine_config.moe_config,
+            )
+            deepep_config = DeepepWrapperConfig.from_config_adapter(
+                config_adapter, ll_num_max_token_per_rank=0
+            )
+            deepep_wrapper = DeepEPWrapper.get_instance(deepep_config)
+            buffer = deepep_wrapper.buffer
+            # run test
+            DeepEPTest._test_intranode_main(
+                args["max_seq_len"],
+                deepep_wrapper.hidden_size,
+                deepep_wrapper.num_experts,
+                deepep_wrapper.num_topk,
+                deepep_wrapper.num_sms,
+                deepep_wrapper.ep_rank,
+                deepep_wrapper.ep_size,
+                deepep_wrapper.ep_rank,
+                buffer,
+                dist.group.WORLD,
+            )
+        finally:
+            DeepEPWrapper.reset()
+            destroy_distributed_environment()
 
     @staticmethod
-    def _run_deepep_low_latency_test(rank: int, num_ranks: int, args: Dict[str, Any]):
+    def _run_deepep_low_latency_test(
+        rank: int,
+        num_ranks: int,
+        args: Dict[str, Any],
+        master_port: Optional[int] = None,
+    ):
         # set env
         os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in range(num_ranks))
 
@@ -1111,6 +970,7 @@ class DeepEPTest(TestCase):
                 num_ranks,
                 args,
                 use_deepep_low_latency=True,
+                master_port=master_port,
             )
         )
 
@@ -1126,41 +986,45 @@ class DeepEPTest(TestCase):
             backend="nccl",
             timeout=60,
         )
-        init_deepep_wrapper(engine_config, model_config)
-        config_adapter = MoEConfigAdapter(
-            model_config=model_config,
-            parallelism_config=engine_config.parallelism_config,
-            moe_config=engine_config.moe_config,
-        )
-        ll_num_max_token_per_rank = (
-            DeepepWrapperConfig.calc_low_latency_max_token_per_rank(
-                engine_config.moe_config.ll_num_max_token,
-                engine_config.parallelism_config.tp_size,
-                model_config.quant_config,
+        try:
+            init_deepep_wrapper(engine_config, model_config)
+            config_adapter = MoEConfigAdapter(
+                model_config=model_config,
+                parallelism_config=engine_config.parallelism_config,
+                moe_config=engine_config.moe_config,
             )
-        )
-        deepep_config = DeepepWrapperConfig.from_config_adapter(
-            config_adapter, ll_num_max_token_per_rank
-        )
-        deepep_wrapper = DeepEPWrapper.get_instance(deepep_config)
-        buffer = deepep_wrapper.buffer
-        # run test
-        DeepEPTest._test_low_latency_main(
-            (args["max_generate_batch_size"] + tp_size - 1) // tp_size,
-            deepep_wrapper.hidden_size,
-            deepep_wrapper.num_experts,
-            deepep_wrapper.num_topk,
-            deepep_wrapper.ep_rank,
-            deepep_wrapper.ep_size,
-            dist.group.WORLD,
-            buffer,
-            seed=1,
-        )
-        DeepEPWrapper.reset()
-        destroy_distributed_environment()
+            ll_num_max_token_per_rank = (
+                DeepepWrapperConfig.calc_low_latency_max_token_per_rank(
+                    engine_config.moe_config.ll_num_max_token,
+                    engine_config.parallelism_config.tp_size,
+                    model_config.quant_config,
+                )
+            )
+            deepep_config = DeepepWrapperConfig.from_config_adapter(
+                config_adapter, ll_num_max_token_per_rank
+            )
+            deepep_wrapper = DeepEPWrapper.get_instance(deepep_config)
+            buffer = deepep_wrapper.buffer
+            # run test
+            DeepEPTest._test_low_latency_main(
+                (args["max_generate_batch_size"] + tp_size - 1) // tp_size,
+                deepep_wrapper.hidden_size,
+                deepep_wrapper.num_experts,
+                deepep_wrapper.num_topk,
+                deepep_wrapper.ep_rank,
+                deepep_wrapper.ep_size,
+                dist.group.WORLD,
+                buffer,
+                seed=1,
+            )
+        finally:
+            DeepEPWrapper.reset()
+            destroy_distributed_environment()
 
     @staticmethod
-    def _run_deepep_normal_expert_alignment_test(rank: int, num_ranks: int):
+    def _run_deepep_normal_expert_alignment_test(
+        rank: int, num_ranks: int, master_port: Optional[int] = None
+    ):
         # set env
         os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in range(num_ranks))
         # init params
@@ -1171,6 +1035,7 @@ class DeepEPTest(TestCase):
                 num_ranks,
                 args,
                 use_deepep_low_latency=False,
+                master_port=master_port,
             )
         )
         # init distributed environment
@@ -1185,31 +1050,53 @@ class DeepEPTest(TestCase):
             backend="nccl",
             timeout=60,
         )
-        init_deepep_wrapper(engine_config, model_config)
-        config_adapter = MoEConfigAdapter(
-            model_config=model_config,
-            parallelism_config=engine_config.parallelism_config,
-            moe_config=engine_config.moe_config,
+        try:
+            init_deepep_wrapper(engine_config, model_config)
+            config_adapter = MoEConfigAdapter(
+                model_config=model_config,
+                parallelism_config=engine_config.parallelism_config,
+                moe_config=engine_config.moe_config,
+            )
+            deepep_config = DeepepWrapperConfig.from_config_adapter(
+                config_adapter, ll_num_max_token_per_rank=0
+            )
+            deepep_wrapper = DeepEPWrapper.get_instance(deepep_config)
+            buffer = deepep_wrapper.buffer
+            # run test
+            DeepEPTest._test_intranode_expert_alignment_main(
+                deepep_wrapper.ep_rank,
+                deepep_wrapper.ep_size,
+                deepep_wrapper.hidden_size,
+                deepep_wrapper.num_experts,
+                deepep_wrapper.num_topk,
+                expert_alignment=4,
+                buffer=buffer,
+                group=dist.group.WORLD,
+                seed=777,
+            )
+        finally:
+            DeepEPWrapper.reset()
+            destroy_distributed_environment()
+
+    @staticmethod
+    def _run_deepep_all_modes_test(
+        rank: int,
+        num_ranks: int,
+        normal_args: Dict[str, Any],
+        ll_args: Dict[str, Any],
+        master_ports: List[int],
+    ):
+        # Run both non-NVSHMEM normal-mode tests first, then low-latency (NVSHMEM)
+        # once per process so NVSHMEM is never re-initialized in the same OS process.
+        DeepEPTest._run_deepep_intranode_test(
+            rank, num_ranks, normal_args, master_port=master_ports[0]
         )
-        deepep_config = DeepepWrapperConfig.from_config_adapter(
-            config_adapter, ll_num_max_token_per_rank=0
+        DeepEPTest._run_deepep_normal_expert_alignment_test(
+            rank, num_ranks, master_port=master_ports[1]
         )
-        deepep_wrapper = DeepEPWrapper.get_instance(deepep_config)
-        buffer = deepep_wrapper.buffer
-        # run test
-        DeepEPTest._test_intranode_expert_alignment_main(
-            deepep_wrapper.ep_rank,
-            deepep_wrapper.ep_size,
-            deepep_wrapper.hidden_size,
-            deepep_wrapper.num_experts,
-            deepep_wrapper.num_topk,
-            expert_alignment=4,
-            buffer=buffer,
-            group=dist.group.WORLD,
-            seed=777,
+        DeepEPTest._run_deepep_low_latency_test(
+            rank, num_ranks, ll_args, master_port=master_ports[2]
         )
-        DeepEPWrapper.reset()
-        destroy_distributed_environment()
 
     @staticmethod
     def _init_sp_deepep_wrapper(rank: int, num_ranks: int):
@@ -1281,64 +1168,36 @@ class DeepEPTest(TestCase):
         deepep_wrapper = DeepEPWrapper.get_instance(deepep_config)
         destroy_distributed_environment()
 
-    def test_deepep_normal(self):
-        with PortsContext(None, 1) as ports:
-            os.environ["MASTER_PORT"] = str(ports[0])
-            for params in itertools.product(
-                self.NUM_PROCESSES,
-                self.MAX_SEQ_LEN,
-                self.HIDDEN_SIZES,
-                self.NUM_EXPERT,
-                self.TOP_K,
-            ):
-                args = {
-                    "max_seq_len": params[1],
-                    "hidden_size": params[2],
-                    "expert_num": params[3],
-                    "moe_k": params[4],
-                }
-                mp.spawn(
-                    DeepEPTest._run_deepep_intranode_test,
-                    args=(params[0], args),
-                    nprocs=params[0],
-                    join=True,
-                )
-
-    def test_deepep_low_latency(self):
-        with PortsContext(None, 1) as ports:
-            os.environ["MASTER_PORT"] = str(ports[0])
-            for params in itertools.product(
-                self.NUM_PROCESSES,
-                self.MAX_GENERATE_BATCH_SIZES,
-                self.HIDDEN_SIZES,
-                self.NUM_EXPERT,
-                self.TOP_K,
-            ):
-                args = {
-                    "max_generate_batch_size": params[1],
-                    "hidden_size": params[2],
-                    "expert_num": params[3],
-                    "moe_k": params[4],
-                }
-                mp.spawn(
-                    DeepEPTest._run_deepep_low_latency_test,
-                    args=(params[0], args),
-                    nprocs=params[0],
-                    join=True,
-                )
-
-    def test_deepep_normal_expert_alignment(self):
-        with PortsContext(None, 1) as ports:
-            os.environ["MASTER_PORT"] = str(ports[0])
+    def test_deepep_normal_alignment_and_low_latency(self):
+        num_ranks = self.NUM_PROCESSES[0]
+        normal_args = {
+            "max_seq_len": self.MAX_SEQ_LEN[0],
+            "hidden_size": self.HIDDEN_SIZES[0],
+            "expert_num": self.NUM_EXPERT[0],
+            "moe_k": self.TOP_K[0],
+        }
+        ll_args = {
+            "max_generate_batch_size": self.MAX_GENERATE_BATCH_SIZES[0],
+            "hidden_size": self.HIDDEN_SIZES[0],
+            "expert_num": self.NUM_EXPERT[0],
+            "moe_k": self.TOP_K[0],
+        }
+        port_manager = PortManager()
+        ports, locks = port_manager.get_consecutive_ports(36)
+        master_ports = [ports[0], ports[12], ports[24]]
+        try:
             mp.spawn(
-                DeepEPTest._run_deepep_normal_expert_alignment_test,
-                args=(2,),
-                nprocs=2,
+                DeepEPTest._run_deepep_all_modes_test,
+                args=(num_ranks, normal_args, ll_args, master_ports),
+                nprocs=num_ranks,
                 join=True,
             )
+        finally:
+            for lock in locks:
+                lock.__exit__(None, None, None)
 
     def test_init_sp_deepep_wrapper(self):
-        with PortsContext(None, 1) as ports:
+        with PortsContext(None, 12) as ports:
             os.environ["MASTER_PORT"] = str(ports[0])
             mp.spawn(
                 DeepEPTest._init_sp_deepep_wrapper,

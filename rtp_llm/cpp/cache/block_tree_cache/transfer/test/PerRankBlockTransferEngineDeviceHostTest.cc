@@ -161,7 +161,7 @@ static GroupSetPtr makeDeviceHostGroup(const std::vector<DeviceBlockPoolPtr>& de
 }
 
 static std::shared_ptr<PerRankBlockTransferEngine> makeEngine(std::vector<GroupSetPtr> groups) {
-    return std::make_shared<PerRankBlockTransferEngine>(std::move(groups), true, 128, 8, 4, 10000, nullptr, 0, 4);
+    return std::make_shared<PerRankBlockTransferEngine>(std::move(groups), true, 8, 4, 10000, nullptr, 0, 4);
 }
 
 class PerRankBlockTransferEngineTest: public ::testing::Test {

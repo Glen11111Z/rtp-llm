@@ -121,6 +121,26 @@ class EngineConfigTest(TestCase):
                 use_batch_decode_scheduler=True,
             )
 
+    def test_finalize_scheduler_config_rejects_non_causal_model(self):
+        with self.assertRaisesRegex(ValueError, "is_causal=True"):
+            self._finalize(
+                chunk_size=64,
+                is_causal=False,
+            )
+
+    def test_finalize_scheduler_config_allows_non_causal_when_chunked_prefill_disabled(
+        self,
+    ):
+        cfg = self._finalize(chunk_size=0, is_causal=False)
+        self.assertEqual(cfg.prefill_chunk_size, 0)
+
+        decode_cfg = self._finalize(
+            chunk_size=64,
+            role_type=RoleType.DECODE,
+            is_causal=False,
+        )
+        self.assertEqual(decode_cfg.prefill_chunk_size, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -247,6 +247,7 @@ class DeepEPWrapper:
             config: DeepepWrapperConfig containing all necessary configuration
         """
         self._config = config
+        self._group = group
         self._mode, self._buffer = self._init_deepep_buffer(group)
 
     @classmethod
@@ -374,6 +375,11 @@ class DeepEPWrapper:
     def config(self) -> DeepepWrapperConfig:
         """Get the DeepEP configuration."""
         return self._config
+
+    @property
+    def group(self) -> ProcessGroup:
+        """Get the ProcessGroup used for DeepEP communication."""
+        return self._group
 
     @property
     def ep_rank(self) -> int:

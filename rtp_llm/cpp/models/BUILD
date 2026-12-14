@@ -184,6 +184,7 @@ cc_library(
     deps = [
         "//rtp_llm/models_py/bindings/core:sampling_params_hdr",
         ":model_inputs_logger",
+        "//rtp_llm/cpp/models/prefill_progress",
         "//rtp_llm/cpp/utils:serving_device_health",
         ":model_types",
         ":eplb",
@@ -211,6 +212,7 @@ cc_library(
         "//rtp_llm/cpp/cuda_graph:cuda_graph_base",
         "//rtp_llm/cpp/cuda_graph:cuda_graph_hdrs_lib",
         "//rtp_llm/cpp/cuda_graph:prepared_attention_inputs_guard",
+        "//rtp_llm/cpp/utils:math_utils",
         "//rtp_llm/models_py/bindings/common:fuse_copy_op",
         "//rtp_llm/cpp/multimodal_processor:multimodal_types",
         "@com_google_absl//absl/status",
@@ -220,8 +222,7 @@ cc_library(
             "@local_config_cuda//cuda:cudart",
             "//rtp_llm/models_py/bindings/common/kernels:dspark_packed_sampling",
             "//rtp_llm/models_py/bindings/cuda/kernels:attention_input_metadata",
-            "//rtp_llm/models_py/bindings/cuda/kernels:scaled_fp8_quant",
-            "//rtp_llm/models_py/bindings/cuda:bf16_gemm_op",
+            "//rtp_llm/models_py/bindings/cuda/kernels:sequence_parallel_pad",
             "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
         ],
         "@//:using_rocm": [

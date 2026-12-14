@@ -5,9 +5,7 @@ from unittest import SkipTest, TestCase, main, mock, skipIf
 
 import torch
 
-device = torch.device("cuda")
-
-import deep_gemm
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def check_cuda_version() -> bool:
@@ -33,6 +31,8 @@ from rtp_llm.utils.model_weight import W
 
 # Only import these modules if CUDA version is >= 12.9
 if CUDA_VERSION_OK:
+    import deep_gemm
+
     from rtp_llm.models_py.modules.hybrid.indexer import Indexer
     from rtp_llm.models_py.modules.hybrid.test.indexer_ref import (
         IndexerRef,
@@ -68,6 +68,7 @@ class PagedMqaContextLensCompatibilityTest(TestCase):
             logits_calls.append(context_lens.dim())
             if context_lens.dim() != expected_dim:
                 raise RuntimeError(f"expected {expected_dim}D context_lens")
+            self.assertEqual(context_lens.shape, q.shape[:expected_dim])
             return torch.tensor([context_lens.dim(), max_context_len])
 
         return SimpleNamespace(
@@ -79,11 +80,14 @@ class PagedMqaContextLensCompatibilityTest(TestCase):
         )
 
     def _run_compat(self):
+        context_lens = torch.tensor([7, 11], dtype=torch.int32)
         return indexer_op_module._fp8_paged_mqa_logits_compat(
-            q=torch.empty(0),
+            q=torch.empty(
+                (context_lens.numel(), 1, 32, 128), dtype=torch.float8_e4m3fn
+            ),
             kv_cache=torch.empty(0),
             weights=torch.empty(0),
-            context_lens=torch.tensor([7, 11], dtype=torch.int32),
+            context_lens=context_lens,
             block_table=torch.empty(0),
             block_kv=64,
             max_context_len=4096,
@@ -97,6 +101,61 @@ class PagedMqaContextLensCompatibilityTest(TestCase):
         self.assertEqual(logits.tolist(), [2, 4096])
         self.assertEqual(fake_deep_gemm.metadata_calls, [2])
         self.assertEqual(fake_deep_gemm.logits_calls, [2])
+
+    def test_restored_legacy_kernel_uses_its_own_metadata(self):
+        for capability in ((10, 0), (10, 3)):
+            with self.subTest(capability=capability):
+                fake_deep_gemm = self._fake_deep_gemm(expected_dim=2)
+                legacy_metadata = mock.Mock(
+                    wraps=fake_deep_gemm.get_paged_mqa_logits_metadata
+                )
+                fake_deep_gemm.get_legacy_paged_mqa_logits_metadata = legacy_metadata
+                fake_deep_gemm.get_paged_mqa_logits_metadata = mock.Mock(
+                    side_effect=AssertionError("MX metadata cannot schedule legacy MQA")
+                )
+                with mock.patch.object(
+                    indexer_op_module, "deep_gemm", fake_deep_gemm
+                ), mock.patch.object(
+                    indexer_op_module.legacy_mqa,
+                    "_device_capability",
+                    return_value=capability,
+                ):
+                    logits = self._run_compat()
+
+                self.assertEqual(logits.tolist(), [2, 4096])
+                legacy_metadata.assert_called_once()
+                fake_deep_gemm.get_paged_mqa_logits_metadata.assert_not_called()
+
+    def test_restored_legacy_kernels_keep_fallback_on_unsupported_gpus(self):
+        for capability in ((8, 0), (9, 0), (12, 0)):
+            with self.subTest(capability=capability):
+                backend = self._fake_deep_gemm(expected_dim=2)
+                backend.fp8_mqa_logits = mock.Mock()
+                backend.fp8_paged_mqa_logits = mock.Mock()
+                backend.get_legacy_paged_mqa_logits_metadata = mock.Mock()
+                with mock.patch.object(
+                    indexer_op_module, "deep_gemm", backend
+                ), mock.patch.object(
+                    indexer_op_module.legacy_mqa,
+                    "_device_capability",
+                    return_value=capability,
+                ), mock.patch.object(
+                    indexer_op_module, "legacy_fp8_mqa_logits", return_value="dense"
+                ) as dense, mock.patch.object(
+                    indexer_op_module,
+                    "legacy_fp8_paged_mqa_logits",
+                    return_value="paged",
+                ) as paged:
+                    self.assertEqual(
+                        indexer_op_module._fp8_mqa_logits_compat(torch.empty(0)),
+                        "dense",
+                    )
+                    self.assertEqual(self._run_compat(), "paged")
+                dense.assert_called_once()
+                paged.assert_called_once()
+                backend.fp8_mqa_logits.assert_not_called()
+                backend.fp8_paged_mqa_logits.assert_not_called()
+                backend.get_legacy_paged_mqa_logits_metadata.assert_not_called()
 
     def test_old_deep_gemm_falls_back_to_1d_and_caches_layout(self):
         fake_deep_gemm = self._fake_deep_gemm(expected_dim=1)
@@ -137,6 +196,35 @@ class PagedMqaContextLensCompatibilityTest(TestCase):
         self.assertEqual(fake_deep_gemm.metadata_calls, [2])
         self.assertEqual(fake_deep_gemm.logits_calls, [2])
         self.assertEqual(indexer_op_module._paged_mqa_context_lens_dim, 2)
+
+    def test_prefers_legacy_paged_mqa_logits_metadata_when_available(self):
+        from rtp_llm.models_py.utils import legacy_mqa
+
+        legacy_calls = []
+
+        def legacy_metadata(context_lens, block_kv, num_sms):
+            legacy_calls.append((context_lens.dim(), block_kv, num_sms))
+            return torch.tensor([context_lens.dim(), block_kv, num_sms])
+
+        fake_deep_gemm = SimpleNamespace(
+            get_num_sms=lambda: 80,
+            get_legacy_paged_mqa_logits_metadata=legacy_metadata,
+            get_paged_mqa_logits_metadata=mock.Mock(
+                side_effect=RuntimeError("384-token metadata requires indices")
+            ),
+            fp8_paged_mqa_logits=lambda q, kv, w, ctx, tbl, sched, max_len, clean_logits: torch.tensor(
+                [ctx.dim(), max_len]
+            ),
+        )
+        with (
+            mock.patch.object(indexer_op_module, "deep_gemm", fake_deep_gemm),
+            mock.patch.object(legacy_mqa, "_device_capability", return_value=(10, 0)),
+        ):
+            logits = self._run_compat()
+
+        self.assertEqual(logits.tolist(), [2, 4096])
+        self.assertEqual(legacy_calls, [(2, 64, 80)])
+        fake_deep_gemm.get_paged_mqa_logits_metadata.assert_not_called()
 
 
 def set_seed(seed: int):
@@ -429,7 +517,15 @@ class IndexerTest(TestCase):
         fmha_params = rtp_llm_ops.prepare_sparse_mla_params(
             attn_inputs, config.attn_config.tokens_per_block
         )
-        fmha_params.schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
+        get_metadata = (
+            indexer_op_module.legacy_mqa.group128_metadata(
+                deep_gemm,
+                fmha_params.kvlen_d.device,
+                config.attn_config.tokens_per_block,
+            )
+            or deep_gemm.get_paged_mqa_logits_metadata
+        )
+        fmha_params.schedule_metadata = get_metadata(
             fmha_params.kvlen_d.view(-1, 1),
             config.attn_config.tokens_per_block,
             deep_gemm.get_num_sms(),

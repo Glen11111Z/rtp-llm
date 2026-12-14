@@ -1,9 +1,11 @@
 import copy
+import functools
 import os
 import re
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Union
 from unittest import TestCase, main
+from unittest.mock import patch
 
 from pydantic import ValidationError
 from transformers import AutoTokenizer
@@ -34,6 +36,16 @@ from rtp_llm.openai.openai_endpoint import OpenaiEndpoint
 from rtp_llm.openai.renderers.custom_renderer import CustomChatRenderer
 from rtp_llm.ops import SpecialTokens
 from rtp_llm.pipeline.pipeline import Pipeline
+
+
+@functools.lru_cache(maxsize=8)
+def _cached_qwen_tokenizer(tokenizer_path: str) -> QWenTokenizer:
+    return QWenTokenizer(tokenizer_path)
+
+
+@functools.lru_cache(maxsize=8)
+def _cached_base_tokenizer(tokenizer_path: str) -> BaseTokenizer:
+    return BaseTokenizer(tokenizer_path)
 
 
 class GenerateConfigTest(TestCase):
@@ -151,7 +163,7 @@ class GenerateConfigTest(TestCase):
         special_tokens = SpecialTokens()
         special_tokens.stop_words_id_list = [[1233, 19912]]
         special_tokens.stop_words_str_list = ["gg"]
-        tokenizer = QWenTokenizer(
+        tokenizer = _cached_qwen_tokenizer(
             f"{self.test_data_path}/model_test/fake_test/testdata/qwen_7b/tokenizer/qwen.tiktoken"
         )
         generate_config = Pipeline.create_generate_config(
@@ -218,7 +230,7 @@ class GenerateConfigTest(TestCase):
         generate_env_config.think_mode = 1
         generate_env_config.think_end_token_id = 102
         special_tokens = SpecialTokens()
-        tokenizer = QWenTokenizer(
+        tokenizer = _cached_qwen_tokenizer(
             f"{self.test_data_path}/model_test/fake_test/testdata/qwen_7b/tokenizer/qwen.tiktoken"
         )
         generate_config_dict = self._create_generate_config()
@@ -241,7 +253,7 @@ class GenerateConfigTest(TestCase):
         generate_env_config.think_end_tag = "</think>"
         special_tokens = SpecialTokens()
         tokenizer_path = f"{self.test_data_path}/model_test/fake_test/testdata/deepseek_r1_qwen_14b_tokenizer"
-        tokenizer = BaseTokenizer(tokenizer_path)
+        tokenizer = _cached_base_tokenizer(tokenizer_path)
         generate_config_dict = self._create_generate_config()
         generate_config_dict.update({"max_thinking_tokens": 20})
         generate_config = Pipeline.create_generate_config(
@@ -262,7 +274,7 @@ class GenerateConfigTest(TestCase):
         generate_env_config.think_end_tag = "</think>\\n\\n"
         special_tokens = SpecialTokens()
         tokenizer_path = f"{self.test_data_path}/model_test/fake_test/testdata/deepseek_r1_qwen_14b_tokenizer"
-        tokenizer = BaseTokenizer(tokenizer_path)
+        tokenizer = _cached_base_tokenizer(tokenizer_path)
         generate_config_dict = self._create_generate_config()
         generate_config_dict.update({"max_thinking_tokens": 20})
         generate_config = Pipeline.create_generate_config(
@@ -294,7 +306,7 @@ class GenerateConfigTest(TestCase):
 
         self.assertEqual(generate_config.end_think_token_ids, [123])
 
-    def test_tool_choice_dict_is_validated_at_request_parse(self):
+    def test_tool_choice_shape_is_validated_at_request_parse(self):
         tools = [
             {
                 "type": "function",
@@ -314,6 +326,17 @@ class GenerateConfigTest(TestCase):
         self.assertEqual(request.tool_choice["function"]["name"], "get_weather")
 
         cases = [
+            ("required", None, "requires non-empty tools"),
+            (
+                {"type": "function", "function": {"name": "get_weather"}},
+                None,
+                "tool_choice function requires non-empty tools",
+            ),
+            (
+                {"type": "function", "function": {"name": "missing"}},
+                tools,
+                "is not in tools",
+            ),
             (
                 {"type": "bad"},
                 tools,
@@ -328,21 +351,6 @@ class GenerateConfigTest(TestCase):
                 {"type": "function", "function": {}},
                 tools,
                 "tool_choice.function.name must be a non-empty string",
-            ),
-            (
-                {"type": "function", "function": {"name": "missing"}},
-                tools,
-                "tool_choice function .* is not in tools",
-            ),
-            (
-                {"type": "function", "function": {"name": "get_weather"}},
-                None,
-                "tool_choice function requires non-empty tools",
-            ),
-            (
-                "required",
-                None,
-                "tool_choice='required' requires non-empty tools",
             ),
         ]
         for tool_choice, case_tools, message in cases:
@@ -361,10 +369,8 @@ class OpenaiGenerateConfigTest(TestCase):
         self.test_data_path = os.path.join(
             os.getcwd(), "rtp_llm/test/model_test/fake_test/testdata"
         )
-        self.tokenizer = QWenTokenizer(
-            os.path.join(self.test_data_path, "qwen_7b/tokenizer/qwen.tiktoken"),
-            *args,
-            **kwargs,
+        self.tokenizer = _cached_qwen_tokenizer(
+            os.path.join(self.test_data_path, "qwen_7b/tokenizer/qwen.tiktoken")
         )
 
     def _extract_openai_generation_config(
@@ -843,6 +849,32 @@ class OpenaiGenerateConfigTest(TestCase):
             )
         self.assertEqual(ctx.exception.exception_type, ExceptionType.INVALID_PARAMS)
         self.assertIn("conflicts with existing grammar", ctx.exception.message)
+
+    def test_tool_choice_requires_top_level_tools(self):
+        for choice in (
+            "required",
+            {"type": "function", "function": {"name": "lookup"}},
+        ):
+            with self.subTest(choice=choice):
+                with self.assertRaisesRegex(ValueError, "requires non-empty tools"):
+                    ChatCompletionRequest(
+                        messages=[
+                            {
+                                "role": "system",
+                                "content": "",
+                                "tools": [
+                                    {
+                                        "type": "function",
+                                        "function": {
+                                            "name": "lookup",
+                                            "parameters": {},
+                                        },
+                                    }
+                                ],
+                            }
+                        ],
+                        tool_choice=choice,
+                    )
 
     def test_text_response_format_is_finalized_before_generation(self):
         config = self._generate_config_with_stop_word(response_format={"type": "text"})
@@ -1631,6 +1663,44 @@ class GrammarMultiSequenceConfigTest(TestCase):
 class ResponseFormatProjectionTest(TestCase):
     """response_format is compiled to one engine grammar constraint."""
 
+    def test_generic_thinking_keeps_ordinary_boundary_prefix_text(self):
+        import xgrammar as xgr
+
+        class CharacterTokenizer:
+            def encode(self, text, add_special_tokens=False):
+                return list(text.encode("ascii"))
+
+            def decode(self, token_ids, skip_special_tokens=False):
+                return bytes(token_ids).decode("ascii")
+
+        compiler = xgr.GrammarCompiler(
+            xgr.TokenizerInfo([chr(i) for i in range(128)], stop_token_ids=[0]),
+            max_threads=1,
+        )
+        for mode in ("enabled", "adaptive"):
+            with self.subTest(mode=mode):
+                env = GenerateEnvConfig()
+                env.think_mode = mode
+                env.think_start_tag = "<think>"
+                env.think_end_tag = "</think>"
+                config = GenerateConfig(max_thinking_tokens=32, regex="a")
+                config.add_thinking_params(CharacterTokenizer(), env)
+                matcher = xgr.GrammarMatcher(
+                    compiler.compile_structural_tag(config.structural_tag)
+                )
+                if mode == "adaptive":
+                    self.assertTrue(matcher.accept_string("<think>"))
+                self.assertTrue(matcher.accept_string("x < y"))
+                self.assertTrue(matcher.accept_string("</think>a"))
+                self.assertTrue(matcher.accept_token(0))
+
+    def test_generic_negative_thinking_budget_is_rejected(self):
+        env = GenerateEnvConfig()
+        env.think_mode = "enabled"
+        config = GenerateConfig(max_thinking_tokens=-1)
+        with self.assertRaisesRegex(FtRuntimeException, "max_thinking_tokens"):
+            config.add_thinking_params(None, env)
+
     def test_json_schema_wire_alias_round_trip(self):
         payload = {
             "type": "json_schema",
@@ -1738,6 +1808,47 @@ class ResponseFormatProjectionTest(TestCase):
                 cfg = GenerateConfig(json_schema=value)
                 self._validate(cfg)
                 self.assertEqual(cfg.json_schema, {"type": "object"})
+
+    def test_string_pattern_policy_for_json_constraints(self):
+        for pattern, strip_patterns, expected_item in (
+            ("^A", False, {"type": "string", "pattern": "^A"}),
+            ("^(?=A)A", False, {"type": "string"}),
+            ("^A", True, {"type": "string"}),
+        ):
+            schema = {"type": "array", "items": {"type": "string", "pattern": pattern}}
+            original = copy.deepcopy(schema)
+            expected = {"type": "array", "items": expected_item}
+            with self.subTest(pattern=pattern, strip_patterns=strip_patterns), patch(
+                "rtp_llm.config.grammar_constraint.STRIP_STRING_PATTERNS",
+                strip_patterns,
+            ):
+                json_object = GenerateConfig(response_format={"type": "json_object"})
+                self._validate(json_object)
+                self.assertEqual(
+                    json_object.json_schema,
+                    {"anyOf": [{"type": "object"}, {"type": "array"}]},
+                )
+
+                direct = GenerateConfig(json_schema=schema)
+                self._validate(direct)
+                self.assertEqual(direct.json_schema, expected)
+
+                thinking = GenerateConfig(
+                    response_format={
+                        "type": "json_schema",
+                        "json_schema": {"schema": schema},
+                    },
+                    max_thinking_tokens=64,
+                )
+                final = thinking.finalize_response_format(
+                    reasoning_format=self._enable_thinking(thinking)
+                )
+                content = thinking.structural_tag["format"]["elements"][1]
+                self.assertEqual(content["json_schema"], expected)
+                thinking.in_think_mode = False
+                restore_final_constraint(thinking, final)
+                self.assertEqual(thinking.json_schema, expected)
+                self.assertEqual(schema, original)
 
     def test_reasoning_json_schema_wrapped_as_structural_tag(self):
         cfg = GenerateConfig(
@@ -1965,7 +2076,7 @@ class ResponseFormatProjectionTest(TestCase):
         )
 
     def test_openai_endpoint_resolves_single_token_think_end_to_token_format(self):
-        tokenizer = BaseTokenizer(
+        tokenizer = _cached_base_tokenizer(
             os.path.join(
                 os.getcwd(),
                 "rtp_llm/test/model_test/fake_test/testdata",
@@ -2233,6 +2344,47 @@ class RawUpdateAndGrammarConflictTest(TestCase):
             {"format": {"type": "regex", "pattern": "a"}},
         )
         self.assertEqual(remain, {"stranger": 1})
+
+    def test_finalize_response_format_skip_reasoning_envelope_branches(self):
+        tag = {
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [{"type": "const_string", "value": "done"}],
+            },
+        }
+        for mode, in_think in (
+            (ThinkingMode.ENABLED, True),
+            (ThinkingMode.ADAPTIVE, False),
+            (ThinkingMode.DISABLED, False),
+        ):
+            with self.subTest(mode=mode):
+                cfg = GenerateConfig(
+                    thinking_mode=mode,
+                    in_think_mode=in_think,
+                    structural_tag=tag,
+                )
+                final = cfg.finalize_response_format(skip_reasoning_envelope=True)
+                self.assertEqual(cfg.structural_tag, tag)
+                self.assertIsNotNone(final)
+                # Repeated finalization without the flag must stay idempotent.
+                cfg.finalize_response_format()
+                self.assertEqual(cfg.structural_tag, tag)
+
+        # Multi-sequence / beam search must still be rejected in the skip branch.
+        for bad_kwargs in ({"num_return_sequences": 2}, {"num_beams": 2}):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                cfg = GenerateConfig(
+                    thinking_mode=ThinkingMode.ENABLED,
+                    in_think_mode=True,
+                    structural_tag=tag,
+                    **bad_kwargs,
+                )
+                with self.assertRaises(FtRuntimeException) as ctx:
+                    cfg.finalize_response_format(skip_reasoning_envelope=True)
+                self.assertEqual(
+                    ctx.exception.exception_type, ExceptionType.ERROR_INPUT_FORMAT_ERROR
+                )
 
 
 if __name__ == "__main__":

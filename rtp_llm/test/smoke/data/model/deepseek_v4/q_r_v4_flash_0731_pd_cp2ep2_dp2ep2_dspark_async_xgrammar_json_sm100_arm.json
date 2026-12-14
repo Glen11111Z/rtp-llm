@@ -1662,22 +1662,16 @@
             "index": 0,
             "message": {
               "role": "assistant",
-              "content": "{\"city\":\"北京\",\"weather\":\"晴\",\"temperature\":\"15°C\",\"humidity\":\"30%\",\"wind\":\"北风3级\",\"update_time\":\"2025-04-05 10:00\"}",
-              "name": null,
-              "reasoning_content": null,
-              "function_call": null,
-              "tool_calls": null,
-              "partial": false,
-              "tool_call_id": null
+              "content": "{\"city\":\"北京\",\"weather\":\"晴\",\"temperature\":\"15°C\",\"humidity\":\"30%\",\"wind\":\"北风 3级\",\"update_time\":\"2025-04-07 10:00\"}",
+              "partial": false
             },
-            "finish_reason": "stop",
-            "logprobs": null
+            "finish_reason": "stop"
           }
         ],
         "usage": {
           "prompt_tokens": 18,
-          "total_tokens": 61,
-          "completion_tokens": 43,
+          "total_tokens": 62,
+          "completion_tokens": 44,
           "completion_tokens_details": null,
           "prompt_tokens_details": null
         },
@@ -1696,8 +1690,8 @@
           "weather": "晴",
           "temperature": "15°C",
           "humidity": "30%",
-          "wind": "北风3级",
-          "update_time": "2025-04-05 10:00"
+          "wind": "北风 3级",
+          "update_time": "2025-04-07 10:00"
         },
         "required_json_keys": [
           "city",
@@ -1751,16 +1745,10 @@
             "index": 0,
             "message": {
               "role": "assistant",
-              "content": "{\"city\":\"北京\",\"weather\":\"晴\",\"temperature\":\"15°C\",\"humidity\":\"30%\",\"wind\":\"北风 3级\",\"update_time\":\"2025-04-10 10:00\"}",
-              "name": null,
-              "reasoning_content": null,
-              "function_call": null,
-              "tool_calls": null,
-              "partial": false,
-              "tool_call_id": null
+              "content": "{\"city\":\"北京\",\"weather\":\"晴\",\"temperature\":\"15°C\",\"humidity\":\"30%\",\"wind\":\"北风 3级\",\"update_time\":\"2025-04-10 14:00\"}",
+              "partial": false
             },
-            "finish_reason": "stop",
-            "logprobs": null
+            "finish_reason": "stop"
           }
         ],
         "usage": {
@@ -1786,7 +1774,7 @@
           "temperature": "15°C",
           "humidity": "30%",
           "wind": "北风 3级",
-          "update_time": "2025-04-10 10:00"
+          "update_time": "2025-04-10 14:00"
         },
         "required_json_keys": [
           "city",
@@ -1843,7 +1831,7 @@
             "index": 0,
             "delta": {
               "role": "assistant",
-              "content": "{\"city\":\"北京\",\"weather\":\"晴\",\"temperature\":\"25°C\",\"humidity\":\"30%\",\"wind\":\"北风3级\"}",
+              "content": "{\"city\":\"北京\",\"weather\":\"晴\",\"temperature\":\"15°C\",\"humidity\":\"30%\",\"wind\":\"北风3级\"}",
               "reasoning_content": "我们被要求查询北京的天气，并以JSON格式",
               "function_call": null,
               "tool_calls": null
@@ -1874,7 +1862,7 @@
         "expected_json": {
           "city": "北京",
           "weather": "晴",
-          "temperature": "25°C",
+          "temperature": "15°C",
           "humidity": "30%",
           "wind": "北风3级"
         },
@@ -1962,22 +1950,16 @@
             "index": 0,
             "message": {
               "role": "assistant",
-              "content": "{\"advice\": \"北京今天天气晴朗，气温适宜，建议穿着轻薄外套。\", \"city\": \"北京\", \"date\": \"2025-04-09\", \"weather\": \"晴\"}",
-              "name": null,
-              "reasoning_content": null,
-              "function_call": null,
-              "tool_calls": null,
-              "partial": false,
-              "tool_call_id": null
+              "content": "{\"advice\": \"天气寒冷，建议穿羽绒服、毛衣等厚衣物，注意保暖。\", \"city\": \"北京\", \"date\": \"2025-04-09\", \"weather\": \"多云转晴，伴有轻度雾霾，气温5℃~15℃，北风3-4级，空气质量指数为150，轻度污染。\"}",
+              "partial": false
             },
-            "finish_reason": "stop",
-            "logprobs": null
+            "finish_reason": "stop"
           }
         ],
         "usage": {
           "prompt_tokens": 18,
-          "total_tokens": 62,
-          "completion_tokens": 44,
+          "total_tokens": 94,
+          "completion_tokens": 76,
           "completion_tokens_details": null,
           "prompt_tokens_details": null
         },
@@ -1998,10 +1980,10 @@
           "weather"
         ],
         "expected_json": {
-          "advice": "北京今天天气晴朗，气温适宜，建议穿着轻薄外套。",
+          "advice": "天气寒冷，建议穿羽绒服、毛衣等厚衣物，注意保暖。",
           "city": "北京",
           "date": "2025-04-09",
-          "weather": "晴"
+          "weather": "多云转晴，伴有轻度雾霾，气温5℃~15℃，北风3-4级，空气质量指数为150，轻度污染。"
         }
       }
     },
@@ -2080,22 +2062,16 @@
             "index": 0,
             "message": {
               "role": "assistant",
-              "content": "{\n  \"advice\": \"北京今天天气晴朗，气温适宜，适合户外活动。\",\n  \"city\": \"北京\",\n  \"date\": \"2025-04-05\",\n  \"weather\": \"晴转多云，微风，气温12°C~24°C\"\n}",
-              "name": null,
-              "reasoning_content": null,
-              "function_call": null,
-              "tool_calls": null,
-              "partial": false,
-              "tool_call_id": null
+              "content": "{\n  \"advice\": \"北京当前天气晴朗，气温25°C，湿度40%，北风3级。\",\n  \"city\": \"北京\",\n  \"date\": \"2025-04-05\",\n  \"weather\": \"晴\"\n}",
+              "partial": false
             },
-            "finish_reason": "stop",
-            "logprobs": null
+            "finish_reason": "stop"
           }
         ],
         "usage": {
           "prompt_tokens": 21,
-          "total_tokens": 83,
-          "completion_tokens": 62,
+          "total_tokens": 76,
+          "completion_tokens": 55,
           "completion_tokens_details": null,
           "prompt_tokens_details": null
         },
@@ -2116,10 +2092,10 @@
           "weather"
         ],
         "expected_json": {
-          "advice": "北京今天天气晴朗，气温适宜，适合户外活动。",
+          "advice": "北京当前天气晴朗，气温25°C，湿度40%，北风3级。",
           "city": "北京",
           "date": "2025-04-05",
-          "weather": "晴转多云，微风，气温12°C~24°C"
+          "weather": "晴"
         }
       }
     },
@@ -2428,6 +2404,85 @@
           "prefill_total_reuse_len": 1024,
           "decode_total_reuse_len": 0
         }
+      }
+    },
+    {
+      "endpoint": "/__dash_sc_grpc__",
+      "case_name": "dash_sc_generous_ttl_normal",
+      "query": {
+        "prompt": "The capital of France is",
+        "generate_config": {
+          "max_new_tokens": 16,
+          "top_k": 1,
+          "top_p": 1.0,
+          "temperature": 0.0
+        },
+        "enable_thinking": false,
+        "grpc_timeout_seconds": 600,
+        "stop_when_requirements_met": false,
+        "yield_generator": true,
+        "ds_header_attributes": {
+          "x-dashscope-inner-qos-level": "50",
+          "x-dashscope-inner-expected-max-ttl": "60000",
+          "x-dashscope-inner-requestreadytime": "$NOW_MS"
+        }
+      },
+      "result": {
+        "min_generated_ids": 1
+      }
+    },
+    {
+      "endpoint": "/__dash_sc_grpc__",
+      "case_name": "dash_sc_extreme_ttl_early_reject_high_qos",
+      "query": {
+        "prompt": "Hello world",
+        "generate_config": {
+          "max_new_tokens": 16,
+          "top_k": 1,
+          "top_p": 1.0,
+          "temperature": 0.0
+        },
+        "enable_thinking": false,
+        "grpc_timeout_seconds": 60,
+        "stop_when_requirements_met": false,
+        "yield_generator": true,
+        "ds_header_attributes": {
+          "x-dashscope-inner-qos-level": "50",
+          "x-dashscope-inner-expected-max-ttl": "1",
+          "x-dashscope-inner-requestreadytime": "$NOW_MS-5000"
+        }
+      },
+      "result": {
+        "expected_status_code": 429,
+        "expected_status_name": "Throttling.ResourceExhausted",
+        "max_elapsed_seconds": 10.0
+      }
+    },
+    {
+      "endpoint": "/__dash_sc_grpc__",
+      "case_name": "dash_sc_extreme_ttl_early_reject_low_qos",
+      "query": {
+        "prompt": "Hello world again",
+        "generate_config": {
+          "max_new_tokens": 16,
+          "top_k": 1,
+          "top_p": 1.0,
+          "temperature": 0.0
+        },
+        "enable_thinking": false,
+        "grpc_timeout_seconds": 60,
+        "stop_when_requirements_met": false,
+        "yield_generator": true,
+        "ds_header_attributes": {
+          "x-dashscope-inner-qos-level": "49",
+          "x-dashscope-inner-expected-max-ttl": "1",
+          "x-dashscope-inner-requestreadytime": "$NOW_MS-5000"
+        }
+      },
+      "result": {
+        "expected_status_code": 429,
+        "expected_status_name": "Throttling.ServiceOverloaded",
+        "max_elapsed_seconds": 10.0
       }
     }
   ]

@@ -6,7 +6,11 @@
 #include <regex>
 
 #include "rtp_llm/cpp/utils/DebugUtils.h"
-#include "rtp_llm/models_py/bindings/core/ExecOps.h"
+#if USING_CUDA
+#include "rtp_llm/models_py/bindings/cuda/cuda_host_utils.h"
+#elif USING_ROCM
+#include <hip/hip_runtime.h>
+#endif
 #include "rtp_llm/models_py/bindings/core/CommonDefines.h"
 
 namespace fs = std::filesystem;
@@ -335,7 +339,14 @@ void printBuffer6d(const std::string&  hint,
 }
 
 void printTorchTensorData_(const torch::Tensor& tensor, const std::string& hint, bool show_stats_only) {
-    cudaCheckLastError();
+#if USING_CUDA
+    check_cuda_error();
+#elif USING_ROCM
+    auto err = hipGetLastError();
+    if (err != hipSuccess) {
+        RTP_LLM_LOG_ERROR("ROCm error: %s", hipGetErrorString(err));
+    }
+#endif
 
     const auto log_level = alog::LOG_LEVEL_INFO;
     auto       cpu_t     = tensor.cpu();

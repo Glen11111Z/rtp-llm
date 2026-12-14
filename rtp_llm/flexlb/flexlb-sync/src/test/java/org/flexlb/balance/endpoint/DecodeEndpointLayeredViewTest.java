@@ -22,6 +22,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import org.junit.jupiter.params.provider.EnumSource;
+
+import org.junit.jupiter.params.ParameterizedTest;
+
 
 /**
  * Phase 5 tests for the decode layered view: calibrate splits confirmed
@@ -210,30 +214,7 @@ class DecodeEndpointLayeredViewTest {
                 isConfirmed(1L), "the cancel fence follows the configured terminal retention TTL");
     }
 
-    @Test
-    void priorityTerminalRecordIsAuthoritativeWithoutAcceptedOrWorkerCanceled() {
-        reserve(1L, 500, 508, 30);
-        updateStatus(Map.of("1", runningTask(1L, TaskPhase.RUNNING, 256)), null, 10_000);
-        long version = endpoint.routingView().admissionVersion();
-        assertEquals(
-                DecodeEndpoint.PreemptionBeginResult.SUCCESS,
-                beginPreemption(102L, List.of(1L), 9L, 128, 136, 70));
-        assertTrue(
-                endpoint.updatePreemption(102L, DecodeEndpoint.PreemptionUpdate.cancelSending()));
-
-        assertTrue(
-                endpoint.updatePreemption(
-                        102L, DecodeEndpoint.PreemptionUpdate.fenced(reservations.get(1L))));
-        assertTrue(endpoint.finishPreemption(102L, DecodeEndpoint.PreemptionDecision.COMMIT));
-
-        assertFalse(isConfirmed(1L));
-        assertTrue(endpoint.resourceSnapshot().reserved().containsKey("9"));
-        assertEquals(1, endpoint.routingView().totalLoad());
-        // The same late Decode sample rejected by typed-CANCELED fencing must
-        // also be rejected after the stronger absent+terminal record proof.
-        updateStatus(Map.of("1", runningTask(1L, TaskPhase.RUNNING, 256)), null, 10_000);
-        assertFalse(isConfirmed(1L));
-    }
+    
 
     // ==================== accounting invariants unchanged (iron rule 5) ====================
 
@@ -716,5 +697,29 @@ class DecodeEndpointLayeredViewTest {
         task.setPhase(phase);
         task.setInputLength(inputLength);
         return task;
+    }
+
+@ParameterizedTest
+    @EnumSource(value = DecodeEndpoint.PreemptionDecision.class, names = {"COMMIT", "RELEASE_CAPACITY"})
+    void priorityTerminalRecordIsAuthoritativeWithoutAcceptedOrWorkerCanceled(DecodeEndpoint.PreemptionDecision decision) {
+        reserve(1L, 500, 508, 30);
+        updateStatus(Map.of("1", runningTask(1L, TaskPhase.RUNNING, 256)), null, 10_000);
+        long version = endpoint.routingView().admissionVersion();
+        assertEquals(DecodeEndpoint.PreemptionBeginResult.SUCCESS,
+                beginPreemption(102L, List.of(1L),
+                        9L, 128, 136, 70));
+        assertTrue(endpoint.updatePreemption(102L, DecodeEndpoint.PreemptionUpdate.cancelSending()));
+
+        assertTrue(endpoint.updatePreemption(102L, DecodeEndpoint.PreemptionUpdate.fenced(reservations.get(1L))));
+        assertTrue(endpoint.finishPreemption(102L, decision));
+
+        assertFalse(isConfirmed(1L));
+        boolean keepIncoming = decision == DecodeEndpoint.PreemptionDecision.COMMIT;
+        assertEquals(keepIncoming, endpoint.resourceSnapshot().reserved().containsKey("9"));
+        assertEquals(keepIncoming ? 1 : 0, endpoint.routingView().totalLoad());
+        // The same late Decode sample rejected by typed-CANCELED fencing must
+        // also be rejected after the stronger absent+terminal record proof.
+        updateStatus(Map.of("1", runningTask(1L, TaskPhase.RUNNING, 256)), null, 10_000);
+        assertFalse(isConfirmed(1L));
     }
 }

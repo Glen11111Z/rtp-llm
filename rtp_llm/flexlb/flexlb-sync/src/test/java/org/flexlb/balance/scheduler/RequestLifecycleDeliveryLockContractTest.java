@@ -271,7 +271,8 @@ class RequestLifecycleDeliveryLockContractTest {
     }
 
     @Test
-    void cancellationAfterQueuePointOfNoReturnRemovesTheExactItemOnce() throws Exception {
+    void cancellationAfterQueuePointOfNoReturnRemovesTheExactItemOnce()
+            throws Exception {
         PrefillEndpoint prefill = mock(PrefillEndpoint.class);
         Registered registered = registerItem(151L, prefill);
         CountDownLatch queuePublished = new CountDownLatch(1);
@@ -279,31 +280,26 @@ class RequestLifecycleDeliveryLockContractTest {
         ExecutorService operations = Executors.newFixedThreadPool(2);
 
         try (AdmissionHandle admission =
-                lifecycle.claimAdmissionHandle(
-                        registered.item().requestId(), registered.future())) {
+                     lifecycle.claimAdmissionHandle(
+                             registered.item().requestId(),
+                             registered.future())) {
             assertNotNull(admission);
             try {
-                Future<Boolean> publication =
-                        operations.submit(
-                                () ->
-                                        lifecycle.commitItemForPublication(
-                                                registered.item(),
-                                                () -> {
-                                                    queuePublished.countDown();
-                                                    await(returnFromPublication);
-                                                    return true;
-                                                }));
+                Future<Boolean> publication = operations.submit(() ->
+                        lifecycle.commitItemForPublication(
+                                registered.item(), () -> {
+                                    queuePublished.countDown();
+                                    await(returnFromPublication);
+                                    return true;
+                                }));
                 assertTrue(queuePublished.await(5, TimeUnit.SECONDS));
 
                 Future<RequestState> cancellation =
-                        operations.submit(
-                                () ->
-                                        lifecycle.cancelRequest(
-                                                registered.item().requestId(),
-                                                0L,
-                                                CancelReason.CLIENT_CANCELLED));
-                assertEquals(
-                        RequestState.Phase.CANCEL_REQUESTED,
+                        operations.submit(() -> lifecycle.cancelRequest(
+                                registered.item().requestId(),
+                                0L,
+                                CancelReason.CLIENT_CANCELLED));
+                assertEquals(RequestState.Phase.CANCEL_REQUESTED,
                         cancellation.get(5, TimeUnit.SECONDS).state());
 
                 returnFromPublication.countDown();
@@ -315,7 +311,8 @@ class RequestLifecycleDeliveryLockContractTest {
         }
 
         assertFalse(registered.future().get(5, TimeUnit.SECONDS).isSuccess());
-        verify(prefill).removeQueued(eq(registered.item()), anyString());
+        verify(prefill).removeQueued(
+                eq(registered.item()), anyString(), eq(PrefillQueueFlow.Event.CANCELLED));
     }
 
     @Test

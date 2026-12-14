@@ -140,10 +140,15 @@ final class RequestTerminalCleanup {
         DeferredTerminal event = action.event();
         Throwable failure = null;
         if (delivery == DeliveryClaimKind.NONE && exact.prefillEp() != null) {
-            failure =
+            PrefillQueueFlow.Event queueEvent = switch (action.transition().phase()) {
+                case TIMED_OUT -> PrefillQueueFlow.Event.EXPIRED;
+                case CANCELLED -> PrefillQueueFlow.Event.CANCELLED;
+                case FAILED -> PrefillQueueFlow.Event.FAILED;
+                default -> PrefillQueueFlow.Event.REMOVED;
+            }; failure =
                     runStep(
                             failure,
-                            () -> exact.prefillEp().removeQueued(exact, "TERMINAL_RELEASE"));
+                            () -> exact.prefillEp().removeQueued(exact, "TERMINAL_RELEASE", queueEvent ));
         }
         if (event != null && event.kind() == DeferredTerminal.Kind.INACTIVITY_EXPIRED) {
             // Expiry ends exact local tracking even when delivery is uncertain or Engine-owned.

@@ -15,6 +15,10 @@ from rtp_llm.models_py.kernels.cuda.fp8_kernel.fp8_kernel import (
 from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
     MoEConfigAdapter,
 )
+from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import (
+    ExpertForwardPayload,
+    ExpertTokensMetadata,
+)
 from rtp_llm.models_py.modules.factory.fused_moe.defs.quant_config import (
     FusedMoEQuantConfig,
 )
@@ -44,65 +48,34 @@ class DeepGemmHybridExecutorTestBase:
     K = HIDDEN_SIZE
     N = MOE_INTERMEDIATE_SIZE * 2
 
+    @classmethod
+    def setUpClass(cls):
+        cls._fixture_cache = {}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._fixture_cache.clear()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     def setUp(self):
         torch.manual_seed(42)
         torch.cuda.manual_seed(42)
         random.seed(42)
 
-    def _generate_config(
-        self, enable_cuda_graph: bool = False, force_contiguous: bool = False
-    ) -> MoEConfigAdapter:
-        model_config = ModelConfig()
-        model_config.attn_config.head_num = 2
-        model_config.attn_config.size_per_head = 128
-        model_config.num_layers = 2
-        model_config.max_seq_len = 2048
-        model_config.vocab_size = 500000
-        model_config.expert_num = self.NUM_EXPERTS
-        model_config.moe_k = 8
-        model_config.hidden_size = self.HIDDEN_SIZE
-        model_config.moe_inter_size = self.MOE_INTERMEDIATE_SIZE
+    def _get_or_build_fixture(self, use_fp8: bool):
+        cls = type(self)
+        cached = cls._fixture_cache.get(use_fp8)
+        if cached is not None:
+            return cached
 
-        parallelism_config = ParallelismConfig()
-        parallelism_config.world_size = self.DP_SIZE * self.EP_SIZE
-        parallelism_config.dp_size = self.DP_SIZE
-        parallelism_config.tp_size = self.TP_SIZE
-        parallelism_config.ep_size = self.EP_SIZE
-        parallelism_config.dp_rank = 0
-        parallelism_config.tp_rank = 0
-        parallelism_config.ep_rank = 0
-        parallelism_config.world_rank = 0
-        parallelism_config.local_world_size = 1
+        torch.manual_seed(42)
+        torch.cuda.manual_seed(42)
+        random.seed(42)
 
-        moe_config = MoeConfig()
-        moe_config.ll_num_max_token = self.MAX_GENERATE_BATCH_SIZE
-        if force_contiguous:
-            moe_config.masked_max_token_num = 0
-        return MoEConfigAdapter(
-            model_config=model_config,
-            parallelism_config=parallelism_config,
-            moe_config=moe_config,
-            enable_cuda_graph=enable_cuda_graph,
-        )
-
-    def _run_deepep_normal_executor(
-        self,
-        use_fp8: bool = True,
-        empty_local_experts: bool = False,
-        enable_cuda_graph: bool = False,
-        cpu_only_expert_num_tokens: bool = False,
-    ):
-        # generate data
-        config = self._generate_config(
-            enable_cuda_graph=enable_cuda_graph,
-            # CPU-only counts are a contiguous-path contract; the masked
-            # path has always required the device-side count tensor.
-            force_contiguous=empty_local_experts or cpu_only_expert_num_tokens,
-        )
+        config = self._generate_config()
         payload, weights = generate_payload_and_weights(config)
-        # generate ref output
         ref_output = generate_ref_output(config, payload, weights)
-        # create executor
         num_local_experts = config.expert_num // config.ep_size
         torch_dtype = torch.float8_e4m3fn if use_fp8 else torch.bfloat16
 
@@ -148,7 +121,6 @@ class DeepGemmHybridExecutorTestBase:
                         128,
                         column_major_scales=True,
                         scale_tma_aligned=True,
-                        # scale_ue8m0=True,
                         scale_ue8m0=is_deep_gemm_e8m0_used(),
                     )
                 )
@@ -170,6 +142,65 @@ class DeepGemmHybridExecutorTestBase:
             weights[W.moe_w1] = new_w1
             weights[W.moe_w2] = new_w2
 
+        cached = (payload, weights, ref_output)
+        cls._fixture_cache[use_fp8] = cached
+        return cached
+
+    def _generate_config(
+        self, enable_cuda_graph: bool = False, force_contiguous: bool = False
+    ) -> MoEConfigAdapter:
+        model_config = ModelConfig()
+        model_config.attn_config.head_num = 2
+        model_config.attn_config.size_per_head = 128
+        model_config.num_layers = 2
+        model_config.max_seq_len = 2048
+        model_config.vocab_size = 500000
+        model_config.expert_num = self.NUM_EXPERTS
+        model_config.moe_k = 8
+        model_config.hidden_size = self.HIDDEN_SIZE
+        model_config.moe_inter_size = self.MOE_INTERMEDIATE_SIZE
+
+        parallelism_config = ParallelismConfig()
+        parallelism_config.world_size = self.DP_SIZE * self.EP_SIZE
+        parallelism_config.dp_size = self.DP_SIZE
+        parallelism_config.tp_size = self.TP_SIZE
+        parallelism_config.ep_size = self.EP_SIZE
+        parallelism_config.dp_rank = 0
+        parallelism_config.tp_rank = 0
+        parallelism_config.ep_rank = 0
+        parallelism_config.world_rank = 0
+        parallelism_config.local_world_size = 1
+
+        moe_config = MoeConfig()
+        moe_config.ll_num_max_token = self.MAX_GENERATE_BATCH_SIZE
+        if force_contiguous:
+            moe_config.masked_max_token_num = 0
+        return MoEConfigAdapter(
+            model_config=model_config,
+            parallelism_config=parallelism_config,
+            moe_config=moe_config,
+            enable_cuda_graph=enable_cuda_graph,
+        )
+
+    def _run_deepep_normal_executor(
+        self,
+        use_fp8: bool = True,
+        empty_local_experts: bool = False,
+        enable_cuda_graph: bool = False,
+        cpu_only_expert_num_tokens: bool = False,
+    ):
+        # generate config and reuse read-only class-level payload/weights/ref
+        config = self._generate_config(
+            enable_cuda_graph=enable_cuda_graph,
+            # CPU-only counts are a contiguous-path contract; the masked
+            # path has always required the device-side count tensor.
+            force_contiguous=empty_local_experts or cpu_only_expert_num_tokens,
+        )
+        base_payload, base_weights, ref_output = self._get_or_build_fixture(use_fp8)
+        weights = dict(base_weights)
+        base_counts = base_payload.expert_tokens_meta.expert_num_tokens
+        base_counts_cpu = list(base_payload.expert_tokens_meta.expert_num_tokens_cpu)
+
         executor = DeepGemmHybridExecutor(
             config,
             FusedMoEQuantConfig(
@@ -180,19 +211,28 @@ class DeepGemmHybridExecutorTestBase:
             ),
             weights,
         )
-        expert_num_tokens = payload.expert_tokens_meta.expert_num_tokens
         if empty_local_experts:
-            assert expert_num_tokens is not None
-            expert_num_tokens.zero_()
-            payload.expert_tokens_meta.expert_num_tokens_cpu = [
-                0
-            ] * expert_num_tokens.numel()
-            payload.expert_x = payload.expert_x.flatten(0, 1)
-            payload.expert_x_scale = payload.expert_x_scale.flatten(0, 1)
-            payload.expert_topk_ids = payload.expert_topk_ids.flatten(0, 1)
-            payload.expert_topk_weights = payload.expert_topk_weights.flatten(0, 1)
-            payload.expert_topk_ids.fill_(-1)
-            payload.expert_topk_weights.zero_()
+            assert base_counts is not None
+            empty_counts = torch.zeros_like(base_counts)
+            payload = ExpertForwardPayload(
+                expert_x=base_payload.expert_x.flatten(0, 1).clone(),
+                expert_x_scale=(
+                    base_payload.expert_x_scale.flatten(0, 1).clone()
+                    if base_payload.expert_x_scale is not None
+                    else None
+                ),
+                expert_x_origin_dtype=base_payload.expert_x_origin_dtype,
+                expert_topk_ids=torch.full_like(
+                    base_payload.expert_topk_ids.flatten(0, 1), -1
+                ),
+                expert_topk_weights=torch.zeros_like(
+                    base_payload.expert_topk_weights.flatten(0, 1)
+                ),
+                expert_tokens_meta=ExpertTokensMetadata(
+                    expert_num_tokens=empty_counts,
+                    expert_num_tokens_cpu=[0] * empty_counts.numel(),
+                ),
+            )
 
             combine_payload = self._execute(
                 executor, payload, enable_cuda_graph=enable_cuda_graph
@@ -205,48 +245,59 @@ class DeepGemmHybridExecutorTestBase:
             )
             return
 
-        payload.expert_x = torch.cat(
-            [
-                payload.expert_x[i, :num_token]
-                for i, num_token in enumerate(expert_num_tokens)
-            ],
-            dim=0,
-        )
-        if use_fp8:
-            payload.expert_x_scale = torch.cat(
+        expert_num_tokens = base_counts.clone()
+        payload = ExpertForwardPayload(
+            expert_x=torch.cat(
                 [
-                    payload.expert_x_scale[i, :num_token]
-                    for i, num_token in enumerate(expert_num_tokens)
+                    base_payload.expert_x[i, :num_token]
+                    for i, num_token in enumerate(base_counts_cpu)
                 ],
                 dim=0,
-            )
-        payload.expert_topk_ids = torch.cat(
-            [
-                payload.expert_topk_ids[i, :num_token]
-                for i, num_token in enumerate(expert_num_tokens)
-            ],
-            dim=0,
-        )
-        payload.expert_topk_weights = torch.cat(
-            [
-                payload.expert_topk_weights[i, :num_token]
-                for i, num_token in enumerate(expert_num_tokens)
-            ],
-            dim=0,
+            ),
+            expert_x_scale=(
+                torch.cat(
+                    [
+                        base_payload.expert_x_scale[i, :num_token]
+                        for i, num_token in enumerate(base_counts_cpu)
+                    ],
+                    dim=0,
+                )
+                if use_fp8
+                else None
+            ),
+            expert_x_origin_dtype=base_payload.expert_x_origin_dtype,
+            expert_topk_ids=torch.cat(
+                [
+                    base_payload.expert_topk_ids[i, :num_token]
+                    for i, num_token in enumerate(base_counts_cpu)
+                ],
+                dim=0,
+            ),
+            expert_topk_weights=torch.cat(
+                [
+                    base_payload.expert_topk_weights[i, :num_token]
+                    for i, num_token in enumerate(base_counts_cpu)
+                ],
+                dim=0,
+            ),
+            expert_tokens_meta=ExpertTokensMetadata(
+                expert_num_tokens=(
+                    None if cpu_only_expert_num_tokens else expert_num_tokens
+                ),
+                expert_num_tokens_cpu=base_counts_cpu,
+            ),
         )
         if cpu_only_expert_num_tokens:
             self.assertIsNotNone(payload.expert_tokens_meta.expert_num_tokens_cpu)
-            payload.expert_tokens_meta.expert_num_tokens = None
         combine_payload = self._execute(
             executor, payload, enable_cuda_graph=enable_cuda_graph
         )
         token_idx = 0
-        for i, num_token in enumerate(expert_num_tokens):
+        for i, num_token in enumerate(base_counts_cpu):
             diff = calc_diff(
                 combine_payload.fused_expert_output[token_idx : token_idx + num_token],
                 ref_output[i, :num_token],
             )
-            # print('diff:', diff, combine_payload.fused_expert_output[token_idx : token_idx + num_token], ref_output[i, :num_token])
             token_idx += num_token
             assert diff < self.DIFF_THRESHOLD
 

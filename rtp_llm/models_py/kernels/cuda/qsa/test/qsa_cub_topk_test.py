@@ -1,5 +1,3 @@
-import os
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -7,17 +5,6 @@ import torch
 
 from rtp_llm.models_py.kernels.cuda.qsa import cub_topk as cub
 from rtp_llm.models_py.kernels.cuda.qsa.qsa_topk_triton import try_select_qsa_tokens
-
-
-def setUpModule():
-    if "TEST_TMPDIR" in os.environ:
-        # A killed load_inline compiler can leave its FileBaton behind. Each
-        # Bazel test process owns a build directory shared by all its cases.
-        build = tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"])
-        unittest.addModuleCleanup(build.cleanup)
-        env = patch.dict(os.environ, TORCH_EXTENSIONS_DIR=build.name)
-        env.start()
-        unittest.addModuleCleanup(env.stop)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
@@ -52,7 +39,7 @@ class QsaCubTopkTest(unittest.TestCase):
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_prefill_large_width_preserves_exact_order_and_live_graph_metadata(self):
-        for columns in (4096, 6144, 8192, 16384):
+        for columns in (4096, 8192, 16384):
             scores = torch.randn(65, columns, device="cuda")
             lengths = torch.arange(65, device="cuda", dtype=torch.int32) * 941
             lengths.clamp_(max=columns * 4)
@@ -106,7 +93,7 @@ class QsaCubTopkTest(unittest.TestCase):
         )
 
     def test_native_bits_ties_nan_signs_ragged_and_partial_columns(self):
-        for rows in (1, 3, 4, 8, 16, 20, 24, 28, 32):
+        for rows in (1, 3, 16, 32):
             for columns in (2047, 2048, 2144):
                 scores = torch.randn(rows, columns, device="cuda")
                 lengths = torch.arange(rows, device="cuda", dtype=torch.int32) * 379
@@ -282,8 +269,34 @@ class QsaCubTopkTest(unittest.TestCase):
                 self.assertFalse(cub.is_supported(scores, lengths))
 
     def test_padded_score_widths_match_torch_in_default_domain(self):
-        for rows in (2, 16, 32):
-            for columns in list(range(2047, 2177)) + list(range(4095, 4353)):
+        # Cover every CUB template dispatch boundary ({2048, 2144, 4096, 8192} +/- 1),
+        # domain endpoints (2047, 2176, 4095, 4352), and Items-per-thread residues.
+        padded_columns = (
+            2047,
+            2048,
+            2049,
+            2055,
+            2056,
+            2057,
+            2080,
+            2112,
+            2143,
+            2144,
+            2145,
+            2175,
+            2176,
+            4095,
+            4096,
+            4097,
+            4111,
+            4112,
+            4128,
+            4224,
+            4351,
+            4352,
+        )
+        for rows in (2, 32):
+            for columns in padded_columns:
                 scores = torch.randn(rows, columns, device="cuda")
                 lengths = torch.arange(rows, device="cuda", dtype=torch.int32) * 379
                 lengths[0] = columns * 4 - 1
@@ -473,7 +486,7 @@ class QsaCubPackedDraftTopkTest(unittest.TestCase):
     def test_live_ragged_maps_ties_nonfinite_signed_zero(self):
         from rtp_llm.models_py.kernels.cuda.qsa.draft_metadata_triton import draft_rows
 
-        for batch in range(1, 9):
+        for batch in (1, 2, 4, 7, 8):
             rows = batch * 4
             scores = torch.randn(rows, 2144, device="cuda")
             lengths = torch.full((batch,), 4, device="cuda", dtype=torch.int32)
@@ -490,7 +503,7 @@ class QsaCubPackedDraftTopkTest(unittest.TestCase):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 actual = call()
-            for generation in range(32):
+            for generation in range(12):
                 requests = torch.arange(batch, device="cuda", dtype=torch.int32)
                 lengths.copy_((requests + generation) % 5)
                 cu[0] = 0

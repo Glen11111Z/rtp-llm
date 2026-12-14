@@ -13,6 +13,7 @@ from rtp_llm.models_py.triton_kernels.moe.ep_kernels import (
     post_reorder_triton_kernel,
 )
 
+
 class MoeReorderTest(TestCase):
     DTYPES = [torch.bfloat16, torch.float16]
     NUM_TOKENS = [1, 2, 8, 33, 2049, 5120]
@@ -70,37 +71,33 @@ class MoeReorderTest(TestCase):
         sorted_topk_ids, sorted_indices = torch.sort(topk_ids.flatten(), stable=True)
         dst_row_id2src_row_id_map = token_expert_indices.flatten()[sorted_indices]
 
+        valid_sorted_ids = sorted_topk_ids[sorted_topk_ids < num_local_experts]
+        counts = torch.bincount(
+            valid_sorted_ids.to(torch.int64), minlength=num_local_experts
+        )
         expert_first_token_offset = torch.zeros(
             num_local_experts + 1, dtype=torch.int64, device="cuda"
         )
-        idx = 0
-        for i in range(0, num_local_experts):
-            cnt = 0
-            while idx < sorted_topk_ids.numel() and sorted_topk_ids[idx] == i:
-                cnt += 1
-                idx += 1
-            expert_first_token_offset[i + 1] = expert_first_token_offset[i] + cnt
+        expert_first_token_offset[1:] = torch.cumsum(counts, dim=0)
+        valid_count = int(expert_first_token_offset[-1].item())
 
         _, src2dst_idx = torch.sort(dst_row_id2src_row_id_map)
-        valid_row_idx = []
 
         permuted_hidden_states = hidden_states[dst_row_id2src_row_id_map // topk, ...]
 
         permuted_row_size = permuted_hidden_states.shape[0]
 
-        m_indices = torch.empty(
-            permuted_row_size, device="cuda", dtype=torch.int32
-        ).fill_(0)
-
-        for i in range(1, num_local_experts + 1):
-            first_token_offset = expert_first_token_offset[i - 1]
-            last_token_offset = expert_first_token_offset[i]
-            m_indices[first_token_offset:last_token_offset] = i - 1
+        m_indices = torch.zeros(permuted_row_size, device="cuda", dtype=torch.int32)
+        if valid_count > 0:
+            m_indices[:valid_count] = torch.repeat_interleave(
+                torch.arange(num_local_experts, device="cuda", dtype=torch.int32),
+                counts,
+            )
         src_row_id2dst_row_id_map = torch.arange(
             0, num_tokens * topk, device="cuda", dtype=torch.int32
         )[src2dst_idx].reshape((num_tokens, topk))
-        valid_row_idx += [i for i in range(expert_first_token_offset[-1])]
-        dst_row_id2src_row_id_map[expert_first_token_offset[-1] :] = num_tokens * topk
+        valid_row_idx = torch.arange(valid_count, device="cuda", dtype=torch.int64)
+        dst_row_id2src_row_id_map[valid_count:] = num_tokens * topk
         return [
             permuted_hidden_states,
             expert_first_token_offset,

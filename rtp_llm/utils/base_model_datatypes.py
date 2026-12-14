@@ -247,6 +247,7 @@ class GenerateOutputs:
     frontend_speculative_proposed_draft_tokens: Optional[int] = field(
         default=None, repr=False, compare=False
     )
+    decode_first_token_enqueued_us: int = field(default=0, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -270,6 +271,7 @@ class FrontendMetricFrame:
     speculative_accepted_token_num: Optional[int]
     speculative_proposed_draft_tokens: Optional[int]
     frontend_sp_tpot_samples: List[Tuple[int, float]]
+    decode_first_token_enqueued_us: int = 0
 
     @classmethod
     def from_output(
@@ -289,6 +291,7 @@ class FrontendMetricFrame:
                 else [item.aux_info for item in output.generate_outputs]
             ),
             frontend_sp_tpot_samples=output.frontend_sp_tpot_samples,
+            decode_first_token_enqueued_us=output.decode_first_token_enqueued_us,
             _frontend_metric_attempt=attempt,
             _frontend_context_batch_size=context_batch_size,
             _frontend_output_batch_size=len(output.generate_outputs),

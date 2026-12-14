@@ -32,13 +32,13 @@ TEST(PerRankBlockTransferEngineConfigTest, UsesWorkLoopAndEightCrcSlotsByDefault
 
 TEST(PerRankBlockTransferEngineConfigTest, UsesConfiguredWorkerCount) {
     for (const size_t workers : {4u, 7u}) {
-        PerRankBlockTransferEngine engine({}, false, 4, 64, workers, 10000, nullptr, 0, 8);
+        PerRankBlockTransferEngine engine({}, false, 64, workers, 10000, nullptr, 0, 8);
         EXPECT_EQ(engine.transferWorkerCount(), workers);
     }
 }
 
 TEST(PerRankBlockTransferEngineConfigTest, UsesConfiguredBatchLimit) {
-    PerRankBlockTransferEngine engine({}, false, 128, 17, 2, 32, nullptr, 0, 2);
+    PerRankBlockTransferEngine engine({}, false, 17, 2, 32, nullptr, 0, 2);
     EXPECT_EQ(engine.batchLimit(), 17u);
 }
 
@@ -169,7 +169,7 @@ protected:
 
 TEST_F(PerRankBlockTransferEngineHostDiskTest, DisabledDiskCacheDoesNotCreateDiskIOExecutor) {
     auto engine = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group_set_}, false, 4, 8, 4, 10000, nullptr, 0, 8);
+        std::vector<GroupSetPtr>{group_set_}, false, 8, 4, 10000, nullptr, 0, 8);
 
     EXPECT_EQ(engine->diskIOExecutor(), nullptr);
 }
@@ -206,7 +206,7 @@ TEST_F(PerRankBlockTransferEngineHostDiskTest, MaxBatchSizeSplitsOneLogicalBatch
     auto  disk_pool = makeDiskPool(host_block_size_, 8, temp_dir_.path, std::move(owned_io), "split_batch");
     auto  group     = makeHostDiskGroup(0, host_pool, disk_pool, host_block_size_);
     auto  engine    = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group}, true, 4, 2, 4, 10000, nullptr, 0, 8);
+        std::vector<GroupSetPtr>{group}, true, 2, 4, 10000, nullptr, 0, 8);
     std::vector<TransferDescriptor> descriptors;
     for (size_t index = 0; index < 5; ++index) {
         descriptors.push_back(
@@ -230,7 +230,7 @@ TEST_F(PerRankBlockTransferEngineHostDiskTest, BatchSizeEightSplitsSeventeenDesc
     auto  disk_pool = makeDiskPool(host_block_size_, 17, temp_dir_.path, std::move(owned_io), "default_batch");
     auto  group     = makeHostDiskGroup(0, host_pool, disk_pool, host_block_size_);
     auto  engine    = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group}, true, 4, 8, 4, 10000, nullptr, 0, 8);
+        std::vector<GroupSetPtr>{group}, true, 8, 4, 10000, nullptr, 0, 8);
     std::vector<TransferDescriptor> descriptors;
     for (size_t index = 0; index < 17; ++index) {
         descriptors.push_back(
@@ -305,6 +305,28 @@ TEST_F(PerRankBlockTransferEngineHostDiskTest, PhysicalDiskReadsMayUseSharedWork
     EXPECT_EQ(first_future.get(), BlockIOStatus::OK);
     EXPECT_EQ(second_future.get(), BlockIOStatus::OK);
     executor.stop();
+}
+
+TEST_F(PerRankBlockTransferEngineHostDiskTest, SharedDiskWritesOnlyTheAlignedGroupRecord) {
+    constexpr size_t small_bytes = 4096;
+    constexpr size_t large_bytes = 65536;
+    auto             small_host  = makeHostPool(small_bytes, 2);
+    auto             large_host  = makeHostPool(large_bytes, 2);
+    auto             disk        = makeDiskPool(large_bytes, 3, temp_dir_.path, nullptr, "shared_records");
+    auto             small       = makeHostDiskGroup(0, small_host, disk, small_bytes);
+    auto             large       = makeHostDiskGroup(1, large_host, disk, large_bytes);
+    auto             engine      = makeEngine({small, large});
+    const auto       small_block = poolMalloc(*small_host);
+    const auto       large_block = poolMalloc(*large_host);
+    const auto       target      = poolMalloc(*disk);
+    ASSERT_EQ(disk->strideBytes(), large_bytes);
+    ASSERT_TRUE(executeSucceeded(engine, TransferDescriptor::hostToDisk(1, large_block, target)));
+    ASSERT_EQ(disk->writeBytes(), large_bytes);
+    ASSERT_TRUE(executeSucceeded(engine, TransferDescriptor::hostToDisk(0, small_block, target)));
+    EXPECT_EQ(disk->writeBytes(), large_bytes + small_bytes);
+    releasePoolBlock(*disk, target);
+    releasePoolBlock(*large_host, large_block);
+    releasePoolBlock(*small_host, small_block);
 }
 
 TEST_F(PerRankBlockTransferEngineHostDiskTest, HostDiskDirectIoPreservesAlignedSourceAndPadding) {

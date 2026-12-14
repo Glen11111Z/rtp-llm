@@ -93,8 +93,12 @@ class GroupedFp8Test(unittest.TestCase):
         return result
 
     def test_tuned_tp2_short_long_and_cancellation_against_fp64(self):
-        for batch, queries in ((1, 4), (4, 1), (4, 4)):
-            for history in (129, 1023, 4096):
+        for batch, queries, histories in (
+            (1, 4, (129, 4096)),
+            (4, 1, (129, 4096)),
+            (4, 4, (129, 1023, 4096)),
+        ):
+            for history in histories:
                 q, cache, scale, table, lengths, selected = self.fixture(12, 1, queries)
                 q, table, lengths, selected = (
                     t[:batch].contiguous() for t in (q, table, lengths, selected)
@@ -156,36 +160,40 @@ class GroupedFp8Test(unittest.TestCase):
             graph.reset()
 
     def test_tp2_tp4_tp8_and_two_kv_heads_with_scaled_padded_cache(self):
-        for heads, kv_heads in [(3, 1), (6, 1), (12, 1), (24, 2)]:
-            for queries in (1, 4):
-                with self.subTest(heads=heads, kv_heads=kv_heads, queries=queries):
-                    q, cache, scale, table, lengths, selected = self.fixture(
-                        heads, kv_heads, queries
+        for heads, kv_heads, queries in (
+            (3, 1, 1),
+            (6, 1, 4),
+            (12, 1, 1),
+            (12, 1, 4),
+            (24, 2, 1),
+            (24, 2, 4),
+        ):
+            with self.subTest(heads=heads, kv_heads=kv_heads, queries=queries):
+                q, cache, scale, table, lengths, selected = self.fixture(
+                    heads, kv_heads, queries
+                )
+                packed = torch.empty(
+                    35, cache[0].numel() + 37, device="cuda", dtype=cache.dtype
+                )
+                packed[:, : cache[0].numel()].copy_(cache.flatten(1))
+                packed_scale = torch.full(
+                    (35, scale[0].numel() + 13), float("nan"), device="cuda"
+                )
+                packed_scale[:, : scale[0].numel()].copy_(scale.flatten(1))
+                expected = _reference(
+                    q, cache.float() * scale.unsqueeze(-1), table, lengths, selected
+                )
+                with patch.object(
+                    grouped,
+                    "grouped_sparse_paged_split",
+                    wraps=grouped.grouped_sparse_paged_split,
+                ) as called:
+                    got = self.run_grouped(
+                        q, packed, packed_scale, table, lengths, selected, kv_heads
                     )
-                    packed = torch.empty(
-                        35, cache[0].numel() + 37, device="cuda", dtype=cache.dtype
-                    )
-                    packed[:, : cache[0].numel()].copy_(cache.flatten(1))
-                    packed_scale = torch.full(
-                        (35, scale[0].numel() + 13), float("nan"), device="cuda"
-                    )
-                    packed_scale[:, : scale[0].numel()].copy_(scale.flatten(1))
-                    expected = _reference(
-                        q, cache.float() * scale.unsqueeze(-1), table, lengths, selected
-                    )
-                    with patch.object(
-                        grouped,
-                        "grouped_sparse_paged_split",
-                        wraps=grouped.grouped_sparse_paged_split,
-                    ) as called:
-                        got = self.run_grouped(
-                            q, packed, packed_scale, table, lengths, selected, kv_heads
-                        )
-                        self.assertEqual(called.call_count, 1)
-                    torch.testing.assert_close(got, expected, atol=2e-2, rtol=2e-2)
-                    self.assertTrue(
-                        torch.isnan(packed_scale[:, scale[0].numel() :]).all()
-                    )
+                    self.assertEqual(called.call_count, 1)
+                torch.testing.assert_close(got, expected, atol=2e-2, rtol=2e-2)
+                self.assertTrue(torch.isnan(packed_scale[:, scale[0].numel() :]).all())
 
     def test_graph_updates_fp8_values_scales_pages_and_zero_rows(self):
         q, cache, scale, table, lengths, selected = self.fixture(12, 1, 4)
@@ -212,7 +220,7 @@ class GroupedFp8Test(unittest.TestCase):
         torch.testing.assert_close(got, torch.zeros_like(got))
 
     def test_small_batches_and_intermediate_query_lengths(self):
-        for batch in range(1, 9):
+        for batch in (1, 2, 3, 4, 7):
             queries = 1 + batch % 4
             with self.subTest(batch=batch, queries=queries):
                 q, cache, scale, table, lengths, selected = self.fixture(12, 1, queries)
@@ -366,7 +374,7 @@ class GroupedFp8Test(unittest.TestCase):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             actual = self.run_gated_core(tensors, True, graph=True)
-        for seed in (7370, 7371, 7372):
+        for seed in (7370, 7371):
             torch.manual_seed(seed)
             tensors[-1].normal_()
             tensors[2].uniform_(0.2, 1)

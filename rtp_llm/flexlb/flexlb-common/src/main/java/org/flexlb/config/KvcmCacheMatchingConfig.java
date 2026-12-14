@@ -44,7 +44,10 @@ public final class KvcmCacheMatchingConfig implements CacheMatchingConfig {
      * Logical engines with the longest local match to compute remote hits for.
      * Zero requests local matches only.
      */
-    private int globalKvsHostCount = DEFAULT_GLOBAL_KVS_HOST_COUNT;
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    public int getGlobalKvsHostCount() { return topKHostCount; }
+    @com.fasterxml.jackson.annotation.JsonSetter("globalKvsHostCount")
+    public void setGlobalKvsHostCount(int value) { topKHostCount = value; }
 
     /**
      * Enables P2P matches in the combined global prefix hit count.
@@ -56,4 +59,18 @@ public final class KvcmCacheMatchingConfig implements CacheMatchingConfig {
     public void setMedium(List<String> medium) {
         this.medium = medium == null ? List.of() : List.copyOf(medium);
     }
+public void setBackendTypes(List<BackendType> backendTypes) {
+        this.backendTypes = List.copyOf(backendTypes);
+    }
+
+private List<BackendType> backendTypes = List.of(BackendType.ST_TAIRMEMPOOL);
+
+private int topKHostCount = DEFAULT_TOP_K_HOST_COUNT;
+
+public enum BackendType {
+        ST_TAIRMEMPOOL,
+        ST_EVENT_REPORT_L2
+    }
+
+public static final int DEFAULT_TOP_K_HOST_COUNT = 3;
 }

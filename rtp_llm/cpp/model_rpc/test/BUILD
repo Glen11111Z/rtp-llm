@@ -29,6 +29,7 @@ py_test(
         "//rtp_llm:protobuf",
         "//rtp_llm/cpp/model_rpc/proto:model_rpc_service_py_proto",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test (
@@ -90,12 +91,14 @@ cc_test(
         "@com_google_protobuf//:protobuf",
         "@com_google_googletest//:gtest_main",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
     name = "replay_request_test",
     srcs = ["replay_request_test.py"],
     deps = ["//rtp_llm/cpp/model_rpc:replay_request_lib"],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -121,8 +124,8 @@ cc_test(
         "//rtp_llm/cpp/engine_base/schedulers:schedulers",
     ],
     env = {},
-    exec_properties = {"gpu": "H20_CU13"},
-    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
 )
 
 cc_test(
@@ -151,8 +154,8 @@ cc_test(
     env = {
         "TEST_USING_DEVICE": "CUDA",
     },
-    exec_properties = {"gpu": "H20_CU13"},
-    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
 )
 
 cc_test(
@@ -169,7 +172,7 @@ cc_test(
         "@com_google_googletest//:gtest_main",
         "@havenask//aios/autil:net",
     ],
-    env = {},
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -183,6 +186,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -224,6 +228,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -254,6 +259,7 @@ cc_test(
     copts = test_copts,
     deps = test_deps + [
         "//rtp_llm/cpp/cache:cache",
+        "//rtp_llm/cpp/cache:cache_core",
         "//rtp_llm/cpp/engine_base/schedulers",
         "//rtp_llm/cpp/engine_base/stream:stream",
         "@havenask//aios/autil:net",
@@ -266,8 +272,8 @@ cc_test(
     env = {
         "TEST_USING_DEVICE": "CUDA",
     },
-    exec_properties = {"gpu": "H20_CU13"},
-    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
 )
 
 # Two exec processes with real GPU caches and P2P transport; only model execution is stubbed.
@@ -286,8 +292,8 @@ cc_test(
         "@local_config_cuda//cuda:cudart",
     ],
     env = {"TEST_USING_DEVICE": "CUDA"},
-    exec_properties = {"gpu": "H20_CU13"},
-    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
     timeout = "moderate",
 )
 
@@ -323,6 +329,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -331,8 +338,8 @@ cc_test(
     copts = test_copts,
     deps = test_deps,
     env = {},
-    exec_properties = {"gpu": "H20_CU13"},
-    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
 )
 
 cc_test(
@@ -358,4 +365,5 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )

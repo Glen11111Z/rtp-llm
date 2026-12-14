@@ -1,9 +1,9 @@
 #include "rtp_llm/cpp/normal_engine/speculative/MtpCompute.h"
+#include "rtp_llm/cpp/normal_engine/AsyncEnv.h"
 #include "rtp_llm/cpp/models/Sampler.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpBatchStreamProcessor.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpTargetLogprobs.h"
 #include "rtp_llm/cpp/normal_engine/speculative/SpeculativeSampler.h"
-#include "rtp_llm/cpp/multimodal_processor/MultimodalInputUtils.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 // Shared sampling-temperature policy: the same predicate the CUDA sampler uses
@@ -33,7 +33,6 @@
 namespace rtp_llm {
 using namespace mtp_input;
 namespace {
-
 struct CompactMtpTargetLogprobs {
     torch::Tensor token_logprobs;
     torch::Tensor top_logprob_token_ids;
@@ -614,22 +613,12 @@ bool shouldLogFallback(uint64_t count) {
 }
 
 bool useMtpDeviceInput() {
-    static const bool enabled = []() {
-        const char* env = std::getenv("RTP_LLM_DEVICE_INPUT");
-        bool        on  = (env != nullptr && std::string(env) == "1");
-        RTP_LLM_LOG_INFO("[mtp-device-input] RTP_LLM_DEVICE_INPUT=%s -> processor enabled=%d",
-                         env ? env : "(unset)",
-                         static_cast<int>(on));
-        return on;
-    }();
-    return enabled;
+    return isDeviceInputSupported();
 }
 
-bool useMtpDeviceState() {
+bool useMtpStreamAsync() {
     const char* stream_async = std::getenv("RTP_LLM_STREAM_ASYNC");
-    const char* device_state = std::getenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
-    return (stream_async != nullptr && std::string(stream_async) == "1")
-           || (device_state != nullptr && std::string(device_state) == "1");
+    return stream_async != nullptr && std::string(stream_async) == "1";
 }
 
 torch::Tensor emptyInt32OnPreferredDevice(std::initializer_list<int64_t> shape) {
@@ -638,6 +627,17 @@ torch::Tensor emptyInt32OnPreferredDevice(std::initializer_list<int64_t> shape) 
         options = options.pinned_memory(true);
     }
     return torch::empty(shape, options);
+}
+
+torch::Tensor uploadHandoffInput(const torch::Tensor& tensor) {
+#if USING_CUDA || USING_ROCM
+    if (tensor.defined() && tensor.device().is_cpu()) {
+        RTP_LLM_PROFILE_SCOPE("mtp.upload_handoff_input");
+        // First-round MTP inputs are copied and consumed on the execution stream.
+        return tensor.to(torch::kCUDA, /*non_blocking=*/tensor.is_pinned());
+    }
+#endif
+    return tensor;
 }
 
 torch::Tensor lastColumnAsFlat(const torch::Tensor& tensor) {
@@ -825,7 +825,7 @@ torch::Tensor pickOneStepTargetLastToken(const GenerateStreamPtr& stream) {
     const auto  state         = stream->getMtpAsyncDeviceState();
     const auto& accept_tokens = state.accept_tokens_gpu;
     const auto& accept_len    = state.accept_len_gpu;
-    if (useMtpDeviceState() && accept_tokens.defined() && accept_tokens.is_cuda() && accept_len.defined()
+    if (useMtpStreamAsync() && accept_tokens.defined() && accept_tokens.is_cuda() && accept_len.defined()
         && accept_len.is_cuda()) {
         auto idx_t = (accept_len - 1).to(torch::kLong);
         return accept_tokens.squeeze(0).index_select(/*dim=*/0, idx_t);
@@ -840,7 +840,7 @@ torch::Tensor pickOneStepTargetLastToken(const GenerateStreamPtr& stream) {
 
 torch::Tensor pickOneStepDraftToken(const GenerateStreamPtr& stream) {
     const auto& state_propose = stream->getProposeTokensGpu();
-    if (useMtpDeviceState() && state_propose.defined()) {
+    if (useMtpStreamAsync() && state_propose.defined()) {
         return lastColumnAsFlat(state_propose);
     }
 
@@ -1131,13 +1131,14 @@ absl::Status MtpBatchStreamProcessor::dispatchDecode(const StreamGroups&        
 absl::Status MtpBatchStreamProcessor::dispatchDecode(const StreamGroups&                          stream_groups,
                                                      const speculative::SpeculativeSamplerOutput& spec_decode_output,
                                                      const MergedOutput&                          draft_prefill_output,
-                                                     MtpTargetLogprobs target_logprobs) const {
+                                                     MtpTargetLogprobs                            target_logprobs,
+                                                     const MtpDecodeDispatchSnapshot*             snapshot) const {
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
 
     std::vector<StreamSpecUpdateInfo> spec_update_infos;
 
     prepareDecodeSpecUpdateInfo(
-        stream_groups, spec_decode_output, draft_prefill_output, target_logprobs, spec_update_infos);
+        stream_groups, spec_decode_output, draft_prefill_output, target_logprobs, spec_update_infos, snapshot);
 
     if (target_logprobs.defined()) {
         stageMtpLogprobsToCpu(spec_update_infos);
@@ -1234,9 +1235,38 @@ MtpBatchStreamProcessor::gatherLinearReplayInputs(const StreamGroups&           
     if (streams.empty()) {
         return absl::OkStatus();
     }
-    const int64_t        batch  = static_cast<int64_t>(streams.size());
-    const int64_t        groups = cache_config.groupNums();
-    auto                 host   = LinearReplayInputs::allocateInactive(batch, groups, torch::kCPU, /*pin_memory=*/true);
+    const int64_t batch        = static_cast<int64_t>(streams.size());
+    const auto&   payload_tags = model_input.kv_cache_group_tags;
+    const int64_t groups       = static_cast<int64_t>(payload_tags.size());
+    std::vector<int64_t> request_rows;
+    std::vector<int64_t> payload_rows;
+    if (payload_tags != cache_config.groupTags()) {
+        payload_rows.assign(cache_config.groupNums(), -1);
+        request_rows.reserve(groups);
+        for (int64_t row = 0; row < groups; ++row) {
+            const auto& tag = payload_tags[row];
+            if (!cache_config.hasGroup(tag)) {
+                return absl::InvalidArgumentError("LINEAR replay payload has unknown pool " + tag);
+            }
+            const auto request_row = cache_config.requestRow(tag);
+            if (payload_rows[request_row] != -1) {
+                return absl::InvalidArgumentError("LINEAR replay payload has duplicate pool " + tag);
+            }
+            payload_rows[request_row] = row;
+            request_rows.push_back(request_row);
+        }
+    }
+    std::vector<std::pair<size_t, int64_t>> replay_rows;
+    for (const auto& tag : cache_config.linear_replay.group_tags) {
+        const auto request_row = cache_config.requestRow(tag);
+        const auto payload_row = payload_rows.empty() ? static_cast<int64_t>(request_row) : payload_rows[request_row];
+        if (payload_row < 0) {
+            return absl::InvalidArgumentError("LINEAR replay payload is missing pool " + tag);
+        }
+        replay_rows.emplace_back(request_row, payload_row);
+    }
+    auto host      = LinearReplayInputs::allocateInactive(batch, groups, torch::kCPU, /*pin_memory=*/true);
+    host.pool_tags = payload_tags;
     std::vector<int64_t> history_rows;
     std::vector<torch::Tensor> accepts;
     std::vector<torch::Tensor> anchors;
@@ -1275,9 +1305,9 @@ MtpBatchStreamProcessor::gatherLinearReplayInputs(const StreamGroups&           
             host.anchor_processed_lengths.data_ptr<int32_t>()[row] = processed;
             host.init_kinds.data_ptr<int32_t>()[row]               = processed == 0 ? 2 : 1;
             if (processed > 0) {
-                for (const int group_id : cache_config.linear_replay.group_ids) {
-                    host.state_read_block_ids.data_ptr<int32_t>()[group_id * batch + row] =
-                        round.initial_block_ids.at(static_cast<size_t>(group_id));
+                for (const auto& [request_row, payload_row] : replay_rows) {
+                    host.state_read_block_ids.data_ptr<int32_t>()[payload_row * batch + row] =
+                        round.initial_block_ids.at(request_row);
                 }
             }
         }
@@ -1298,7 +1328,11 @@ MtpBatchStreamProcessor::gatherLinearReplayInputs(const StreamGroups&           
         auto accepted = torch::cat(accepts).to(torch::kInt32);
         replay.prev_accept_lengths.index_copy_(0, rows, accepted);
         replay.anchor_processed_lengths.index_copy_(0, rows, torch::cat(processed_lengths) + accepted);
-        replay.state_read_block_ids.index_copy_(1, rows, torch::cat(anchors, 1));
+        auto blocks = torch::cat(anchors, 1);
+        if (!request_rows.empty()) {
+            blocks = blocks.index_select(0, torch::tensor(request_rows, rows.options()));
+        }
+        replay.state_read_block_ids.index_copy_(1, rows, blocks);
     }
     auto block_ids = toCudaInt32(model_input.kv_cache_kernel_block_id, host_holder);
     if (block_ids.dim() == 2) {
@@ -1307,16 +1341,16 @@ MtpBatchStreamProcessor::gatherLinearReplayInputs(const StreamGroups&           
     RTP_LLM_CHECK_WITH_INFO(block_ids.dim() == 3 && block_ids.size(0) == groups && block_ids.size(1) == batch,
                             "LINEAR replay requires a grouped [group,batch,block] table");
     const auto active_rows = replay.slot_ids >= 0;
-    for (const int group_id : cache_config.linear_replay.group_ids) {
-        const auto& group = cache_config.groups().at(static_cast<size_t>(group_id));
+    for (const auto& [request_row, payload_row] : replay_rows) {
+        const GroupBase& group = cache_config.groups()[request_row];
         RTP_LLM_CHECK_WITH_INFO(group.policy.group_type == CacheGroupType::LINEAR && group.seqSizePerBlock() > 0,
                                 "LINEAR replay tag=%s has invalid geometry",
                                 group.tag.c_str());
         const auto tail =
             torch::floor_divide(replay.anchor_processed_lengths, static_cast<int64_t>(group.seqSizePerBlock()))
                 .to(torch::kInt64);
-        const auto destination = block_ids.select(0, group_id).gather(1, tail.reshape({batch, 1})).squeeze(1);
-        replay.active_block_ids.select(0, group_id)
+        const auto destination = block_ids.select(0, payload_row).gather(1, tail.reshape({batch, 1})).squeeze(1);
+        replay.active_block_ids.select(0, payload_row)
             .copy_(torch::where(active_rows, destination, torch::full_like(destination, -1)));
     }
     model_input.linear_replay = std::move(replay);
@@ -1333,7 +1367,12 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
     };
 
     std::map<std::pair<int64_t, int64_t>, SnapshotBucket> buckets;
-    int64_t                                               row = 0;
+    int64_t                                               row                = 0;
+    int64_t                                               snapshot_rows      = 0;
+    int64_t                                               physical_groups    = -1;
+    int64_t                                               kernel_groups      = -1;
+    int64_t                                               max_physical_width = 0;
+    int64_t                                               max_kernel_width   = 0;
     for (const auto& stream : stream_groups.decodeStreams()) {
         const auto state        = stream->getMtpAsyncDeviceState();
         const bool use_snapshot = GenerateStream::hasMtpCacheSnapshot(state);
@@ -1348,7 +1387,21 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
                                         && kernel.is_cuda() && kernel.scalar_type() == torch::kInt32
                                         && kernel.dim() == 3 && kernel.size(1) == 1,
                                     "MTP cache snapshots require CUDA int32 [group,1,blocks] physical/kernel tensors");
-            auto& bucket = buckets[{physical.size(2), kernel.size(2)}];
+            if (physical_groups < 0) {
+                physical_groups = physical.size(0);
+                kernel_groups   = kernel.size(0);
+            } else {
+                RTP_LLM_CHECK_WITH_INFO(
+                    physical.size(0) == physical_groups && kernel.size(0) == kernel_groups,
+                    "MTP cache snapshot group count mismatch across streams: physical=%ld/%ld kernel=%ld/%ld",
+                    physical.size(0),
+                    physical_groups,
+                    kernel.size(0),
+                    kernel_groups);
+            }
+            max_physical_width = std::max(max_physical_width, physical.size(2));
+            max_kernel_width   = std::max(max_kernel_width, kernel.size(2));
+            auto& bucket       = buckets[{physical.size(2), kernel.size(2)}];
             // Keep the immutable device snapshots alive through the asynchronous
             // overlay copies below, without reading their mutable host rows.
             host_holder.hold(physical);
@@ -1356,6 +1409,7 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
             bucket.physical_tables.push_back(physical);
             bucket.kernel_tables.push_back(kernel);
             bucket.rows.push_back(row);
+            ++snapshot_rows;
         }
         row += use_snapshot ? 1 : stream->currentBatchSize();
     }
@@ -1367,10 +1421,62 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
         }
         return;
     }
+
+    const bool no_host_tables =
+        !model_input.kv_cache_block_id.defined() && !model_input.kv_cache_kernel_block_id.defined();
+    if (no_host_tables) {
+        RTP_LLM_CHECK_WITH_INFO(stream_groups.totalContextBatchSize() == 0 && snapshot_rows == row,
+                                "deferred MTP page tables require every stream in the batch to carry a cache snapshot");
+        if (max_physical_width == 0 && max_kernel_width == 0) {
+            return;
+        }
+#if USING_CUDA
+        std::vector<torch::Tensor> physical_rows(row), kernel_rows(row);
+        for (const auto& [widths, bucket] : buckets) {
+            (void)widths;
+            for (size_t i = 0; i < bucket.rows.size(); ++i) {
+                physical_rows.at(bucket.rows[i]) = bucket.physical_tables[i];
+                kernel_rows.at(bucket.rows[i])   = bucket.kernel_tables[i];
+            }
+        }
+        torch::Tensor physical, kernel;
+        if (tryMtpGatherPageSnapshots(physical_rows,
+                                      kernel_rows,
+                                      physical_groups,
+                                      max_physical_width,
+                                      kernel_groups,
+                                      max_kernel_width,
+                                      physical,
+                                      kernel,
+                                      at::cuda::getCurrentCUDAStream().stream())) {
+            model_input.kv_cache_block_id        = std::move(physical);
+            model_input.kv_cache_kernel_block_id = std::move(kernel);
+            return;
+        }
+#endif
+        if (buckets.size() == 1) {
+            const auto& [widths, bucket] = *buckets.begin();
+            (void)widths;
+            bool full_coverage = static_cast<int64_t>(bucket.rows.size()) == row;
+            for (size_t i = 0; full_coverage && i < bucket.rows.size(); ++i) {
+                full_coverage = bucket.rows[i] == static_cast<int64_t>(i);
+            }
+            if (full_coverage) {
+                RTP_LLM_PROFILE_SCOPE("mtp.page_tables_snapshot_concat");
+                model_input.kv_cache_block_id        = torch::cat(bucket.physical_tables, 1);
+                model_input.kv_cache_kernel_block_id = torch::cat(bucket.kernel_tables, 1);
+                return;
+            }
+        }
+        model_input.kv_cache_block_id = torch::zeros({physical_groups, row, max_physical_width}, cudaInt32Options());
+        model_input.kv_cache_kernel_block_id =
+            torch::zeros({kernel_groups, row, max_kernel_width}, cudaInt32Options());
+    }
 #if USING_CUDA
     const auto& physical_host = model_input.kv_cache_block_id;
     const auto& kernel_host   = model_input.kv_cache_kernel_block_id;
-    if (physical_host.defined() && kernel_host.defined() && physical_host.dim() == 3 && kernel_host.dim() == 3) {
+    if (!no_host_tables && physical_host.defined() && kernel_host.defined() && physical_host.device().is_cpu()
+        && kernel_host.device().is_cpu() && physical_host.dim() == 3 && kernel_host.dim() == 3) {
         std::vector<torch::Tensor> physical_rows(physical_host.size(1)), kernel_rows(kernel_host.size(1));
         for (const auto& [widths, bucket] : buckets) {
             (void)widths;
@@ -1728,7 +1834,7 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
     // may read the host token buffer and the generic gatherer's host length.
     const bool has_device_row = std::any_of(streams.begin(), streams.end(), [](const auto& stream) {
         const auto state = stream->getMtpAsyncDeviceState();
-        return stream->hasMtpCacheSnapshot()
+        return GenerateStream::hasMtpCacheSnapshot(state)
                || (state.propose_tokens_gpu.defined() && state.propose_tokens_gpu.is_cuda());
     });
     if (has_device_row) {
@@ -1741,7 +1847,8 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
                 proposals.push_back(lastColumnAsFlat(state.propose_tokens_gpu));
                 prefixes.push_back((state.next_seq_len_gpu.reshape({1}) - 1).to(torch::kInt32));
             } else {
-                RTP_LLM_CHECK_WITH_INFO(!stream->hasPendingAsyncBookkeeping() && !stream->hasMtpCacheSnapshot(),
+                RTP_LLM_CHECK_WITH_INFO(!stream->hasPendingAsyncBookkeeping()
+                                            && !GenerateStream::hasMtpCacheSnapshot(state),
                                         "pending MTP draft requires published proposals and lengths");
                 // Idle rows may publish only a proposal, even with device state disabled.
                 auto proposal = state.propose_tokens_gpu.defined() && state.propose_tokens_gpu.is_cuda() ?
@@ -1800,7 +1907,7 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
 bool MtpBatchStreamProcessor::gatherMtpDecodeModelInputFromDeviceState(const StreamGroups& stream_groups,
                                                                        GptModelInputs&     model_input,
                                                                        TensorHolder&       host_holder) const {
-    if (!useMtpDeviceState()) {
+    if (!useMtpStreamAsync()) {
         return false;
     }
     const size_t batch_size = stream_groups.size();
@@ -1814,7 +1921,8 @@ bool MtpBatchStreamProcessor::gatherMtpDecodeModelInputFromDeviceState(const Str
     for (const auto& stream : all_streams) {
         const auto state = stream->getMtpAsyncDeviceState();
         if (const char* reason = missingMtpStateReason(state)) {
-            RTP_LLM_CHECK_WITH_INFO(!stream->hasPendingAsyncBookkeeping() && !stream->hasMtpCacheSnapshot(),
+            RTP_LLM_CHECK_WITH_INFO(!stream->hasPendingAsyncBookkeeping()
+                                        && !GenerateStream::hasMtpCacheSnapshot(state),
                                     "pending MTP state is incomplete: %s",
                                     reason);
             logMtpStateFallback(stream, reason);
@@ -1990,6 +2098,7 @@ void MtpBatchStreamProcessor::updatePrefillPostDraftModelInput(const StreamGroup
     if (has_middle_chunk) {
         tail_tokens = tail_tokens.narrow(1, tail_tokens.size(1) - 1, 1).clone();
     }
+    std::vector<mtp::PrefillMultimodalBoundary> multimodal_boundaries;
     const size_t  position_id_len_factor = model_input_gatherer_config_.position_id_len_factor;
     torch::Tensor next_position_ids;
     if (model_input.combo_position_ids.defined()) {
@@ -1997,10 +2106,16 @@ void MtpBatchStreamProcessor::updatePrefillPostDraftModelInput(const StreamGroup
     }
     size_t row = 0;
     for (const auto& stream : all_streams) {
-        const bool middle_chunk = stream->isMiddleChunk();
+        const bool middle_chunk    = stream->isMiddleChunk();
+        const auto stream_boundary = mtp::extractPrefillMultimodalBoundary(*stream);
         for (int stream_row = 0; stream_row < stream->nextBatchSize(); ++stream_row, ++row) {
             if (middle_chunk) {
                 tail_tokens.narrow(0, row, 1).fill_(stream->nextChunkBoundaryToken());
+            }
+            if (stream_boundary.has_value()) {
+                auto boundary          = *stream_boundary;
+                boundary.request_index = static_cast<int64_t>(row);
+                multimodal_boundaries.push_back(std::move(boundary));
             }
             if (next_position_ids.defined()) {
                 auto* positions = next_position_ids.data_ptr<int>() + row * position_id_len_factor;
@@ -2013,7 +2128,8 @@ void MtpBatchStreamProcessor::updatePrefillPostDraftModelInput(const StreamGroup
                                                tail_tokens,
                                                next_position_ids,
                                                position_id_len_factor,
-                                               host_holder);
+                                               host_holder,
+                                               multimodal_boundaries);
 }
 
 void MtpBatchStreamProcessor::validatePrefillDSparkCommitInput(const GptModelInputs& model_input) const {
@@ -2144,7 +2260,7 @@ void MtpBatchStreamProcessor::updateDecodePostDSparkCommitInput(GptModelInputs& 
 }
 
 mtp::DraftInputLayout MtpBatchStreamProcessor::draftInputLayout() const {
-    return mtp::selectDraftInputLayout(useMtpDeviceState());
+    return mtp::selectDraftInputLayout(useMtpStreamAsync());
 }
 
 void MtpBatchStreamProcessor::updateDecodePostDraftModelInput(
@@ -2187,11 +2303,11 @@ void MtpBatchStreamProcessor::updateOneStepDraftSamplerOutput(const StreamGroups
         // Prefer main-thread device-state all_probs; fallback is safe after
         // worker clear because clear runs after specUpdate writes all_probs.
         const auto& dev_probs     = stream->getDraftAllProbsGpu();
-        const bool  use_dev_probs = useMtpDeviceState() && dev_probs.defined();
+        const bool  use_dev_probs = useMtpStreamAsync() && dev_probs.defined();
         RTP_LLM_CHECK_WITH_INFO(use_dev_probs || (sp_output_buffer && sp_output_buffer->all_probs.defined()),
                                 "one-step MTP draft all_probs missing for stream %ld",
                                 stream->streamId());
-        draft_token_probs_list.push_back(use_dev_probs ? dev_probs : sp_output_buffer->all_probs);
+        draft_token_probs_list.push_back(use_dev_probs ? dev_probs : uploadHandoffInput(sp_output_buffer->all_probs));
     }
 
     if (!draft_token_id_slices.empty()) {
@@ -2221,8 +2337,8 @@ void MtpBatchStreamProcessor::updateMultiStepDraftSamplerOutput(const StreamGrou
         // Prefer device-state draft_all_probs (see comment in
         // updateOneStepDraftSamplerOutput for the same fallback contract).
         const auto& dev_probs = stream->getDraftAllProbsGpu();
-        prev_draft_token_probs_list.push_back(useMtpDeviceState() && dev_probs.defined() ? dev_probs :
-                                                                                           sp_output_buffer->all_probs);
+        prev_draft_token_probs_list.push_back(
+            useMtpStreamAsync() && dev_probs.defined() ? dev_probs : uploadHandoffInput(sp_output_buffer->all_probs));
     }
 
     auto pre_draft_token_probs = torch::stack(prev_draft_token_probs_list, 0).contiguous();
@@ -2334,7 +2450,8 @@ void MtpBatchStreamProcessor::prepareDecodeSpecUpdateInfo(
     const speculative::SpeculativeSamplerOutput& spec_decode_output,
     const MergedOutput&                          draft_prefill_output,
     MtpTargetLogprobs&                           target_logprobs,
-    std::vector<StreamSpecUpdateInfo>&           spec_update_infos) const {
+    std::vector<StreamSpecUpdateInfo>&           spec_update_infos,
+    const MtpDecodeDispatchSnapshot*             snapshot) const {
     finalizeDecodeTargetLogprobs(stream_groups, spec_decode_output, target_logprobs);
     const auto     accepted         = mtp::getHostAcceptedTokens(spec_decode_output);
     const auto&    accept_len       = accepted.lengths;
@@ -2361,7 +2478,9 @@ void MtpBatchStreamProcessor::prepareDecodeSpecUpdateInfo(
 
         // speculative decoding info
         torch::Tensor propose_all_probs;
-        if (draft_sampler_output.all_probs.defined()) {
+        if (snapshot && snapshot->all_probs.defined()) {
+            propose_all_probs = snapshot->all_probs.narrow(0, batch_idx_out, next_batch_size);
+        } else if (draft_sampler_output.all_probs.defined()) {
             propose_all_probs =
                 draft_sampler_output.all_probs.narrow(0, batch_idx_out, next_batch_size).to(torch::kCUDA).clone();
         }
@@ -2374,7 +2493,8 @@ void MtpBatchStreamProcessor::prepareDecodeSpecUpdateInfo(
         torch::Tensor last_hidden_states;
         if (propose_step_ > 1 && !is_block_draft_) {
             last_hidden_states =
-                cloneHiddenSlice(draft_model_output.all_hidden_states, token_offset + cur_accept_len - 1, 1);
+                snapshot ? snapshot->last_hidden.narrow(0, batch_idx_out, 1) :
+                           cloneHiddenSlice(draft_model_output.all_hidden_states, token_offset + cur_accept_len - 1, 1);
         }
 
         torch::Tensor accept_tokens_tensor =
@@ -2427,7 +2547,11 @@ void MtpBatchStreamProcessor::prepareDecodeSpecUpdateInfo(
 
 void MtpBatchStreamProcessor::gatherHiddenStates(const StreamGroups& stream_groups, GptModelInputs& model_input) const {
     RTP_LLM_PROFILE_SCOPE("normal_engine.mtp_batch_stream_processor.gather_hidden_states");
-    auto            all_streams = stream_groups.allStreams();
+    const auto& all_streams = stream_groups.allStreams();
+    if (all_streams.empty()) {
+        model_input.last_hidden_states = torch::Tensor();
+        return;
+    }
     c10::ScalarType dtype       = c10::ScalarType::Undefined;
     size_t          hidden_size = 0;
 
@@ -2439,12 +2563,14 @@ void MtpBatchStreamProcessor::gatherHiddenStates(const StreamGroups& stream_grou
         if (dev.defined()) {
             return dev;
         }
-        return stream->getSPOutputBuffer()->hidden_states;
+        return uploadHandoffInput(stream->getSPOutputBuffer()->hidden_states);
     };
 
+    std::vector<torch::Tensor> hidden_sources;
+    hidden_sources.reserve(all_streams.size());
     size_t all_hidden_tokens_num = 0;
-    for (auto& stream : all_streams) {
-        const auto& hidden_states = pick_hidden_states(stream);
+    for (const auto& stream : all_streams) {
+        auto hidden_states = pick_hidden_states(stream);
         RTP_LLM_CHECK(hidden_states.defined());
         RTP_LLM_CHECK(hidden_states.dim() == 2);
         if (dtype == c10::ScalarType::Undefined) {
@@ -2458,23 +2584,20 @@ void MtpBatchStreamProcessor::gatherHiddenStates(const StreamGroups& stream_grou
             RTP_LLM_CHECK(hidden_size == (size_t)hidden_states.size(1));
         }
         all_hidden_tokens_num += hidden_states.size(0);
+        hidden_sources.push_back(std::move(hidden_states));
     }
 
     // copy hidden
     torch::Tensor all_hidden_states;
-    if (all_streams.size() == 0) {
-        model_input.last_hidden_states = torch::Tensor();
-        return;
-    } else if (all_streams.size() == 1) {
-        all_hidden_states = pick_hidden_states(all_streams.front());
+    if (hidden_sources.size() == 1) {
+        all_hidden_states = std::move(hidden_sources.front());
     } else {
         RTP_LLM_PROFILE_SCOPE("normal_engine.mtp_batch_stream_processor.gather_hidden_states.fused_copy");
         all_hidden_states = torch::empty({(int64_t)all_hidden_tokens_num, (int64_t)hidden_size},
                                          torch::TensorOptions().dtype(dtype).device(torch::kCUDA));
 
         bool all_sources_fused_copy_ready = true;
-        for (auto& stream : all_streams) {
-            const auto& hidden_states = pick_hidden_states(stream);
+        for (const auto& hidden_states : hidden_sources) {
             if (!hidden_states.is_cuda() || !hidden_states.is_contiguous()) {
                 all_sources_fused_copy_ready = false;
                 break;
@@ -2495,8 +2618,7 @@ void MtpBatchStreamProcessor::gatherHiddenStates(const StreamGroups& stream_grou
             // Do not use execMultiMergeCopy here: its thrust::device_vector
             // metadata staging creates H2D work on this hot path. fusedCopy
             // passes copy metadata as kernel params and can be chunked.
-            for (auto& stream : all_streams) {
-                const auto& hidden_states    = pick_hidden_states(stream);
+            for (const auto& hidden_states : hidden_sources) {
                 size_t      hidden_copy_size = hidden_states.nbytes();
                 if (params.num_copies == MAX_FUSED_D2D_COPIES) {
                     flush_fused_copy();
@@ -2507,8 +2629,7 @@ void MtpBatchStreamProcessor::gatherHiddenStates(const StreamGroups& stream_grou
             flush_fused_copy();
         } else {
             size_t index = 0;
-            for (auto& stream : all_streams) {
-                const auto& hidden_states = pick_hidden_states(stream);
+            for (const auto& hidden_states : hidden_sources) {
                 auto        hidden_num    = hidden_states.size(0);
                 all_hidden_states.narrow(0, index, hidden_num).copy_(hidden_states);
                 index += hidden_num;

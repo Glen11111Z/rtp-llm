@@ -61,11 +61,12 @@ class EmbeddingEndpoint(object):
         # 创建到服务器的连接
         self.address = f"localhost:{server_config.embedding_rpc_server_port}"
         logging.info(f"embedding endpoint connect to rpc addresses: {self.address}")
-        self.options = []
-        client_config = grpc_config.get_client_config()
-        if client_config is not None:
-            for key, value in client_config.items():
-                self.options.append((key, value))
+        # Frontends probe before the local backend binds during model loading.
+        # Keep pooled channels responsive when that listener finally starts.
+        client_config = dict(grpc_config.get_client_config() or {})
+        client_config.setdefault("grpc.max_reconnect_backoff_ms", 1000)
+        client_config.setdefault("grpc.initial_reconnect_backoff_ms", 200)
+        self.options = list(client_config.items())
         host_args = HostServiceArgs.create_from_env()
         self.host_service = HostService(host_args)
         logging.info(f"embedding endpoint grpc options: {self.options}")
@@ -75,12 +76,33 @@ class EmbeddingEndpoint(object):
             options=self.options, cleanup_interval=60
         )
 
+    async def _wait_if_transient_failure(
+        self, channel: grpc.aio.Channel, timeout_s: float = 2.0
+    ) -> None:
+        """Bound wait when a pooled channel is stuck in TRANSIENT_FAILURE."""
+        if (
+            channel.get_state(try_to_connect=False)
+            != grpc.ChannelConnectivity.TRANSIENT_FAILURE
+        ):
+            return
+        channel.get_state(try_to_connect=True)
+        try:
+            await asyncio.wait_for(channel.channel_ready(), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            logging.warning(
+                "embedding endpoint channel to %s remained unready after %.1fs",
+                self.address,
+                timeout_s,
+            )
+
     async def health_check(self) -> bool:
         """Liveness probe for the embedding backend over gRPC."""
         try:
             channel = await self._channel_pool.get(self.address)
             stub = pb2_grpc.EmbeddingRpcServiceStub(channel)
-            await stub.health(pb2.EmbeddingHealthRequestPB(request_id=0), timeout=3)
+            await stub.health(
+                pb2.EmbeddingHealthRequestPB(request_id=0), timeout=3, wait_for_ready=True
+            )
             return True
         except Exception as e:
             logging.warning("embedding backend health check failed: %s", e)
@@ -102,6 +124,7 @@ class EmbeddingEndpoint(object):
             )
             channel = await self._channel_pool.get(self.address)
             stub = pb2_grpc.EmbeddingRpcServiceStub(channel)
+            await self._wait_if_transient_failure(channel)
             await stub.StartProfile(request, timeout=3)
             return {"status": "ok"}
         except Exception as e:
@@ -231,6 +254,7 @@ class EmbeddingEndpoint(object):
             profile_trace_name=profile_config.get("profile_trace_name", ""),
         )
         try:
+            await self._wait_if_transient_failure(channel)
             response = await stub.embedding(request)
             if response.output_is_tensor:
                 tensor_pb = response.output_t
