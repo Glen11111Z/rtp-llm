@@ -1,6 +1,7 @@
 package org.flexlb.dispatcher;
 
 import org.flexlb.dao.master.WorkerHost;
+import org.flexlb.dao.route.Endpoint;
 import org.flexlb.discovery.ServiceDiscovery;
 import org.flexlb.discovery.ServiceHostListener;
 import org.junit.jupiter.api.AfterEach;
@@ -25,7 +26,7 @@ import java.util.stream.IntStream;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -69,11 +70,11 @@ class FePoolTest {
     @ParameterizedTest
     @CsvSource({"100,a:b", "100,a:b:a", "0,a:b"})
     void discoveryPushPollGraceAndRecoveryPublishCompleteSnapshots(long graceMs, String hosts) {
-        when(discovery.getHosts(anyString())).thenThrow(new IllegalStateException("boot unavailable"));
+        when(discovery.getHosts(any(Endpoint.class))).thenThrow(new IllegalStateException("boot unavailable"));
         create(WebClient.create(), graceMs).start();
         assertThrows(IllegalStateException.class, pool::next);
         ArgumentCaptor<ServiceHostListener> listener = ArgumentCaptor.forClass(ServiceHostListener.class);
-        verify(discovery).listen(anyString(), listener.capture());
+        verify(discovery).listen(any(Endpoint.class), listener.capture());
         listener.getValue().onHostsChanged(List.of(hosts.split(":")).stream().map(host -> WorkerHost.of(host, 80)).toList());
         assertEquals(List.of("http://a:80", "http://b:80", "http://a:80"), pool.nextBatch(3));
         assertEquals("http://b:80", pool.next());
@@ -143,7 +144,7 @@ class FePoolTest {
     void stuckDiscoveryLookupsAreBoundedAndCapacityRecovers() throws Exception {
         CountDownLatch release = new CountDownLatch(1);
         AtomicInteger calls = new AtomicInteger();
-        when(discovery.getHosts(anyString())).thenAnswer(ignored -> {
+        when(discovery.getHosts(any(Endpoint.class))).thenAnswer(ignored -> {
             if (calls.incrementAndGet() <= 2) {
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
                 while (release.getCount() > 0 && System.nanoTime() < deadline) {

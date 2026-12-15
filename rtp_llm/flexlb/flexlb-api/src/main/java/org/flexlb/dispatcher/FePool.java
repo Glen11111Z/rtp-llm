@@ -2,7 +2,10 @@ package org.flexlb.dispatcher;
 
 import com.google.common.util.concurrent.RateLimiter;
 import org.flexlb.dao.master.WorkerHost;
+import org.flexlb.dao.route.DiscoveryConfig;
+import org.flexlb.dao.route.Endpoint;
 import org.flexlb.discovery.ServiceDiscovery;
+import org.flexlb.discovery.ServiceDiscoveryType;
 import org.flexlb.util.Logger;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -57,6 +60,15 @@ public class FePool {
     private final ExecutorService lookups = new ThreadPoolExecutor(0, 2, 60, TimeUnit.SECONDS,
             new SynchronousQueue<>(), Thread.ofPlatform().daemon().name("dispatcher-fe-discovery-", 0).factory());
 
+    private static Endpoint vipServerEndpoint(String serviceId) {
+        Endpoint endpoint = new Endpoint();
+        endpoint.setAddress(serviceId);
+        DiscoveryConfig discoveryConfig = new DiscoveryConfig();
+        discoveryConfig.setType(ServiceDiscoveryType.VIPSERVER);
+        endpoint.setDiscovery(discoveryConfig);
+        return endpoint;
+    }
+
     @Autowired
     public FePool(ServiceDiscovery discovery, @Qualifier("dispatcherProbeWebClient") WebClient probeClient,
                   DispatchConfig cfg, DispatcherMetricsReporter metrics) {
@@ -78,7 +90,7 @@ public class FePool {
     public void start() {
         refresh();
         try {
-            discovery.listen(cfg.getFePoolServiceId(), this::update);
+            discovery.listen(vipServerEndpoint(cfg.getFePoolServiceId()), this::update);
         } catch (Exception error) {
             Logger.warn("FE discovery listener unavailable; polling continues: {}", error.toString());
         }
@@ -88,7 +100,7 @@ public class FePool {
     public void refresh() {
         Future<List<WorkerHost>> lookup = null;
         try {
-            lookup = lookups.submit(() -> discovery.getHosts(cfg.getFePoolServiceId()));
+            lookup = lookups.submit(() -> discovery.getHosts(vipServerEndpoint(cfg.getFePoolServiceId())));
             update(lookup.get(lookupTimeoutMs, TimeUnit.MILLISECONDS));
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
