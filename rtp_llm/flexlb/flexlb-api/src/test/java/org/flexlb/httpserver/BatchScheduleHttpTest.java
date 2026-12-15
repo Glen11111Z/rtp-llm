@@ -11,7 +11,7 @@ import org.flexlb.exception.BatchScheduleTransportException;
 import org.flexlb.service.BatchScheduleCoordinator;
 import org.flexlb.service.monitor.EngineHealthReporter;
 import org.flexlb.sync.status.WorkerDirectory;
-import org.flexlb.sync.synchronizer.MasterEngineSynchronizer;
+import org.flexlb.service.grace.ApplicationLifecycle;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -38,7 +38,7 @@ class BatchScheduleHttpTest {
         HttpLoadBalanceServer server = new HttpLoadBalanceServer(
                 mock(LBStatusConsistencyService.class), mock(ConfigService.class),
                 mock(RequestScheduler.class), mock(EndpointRegistry.class), mock(WorkerDirectory.class),
-                mock(MasterEngineSynchronizer.class), mock(ServerScheduleLatencyRecorder.class),
+                mock(ApplicationLifecycle.class), mock(ServerScheduleLatencyRecorder.class),
                 coordinator, reporter);
         client = WebTestClient.bindToRouterFunction(server.loadBalancePrefill()).build();
     }
