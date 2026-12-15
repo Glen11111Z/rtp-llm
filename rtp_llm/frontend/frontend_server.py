@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import inspect
 import json
 import logging
@@ -86,6 +87,8 @@ from rtp_llm.utils.time_util import current_time_ms
 from rtp_llm.utils.util import check_with_info
 
 USAGE_HEADER = "USAGE"
+DISPATCHER_ROUTING_HEADER = "x-rtp-llm-dispatcher-routing-token"
+DISPATCHER_ROUTING_TOKEN_ENV = "DISPATCH_ROUTING_TOKEN"
 _USE_HTTP_STATUS_MAPPING: ContextVar[bool] = ContextVar(
     "_USE_HTTP_STATUS_MAPPING", default=False
 )
@@ -270,6 +273,9 @@ class FrontendServer(object):
         self.rank_id = str(rank_id)
         self.server_id = str(server_id)
         self._metric_sources = set()
+        self._dispatcher_routing_token = os.environ.get(
+            DISPATCHER_ROUTING_TOKEN_ENV, ""
+        ).strip()
         kmonitor.init()
         monitor_interval = getattr(
             getattr(py_env_configs, "server_config", None),
@@ -280,6 +286,30 @@ class FrontendServer(object):
             concurrency_report_interval_s=max(float(monitor_interval or 1), 0.1),
             enabled=bool(py_env_configs.server_config.frontend_metrics_enable),
         )
+
+    @staticmethod
+    def _contains_preassigned_role_addrs(req: Dict[Any, Any]) -> bool:
+        if req.get("role_addrs"):
+            return True
+        for key in ("generate_config", "generation_config"):
+            config = req.get(key)
+            if isinstance(config, dict) and config.get("role_addrs"):
+                return True
+        return False
+
+    def _validate_dispatcher_routing_context(
+        self, req: Dict[Any, Any], raw_request: RawRequest
+    ) -> None:
+        expected = self._dispatcher_routing_token
+        if not expected or not self._contains_preassigned_role_addrs(req):
+            return
+        headers = getattr(raw_request, "headers", None)
+        provided = headers.get(DISPATCHER_ROUTING_HEADER, "") if headers else ""
+        if not provided or not hmac.compare_digest(expected, str(provided)):
+            raise FtRuntimeException(
+                ExceptionType.INVALID_PARAMS,
+                "role_addrs is reserved for authenticated dispatcher routing",
+            )
 
     def start(self):
         if (
@@ -628,6 +658,7 @@ class FrontendServer(object):
             )
 
         def generate_call(_request_metrics: FrontendRequestMetricState):
+            self._validate_dispatcher_routing_context(req, raw_request)
             assert self._frontend_worker is not None
             metric_tags = (
                 self._request_metric_tags(req, request_headers)
@@ -1294,6 +1325,7 @@ class FrontendServer(object):
         request_id = self._request_id_for_slot(sequence)
 
         async def generate_call(metric_tags, metric_observer):
+            self._validate_dispatcher_routing_context(req, raw_request)
             assert self._frontend_worker is not None
             prompts = req.get("prompt_batch", [])
             generate_config = req.get("generate_config", {})

@@ -11,6 +11,8 @@ import org.flexlb.cache.telemetry.CacheMetricsReporter;
 import org.flexlb.constant.MetricConstant;
 import org.flexlb.constant.ZkMasterEvent;
 import org.flexlb.dao.BalanceContext;
+import org.flexlb.dao.loadbalance.BatchScheduleRequest;
+import org.flexlb.dao.loadbalance.BatchScheduleResponse;
 import org.flexlb.dao.loadbalance.ServerStatus;
 import org.flexlb.dao.master.CacheStatus;
 import org.flexlb.dao.master.WorkerStatus;
@@ -21,6 +23,7 @@ import org.flexlb.enums.FlexMetricType;
 import org.flexlb.enums.FlexPriorityType;
 import org.flexlb.metric.FlexMetricTags;
 import org.flexlb.metric.FlexMonitor;
+import org.flexlb.metric.MetricRegistration;
 import org.flexlb.metric.FlexStatisticsType;
 import org.flexlb.sync.status.WorkerDirectory;
 import org.slf4j.Logger;
@@ -59,6 +62,8 @@ import static org.flexlb.constant.MetricConstant.ENCODER_PENDING_REQUEST_COUNT;
 import static org.flexlb.constant.MetricConstant.ENCODER_SELECTION_LOAD;
 import static org.flexlb.constant.MetricConstant.ENCODER_UNCACHED_TOKEN_LOAD;
 import static org.flexlb.constant.MetricConstant.ENGINE_BALANCING_EVENT_LOOP_GROUP_INFO;
+import static org.flexlb.constant.MetricConstant.ENGINE_BALANCING_MASTER_BATCH_QPS;
+import static org.flexlb.constant.MetricConstant.ENGINE_BALANCING_MASTER_BATCH_SCHEDULE_RT;
 import static org.flexlb.constant.MetricConstant.ENGINE_BALANCING_MASTER_ALL_QPS;
 import static org.flexlb.constant.MetricConstant.ENGINE_BALANCING_MASTER_ALL_RT;
 import static org.flexlb.constant.MetricConstant.ENGINE_BALANCING_MASTER_SELECT_DETAIL;
@@ -200,8 +205,13 @@ public class EngineHealthReporter {
                 FlexPriorityType.PRECISE);
 
         this.monitor.register(ENGINE_BALANCING_MASTER_ALL_QPS, FlexMetricType.QPS);
+        MetricRegistration.register(
+                this.monitor, ENGINE_BALANCING_MASTER_ALL_RT, FlexMetricType.TIMER, FlexPriorityType.PRECISE);
+        this.monitor.register(ENGINE_BALANCING_MASTER_BATCH_QPS, FlexMetricType.QPS);
         this.monitor.register(
-                ENGINE_BALANCING_MASTER_ALL_RT, FlexMetricType.TIMER, FlexPriorityType.PRECISE);
+                ENGINE_BALANCING_MASTER_BATCH_SCHEDULE_RT,
+                FlexMetricType.GAUGE,
+                FlexPriorityType.PRECISE);
         this.monitor.register(
                 ENGINE_BALANCING_MASTER_SELECT_DETAIL,
                 FlexMetricType.QPS,
@@ -961,5 +971,22 @@ public class EngineHealthReporter {
                 org.flexlb.constant.MetricConstant.ENGINE_BALANCING_EVENT_LOOP_GROUP_INFO,
                 FlexMetricTags.of(metricMap),
                 totalPendingTask);
+    }
+
+    public void reportBatchSchedule(
+            BatchScheduleRequest request, BatchScheduleResponse response, long start) {
+        FlexMetricTags tags =
+                FlexMetricTags.of(
+                        "code",
+                        String.valueOf(response.getCode()),
+                        "assign_be",
+                        String.valueOf(request.isAssignBe()),
+                        "assign_fe",
+                        String.valueOf(request.isAssignFe()));
+        monitor.report(ENGINE_BALANCING_MASTER_BATCH_QPS, tags, 1.0);
+        monitor.report(
+                ENGINE_BALANCING_MASTER_BATCH_SCHEDULE_RT,
+                tags,
+                System.currentTimeMillis() - start);
     }
 }

@@ -899,7 +899,7 @@ def trans_input(input_py: GenerateInput):
     generate_config_pb.frontend_metric_streaming = (
         input_py.generate_config.frontend_metric_streaming
     )
-    generate_config_pb.timeout_ms = input_py.generate_config.timeout_ms
+    generate_config_pb.timeout_ms = input_py.generate_config.timeout_ms or 0
     if input_py.generate_config.sp_advice_prompt_token_ids:
         generate_config_pb.sp_advice_prompt_token_ids.extend(
             input_py.generate_config.sp_advice_prompt_token_ids
