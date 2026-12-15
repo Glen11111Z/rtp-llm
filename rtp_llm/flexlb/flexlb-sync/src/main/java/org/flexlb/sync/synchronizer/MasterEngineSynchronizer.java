@@ -172,7 +172,7 @@ public final class MasterEngineSynchronizer {
                     .allMatch(role -> !snapshot.getOrDefault(role, List.of()).isEmpty());
         }
         return requiredRoles.stream()
-                .allMatch(role -> workerDirectory.routingCapacity(role) > 0);
+                .allMatch(role -> workerDirectory.discoveredCount(role) > 0);
     }
 
     @PreDestroy
