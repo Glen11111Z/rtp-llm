@@ -78,7 +78,7 @@ class FePoolTest {
         listener.getValue().onHostsChanged(List.of(hosts.split(":")).stream().map(host -> WorkerHost.of(host, 80)).toList());
         assertEquals(List.of("http://a:80", "http://b:80", "http://a:80"), pool.nextBatch(3));
         assertEquals("http://b:80", pool.next());
-        doReturn(List.of()).when(discovery).getHosts(anyString());
+        doReturn(List.of()).when(discovery).getHosts(any(Endpoint.class));
         pool.refresh();
         assertEquals(graceMs == 0 ? 0 : 2, pool.currentSize());
         clock.set(TimeUnit.MILLISECONDS.toNanos(101));
