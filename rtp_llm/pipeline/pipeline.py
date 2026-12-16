@@ -744,6 +744,7 @@ class Pipeline(object):
         generate_env_config=None,
         request_ids: Optional[List[int]] = None,
         timing_out: Optional[Dict[str, int]] = None,
+        config_out: Optional[List[GenerateConfig]] = None,
         **kwargs: Any,
     ) -> List[Union[GenerateResponse, FtRuntimeException]]:
         frontend_metric_observer = kwargs.pop("frontend_metric_observer", None)
@@ -757,6 +758,9 @@ class Pipeline(object):
             generate_env_config=generate_env_config,
             **kwargs,
         )
+        if config_out is not None:
+            # Let the caller reuse this chunk's config instead of rebuilding it.
+            config_out.append(generate_config)
         generate_config.is_streaming = False
         if frontend_metric_observer is not None:
             generate_config = generate_config.model_copy(
@@ -768,14 +772,27 @@ class Pipeline(object):
             else max(generate_config.num_return_sequences, 1)
         )
 
+        if generate_config.sp_advice_prompt != "":
+            # Same config for the whole chunk: encode once, not per prompt.
+            generate_config.sp_advice_prompt_token_ids = self.tokenizer.encode(
+                generate_config.sp_advice_prompt
+            )
+        token_ids_list = self.tokenizer.encode_batch(prompts)
+        # One flat tensor, per-prompt slices as views: avoids N tiny allocations.
+        flat_token_ids = torch.tensor(
+            [token_id for ids in token_ids_list for token_id in ids],
+            dtype=torch.int,
+        )
+
         inputs = []
+        token_offset = 0
         for i, prompt in enumerate(prompts):
             if len(prompt) == 0:
                 raise FtRuntimeException(
                     ExceptionType.EMPTY_PROMPT_ERROR,
                     "prompt should have at least one token!",
                 )
-            token_ids = self.tokenizer.encode(prompt)
+            token_ids = token_ids_list[i]
 
             if generate_config.return_prompt_logits:
                 prompt_len = len(token_ids)
@@ -790,12 +807,8 @@ class Pipeline(object):
                         f"prompt_logits_start ({start}) >= prompt length ({prompt_len}) at batch index {i}",
                     )
 
-            if generate_config.sp_advice_prompt != "":
-                generate_config.sp_advice_prompt_token_ids = self.tokenizer.encode(
-                    generate_config.sp_advice_prompt
-                )
-
-            input_tensor = torch.tensor(token_ids, dtype=torch.int)
+            input_tensor = flat_token_ids[token_offset : token_offset + len(token_ids)]
+            token_offset += len(token_ids)
             raw_metric_observer = None
             if frontend_metric_observer is not None:
 

@@ -164,6 +164,7 @@ class FrontendWorker:
         fe_timing_enabled: bool = False,
     ) -> BatchPipelineResponse:
         fe_timing: Optional[Dict[str, int]] = {} if fe_timing_enabled else None
+        gc_out: List[GenerateConfig] = []
         responses = await self.pipeline.batch_infer(
             prompts=prompts,
             base_request_id=request_id,
@@ -173,16 +174,22 @@ class FrontendWorker:
             frontend_metric_tags=frontend_metric_tags,
             frontend_metric_observer=frontend_metric_observer,
             timing_out=fe_timing,
+            config_out=gc_out,
         )
-        # Reconstruct GenerateConfig to check flags (aux_info, calculate_loss, etc.)
-        gc = self.pipeline.create_generate_config(
-            generate_config,
-            len(self.pipeline.tokenizer),
-            self.pipeline._special_tokens,
-            self.pipeline.tokenizer,
-            generate_env_config=self.generate_env_config,
-        )
+        # Reuse the chunk's GenerateConfig when the pipeline returned it; the
+        # fallback keeps custom pipeline wrappers working.
+        if gc_out:
+            gc = gc_out[0]
+        else:
+            gc = self.pipeline.create_generate_config(
+                generate_config,
+                len(self.pipeline.tokenizer),
+                self.pipeline._special_tokens,
+                self.pipeline.tokenizer,
+                generate_env_config=self.generate_env_config,
+            )
         pipeline_responses = []
+        shared_role_addrs: Optional[List[Dict[str, Any]]] = None
         for gen_response in responses:
             if isinstance(gen_response, FtRuntimeException):
                 pipeline_responses.append(BatchItemError(error=format_exception(gen_response)))
@@ -192,9 +199,22 @@ class FrontendWorker:
             aux_info_dict: Dict[str, Any] = {}
             if gc.aux_info:
                 aux = out.aux_info
-                if gc.has_num_beams():
-                    aux.beam_responses = generate_texts
-                aux_info_dict = asdict(aux)
+                if isinstance(aux, dict):
+                    # Batch fast path: model_rpc_client already produced the
+                    # response dict from the protobuf.
+                    if gc.has_num_beams():
+                        aux["beam_responses"] = generate_texts
+                    aux_info_dict = aux
+                else:
+                    if gc.has_num_beams():
+                        aux.beam_responses = generate_texts
+                    # All items of a batch share one backend target, so role_addrs
+                    # are converted once and reused by the remaining aux dicts.
+                    if shared_role_addrs is None:
+                        aux_info_dict = aux.to_dict()
+                        shared_role_addrs = aux_info_dict["role_addrs"]
+                    else:
+                        aux_info_dict = aux.to_dict(shared_role_addrs)
                 if fe_timing is not None:
                     # Chunk-level split from Pipeline.batch_infer, same value on
                     # every prompt of the chunk. Worker/dump/e2e are added by the
@@ -212,7 +232,7 @@ class FrontendWorker:
                 else None
             )
             pipeline_responses.append(
-                PipelineResponse(
+                PipelineResponse.model_construct(
                     response=generate_texts[0],
                     finished=out.finished,
                     aux_info=aux_info_dict,

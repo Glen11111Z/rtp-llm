@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, is_dataclass
 from enum import IntEnum
 from typing import (
     Any,
@@ -179,6 +179,30 @@ class AuxInfo:
 
     role_addrs: List[RoleAddr] = field(default_factory=list)
     aux_string: str = ""
+
+    def to_dict(
+        self, role_addrs: Optional[List[Dict[str, Any]]] = None
+    ) -> Dict[str, Any]:
+        """asdict-compatible conversion that avoids re-expanding every container.
+
+        Batch responses repeat the same aux_info on every prompt; nested lists
+        and dicts are JSON-native and never mutated by callers, so they are
+        shared instead of deep-copied. role_addrs can be precomputed once per
+        chunk and passed in.
+        """
+        out = dict(self.__dict__)
+        if role_addrs is not None:
+            out["role_addrs"] = role_addrs
+        else:
+            out["role_addrs"] = [
+                (
+                    asdict(addr)
+                    if is_dataclass(addr) and not isinstance(addr, type)
+                    else addr
+                )
+                for addr in self.role_addrs
+            ]
+        return out
 
 
 @dataclass
