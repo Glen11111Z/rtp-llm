@@ -2,6 +2,7 @@ package org.flexlb.config;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.flexlb.enums.EngineType;
 import org.flexlb.service.config.merger.FlexlbConfigMerger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -940,5 +941,18 @@ class ConfigServiceTest {
                 ConfigValidationException.class,
                 () -> FlexlbConfigMerger.merge(new FlexlbConfig(), conflictingJson, "test"),
                 "Providing both topKHostCount and legacy alias globalKvsHostCount must fail instead of silently depending on JSON key order");
+    }
+
+    @Test
+    void dispatcherDefaultsAreExposedAndValidated() {
+        FlexlbConfig config = ConfigTestFixtures.parse("{}");
+        assertEquals(1000, config.getRouter().getBatchScheduleMaxCount());
+        assertEquals(EngineType.LLM, config.getWorkerRegistry().getEngineType());
+        assertThrows(
+                ConfigValidationException.class,
+                () -> ConfigTestFixtures.parse("{\"router\":{\"batchScheduleMaxCount\":0}}"));
+        assertThrows(
+                ConfigValidationException.class,
+                () -> ConfigTestFixtures.parse("{\"workerRegistry\":{\"engineType\":\"UNKNOWN\"}}"));
     }
 }

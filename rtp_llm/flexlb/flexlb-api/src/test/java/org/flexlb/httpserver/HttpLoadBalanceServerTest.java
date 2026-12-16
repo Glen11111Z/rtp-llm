@@ -41,7 +41,9 @@ class HttpLoadBalanceServerTest {
                         mock(EndpointRegistry.class),
                         mock(WorkerDirectory.class),
                         mock(ApplicationLifecycle.class),
-                        new ServerScheduleLatencyRecorder());
+                        new ServerScheduleLatencyRecorder(),
+                        mock(org.flexlb.service.BatchScheduleCoordinator.class),
+                        mock(org.flexlb.service.monitor.EngineHealthReporter.class));
         WebTestClient client =
                 WebTestClient.bindToRouterFunction(server.loadBalancePrefill()).build();
 
@@ -81,7 +83,9 @@ class HttpLoadBalanceServerTest {
                         endpointRegistry,
                         mock(WorkerDirectory.class),
                         lifecycle,
-                        new ServerScheduleLatencyRecorder());
+                        new ServerScheduleLatencyRecorder(),
+                        mock(org.flexlb.service.BatchScheduleCoordinator.class),
+                        mock(org.flexlb.service.monitor.EngineHealthReporter.class));
         WebTestClient client =
                 WebTestClient.bindToRouterFunction(server.loadBalancePrefill()).build();
 
@@ -133,7 +137,9 @@ class HttpLoadBalanceServerTest {
                         endpointRegistry,
                         mock(WorkerDirectory.class),
                         mock(ApplicationLifecycle.class),
-                        new ServerScheduleLatencyRecorder());
+                        new ServerScheduleLatencyRecorder(),
+                        mock(org.flexlb.service.BatchScheduleCoordinator.class),
+                        mock(org.flexlb.service.monitor.EngineHealthReporter.class));
         WebTestClient client =
                 WebTestClient.bindToRouterFunction(server.loadBalancePrefill()).build();
 
@@ -171,7 +177,9 @@ class HttpLoadBalanceServerTest {
                         mock(EndpointRegistry.class),
                         mock(WorkerDirectory.class),
                         mock(ApplicationLifecycle.class),
-                        new ServerScheduleLatencyRecorder());
+                        new ServerScheduleLatencyRecorder(),
+                        mock(org.flexlb.service.BatchScheduleCoordinator.class),
+                        mock(org.flexlb.service.monitor.EngineHealthReporter.class));
         WebTestClient client =
                 WebTestClient.bindToRouterFunction(server.loadBalancePrefill()).build();
 

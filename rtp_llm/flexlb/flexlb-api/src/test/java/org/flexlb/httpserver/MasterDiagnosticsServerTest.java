@@ -8,6 +8,8 @@ import org.flexlb.balance.scheduler.RequestScheduler;
 import org.flexlb.config.ConfigService;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.consistency.LBStatusConsistencyService;
+import org.flexlb.service.BatchScheduleCoordinator;
+import org.flexlb.service.monitor.EngineHealthReporter;
 import org.flexlb.dao.master.CacheStatus;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.route.RoleType;
@@ -316,7 +318,8 @@ class MasterDiagnosticsServerTest {
         HttpLoadBalanceServer loadBalance = new HttpLoadBalanceServer(
                 mock(LBStatusConsistencyService.class), configService, scheduler, registry,
                 mock(WorkerDirectory.class), mock(ApplicationLifecycle.class),
-                new ServerScheduleLatencyRecorder());
+                new ServerScheduleLatencyRecorder(), mock(BatchScheduleCoordinator.class),
+                mock(EngineHealthReporter.class));
         RouterFunction<?> merged =
                 server.diagnosticRoutes().andOther(loadBalance.loadBalancePrefill());
 
