@@ -46,6 +46,10 @@ struct DispatchTiming {
     // (0) if event query works on this device, otherwise query() is unusable.
     int64_t h2_model_done_after_sync   = 0;
     int64_t h2_sampler_done_after_sync = 0;
+    // v4 split probe: time spent waiting for sampler GPU work after its event,
+    // and the residual copy wait measured by the stream synchronize.
+    int64_t h2_sampler_tail_us         = 0;
+    int64_t h2_copy_tail_us            = 0;
 };
 
 struct DispatchEvents {

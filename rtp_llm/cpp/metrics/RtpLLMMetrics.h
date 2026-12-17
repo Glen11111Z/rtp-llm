@@ -1080,6 +1080,9 @@ public:
     int64_t h2_model_done_after_sync             = 0;
     int64_t h2_sampler_done_after_sync           = 0;
     int64_t h2_model_done_at_sampler_end         = 0;
+    int64_t h2_forward_tail_us                   = 0;
+    int64_t h2_sampler_tail_us                   = 0;
+    int64_t h2_copy_tail_us                      = 0;
 
     // eplb metrics
     int64_t eplb_step_latency_us = 0;
@@ -1135,6 +1138,9 @@ public:
     kmonitor::MutableMetric* h2_model_done_after_sync_metric      = nullptr;
     kmonitor::MutableMetric* h2_sampler_done_after_sync_metric    = nullptr;
     kmonitor::MutableMetric* h2_model_done_at_sampler_end_metric  = nullptr;
+    kmonitor::MutableMetric* h2_forward_tail_us_metric            = nullptr;
+    kmonitor::MutableMetric* h2_sampler_tail_us_metric            = nullptr;
+    kmonitor::MutableMetric* h2_copy_tail_us_metric               = nullptr;
 
     // eplb metrics
     kmonitor::MutableMetric* eplb_step_latency_us_metric = nullptr;

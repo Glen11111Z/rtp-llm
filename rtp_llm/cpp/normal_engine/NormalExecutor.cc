@@ -420,6 +420,7 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
     std::shared_ptr<torch::Event> h2_sampler_done_event;
     std::shared_ptr<torch::Event> h2_dispatch_done_event;
     int64_t                       h2_model_done_at_sampler_end = 0;
+    int64_t                       h2_forward_tail_us = 0;
     if (h2_probe) {
         h2_model_start_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
         h2_model_start_event->record(cuda_graph::graphGetCurrentStream());
@@ -454,6 +455,13 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         if (h2_probe && h2_model_start_event) {
             h2_model_done_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
             h2_model_done_event->record(cuda_graph::graphGetCurrentStream());
+            const int64_t forward_tail_start_us = autil::TimeUtility::currentTimeInMicroSeconds();
+            try {
+                h2_model_done_event->synchronize();
+                h2_forward_tail_us = autil::TimeUtility::currentTimeInMicroSeconds() - forward_tail_start_us;
+            } catch (...) {
+                RTP_LLM_LOG_WARNING("[dispatch-h2] model event synchronize failed");
+            }
         }
     }
 
@@ -639,6 +647,9 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
             executor_collector.h2_model_done_after_sync   = dispatch_timing.h2_model_done_after_sync;
             executor_collector.h2_sampler_done_after_sync = dispatch_timing.h2_sampler_done_after_sync;
             executor_collector.h2_model_done_at_sampler_end = h2_model_done_at_sampler_end;
+            executor_collector.h2_forward_tail_us           = h2_forward_tail_us;
+            executor_collector.h2_sampler_tail_us           = dispatch_timing.h2_sampler_tail_us;
+            executor_collector.h2_copy_tail_us              = dispatch_timing.h2_copy_tail_us;
             executor_collector.dispatch_stream_loop_us    = dispatch_timing.stream_loop_us;
             executor_collector.dispatch_stream_task_us    = dispatch_timing.stream_task_us;
             executor_collector.dispatch_stream_update_us  = dispatch_timing.stream_update_us;

@@ -483,7 +483,20 @@ absl::Status NormalOutputDispatcher::dispatch(const StreamGroups& stream_groups,
             RTP_LLM_LOG_WARNING("[dispatch-h2] query before sync failed: unknown exception");
         }
     }
+    if (events != nullptr && need_d2h_sync && events->sampler_done) {
+        const int64_t sampler_tail_start_us = dispatchNowUs();
+        try {
+            events->sampler_done->synchronize();
+        } catch (...) {
+            RTP_LLM_LOG_WARNING("[dispatch-h2] sampler event synchronize failed");
+        }
+        last_dispatch_timing_.h2_sampler_tail_us = dispatchNowUs() - sampler_tail_start_us;
+    }
+    const int64_t copy_tail_start_us = dispatchNowUs();
     syncPinnedCpuCopies(need_d2h_sync, &last_dispatch_timing_, measure_sync2);
+    if (events != nullptr) {
+        last_dispatch_timing_.h2_copy_tail_us = dispatchNowUs() - copy_tail_start_us;
+    }
     if (events != nullptr && need_d2h_sync) {
         try {
             if (events->model_done) {
