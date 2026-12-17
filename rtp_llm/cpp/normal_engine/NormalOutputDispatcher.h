@@ -31,14 +31,22 @@ std::optional<ErrorInfo> collectStreamSamplerError(const std::vector<std::option
                                                    int                                          cur_batch_size);
 
 struct DispatchTiming {
-    int64_t token_prep_us     = 0;
-    int64_t d2h_launch_us     = 0;
-    int64_t d2h_sync_us       = 0;
-    int64_t d2h_sync2_us      = 0;
-    int64_t stream_loop_us    = 0;
-    int64_t stream_task_us    = 0;
-    int64_t stream_update_us  = 0;
-    int64_t stream_count      = 0;
+    int64_t token_prep_us          = 0;
+    int64_t d2h_launch_us          = 0;
+    int64_t d2h_sync_us            = 0;
+    int64_t d2h_sync2_us           = 0;
+    int64_t stream_loop_us         = 0;
+    int64_t stream_task_us         = 0;
+    int64_t stream_update_us       = 0;
+    int64_t stream_count           = 0;
+    int64_t h2_model_done_pending  = 0;
+    int64_t h2_sampler_done_pending = 0;
+    int64_t h2_copy_done_pending   = 0;
+};
+
+struct DispatchEvents {
+    std::shared_ptr<torch::Event> model_done;
+    std::shared_ptr<torch::Event> sampler_done;
 };
 
 class NormalOutputDispatcher {
@@ -46,7 +54,7 @@ public:
     explicit NormalOutputDispatcher(std::vector<int64_t> output_vocab_ids = {}, int async_worker_count = 0);
     ~NormalOutputDispatcher();
 
-    absl::Status dispatch(const StreamGroups& stream_groups, const MergedOutput& merge_outputs, bool measure_sync2 = false) const;
+    absl::Status dispatch(const StreamGroups& stream_groups, const MergedOutput& merge_outputs, bool measure_sync2 = false, const DispatchEvents* events = nullptr) const;
     DispatchTiming lastDispatchTiming() const {
         return last_dispatch_timing_;
     }

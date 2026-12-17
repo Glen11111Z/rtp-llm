@@ -231,7 +231,8 @@ bool NormalOutputDispatcher::restoreCurrentTokenIds(const GenerateStreamPtr& str
 
 absl::Status NormalOutputDispatcher::dispatch(const StreamGroups& stream_groups,
                                               const MergedOutput& merge_outputs,
-                                              bool                 measure_sync2) const {
+                                              bool                 measure_sync2,
+                                              const DispatchEvents* events) const {
     last_dispatch_timing_ = DispatchTiming{};
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
     const auto&  model_output         = merge_outputs.model_output;
@@ -464,6 +465,24 @@ absl::Status NormalOutputDispatcher::dispatch(const StreamGroups& stream_groups,
     const auto custom_output_cpu      = copyToPinnedCpuAsync(merge_outputs.model_output.custom_output, need_d2h_sync);
     last_dispatch_timing_.d2h_launch_us = dispatchNowUs() - d2h_launch_start_us;
     const int64_t d2h_sync_start_us   = dispatchNowUs();
+    if (events != nullptr) {
+        try {
+            const auto current_stream = cuda_graph::graphGetCurrentStream();
+            if (events->model_done) {
+                last_dispatch_timing_.h2_model_done_pending = events->model_done->query() ? 0 : 1;
+            }
+            if (events->sampler_done) {
+                last_dispatch_timing_.h2_sampler_done_pending = events->sampler_done->query() ? 0 : 1;
+            }
+            torch::Event copy_done_event = cuda_graph::makeGraphEvent();
+            copy_done_event.record(current_stream);
+            last_dispatch_timing_.h2_copy_done_pending = copy_done_event.query() ? 0 : 1;
+        } catch (const std::exception& e) {
+            RTP_LLM_LOG_WARNING("[dispatch-h2] query before sync failed: %s", e.what());
+        } catch (...) {
+            RTP_LLM_LOG_WARNING("[dispatch-h2] query before sync failed: unknown exception");
+        }
+    }
     syncPinnedCpuCopies(need_d2h_sync, &last_dispatch_timing_, measure_sync2);
     if (!measure_sync2) {
         last_dispatch_timing_.d2h_sync_us = dispatchNowUs() - d2h_sync_start_us;

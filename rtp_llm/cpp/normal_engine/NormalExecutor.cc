@@ -620,12 +620,16 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
             } else if (useDeviceInput()) {
                 executor_collector.dispatch_publish_state_skipped = 1;
             }
-            result = batch_stream_processor_->dispatch(stream_groups, merge_outputs, h2_probe);
+            DispatchEvents h2_events{h2_model_done_event, h2_sampler_done_event};
+            result = batch_stream_processor_->dispatch(stream_groups, merge_outputs, h2_probe, h2_probe ? &h2_events : nullptr);
             const auto dispatch_timing = batch_stream_processor_->lastDispatchTiming();
             executor_collector.dispatch_token_prep_us     = dispatch_timing.token_prep_us;
             executor_collector.dispatch_d2h_launch_us     = dispatch_timing.d2h_launch_us;
             executor_collector.dispatch_d2h_sync_us       = dispatch_timing.d2h_sync_us;
             executor_collector.dispatch_d2h_sync2_us      = dispatch_timing.d2h_sync2_us;
+            executor_collector.h2_model_done_pending      = dispatch_timing.h2_model_done_pending;
+            executor_collector.h2_sampler_done_pending    = dispatch_timing.h2_sampler_done_pending;
+            executor_collector.h2_copy_done_pending       = dispatch_timing.h2_copy_done_pending;
             executor_collector.dispatch_stream_loop_us    = dispatch_timing.stream_loop_us;
             executor_collector.dispatch_stream_task_us    = dispatch_timing.stream_task_us;
             executor_collector.dispatch_stream_update_us  = dispatch_timing.stream_update_us;
@@ -646,12 +650,15 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
                 } catch (...) {
                     RTP_LLM_LOG_WARNING("[dispatch-h2] event elapsed failed: unknown exception");
                 }
-                RTP_LLM_LOG_INFO("[dispatch-h2] model_gpu_us=%lld sampler_gpu_us=%lld dispatch_gpu_us=%lld d2h_sync_us=%lld d2h_sync2_us=%lld",
+                RTP_LLM_LOG_INFO("[dispatch-h2] model_gpu_us=%lld sampler_gpu_us=%lld dispatch_gpu_us=%lld d2h_sync_us=%lld d2h_sync2_us=%lld model_done_pending=%lld sampler_done_pending=%lld copy_done_pending=%lld",
                                  static_cast<long long>(executor_collector.h2_model_gpu_us),
                                  static_cast<long long>(executor_collector.h2_sampler_gpu_us),
                                  static_cast<long long>(executor_collector.h2_dispatch_gpu_us),
                                  static_cast<long long>(dispatch_timing.d2h_sync_us),
-                                 static_cast<long long>(dispatch_timing.d2h_sync2_us));
+                                 static_cast<long long>(dispatch_timing.d2h_sync2_us),
+                                 static_cast<long long>(dispatch_timing.h2_model_done_pending),
+                                 static_cast<long long>(dispatch_timing.h2_sampler_done_pending),
+                                 static_cast<long long>(dispatch_timing.h2_copy_done_pending));
             }
             if (log_dispatch_p0) {
                 RTP_LLM_LOG_INFO(

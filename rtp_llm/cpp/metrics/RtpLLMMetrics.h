@@ -1072,6 +1072,9 @@ public:
     int64_t h2_model_gpu_us                      = 0;
     int64_t h2_sampler_gpu_us                    = 0;
     int64_t h2_dispatch_gpu_us                   = 0;
+    int64_t h2_model_done_pending                = 0;
+    int64_t h2_sampler_done_pending              = 0;
+    int64_t h2_copy_done_pending                 = 0;
 
     // eplb metrics
     int64_t eplb_step_latency_us = 0;
@@ -1121,6 +1124,9 @@ public:
     kmonitor::MutableMetric* h2_model_gpu_us_metric               = nullptr;
     kmonitor::MutableMetric* h2_sampler_gpu_us_metric             = nullptr;
     kmonitor::MutableMetric* h2_dispatch_gpu_us_metric            = nullptr;
+    kmonitor::MutableMetric* h2_model_done_pending_metric         = nullptr;
+    kmonitor::MutableMetric* h2_sampler_done_pending_metric       = nullptr;
+    kmonitor::MutableMetric* h2_copy_done_pending_metric          = nullptr;
 
     // eplb metrics
     kmonitor::MutableMetric* eplb_step_latency_us_metric = nullptr;

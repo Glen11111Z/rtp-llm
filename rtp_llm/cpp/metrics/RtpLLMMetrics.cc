@@ -578,6 +578,9 @@ bool RtpLLMExecutorMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_GAUGE_MUTABLE_METRIC(h2_model_gpu_us_metric, "rtp_llm_h2_model_gpu_us");
     REGISTER_GAUGE_MUTABLE_METRIC(h2_sampler_gpu_us_metric, "rtp_llm_h2_sampler_gpu_us");
     REGISTER_GAUGE_MUTABLE_METRIC(h2_dispatch_gpu_us_metric, "rtp_llm_h2_dispatch_gpu_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(h2_model_done_pending_metric, "rtp_llm_h2_model_done_pending");
+    REGISTER_GAUGE_MUTABLE_METRIC(h2_sampler_done_pending_metric, "rtp_llm_h2_sampler_done_pending");
+    REGISTER_GAUGE_MUTABLE_METRIC(h2_copy_done_pending_metric, "rtp_llm_h2_copy_done_pending");
 
     REGISTER_GAUGE_MUTABLE_METRIC(eplb_step_latency_us_metric, "rtp_llm_eplb_step_latency_us");
 
@@ -629,6 +632,9 @@ void RtpLLMExecutorMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMExec
     REPORT_GAUGE(h2_model_gpu_us);
     REPORT_GAUGE(h2_sampler_gpu_us);
     REPORT_GAUGE(h2_dispatch_gpu_us);
+    REPORT_GAUGE(h2_model_done_pending);
+    REPORT_GAUGE(h2_sampler_done_pending);
+    REPORT_GAUGE(h2_copy_done_pending);
     REPORT_GAUGE(eplb_step_latency_us);
     if (collector->pp_rank >= 0) {
         REPORT_GAUGE(plan_wait_us);

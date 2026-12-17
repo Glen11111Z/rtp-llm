@@ -32,7 +32,7 @@ public:
         return model_input_gatherer_->prepareDeviceStateInputs(streams);
     }
 
-    virtual absl::Status dispatch(const StreamGroups& stream_groups, const MergedOutput& merge_outputs, bool measure_sync2 = false) const;
+    virtual absl::Status dispatch(const StreamGroups& stream_groups, const MergedOutput& merge_outputs, bool measure_sync2 = false, const DispatchEvents* events = nullptr) const;
     DispatchTiming lastDispatchTiming() const {
         return output_dispatcher_ ? output_dispatcher_->lastDispatchTiming() : DispatchTiming{};
     }

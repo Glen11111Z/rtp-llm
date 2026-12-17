@@ -67,8 +67,9 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
 
 absl::Status NormalBatchStreamProcessor::dispatch(const StreamGroups& stream_groups,
                                                   const MergedOutput& merge_outputs,
-                                                  bool                 measure_sync2) const {
-    return output_dispatcher_->dispatch(stream_groups, merge_outputs, measure_sync2);
+                                                  bool                 measure_sync2,
+                                                  const DispatchEvents* events) const {
+    return output_dispatcher_->dispatch(stream_groups, merge_outputs, measure_sync2, events);
 }
 
 absl::Status NormalBatchStreamProcessor::dispatchPrefillOnly(
