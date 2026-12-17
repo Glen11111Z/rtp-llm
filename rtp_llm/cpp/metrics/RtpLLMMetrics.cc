@@ -570,10 +570,14 @@ bool RtpLLMExecutorMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_GAUGE_MUTABLE_METRIC(dispatch_token_prep_us_metric, "rtp_llm_dispatch_token_prep_us");
     REGISTER_GAUGE_MUTABLE_METRIC(dispatch_d2h_launch_us_metric, "rtp_llm_dispatch_d2h_launch_us");
     REGISTER_GAUGE_MUTABLE_METRIC(dispatch_d2h_sync_us_metric, "rtp_llm_dispatch_d2h_sync_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(dispatch_d2h_sync2_us_metric, "rtp_llm_dispatch_d2h_sync2_us");
     REGISTER_GAUGE_MUTABLE_METRIC(dispatch_stream_loop_us_metric, "rtp_llm_dispatch_stream_loop_us");
     REGISTER_GAUGE_MUTABLE_METRIC(dispatch_stream_task_us_metric, "rtp_llm_dispatch_stream_task_us");
     REGISTER_GAUGE_MUTABLE_METRIC(dispatch_stream_update_us_metric, "rtp_llm_dispatch_stream_update_us");
     REGISTER_GAUGE_MUTABLE_METRIC(dispatch_stream_count_metric, "rtp_llm_dispatch_stream_count");
+    REGISTER_GAUGE_MUTABLE_METRIC(h2_model_gpu_us_metric, "rtp_llm_h2_model_gpu_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(h2_sampler_gpu_us_metric, "rtp_llm_h2_sampler_gpu_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(h2_dispatch_gpu_us_metric, "rtp_llm_h2_dispatch_gpu_us");
 
     REGISTER_GAUGE_MUTABLE_METRIC(eplb_step_latency_us_metric, "rtp_llm_eplb_step_latency_us");
 
@@ -617,10 +621,14 @@ void RtpLLMExecutorMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMExec
     REPORT_GAUGE(dispatch_token_prep_us);
     REPORT_GAUGE(dispatch_d2h_launch_us);
     REPORT_GAUGE(dispatch_d2h_sync_us);
+    REPORT_GAUGE(dispatch_d2h_sync2_us);
     REPORT_GAUGE(dispatch_stream_loop_us);
     REPORT_GAUGE(dispatch_stream_task_us);
     REPORT_GAUGE(dispatch_stream_update_us);
     REPORT_GAUGE(dispatch_stream_count);
+    REPORT_GAUGE(h2_model_gpu_us);
+    REPORT_GAUGE(h2_sampler_gpu_us);
+    REPORT_GAUGE(h2_dispatch_gpu_us);
     REPORT_GAUGE(eplb_step_latency_us);
     if (collector->pp_rank >= 0) {
         REPORT_GAUGE(plan_wait_us);

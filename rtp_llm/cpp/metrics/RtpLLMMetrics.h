@@ -1064,10 +1064,14 @@ public:
     int64_t dispatch_token_prep_us               = 0;
     int64_t dispatch_d2h_launch_us               = 0;
     int64_t dispatch_d2h_sync_us                 = 0;
+    int64_t dispatch_d2h_sync2_us                = 0;
     int64_t dispatch_stream_loop_us              = 0;
     int64_t dispatch_stream_task_us              = 0;
     int64_t dispatch_stream_update_us            = 0;
     int64_t dispatch_stream_count                = 0;
+    int64_t h2_model_gpu_us                      = 0;
+    int64_t h2_sampler_gpu_us                    = 0;
+    int64_t h2_dispatch_gpu_us                   = 0;
 
     // eplb metrics
     int64_t eplb_step_latency_us = 0;
@@ -1109,10 +1113,14 @@ public:
     kmonitor::MutableMetric* dispatch_token_prep_us_metric        = nullptr;
     kmonitor::MutableMetric* dispatch_d2h_launch_us_metric        = nullptr;
     kmonitor::MutableMetric* dispatch_d2h_sync_us_metric          = nullptr;
+    kmonitor::MutableMetric* dispatch_d2h_sync2_us_metric         = nullptr;
     kmonitor::MutableMetric* dispatch_stream_loop_us_metric       = nullptr;
     kmonitor::MutableMetric* dispatch_stream_task_us_metric       = nullptr;
     kmonitor::MutableMetric* dispatch_stream_update_us_metric     = nullptr;
     kmonitor::MutableMetric* dispatch_stream_count_metric         = nullptr;
+    kmonitor::MutableMetric* h2_model_gpu_us_metric               = nullptr;
+    kmonitor::MutableMetric* h2_sampler_gpu_us_metric             = nullptr;
+    kmonitor::MutableMetric* h2_dispatch_gpu_us_metric            = nullptr;
 
     // eplb metrics
     kmonitor::MutableMetric* eplb_step_latency_us_metric = nullptr;

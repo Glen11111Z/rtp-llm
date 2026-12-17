@@ -43,14 +43,26 @@ torch::Tensor copyToPinnedCpuAsync(const torch::Tensor& tensor, bool& need_sync)
     return cpu_tensor;
 }
 
-void syncPinnedCpuCopies(bool need_sync) {
+void syncPinnedCpuCopies(bool need_sync, DispatchTiming* timing = nullptr, bool measure_sync2 = false) {
     if (!need_sync) {
         return;
     }
     // Keep D2H waiting explicit here instead of hiding it inside Tensor::cpu().
     // The copy launch returns quickly; only this worker thread blocks on its
     // stream while the main engine thread can continue issuing CUDA work.
+    const int64_t sync1_start_us = dispatchNowUs();
     cuda_graph::graphGetCurrentStream().synchronize();
+    if (timing != nullptr) {
+        const int64_t sync1_end_us = dispatchNowUs();
+        timing->d2h_sync_us = sync1_end_us - sync1_start_us;
+        if (measure_sync2) {
+            const int64_t sync2_start_us = sync1_end_us;
+            cuda_graph::graphGetCurrentStream().synchronize();
+            timing->d2h_sync2_us = dispatchNowUs() - sync2_start_us;
+        }
+    } else {
+        (void)sync1_start_us;
+    }
 }
 
 torch::Tensor makeHostInt64IndexTensor(const std::vector<int64_t>& values, bool pinned) {
@@ -218,7 +230,8 @@ bool NormalOutputDispatcher::restoreCurrentTokenIds(const GenerateStreamPtr& str
 }
 
 absl::Status NormalOutputDispatcher::dispatch(const StreamGroups& stream_groups,
-                                              const MergedOutput& merge_outputs) const {
+                                              const MergedOutput& merge_outputs,
+                                              bool                 measure_sync2) const {
     last_dispatch_timing_ = DispatchTiming{};
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
     const auto&  model_output         = merge_outputs.model_output;
@@ -451,8 +464,10 @@ absl::Status NormalOutputDispatcher::dispatch(const StreamGroups& stream_groups,
     const auto custom_output_cpu      = copyToPinnedCpuAsync(merge_outputs.model_output.custom_output, need_d2h_sync);
     last_dispatch_timing_.d2h_launch_us = dispatchNowUs() - d2h_launch_start_us;
     const int64_t d2h_sync_start_us   = dispatchNowUs();
-    syncPinnedCpuCopies(need_d2h_sync);
-    last_dispatch_timing_.d2h_sync_us = dispatchNowUs() - d2h_sync_start_us;
+    syncPinnedCpuCopies(need_d2h_sync, &last_dispatch_timing_, measure_sync2);
+    if (!measure_sync2) {
+        last_dispatch_timing_.d2h_sync_us = dispatchNowUs() - d2h_sync_start_us;
+    }
     RTP_LLM_LOG_DEBUG("new_all_token_ids = [%s]", tensorDebugStringWithData<int32_t>(token_ids_cpu).c_str());
     const int64_t stream_loop_start_us = dispatchNowUs();
     int  batch_idx_in       = 0;

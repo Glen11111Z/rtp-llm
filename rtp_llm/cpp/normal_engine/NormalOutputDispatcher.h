@@ -34,6 +34,7 @@ struct DispatchTiming {
     int64_t token_prep_us     = 0;
     int64_t d2h_launch_us     = 0;
     int64_t d2h_sync_us       = 0;
+    int64_t d2h_sync2_us      = 0;
     int64_t stream_loop_us    = 0;
     int64_t stream_task_us    = 0;
     int64_t stream_update_us  = 0;
@@ -45,7 +46,7 @@ public:
     explicit NormalOutputDispatcher(std::vector<int64_t> output_vocab_ids = {}, int async_worker_count = 0);
     ~NormalOutputDispatcher();
 
-    absl::Status dispatch(const StreamGroups& stream_groups, const MergedOutput& merge_outputs) const;
+    absl::Status dispatch(const StreamGroups& stream_groups, const MergedOutput& merge_outputs, bool measure_sync2 = false) const;
     DispatchTiming lastDispatchTiming() const {
         return last_dispatch_timing_;
     }

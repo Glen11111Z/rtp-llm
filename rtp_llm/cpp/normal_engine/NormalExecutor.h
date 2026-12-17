@@ -76,6 +76,7 @@ protected:
                                      std::shared_ptr<RecordedBatch> recorded_batch      = nullptr);
 
     bool has_engram_ = false;
+    bool dispatchH2ProbeEnabled() const;
     bool shouldPublishNormalDeviceState(const StreamGroups& stream_groups) const;
     void publishNormalDeviceState(const StreamGroups& stream_groups, const SamplerOutput& sampler_output);
     void prepareGrpcNormalDeviceState(const std::list<GenerateStreamPtr>& streams);
@@ -102,6 +103,7 @@ private:
     WallClockMetricsLoopReporter<RtpLLMWallClockTokenPSMetrics, RtpLLMTokenPSMetricsCollector> wall_tps_reporter_;
     bool enable_detail_log_       = false;
     bool dispatch_p0_logged_     = false;
+    uint64_t h2_probe_counter_   = 0;
 
     bool                  is_propose_          = false;
     int                   tp_rank_             = 0;

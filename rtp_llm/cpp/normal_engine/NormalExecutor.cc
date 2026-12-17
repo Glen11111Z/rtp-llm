@@ -413,6 +413,16 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
                                                    model_input.kv_cache_group_tags);
         }
     }
+    const bool h2_probe = dispatchH2ProbeEnabled() && tp_rank_ == 0 && !warm_up_ && !is_propose_
+                          && !model_input.skip_lm_head && ((h2_probe_counter_++ % 8) == 0);
+    std::shared_ptr<torch::Event> h2_model_start_event;
+    std::shared_ptr<torch::Event> h2_model_done_event;
+    std::shared_ptr<torch::Event> h2_sampler_done_event;
+    std::shared_ptr<torch::Event> h2_dispatch_done_event;
+    if (h2_probe) {
+        h2_model_start_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+        h2_model_start_event->record(cuda_graph::graphGetCurrentStream());
+    }
     {
         bool force = tp_rank_ == 0 && enable_detail_log_;
         if (force) {
@@ -440,6 +450,10 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         }
         model_output                        = std::move(model_->forward(model_input));
         executor_collector.model_forward_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
+        if (h2_probe && h2_model_start_event) {
+            h2_model_done_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+            h2_model_done_event->record(cuda_graph::graphGetCurrentStream());
+        }
     }
 
     if (cache_manager_ && model_input.pd_separation && !model_input.warmup && !model_input.is_fake_stream
@@ -495,6 +509,10 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         holdSamplerInputHostBuffers(buffer_holder_, sampler_input);
         sampler_output = std::move(sampler_->forward(sampler_input));
         RTP_LLM_LOG_DEBUG("sampler forward done");
+        if (h2_probe && h2_model_done_event) {
+            h2_sampler_done_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+            h2_sampler_done_event->record(cuda_graph::graphGetCurrentStream());
+        }
         executor_collector.sample_input_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
@@ -602,15 +620,39 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
             } else if (useDeviceInput()) {
                 executor_collector.dispatch_publish_state_skipped = 1;
             }
-            result = batch_stream_processor_->dispatch(stream_groups, merge_outputs);
+            result = batch_stream_processor_->dispatch(stream_groups, merge_outputs, h2_probe);
             const auto dispatch_timing = batch_stream_processor_->lastDispatchTiming();
             executor_collector.dispatch_token_prep_us     = dispatch_timing.token_prep_us;
             executor_collector.dispatch_d2h_launch_us     = dispatch_timing.d2h_launch_us;
             executor_collector.dispatch_d2h_sync_us       = dispatch_timing.d2h_sync_us;
+            executor_collector.dispatch_d2h_sync2_us      = dispatch_timing.d2h_sync2_us;
             executor_collector.dispatch_stream_loop_us    = dispatch_timing.stream_loop_us;
             executor_collector.dispatch_stream_task_us    = dispatch_timing.stream_task_us;
             executor_collector.dispatch_stream_update_us  = dispatch_timing.stream_update_us;
             executor_collector.dispatch_stream_count      = dispatch_timing.stream_count;
+            if (h2_probe && h2_model_start_event && h2_model_done_event && h2_sampler_done_event) {
+                h2_dispatch_done_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+                h2_dispatch_done_event->record(cuda_graph::graphGetCurrentStream());
+                try {
+                    h2_dispatch_done_event->synchronize();
+                    executor_collector.h2_model_gpu_us = static_cast<int64_t>(
+                        h2_model_start_event->elapsedTime(*h2_model_done_event) * 1000.0);
+                    executor_collector.h2_sampler_gpu_us = static_cast<int64_t>(
+                        h2_model_done_event->elapsedTime(*h2_sampler_done_event) * 1000.0);
+                    executor_collector.h2_dispatch_gpu_us = static_cast<int64_t>(
+                        h2_sampler_done_event->elapsedTime(*h2_dispatch_done_event) * 1000.0);
+                } catch (const std::exception& e) {
+                    RTP_LLM_LOG_WARNING("[dispatch-h2] event elapsed failed: %s", e.what());
+                } catch (...) {
+                    RTP_LLM_LOG_WARNING("[dispatch-h2] event elapsed failed: unknown exception");
+                }
+                RTP_LLM_LOG_INFO("[dispatch-h2] model_gpu_us=%lld sampler_gpu_us=%lld dispatch_gpu_us=%lld d2h_sync_us=%lld d2h_sync2_us=%lld",
+                                 static_cast<long long>(executor_collector.h2_model_gpu_us),
+                                 static_cast<long long>(executor_collector.h2_sampler_gpu_us),
+                                 static_cast<long long>(executor_collector.h2_dispatch_gpu_us),
+                                 static_cast<long long>(dispatch_timing.d2h_sync_us),
+                                 static_cast<long long>(dispatch_timing.d2h_sync2_us));
+            }
             if (log_dispatch_p0) {
                 RTP_LLM_LOG_INFO(
                     "[dispatch-p0] use_device_input=%d publish_state_called=%d context_batch=%zu decode_batch=%zu "
@@ -702,6 +744,14 @@ bool NormalExecutor::useStreamAsync() const {
 
 bool NormalExecutor::useDeviceInput() const {
     return isDeviceInputSupported();
+}
+
+bool NormalExecutor::dispatchH2ProbeEnabled() const {
+    static const bool enabled = []() {
+        const char* env = std::getenv("RTP_LLM_DISPATCH_H2_PROBE");
+        return env != nullptr && std::string(env) == "1";
+    }();
+    return enabled && !accuracy_check_mode_;
 }
 
 bool NormalExecutor::shouldPublishNormalDeviceState(const StreamGroups& stream_groups) const {
