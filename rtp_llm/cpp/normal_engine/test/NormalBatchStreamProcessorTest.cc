@@ -2163,6 +2163,49 @@ TEST_F(NormalBatchStreamProcessorTest, EngramDeviceHistoryAdvancesWithoutHostBoo
               (std::vector<int32_t>{43, 42, 3, 2}));
 }
 
+TEST_F(NormalBatchStreamProcessorTest, testShouldPublishNormalDeviceStateSkipsFinishedContextBatch) {
+    ResourceContext resource_context;
+    ModelConfig     model_config;
+    model_config.max_seq_len = 16;
+    model_config.vocab_size  = 16;
+    model_config.num_layers  = 1;
+    RuntimeConfig runtime_config;
+
+    auto make_stream = [&](int max_new_tokens, bool is_context) {
+        auto query             = make_shared<GenerateInput>();
+        query->input_ids       = hostIntBuffer({0});
+        query->generate_config = make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens = max_new_tokens;
+        query->generate_config->ignore_eos     = true;
+        auto stream =
+            make_shared<NormalGenerateStream>(query, model_config, runtime_config, resource_context, nullptr);
+        stream->generate_status_->status = StreamState::RUNNING;
+        stream->setIsContextStream(is_context);
+        return stream;
+    };
+
+    NormalExecutor executor(makeExecutorParams(0), nullptr, true);
+    if (!executor.useDeviceInput()) {
+        GTEST_SKIP() << "device input is unavailable on this test device";
+    }
+
+    auto context_done = make_stream(/*max_new_tokens=*/1, /*is_context=*/true);
+    EXPECT_FALSE(executor.shouldPublishNormalDeviceState(
+        StreamGroups(std::list<GenerateStreamPtr>{context_done})));
+
+    auto context_decode = make_stream(/*max_new_tokens=*/2, /*is_context=*/true);
+    EXPECT_TRUE(executor.shouldPublishNormalDeviceState(
+        StreamGroups(std::list<GenerateStreamPtr>{context_decode})));
+
+    auto decode = make_stream(/*max_new_tokens=*/1, /*is_context=*/false);
+    EXPECT_TRUE(executor.shouldPublishNormalDeviceState(
+        StreamGroups(std::list<GenerateStreamPtr>{decode})));
+
+    EXPECT_TRUE(executor.shouldPublishNormalDeviceState(
+        StreamGroups(std::list<GenerateStreamPtr>{context_done, decode})));
+    EXPECT_FALSE(executor.shouldPublishNormalDeviceState(StreamGroups(std::list<GenerateStreamPtr>{})));
+}
+
 TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathWaitsForBlockingLogitsProcessorState) {
     ResourceContext resource_context;
     ModelConfig     model_config;

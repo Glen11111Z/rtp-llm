@@ -1060,6 +1060,7 @@ public:
     int64_t dispatch_output_us                   = 0;
     int64_t dispatch_device_input_enabled        = 0;
     int64_t dispatch_publish_state_us            = 0;
+    int64_t dispatch_publish_state_skipped       = 0;
     int64_t dispatch_token_prep_us               = 0;
     int64_t dispatch_d2h_launch_us               = 0;
     int64_t dispatch_d2h_sync_us                 = 0;
@@ -1104,6 +1105,7 @@ public:
     kmonitor::MutableMetric* dispatch_output_us_metric    = nullptr;
     kmonitor::MutableMetric* dispatch_device_input_enabled_metric = nullptr;
     kmonitor::MutableMetric* dispatch_publish_state_us_metric     = nullptr;
+    kmonitor::MutableMetric* dispatch_publish_state_skipped_metric = nullptr;
     kmonitor::MutableMetric* dispatch_token_prep_us_metric        = nullptr;
     kmonitor::MutableMetric* dispatch_d2h_launch_us_metric        = nullptr;
     kmonitor::MutableMetric* dispatch_d2h_sync_us_metric          = nullptr;

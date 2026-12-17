@@ -76,6 +76,7 @@ protected:
                                      std::shared_ptr<RecordedBatch> recorded_batch      = nullptr);
 
     bool has_engram_ = false;
+    bool shouldPublishNormalDeviceState(const StreamGroups& stream_groups) const;
     void publishNormalDeviceState(const StreamGroups& stream_groups, const SamplerOutput& sampler_output);
     void prepareGrpcNormalDeviceState(const std::list<GenerateStreamPtr>& streams);
 

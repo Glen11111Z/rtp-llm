@@ -592,11 +592,15 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
                 }
             }
             MergedOutput merge_outputs{std::move(model_output), std::move(sampler_output), std::move(recorded_batch)};
-            if (useDeviceInput()) {
+            bool publish_state_called = false;
+            if (shouldPublishNormalDeviceState(stream_groups)) {
+                publish_state_called = true;
                 const int64_t publish_state_start_us = autil::TimeUtility::currentTimeInMicroSeconds();
                 publishNormalDeviceState(stream_groups, merge_outputs.sampler_output);
                 executor_collector.dispatch_publish_state_us =
                     autil::TimeUtility::currentTimeInMicroSeconds() - publish_state_start_us;
+            } else if (useDeviceInput()) {
+                executor_collector.dispatch_publish_state_skipped = 1;
             }
             result = batch_stream_processor_->dispatch(stream_groups, merge_outputs);
             const auto dispatch_timing = batch_stream_processor_->lastDispatchTiming();
@@ -609,11 +613,12 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
             executor_collector.dispatch_stream_count      = dispatch_timing.stream_count;
             if (log_dispatch_p0) {
                 RTP_LLM_LOG_INFO(
-                    "[dispatch-p0] use_device_input=%d context_batch=%zu decode_batch=%zu schedule_streams=%zu "
-                    "token_defined=%d token_dim=%lld token_rows=%lld token_cols=%lld token_dtype=%d token_cuda=%d "
-                    "token_contiguous=%d publish_state_us=%lld token_prep_us=%lld d2h_launch_us=%lld d2h_sync_us=%lld "
-                    "stream_loop_us=%lld stream_task_us=%lld stream_update_us=%lld stream_count=%lld",
+                    "[dispatch-p0] use_device_input=%d publish_state_called=%d context_batch=%zu decode_batch=%zu "
+                    "schedule_streams=%zu token_defined=%d token_dim=%lld token_rows=%lld token_cols=%lld token_dtype=%d "
+                    "token_cuda=%d token_contiguous=%d publish_state_us=%lld token_prep_us=%lld d2h_launch_us=%lld "
+                    "d2h_sync_us=%lld stream_loop_us=%lld stream_task_us=%lld stream_update_us=%lld stream_count=%lld",
                     static_cast<int>(useDeviceInput()),
+                    static_cast<int>(publish_state_called),
                     stream_groups.totalContextBatchSize(),
                     stream_groups.totalDecodeBatchSize(),
                     streams.size(),
@@ -697,6 +702,28 @@ bool NormalExecutor::useStreamAsync() const {
 
 bool NormalExecutor::useDeviceInput() const {
     return isDeviceInputSupported();
+}
+
+bool NormalExecutor::shouldPublishNormalDeviceState(const StreamGroups& stream_groups) const {
+    if (!useDeviceInput()) {
+        return false;
+    }
+    // Normal decode snapshots are consumed only by all-decode batches; mixed or
+    // pure-context batches fall back to host gather in prepareDeviceStateInputs().
+    // Preserve publication for decode-containing batches and for context streams
+    // that will continue into a decode step (or PD handoff).
+    if (stream_groups.totalModelBatchSize() == 0) {
+        return false;
+    }
+    if (stream_groups.totalDecodeBatchSize() > 0) {
+        return true;
+    }
+    for (const auto& stream : stream_groups.contextStreams()) {
+        if (stream->queryPdSep() || stream->needsDecodeAfterPrefill()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void NormalExecutor::ensureModelInputsOnCuda(GptModelInputs& model_input, const char* tag) {

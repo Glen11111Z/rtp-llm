@@ -565,6 +565,8 @@ bool RtpLLMExecutorMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_GAUGE_MUTABLE_METRIC(dispatch_output_us_metric, "rtp_llm_dispatch_output_us_metric");
     REGISTER_GAUGE_MUTABLE_METRIC(dispatch_device_input_enabled_metric, "rtp_llm_dispatch_device_input_enabled");
     REGISTER_GAUGE_MUTABLE_METRIC(dispatch_publish_state_us_metric, "rtp_llm_dispatch_publish_state_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(dispatch_publish_state_skipped_metric,
+                                  "rtp_llm_dispatch_publish_state_skipped");
     REGISTER_GAUGE_MUTABLE_METRIC(dispatch_token_prep_us_metric, "rtp_llm_dispatch_token_prep_us");
     REGISTER_GAUGE_MUTABLE_METRIC(dispatch_d2h_launch_us_metric, "rtp_llm_dispatch_d2h_launch_us");
     REGISTER_GAUGE_MUTABLE_METRIC(dispatch_d2h_sync_us_metric, "rtp_llm_dispatch_d2h_sync_us");
@@ -611,6 +613,7 @@ void RtpLLMExecutorMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMExec
     REPORT_GAUGE(dispatch_output_us);
     REPORT_GAUGE(dispatch_device_input_enabled);
     REPORT_GAUGE(dispatch_publish_state_us);
+    REPORT_GAUGE(dispatch_publish_state_skipped);
     REPORT_GAUGE(dispatch_token_prep_us);
     REPORT_GAUGE(dispatch_d2h_launch_us);
     REPORT_GAUGE(dispatch_d2h_sync_us);
