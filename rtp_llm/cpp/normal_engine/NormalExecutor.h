@@ -100,6 +100,7 @@ private:
     MetricsLoopReporter<RtpLLMTokenPSMetrics, RtpLLMTokenPSMetricsCollector> tps_reporter_;
     WallClockMetricsLoopReporter<RtpLLMWallClockTokenPSMetrics, RtpLLMTokenPSMetricsCollector> wall_tps_reporter_;
     bool enable_detail_log_       = false;
+    bool dispatch_p0_logged_     = false;
 
     bool                  is_propose_          = false;
     int                   tp_rank_             = 0;

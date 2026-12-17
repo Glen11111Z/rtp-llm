@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <optional>
 
@@ -28,12 +30,25 @@ std::optional<ErrorInfo> collectStreamSamplerError(const std::vector<std::option
                                                    int                                          batch_idx_in,
                                                    int                                          cur_batch_size);
 
+struct DispatchTiming {
+    int64_t token_prep_us     = 0;
+    int64_t d2h_launch_us     = 0;
+    int64_t d2h_sync_us       = 0;
+    int64_t stream_loop_us    = 0;
+    int64_t stream_task_us    = 0;
+    int64_t stream_update_us  = 0;
+    int64_t stream_count      = 0;
+};
+
 class NormalOutputDispatcher {
 public:
     explicit NormalOutputDispatcher(std::vector<int64_t> output_vocab_ids = {}, int async_worker_count = 0);
     ~NormalOutputDispatcher();
 
     absl::Status dispatch(const StreamGroups& stream_groups, const MergedOutput& merge_outputs) const;
+    DispatchTiming lastDispatchTiming() const {
+        return last_dispatch_timing_;
+    }
 
 private:
     bool restoreCurrentTokenIds(const GenerateStreamPtr& stream,
@@ -56,11 +71,13 @@ private:
                               int                  logprobs_batch_idx,
                               const torch::Tensor& token_logprobs_cpu,
                               const torch::Tensor& top_logprob_token_ids_cpu,
-                              const torch::Tensor& top_logprobs_cpu) const;
+                              const torch::Tensor& top_logprobs_cpu,
+                              std::atomic<int64_t>* stream_update_us = nullptr) const;
 
 private:
     std::vector<int64_t>                       output_vocab_ids_;
     std::unique_ptr<autil::LockFreeThreadPool> thread_pool_;
+    mutable DispatchTiming                     last_dispatch_timing_;
 };
 
 }  // namespace rtp_llm

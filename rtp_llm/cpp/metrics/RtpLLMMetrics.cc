@@ -563,6 +563,15 @@ bool RtpLLMExecutorMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_GAUGE_MUTABLE_METRIC(model_forward_us_metric, "rtp_llm_model_forward_us");
     REGISTER_GAUGE_MUTABLE_METRIC(sample_input_us_metric, "rtp_llm_sample_input_us");
     REGISTER_GAUGE_MUTABLE_METRIC(dispatch_output_us_metric, "rtp_llm_dispatch_output_us_metric");
+    REGISTER_GAUGE_MUTABLE_METRIC(dispatch_device_input_enabled_metric, "rtp_llm_dispatch_device_input_enabled");
+    REGISTER_GAUGE_MUTABLE_METRIC(dispatch_publish_state_us_metric, "rtp_llm_dispatch_publish_state_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(dispatch_token_prep_us_metric, "rtp_llm_dispatch_token_prep_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(dispatch_d2h_launch_us_metric, "rtp_llm_dispatch_d2h_launch_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(dispatch_d2h_sync_us_metric, "rtp_llm_dispatch_d2h_sync_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(dispatch_stream_loop_us_metric, "rtp_llm_dispatch_stream_loop_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(dispatch_stream_task_us_metric, "rtp_llm_dispatch_stream_task_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(dispatch_stream_update_us_metric, "rtp_llm_dispatch_stream_update_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(dispatch_stream_count_metric, "rtp_llm_dispatch_stream_count");
 
     REGISTER_GAUGE_MUTABLE_METRIC(eplb_step_latency_us_metric, "rtp_llm_eplb_step_latency_us");
 
@@ -600,6 +609,15 @@ void RtpLLMExecutorMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMExec
     REPORT_GAUGE(model_forward_us);
     REPORT_GAUGE(sample_input_us);
     REPORT_GAUGE(dispatch_output_us);
+    REPORT_GAUGE(dispatch_device_input_enabled);
+    REPORT_GAUGE(dispatch_publish_state_us);
+    REPORT_GAUGE(dispatch_token_prep_us);
+    REPORT_GAUGE(dispatch_d2h_launch_us);
+    REPORT_GAUGE(dispatch_d2h_sync_us);
+    REPORT_GAUGE(dispatch_stream_loop_us);
+    REPORT_GAUGE(dispatch_stream_task_us);
+    REPORT_GAUGE(dispatch_stream_update_us);
+    REPORT_GAUGE(dispatch_stream_count);
     REPORT_GAUGE(eplb_step_latency_us);
     if (collector->pp_rank >= 0) {
         REPORT_GAUGE(plan_wait_us);

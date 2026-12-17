@@ -7,6 +7,7 @@
 #include <ATen/ThreadLocalState.h>
 #include <c10/core/InferenceMode.h>
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <stdexcept>
 #include <cstring>
@@ -23,6 +24,12 @@
 
 namespace rtp_llm {
 namespace {
+
+int64_t dispatchNowUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 torch::Tensor copyToPinnedCpuAsync(const torch::Tensor& tensor, bool& need_sync) {
     if (!tensor.defined() || !tensor.is_cuda()) {
@@ -212,6 +219,7 @@ bool NormalOutputDispatcher::restoreCurrentTokenIds(const GenerateStreamPtr& str
 
 absl::Status NormalOutputDispatcher::dispatch(const StreamGroups& stream_groups,
                                               const MergedOutput& merge_outputs) const {
+    last_dispatch_timing_ = DispatchTiming{};
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
     const auto&  model_output         = merge_outputs.model_output;
     const auto&  sampler_output       = merge_outputs.sampler_output;
@@ -236,6 +244,7 @@ absl::Status NormalOutputDispatcher::dispatch(const StreamGroups& stream_groups,
             }
         }
     }
+    const int64_t token_prep_start_us = dispatchNowUs();
     torch::Tensor token_ids_for_copy;
     if (sampler_output.token_ids.defined()) {
         if (any_beam_search) {
@@ -246,6 +255,7 @@ absl::Status NormalOutputDispatcher::dispatch(const StreamGroups& stream_groups,
             token_ids_for_copy     = sampler_output.token_ids.narrow(1, last_col, 1).contiguous();
         }
     }
+    last_dispatch_timing_.token_prep_us = dispatchNowUs() - token_prep_start_us;
 
     // Map requested output rows back to the compact raw-input snapshot. This
     // mapping covers context tiling and beam reordering without doing any
@@ -431,15 +441,20 @@ absl::Status NormalOutputDispatcher::dispatch(const StreamGroups& stream_groups,
     // token IDs, success, and all compact logprob results share one D2H wait.
     // Each CUDA tensor is staged into pinned memory before the synchronization;
     // per-stream dispatch below only slices CPU tensors.
-    bool          need_d2h_sync   = false;
-    torch::Tensor token_ids_cpu   = copyToPinnedCpuAsync(token_ids_for_copy, need_d2h_sync);
-    torch::Tensor success_cpu     = copyToPinnedCpuAsync(sampler_output.success, need_d2h_sync);
-    compact_token_logprobs        = copyToPinnedCpuAsync(compact_token_logprobs, need_d2h_sync);
-    compact_top_logprob_token_ids = copyToPinnedCpuAsync(compact_top_logprob_token_ids, need_d2h_sync);
-    compact_top_logprobs          = copyToPinnedCpuAsync(compact_top_logprobs, need_d2h_sync);
-    const auto custom_output_cpu  = copyToPinnedCpuAsync(merge_outputs.model_output.custom_output, need_d2h_sync);
+    const int64_t d2h_launch_start_us = dispatchNowUs();
+    bool          need_d2h_sync       = false;
+    torch::Tensor token_ids_cpu       = copyToPinnedCpuAsync(token_ids_for_copy, need_d2h_sync);
+    torch::Tensor success_cpu         = copyToPinnedCpuAsync(sampler_output.success, need_d2h_sync);
+    compact_token_logprobs            = copyToPinnedCpuAsync(compact_token_logprobs, need_d2h_sync);
+    compact_top_logprob_token_ids     = copyToPinnedCpuAsync(compact_top_logprob_token_ids, need_d2h_sync);
+    compact_top_logprobs              = copyToPinnedCpuAsync(compact_top_logprobs, need_d2h_sync);
+    const auto custom_output_cpu      = copyToPinnedCpuAsync(merge_outputs.model_output.custom_output, need_d2h_sync);
+    last_dispatch_timing_.d2h_launch_us = dispatchNowUs() - d2h_launch_start_us;
+    const int64_t d2h_sync_start_us   = dispatchNowUs();
     syncPinnedCpuCopies(need_d2h_sync);
+    last_dispatch_timing_.d2h_sync_us = dispatchNowUs() - d2h_sync_start_us;
     RTP_LLM_LOG_DEBUG("new_all_token_ids = [%s]", tensorDebugStringWithData<int32_t>(token_ids_cpu).c_str());
+    const int64_t stream_loop_start_us = dispatchNowUs();
     int  batch_idx_in       = 0;
     int  batch_idx_out      = 0;
     int  token_offset       = 0;
@@ -462,7 +477,11 @@ absl::Status NormalOutputDispatcher::dispatch(const StreamGroups& stream_groups,
     }
 
     int custom_output_offset = 0;
+    int64_t stream_count = 0;
+    std::atomic<int64_t> stream_task_us{0};
+    std::atomic<int64_t> stream_update_us{0};
     for (auto& stream : stream_groups.allStreams()) {
+        ++stream_count;
         auto cur_batch_size  = stream->currentBatchSize();
         auto next_batch_size = stream->nextBatchSize();
         auto token_size      = stream->currentExecuteTokenSize();
@@ -489,6 +508,7 @@ absl::Status NormalOutputDispatcher::dispatch(const StreamGroups& stream_groups,
             at::RecordFunctionGuard      record_function_guard(record_functions);
             c10::InferenceMode           inference_guard(true);
             cuda_graph::GraphStreamGuard stream_guard(dispatch_stream);
+            const int64_t task_start_us = dispatchNowUs();
             dispatchSingleStream(stream,
                                  merge_outputs,
                                  batch_idx_in,
@@ -504,7 +524,9 @@ absl::Status NormalOutputDispatcher::dispatch(const StreamGroups& stream_groups,
                                  logprobs_batch_idx,
                                  compact_token_logprobs,
                                  compact_top_logprob_token_ids,
-                                 compact_top_logprobs);
+                                 compact_top_logprobs,
+                                 &stream_update_us);
+            stream_task_us.fetch_add(dispatchNowUs() - task_start_us, std::memory_order_relaxed);
         };
 
         if (thread_pool_) {
@@ -533,6 +555,11 @@ absl::Status NormalOutputDispatcher::dispatch(const StreamGroups& stream_groups,
         future.get();
     }
 
+    last_dispatch_timing_.stream_loop_us   = dispatchNowUs() - stream_loop_start_us;
+    last_dispatch_timing_.stream_task_us   = stream_task_us.load(std::memory_order_relaxed);
+    last_dispatch_timing_.stream_update_us = stream_update_us.load(std::memory_order_relaxed);
+    last_dispatch_timing_.stream_count     = stream_count;
+
     RTP_LLM_LOG_DEBUG("dispatch done");
     return absl::OkStatus();
 }
@@ -552,7 +579,8 @@ void NormalOutputDispatcher::dispatchSingleStream(GenerateStreamPtr    stream,
                                                   int                  logprobs_batch_idx,
                                                   const torch::Tensor& token_logprobs_cpu,
                                                   const torch::Tensor& top_logprob_token_ids_cpu,
-                                                  const torch::Tensor& top_logprobs_cpu) const {
+                                                  const torch::Tensor& top_logprobs_cpu,
+                                                  std::atomic<int64_t>* stream_update_us) const {
 
     const auto&  model_output      = merge_outputs.model_output;
     const auto&  sampler_output    = merge_outputs.sampler_output;
@@ -788,7 +816,11 @@ void NormalOutputDispatcher::dispatchSingleStream(GenerateStreamPtr    stream,
         top_logprobs,
         stream->generateConfig()->return_logprobs ? stream->logprobsContentOffset(new_tokens, 1) : 0};
     update_info.kv_ready_token_count = stream->seqLength();
+    const int64_t update_start_us    = dispatchNowUs();
     stream->update(update_info, true, recorded_timings, cur_batch_size);
+    if (stream_update_us != nullptr) {
+        stream_update_us->fetch_add(dispatchNowUs() - update_start_us, std::memory_order_relaxed);
+    }
 }
 
 }  // namespace rtp_llm

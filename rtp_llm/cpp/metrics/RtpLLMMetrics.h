@@ -1058,6 +1058,15 @@ public:
     int64_t model_forward_us                     = 0;
     int64_t sample_input_us                      = 0;
     int64_t dispatch_output_us                   = 0;
+    int64_t dispatch_device_input_enabled        = 0;
+    int64_t dispatch_publish_state_us            = 0;
+    int64_t dispatch_token_prep_us               = 0;
+    int64_t dispatch_d2h_launch_us               = 0;
+    int64_t dispatch_d2h_sync_us                 = 0;
+    int64_t dispatch_stream_loop_us              = 0;
+    int64_t dispatch_stream_task_us              = 0;
+    int64_t dispatch_stream_update_us            = 0;
+    int64_t dispatch_stream_count                = 0;
 
     // eplb metrics
     int64_t eplb_step_latency_us = 0;
@@ -1093,6 +1102,15 @@ public:
     kmonitor::MutableMetric* model_forward_us_metric      = nullptr;
     kmonitor::MutableMetric* sample_input_us_metric       = nullptr;
     kmonitor::MutableMetric* dispatch_output_us_metric    = nullptr;
+    kmonitor::MutableMetric* dispatch_device_input_enabled_metric = nullptr;
+    kmonitor::MutableMetric* dispatch_publish_state_us_metric     = nullptr;
+    kmonitor::MutableMetric* dispatch_token_prep_us_metric        = nullptr;
+    kmonitor::MutableMetric* dispatch_d2h_launch_us_metric        = nullptr;
+    kmonitor::MutableMetric* dispatch_d2h_sync_us_metric          = nullptr;
+    kmonitor::MutableMetric* dispatch_stream_loop_us_metric       = nullptr;
+    kmonitor::MutableMetric* dispatch_stream_task_us_metric       = nullptr;
+    kmonitor::MutableMetric* dispatch_stream_update_us_metric     = nullptr;
+    kmonitor::MutableMetric* dispatch_stream_count_metric         = nullptr;
 
     // eplb metrics
     kmonitor::MutableMetric* eplb_step_latency_us_metric = nullptr;

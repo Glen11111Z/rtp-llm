@@ -561,17 +561,78 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
     {
         RTP_LLM_PROFILE_SCOPE("executor.dispatch_output");
         int64_t      start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
+        executor_collector.dispatch_device_input_enabled = useDeviceInput() ? 1 : 0;
         absl::Status result;
         if (zero_token_batch) {
             cudaSyncAndCheck();
             result = batch_stream_processor_->dispatchPrefillOnly(stream_groups,
                                                                   model_output.generation_prefill_cuda_graph_status);
         } else {
+            bool    log_dispatch_p0 = !dispatch_p0_logged_ && !warm_up_ && tp_rank_ == 0 && !streams.empty();
+            int64_t p0_token_dim = -1;
+            int64_t p0_token_rows = -1;
+            int64_t p0_token_cols = -1;
+            int     p0_token_dtype = -1;
+            bool    p0_token_cuda = false;
+            bool    p0_token_contiguous = false;
+            if (log_dispatch_p0) {
+                dispatch_p0_logged_ = true;
+                const auto& token_ids = sampler_output.token_ids;
+                if (token_ids.defined()) {
+                    p0_token_dim = token_ids.dim();
+                    if (p0_token_dim >= 1) {
+                        p0_token_rows = token_ids.size(0);
+                    }
+                    if (p0_token_dim >= 2) {
+                        p0_token_cols = token_ids.size(1);
+                    }
+                    p0_token_dtype      = static_cast<int>(token_ids.scalar_type());
+                    p0_token_cuda       = token_ids.is_cuda();
+                    p0_token_contiguous = token_ids.is_contiguous();
+                }
+            }
             MergedOutput merge_outputs{std::move(model_output), std::move(sampler_output), std::move(recorded_batch)};
             if (useDeviceInput()) {
+                const int64_t publish_state_start_us = autil::TimeUtility::currentTimeInMicroSeconds();
                 publishNormalDeviceState(stream_groups, merge_outputs.sampler_output);
+                executor_collector.dispatch_publish_state_us =
+                    autil::TimeUtility::currentTimeInMicroSeconds() - publish_state_start_us;
             }
             result = batch_stream_processor_->dispatch(stream_groups, merge_outputs);
+            const auto dispatch_timing = batch_stream_processor_->lastDispatchTiming();
+            executor_collector.dispatch_token_prep_us     = dispatch_timing.token_prep_us;
+            executor_collector.dispatch_d2h_launch_us     = dispatch_timing.d2h_launch_us;
+            executor_collector.dispatch_d2h_sync_us       = dispatch_timing.d2h_sync_us;
+            executor_collector.dispatch_stream_loop_us    = dispatch_timing.stream_loop_us;
+            executor_collector.dispatch_stream_task_us    = dispatch_timing.stream_task_us;
+            executor_collector.dispatch_stream_update_us  = dispatch_timing.stream_update_us;
+            executor_collector.dispatch_stream_count      = dispatch_timing.stream_count;
+            if (log_dispatch_p0) {
+                RTP_LLM_LOG_INFO(
+                    "[dispatch-p0] use_device_input=%d context_batch=%zu decode_batch=%zu schedule_streams=%zu "
+                    "token_defined=%d token_dim=%lld token_rows=%lld token_cols=%lld token_dtype=%d token_cuda=%d "
+                    "token_contiguous=%d publish_state_us=%lld token_prep_us=%lld d2h_launch_us=%lld d2h_sync_us=%lld "
+                    "stream_loop_us=%lld stream_task_us=%lld stream_update_us=%lld stream_count=%lld",
+                    static_cast<int>(useDeviceInput()),
+                    stream_groups.totalContextBatchSize(),
+                    stream_groups.totalDecodeBatchSize(),
+                    streams.size(),
+                    static_cast<int>(p0_token_dim >= 0),
+                    static_cast<long long>(p0_token_dim),
+                    static_cast<long long>(p0_token_rows),
+                    static_cast<long long>(p0_token_cols),
+                    p0_token_dtype,
+                    static_cast<int>(p0_token_cuda),
+                    static_cast<int>(p0_token_contiguous),
+                    static_cast<long long>(executor_collector.dispatch_publish_state_us),
+                    static_cast<long long>(executor_collector.dispatch_token_prep_us),
+                    static_cast<long long>(executor_collector.dispatch_d2h_launch_us),
+                    static_cast<long long>(executor_collector.dispatch_d2h_sync_us),
+                    static_cast<long long>(executor_collector.dispatch_stream_loop_us),
+                    static_cast<long long>(executor_collector.dispatch_stream_task_us),
+                    static_cast<long long>(executor_collector.dispatch_stream_update_us),
+                    static_cast<long long>(executor_collector.dispatch_stream_count));
+            }
         }
         executor_collector.dispatch_output_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
         int64_t tps_execute_time_us           = autil::TimeUtility::currentTimeInMicroSeconds() - schedule_time_us;

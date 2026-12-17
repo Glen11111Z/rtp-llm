@@ -33,6 +33,9 @@ public:
     }
 
     virtual absl::Status dispatch(const StreamGroups& stream_groups, const MergedOutput& merge_outputs) const;
+    DispatchTiming lastDispatchTiming() const {
+        return output_dispatcher_ ? output_dispatcher_->lastDispatchTiming() : DispatchTiming{};
+    }
     virtual absl::Status dispatchPrefillOnly(const StreamGroups&              stream_groups,
                                              GenerationPrefillCudaGraphStatus generation_prefill_cuda_graph_status =
                                                  GenerationPrefillCudaGraphStatus::NOT_REQUESTED) const;
