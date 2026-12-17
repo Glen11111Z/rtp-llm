@@ -581,6 +581,9 @@ bool RtpLLMExecutorMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_GAUGE_MUTABLE_METRIC(h2_model_done_pending_metric, "rtp_llm_h2_model_done_pending");
     REGISTER_GAUGE_MUTABLE_METRIC(h2_sampler_done_pending_metric, "rtp_llm_h2_sampler_done_pending");
     REGISTER_GAUGE_MUTABLE_METRIC(h2_copy_done_pending_metric, "rtp_llm_h2_copy_done_pending");
+    REGISTER_GAUGE_MUTABLE_METRIC(h2_model_done_after_sync_metric, "rtp_llm_h2_model_done_after_sync");
+    REGISTER_GAUGE_MUTABLE_METRIC(h2_sampler_done_after_sync_metric, "rtp_llm_h2_sampler_done_after_sync");
+    REGISTER_GAUGE_MUTABLE_METRIC(h2_model_done_at_sampler_end_metric, "rtp_llm_h2_model_done_at_sampler_end");
 
     REGISTER_GAUGE_MUTABLE_METRIC(eplb_step_latency_us_metric, "rtp_llm_eplb_step_latency_us");
 
@@ -635,6 +638,9 @@ void RtpLLMExecutorMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMExec
     REPORT_GAUGE(h2_model_done_pending);
     REPORT_GAUGE(h2_sampler_done_pending);
     REPORT_GAUGE(h2_copy_done_pending);
+    REPORT_GAUGE(h2_model_done_after_sync);
+    REPORT_GAUGE(h2_sampler_done_after_sync);
+    REPORT_GAUGE(h2_model_done_at_sampler_end);
     REPORT_GAUGE(eplb_step_latency_us);
     if (collector->pp_rank >= 0) {
         REPORT_GAUGE(plan_wait_us);

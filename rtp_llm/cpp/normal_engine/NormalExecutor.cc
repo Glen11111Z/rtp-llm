@@ -419,6 +419,7 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
     std::shared_ptr<torch::Event> h2_model_done_event;
     std::shared_ptr<torch::Event> h2_sampler_done_event;
     std::shared_ptr<torch::Event> h2_dispatch_done_event;
+    int64_t                       h2_model_done_at_sampler_end = 0;
     if (h2_probe) {
         h2_model_start_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
         h2_model_start_event->record(cuda_graph::graphGetCurrentStream());
@@ -512,6 +513,11 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         if (h2_probe && h2_model_done_event) {
             h2_sampler_done_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
             h2_sampler_done_event->record(cuda_graph::graphGetCurrentStream());
+            try {
+                h2_model_done_at_sampler_end = h2_model_done_event->query() ? 0 : 1;
+            } catch (...) {
+                h2_model_done_at_sampler_end = 0;
+            }
         }
         executor_collector.sample_input_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
@@ -630,6 +636,9 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
             executor_collector.h2_model_done_pending      = dispatch_timing.h2_model_done_pending;
             executor_collector.h2_sampler_done_pending    = dispatch_timing.h2_sampler_done_pending;
             executor_collector.h2_copy_done_pending       = dispatch_timing.h2_copy_done_pending;
+            executor_collector.h2_model_done_after_sync   = dispatch_timing.h2_model_done_after_sync;
+            executor_collector.h2_sampler_done_after_sync = dispatch_timing.h2_sampler_done_after_sync;
+            executor_collector.h2_model_done_at_sampler_end = h2_model_done_at_sampler_end;
             executor_collector.dispatch_stream_loop_us    = dispatch_timing.stream_loop_us;
             executor_collector.dispatch_stream_task_us    = dispatch_timing.stream_task_us;
             executor_collector.dispatch_stream_update_us  = dispatch_timing.stream_update_us;

@@ -42,6 +42,10 @@ struct DispatchTiming {
     int64_t h2_model_done_pending  = 0;
     int64_t h2_sampler_done_pending = 0;
     int64_t h2_copy_done_pending   = 0;
+    // Control probes: after the stream synchronize these must read complete
+    // (0) if event query works on this device, otherwise query() is unusable.
+    int64_t h2_model_done_after_sync   = 0;
+    int64_t h2_sampler_done_after_sync = 0;
 };
 
 struct DispatchEvents {

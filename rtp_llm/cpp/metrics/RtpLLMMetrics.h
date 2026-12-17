@@ -1075,6 +1075,11 @@ public:
     int64_t h2_model_done_pending                = 0;
     int64_t h2_sampler_done_pending              = 0;
     int64_t h2_copy_done_pending                 = 0;
+    // 1 = still pending at that point; 0 is skipped by REPORT_GAUGE, so NO_DATA
+    // means "never pending" rather than "not probed".
+    int64_t h2_model_done_after_sync             = 0;
+    int64_t h2_sampler_done_after_sync           = 0;
+    int64_t h2_model_done_at_sampler_end         = 0;
 
     // eplb metrics
     int64_t eplb_step_latency_us = 0;
@@ -1127,6 +1132,9 @@ public:
     kmonitor::MutableMetric* h2_model_done_pending_metric         = nullptr;
     kmonitor::MutableMetric* h2_sampler_done_pending_metric       = nullptr;
     kmonitor::MutableMetric* h2_copy_done_pending_metric          = nullptr;
+    kmonitor::MutableMetric* h2_model_done_after_sync_metric      = nullptr;
+    kmonitor::MutableMetric* h2_sampler_done_after_sync_metric    = nullptr;
+    kmonitor::MutableMetric* h2_model_done_at_sampler_end_metric  = nullptr;
 
     // eplb metrics
     kmonitor::MutableMetric* eplb_step_latency_us_metric = nullptr;

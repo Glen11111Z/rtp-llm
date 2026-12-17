@@ -484,6 +484,18 @@ absl::Status NormalOutputDispatcher::dispatch(const StreamGroups& stream_groups,
         }
     }
     syncPinnedCpuCopies(need_d2h_sync, &last_dispatch_timing_, measure_sync2);
+    if (events != nullptr && need_d2h_sync) {
+        try {
+            if (events->model_done) {
+                last_dispatch_timing_.h2_model_done_after_sync = events->model_done->query() ? 0 : 1;
+            }
+            if (events->sampler_done) {
+                last_dispatch_timing_.h2_sampler_done_after_sync = events->sampler_done->query() ? 0 : 1;
+            }
+        } catch (...) {
+            RTP_LLM_LOG_WARNING("[dispatch-h2] query after sync failed");
+        }
+    }
     if (!measure_sync2) {
         last_dispatch_timing_.d2h_sync_us = dispatchNowUs() - d2h_sync_start_us;
     }
