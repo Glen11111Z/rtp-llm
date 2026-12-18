@@ -630,6 +630,9 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
     # int32-accumulator entry points need a resident acc row budget; above it
     # the decoder uses the quant/SiLU path, which chunks inside acb.
     max_int32_rows = _MAX_ROWS
+    # Opt in only for the Qwen3 TP=1 fused decoder. A row budget must not
+    # implicitly choose a different quantizer for the very same token.
+    consistent_prefill = os.environ.get("PPU_INT8_CONSISTENT_PREFILL") == "1"
     supports_mlp_tail = True
     supports_attn_block = True
 
