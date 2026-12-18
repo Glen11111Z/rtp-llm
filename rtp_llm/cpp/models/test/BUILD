@@ -252,3 +252,11 @@ py_test(
     tags = ["rocm"],
     exec_properties = {"gpu": "MI308X-ROCM7"},
 )
+
+cc_test(
+    name = "ppu_fa3_profiles_test",
+    srcs = ["PpuFa3ProfilesTest.cc"],
+    copts = copts(),
+    env = {"GPU_COUNT": "0"},
+    deps = ["//rtp_llm/cpp/models:ppu_fa3_profiles"],
+)
