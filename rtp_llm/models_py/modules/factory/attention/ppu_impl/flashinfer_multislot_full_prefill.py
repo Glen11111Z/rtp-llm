@@ -1,7 +1,6 @@
 """Opt-in PPU ragged FA2 graph for R request slots and one scratch slot."""
 
 import logging
-import os
 from typing import Optional
 
 import torch
@@ -26,6 +25,9 @@ from rtp_llm.models_py.modules.factory.attention.ppu_impl.full_prefill_metadata 
     _reserve_cache_params,
     _validate_metadata,
 )
+from rtp_llm.models_py.modules.factory.attention.register import (
+    flashinfer_full_prefill_enabled,
+)
 from rtp_llm.ops import AttentionConfigs, ParallelismConfig
 from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs, rtp_llm_ops
 
@@ -43,7 +45,7 @@ class PpuFlashinferMultiSlotFullPrefillGraphImpl(PpuFlashinferFullPrefillGraphIm
     @staticmethod
     def _capture_metadata(config, inputs):
         if (
-            os.getenv("PPU_FLASHINFER_FULL_PREFILL_MODE") != "ragged"
+            not flashinfer_full_prefill_enabled()
             or not getattr(inputs, "is_cuda_graph", False)
             or not torch.cuda.is_available()
             or get_device_type() != DeviceType.Ppu
@@ -120,7 +122,10 @@ class PpuFlashinferMultiSlotFullPrefillGraphImpl(PpuFlashinferFullPrefillGraphIm
         self._resident_lengths = None
         self.prepare_cuda_graph(attn_inputs)
         compact = _compact_graph_workspace(
-            self.wrapper, self.workspace, attn_configs.head_num, attn_configs.size_per_head
+            self.wrapper,
+            self.workspace,
+            attn_configs.head_num,
+            attn_configs.size_per_head,
         )
         if compact is not self.workspace:
             # reset_workspace_buffer changed the staging allocation. Finalize

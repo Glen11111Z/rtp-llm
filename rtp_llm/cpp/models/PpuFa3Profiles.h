@@ -15,7 +15,7 @@ inline bool ppuFa3ProfilesEnabled(std::string_view spec,
                                   std::string_view full_prefill,
                                   std::string_view fa3_prefill,
                                   int              sequence_parallel_size) {
-    return !spec.empty() && full_prefill == "1" && fa3_prefill != "0" && sequence_parallel_size == 1;
+    return spec != "off" && full_prefill == "1" && fa3_prefill != "0" && sequence_parallel_size == 1;
 }
 
 // The key is for PPU diagnostics only. Native CUDA graph keys stay unchanged.
@@ -34,11 +34,48 @@ struct PpuFa3Profile {
     }
 };
 
+// Buckets are sorted and unique. A 48-token estimate targets short prompts;
+// the 64-token per-sequence bound still has to cover the entire capture.
+// Limit extra runners to eight small buckets plus one near a full batch.
+inline std::vector<PpuFa3Profile> automaticPpuFa3Profiles(const std::vector<int>& buckets, int max_requests) {
+    constexpr int              kTypicalLength = 48;
+    constexpr int              kPageSize      = 64;
+    constexpr size_t           kMaxProfiles   = 9;
+    std::vector<PpuFa3Profile> profiles;
+    const int64_t              full_batch = static_cast<int64_t>(max_requests) * kTypicalLength;
+    for (const int t : buckets) {
+        if (t <= 0 || (t - 1) / kPageSize >= max_requests) {
+            continue;
+        }
+        const int q = std::min(t, kPageSize);
+        const int r = std::min(max_requests, std::max((t - 1) / kPageSize + 1, t / kTypicalLength));
+        if (r == max_requests && q == t) {
+            continue;  // Identical to the generic graph.
+        }
+        if (profiles.size() < kMaxProfiles) {
+            profiles.push_back({t, r, q, -1 - static_cast<int>(profiles.size())});
+        } else if (t >= full_batch && t - full_batch <= q && profiles.back().tokens < full_batch) {
+            // Keep the ninth smallest bucket if no existing bucket can serve this batch.
+            profiles.back() = {t, r, q, profiles.back().key};
+            break;
+        }
+    }
+    return profiles;
+}
+
 // Ordered T:R:L tuples. Each optional graph must have a same-T fallback.
 inline std::vector<PpuFa3Profile>
 parsePpuFa3Profiles(std::string_view spec, const std::vector<int>& buckets, int max_requests) {
+    if (spec.empty() || spec == "auto") {
+        return automaticPpuFa3Profiles(buckets, max_requests);
+    }
+    if (spec == "off") {
+        return {};
+    }
     std::vector<PpuFa3Profile> profiles;
-    auto invalid = [] { throw std::invalid_argument("Invalid PPU_FA3_FULL_PREFILL_GRAPH_PROFILES (expected T:R:L,...)"); };
+    auto                       invalid = [] {
+        throw std::invalid_argument("Invalid PPU_FA3_FULL_PREFILL_GRAPH_PROFILES (expected off, auto or T:R:L,...)");
+    };
     auto number = [&]() {
         int value = 0;
         const auto result = std::from_chars(spec.data(), spec.data() + spec.size(), value);

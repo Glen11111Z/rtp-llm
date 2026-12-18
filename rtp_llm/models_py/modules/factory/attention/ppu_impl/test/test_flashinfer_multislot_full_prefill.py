@@ -17,9 +17,10 @@ from rtp_llm.models_py.modules.factory.attention.ppu_impl.test.test_fa3_full_pre
     make_inputs,
 )
 
-MODE = "PPU_FLASHINFER_FULL_PREFILL_MODE"
+SWITCH = "PPU_USE_FLASHINFER_FULL_PREFILL_GRAPH"
+LEGACY_MODE = "PPU_FLASHINFER_FULL_PREFILL_MODE"
 ENV = {
-    MODE: "ragged",
+    SWITCH: "1",
     "PPU_USE_FA3_FULL_PREFILL_GRAPH": "0",
     "PPU_FA3_FULL_PREFILL_GRAPH_PROFILES": "",
 }
@@ -30,6 +31,7 @@ class FlashinferGraphTest(MultiSlotReplayChecks, unittest.TestCase):
 
     def setUp(self):
         self.enterContext(patch.dict(os.environ, ENV))
+        os.environ.pop(LEGACY_MODE, None)
         torch.manual_seed(20261218)
         self.table = torch.zeros(6, 4, dtype=torch.int32)
         self.capture = make_inputs([0] * 5 + [256], self.table)
@@ -58,18 +60,64 @@ class FlashinferGraphTest(MultiSlotReplayChecks, unittest.TestCase):
                     ),
                     Backend,
                 )
-        with patch.dict(os.environ, {MODE: "off"}):
+        with patch.dict(os.environ, {SWITCH: "0"}):
             original, original_decode = [], []
             register._register_impls(original, original_decode)
             self.assertEqual((original, original_decode), (prefill[1:], decode))
             self.assertFalse(Backend.support(make_config(), self.capture))
         for key, value in (
-            (MODE, "direct"),
+            (SWITCH, "ragged"),
+            (LEGACY_MODE, "off"),
+            (LEGACY_MODE, "direct"),
             ("PPU_USE_FA3_FULL_PREFILL_GRAPH", "1"),
             ("PPU_FA3_FULL_PREFILL_GRAPH_PROFILES", "256:5:64"),
         ):
             with patch.dict(os.environ, {key: value}), self.assertRaises(ValueError):
                 register._register_impls([], [])
+
+    def test_switch_and_legacy_mode_agree_on_capture(self):
+        os.environ["PPU_FA3_FULL_PREFILL_GRAPH_PROFILES"] = "off"
+        for switch, legacy, enabled in (
+            (None, None, False),
+            ("1", None, True),
+            ("0", None, False),
+            (None, "ragged", True),
+            (None, "off", False),
+            ("1", "ragged", True),
+            ("0", "off", False),
+        ):
+            with self.subTest(switch=switch, legacy=legacy):
+                for key, value in ((SWITCH, switch), (LEGACY_MODE, legacy)):
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+                prefill, decode = [], []
+                register._register_impls(prefill, decode)
+                self.assertEqual(Backend in prefill, enabled)
+                self.assertEqual(Backend.support(make_config(), self.capture), enabled)
+                self.assertNotIn(Backend, decode)
+
+    def test_profiles_require_fa3_and_conflicts_fail_before_registration(self):
+        for switch, legacy, fa3, profiles in (
+            ("0", "ragged", "0", ""),
+            ("0", "off", "0", "256:5:64"),
+            ("1", "ragged", "1", "off"),
+            ("1", "ragged", "0", "auto"),
+        ):
+            with self.subTest(switch=switch, legacy=legacy, fa3=fa3, profiles=profiles):
+                os.environ.update(
+                    {
+                        SWITCH: switch,
+                        LEGACY_MODE: legacy,
+                        "PPU_USE_FA3_FULL_PREFILL_GRAPH": fa3,
+                        "PPU_FA3_FULL_PREFILL_GRAPH_PROFILES": profiles,
+                    }
+                )
+                prefill, decode = [], []
+                with self.assertRaises(ValueError):
+                    register._register_impls(prefill, decode)
+                self.assertFalse(prefill or decode)
 
     def test_plan_hit_still_refreshes_pages(self):
         impl = object.__new__(Backend)

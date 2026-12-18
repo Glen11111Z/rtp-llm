@@ -156,6 +156,12 @@ std::unique_ptr<GraphBase> tryCreatePpuFa3PrefillRouter(const GraphParams& param
     std::sort(buckets.begin(), buckets.end());
     buckets.erase(std::unique(buckets.begin(), buckets.end()), buckets.end());
     auto profiles = parsePpuFa3Profiles(spec, buckets, params.generation_prefill_cuda_graph_max_requests);
+    if (profiles.empty()) {
+        return original;
+    }
+    RTP_LLM_LOG_INFO("PPU FA3 prefill profiles mode=%s count=%zu",
+                     spec.empty() || spec == "auto" ? "auto" : "manual",
+                     profiles.size());
     auto router = std::make_unique<PpuFa3PrefillRouter>(sorted, model, std::move(profiles), std::move(original));
     try {
         router->initCapture();

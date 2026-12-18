@@ -19,7 +19,11 @@ prefill backend and is selected only when its support checks pass; otherwise
 the factory continues through the remaining prefill candidates. The graph
 backend also requires PPU_USE_FA3_PREFILL to remain enabled.
 
-PPU_FLASHINFER_FULL_PREFILL_MODE=ragged opts into multi-slot FlashInfer
+FA3 automatically captures bounded short-query profiles when enabled.
+PPU_FA3_FULL_PREFILL_GRAPH_PROFILES=off keeps only the generic graph.
+An explicit T:R:L list replaces the automatic profiles.
+
+PPU_USE_FLASHINFER_FULL_PREFILL_GRAPH=1 opts into multi-slot FlashInfer
 for generation-prefill graphs only. Disable FA3 full-prefill and its profiles
 when selecting this mode. Ordinary prefill, verify and decode are unchanged.
 """
@@ -32,6 +36,38 @@ from rtp_llm.utils.backend_registry import register_backend_hook
 _registered = False
 
 
+def flashinfer_full_prefill_enabled() -> bool:
+    """Resolve the same PPU graph flags at registration and capture."""
+    switch = os.getenv("PPU_USE_FLASHINFER_FULL_PREFILL_GRAPH")
+    legacy = os.getenv("PPU_FLASHINFER_FULL_PREFILL_MODE")
+    if switch not in (None, "0", "1"):
+        raise ValueError("PPU_USE_FLASHINFER_FULL_PREFILL_GRAPH must be 0 or 1")
+    if legacy not in (None, "off", "ragged"):
+        raise ValueError("PPU_FLASHINFER_FULL_PREFILL_MODE must be off or ragged")
+    if (
+        switch is not None
+        and legacy is not None
+        and (switch == "1") != (legacy == "ragged")
+    ):
+        raise ValueError(
+            "PPU_USE_FLASHINFER_FULL_PREFILL_GRAPH conflicts with "
+            "PPU_FLASHINFER_FULL_PREFILL_MODE"
+        )
+    flashinfer = switch == "1" or legacy == "ragged"
+    fa3 = os.getenv("PPU_USE_FA3_FULL_PREFILL_GRAPH") == "1"
+    if flashinfer and fa3:
+        raise ValueError(
+            "PPU_USE_FLASHINFER_FULL_PREFILL_GRAPH and PPU_USE_FA3_FULL_PREFILL_GRAPH "
+            "cannot both be enabled"
+        )
+    profiles = os.getenv("PPU_FA3_FULL_PREFILL_GRAPH_PROFILES", "")
+    if profiles not in ("", "off") and not fa3:
+        raise ValueError(
+            "PPU_FA3_FULL_PREFILL_GRAPH_PROFILES requires PPU_USE_FA3_FULL_PREFILL_GRAPH=1"
+        )
+    return flashinfer
+
+
 def _register_impls(prefill_mha_imps, decode_mha_imps, **_ignored) -> None:
     from rtp_llm.models_py.modules.factory.attention.ppu_impl.fa3_full_prefill import (
         PpuFA3PagedFullPrefillGraphImpl,
@@ -42,25 +78,25 @@ def _register_impls(prefill_mha_imps, decode_mha_imps, **_ignored) -> None:
         _check_fa3_available,
     )
 
-    mode = os.getenv("PPU_FLASHINFER_FULL_PREFILL_MODE", "off")
-    if mode not in ("off", "ragged"):
-        raise ValueError("PPU_FLASHINFER_FULL_PREFILL_MODE must be off or ragged")
-    if mode == "ragged" and (
-        os.getenv("PPU_USE_FA3_FULL_PREFILL_GRAPH") == "1"
-        or os.getenv("PPU_FA3_FULL_PREFILL_GRAPH_PROFILES")
-    ):
-        raise ValueError("Disable FA3 full-prefill graphs and profiles for FlashInfer")
+    use_flashinfer = flashinfer_full_prefill_enabled()
+    if "PPU_FLASHINFER_FULL_PREFILL_MODE" in os.environ:
+        logging.warning(
+            "PPU_FLASHINFER_FULL_PREFILL_MODE is deprecated. "
+            "Use PPU_USE_FLASHINFER_FULL_PREFILL_GRAPH=0 or 1."
+        )
 
     decode_mha_imps.insert(0, FA3DecodeImpl)
     prefill_mha_imps[:0] = [PpuFA3PagedFullPrefillGraphImpl, FA3PrefillPagedImpl]
 
-    if mode == "ragged":
+    if use_flashinfer:
         from rtp_llm.models_py.modules.factory.attention.ppu_impl.flashinfer_multislot_full_prefill import (
             PpuFlashinferMultiSlotFullPrefillGraphImpl,
         )
 
         prefill_mha_imps.insert(0, PpuFlashinferMultiSlotFullPrefillGraphImpl)
-        logging.info("[ppu attn register] FlashInfer multi-slot generation-prefill graph enabled")
+        logging.info(
+            "[ppu attn register] FlashInfer multi-slot generation-prefill graph enabled"
+        )
 
     logging.info(
         "[ppu attn register] FA3 decode/prefill registered "
