@@ -146,6 +146,9 @@ _WORKSPACE_BYTES = 1 << 20
 _MAX_ROWS = {"3072": 3072, "4096": 4096}.get(
     os.environ.get("PPU_INT8_ACBLASLT_MAX_ROWS", ""), 2048
 )
+# Keep the decoder and quantization dispatch unchanged. Only the prebuilt
+# BF16-output GEMM can allocate its own temporary accumulator beyond this cap.
+_SINGLE_GEMM_1024 = os.environ.get("PPU_INT8_SINGLE_GEMM_1024") == "1"
 # Use the library's top heuristic candidate. The 4th candidate was slightly
 # faster in microbenchmarks but selects different algos at some M and was not
 # stable on the pod driver.
@@ -1156,7 +1159,17 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         if rows == 0:
             return input_q.new_empty(output_shape, dtype=output_dtype)
 
-        if rows > _MAX_ROWS:
+        if rows > _MAX_ROWS and not (
+            _SINGLE_GEMM_1024
+            and rows <= 4096
+            and self.n == 1024
+            and self.k in (2048, 3072)
+            and self.bias is None
+            and output_dtype == torch.bfloat16
+            and out is None
+            and self._fast_linear is not None
+            and self._alloc_op
+        ):
             return self._forward_chunked(input_q, input_scale, output_dtype, out)
 
         output = self._forward_one(input_q, input_scale, output_dtype, out)
@@ -1243,6 +1256,10 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             finally:
                 _clear_inflight()
 
+        # A failed run_fast_alloc cannot use the capped Python accumulator.
+        # The chunk sizes are bounded, so their _forward_one calls cannot recurse.
+        if rows > _MAX_ROWS:
+            return self._forward_chunked(input_q, input_scale, output_dtype, out)
         acc = None if self._acblas_disabled else _acc_scratch(pad, self.n, input_q.device)
         if acc is None:
             raise RuntimeError("acblasLt backend unavailable (DeepGEMM is not a fallback)")

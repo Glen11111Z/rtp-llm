@@ -111,6 +111,35 @@ class AcblasLtBackendTest(unittest.TestCase):
                 self.assertLess(diff.max().item(), 0.05)
                 self.assertLess(diff.mean().item(), 0.005)
 
+    def test_single_gemm_does_not_change_quantization_dispatch(self):
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl import (
+            int8_acblaslt_backend as backend,
+        )
+
+        if backend._MAX_ROWS != 2048:
+            self.skipTest("requires the default decoder limit")
+        torch.manual_seed(49641)
+        for k in (2048, 3072):
+            _, linear = self.make_pair(k, 1024)
+            if linear._fast_linear is None or not linear._alloc_op:
+                self.skipTest("requires prebuilt run_fast_alloc")
+            self.assertEqual(linear.max_int32_rows, 2048)
+            for m in (2049, 2080, 4096, 4097):
+                x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+                q, s = self.quantize(x)
+                with patch.object(backend, "_SINGLE_GEMM_1024", False):
+                    ref = linear.forward_quantized(q, s, output_dtype=x.dtype).clone()
+                with patch.object(backend, "_SINGLE_GEMM_1024", True), patch.object(
+                    linear, "_forward_chunked", wraps=linear._forward_chunked
+                ) as chunks:
+                    got = linear.forward_quantized(q, s, output_dtype=x.dtype)
+                    self.assertEqual(chunks.call_count, int(m > 4096))
+                    torch.testing.assert_close(got, ref, rtol=0, atol=0)
+                    out = torch.empty_like(ref)
+                    got = linear.forward_quantized(q, s, output_dtype=x.dtype, out=out)
+                    self.assertEqual(got.data_ptr(), out.data_ptr())
+                    torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
     def test_forward_rmsnorm_bf16_matches_python(self):
         """Fused rmsnorm+quant+GEMM+dequant vs the explicit producer path."""
         torch.manual_seed(61)
