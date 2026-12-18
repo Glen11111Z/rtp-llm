@@ -1318,18 +1318,24 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
                                             state.graph_token_capacity),
                                         "generation prefill CUDA graph replay metadata is inconsistent");
 
+                const auto* prefix_kv =
+                    acceptsPrefillPrefix() ?
+                        preparePrefillPrefix(inputs.attention_inputs, captured_attn, state.current_batch_size) :
+                        nullptr;
                 optimizedCopyAsync(
                     captured_attn.input_lengths, captured_attn.input_lengths_device, max_bs_ * sizeof(int32_t));
                 optimizedCopyAsync(
                     captured_attn.prefix_lengths, captured_attn.prefix_lengths_device, max_bs_ * sizeof(int32_t));
                 optimizedCopyAsync(
                     captured_attn.cu_seqlens, captured_attn.cu_seqlens_device, (max_bs_ + 1) * sizeof(int32_t));
-                optimizedCopyAsync(
-                    captured_attn.cu_seqlens, captured_attn.cu_kv_seqlens_device, (max_bs_ + 1) * sizeof(int32_t));
+                optimizedCopyAsync(prefix_kv ? *prefix_kv : captured_attn.cu_seqlens,
+                                   captured_attn.cu_kv_seqlens_device,
+                                   (max_bs_ + 1) * sizeof(int32_t));
                 optimizedCopyAsync(generation_prefill_cuda_graph_padding_offset_host_,
                                    captured_attn.padding_offset,
                                    state.graph_token_capacity * sizeof(int32_t));
-                captured_attn.context_total_kv_length = state.graph_token_capacity;
+                captured_attn.context_total_kv_length =
+                    prefix_kv ? prefix_kv->data_ptr<int32_t>()[max_bs_] : state.graph_token_capacity;
             } else {
                 if (isEmbeddingStylePrefillCudaGraph()) {
                     // This loop consumes input_lengths on the CPU. When the live tensor is
@@ -2034,7 +2040,7 @@ bool CudaGraphRunner::canRun(const PyModelInputs& inputs, CudaGraphState& state,
         }
         const auto* prefix_lengths = inputs.attention_inputs.prefix_lengths.data_ptr<int32_t>();
         for (int i = 0; i < real_requests; ++i) {
-            if (prefix_lengths[i] != 0) {
+            if (prefix_lengths[i] != 0 && !acceptsPrefillPrefix()) {
                 return fallback("prefix_nonzero", GenerationPrefillCudaGraphStatus::PREFIX_CACHE_NOT_SUPPORTED);
             }
         }

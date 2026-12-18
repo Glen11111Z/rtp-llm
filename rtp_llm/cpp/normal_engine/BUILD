@@ -120,3 +120,9 @@ cc_library(
     }) + torch_deps(),
     visibility = ["//visibility:public"],
 )
+
+cc_library(
+    name = "batch_prefix_graph_validation",
+    hdrs = ["BatchPrefixGraphValidation.h"],
+    visibility = ["//visibility:public"],
+)

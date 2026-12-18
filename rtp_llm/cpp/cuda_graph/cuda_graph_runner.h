@@ -228,6 +228,15 @@ public:
     // a clean failure destroys it before propagating the original exception.
     static CudaGraphRunner* initializeCapture(std::unique_ptr<CudaGraphRunner> runner);
 
+protected:
+    // Only a dedicated capture with a verified prefix layout may opt in.
+    virtual bool acceptsPrefillPrefix() const {
+        return false;
+    }
+    virtual const torch::Tensor* preparePrefillPrefix(const PyAttentionInputs&, PyAttentionInputs&, int) {
+        return nullptr;
+    }
+
 private:
     // Common capture logic for both prefill and decode
     void captureOneGraphInstance(int key, const char* key_type);

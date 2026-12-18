@@ -386,6 +386,9 @@ struct PyAttentionInputs {
 
     // Headwise attention config (Python dict or None).
     py::object headwise_config{py::none()};
+    // Optional host-only snapshot [Q, prefix, private tokens, kernel page IDs...].
+    // Owned by this batch. Never published as model input or sent across ranks.
+    torch::Tensor prefill_prefix_snapshot{};
 };
 
 struct BertEmbeddingInputs {

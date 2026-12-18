@@ -536,6 +536,9 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
     };
 
     py_attn_inputs.prefix_lengths   = normalize_i32(inputs.prefix_lengths);
+#if defined(USE_PPU) && USE_PPU
+    py_attn_inputs.prefill_prefix_snapshot = inputs.prefill_prefix_snapshot;
+#endif
     py_attn_inputs.sequence_lengths = normalize_i32(inputs.sequence_lengths);
     py_attn_inputs.input_lengths    = normalize_i32(inputs.input_lengths);
 #if !USING_CUDA
