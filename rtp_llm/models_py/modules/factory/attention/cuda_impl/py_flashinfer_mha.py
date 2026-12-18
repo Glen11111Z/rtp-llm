@@ -1,3 +1,4 @@
+import os
 from typing import Any, Optional
 
 import torch
@@ -947,6 +948,9 @@ class PyFlashinferHybridPrefillAttnOp(object):
         return new_out
 
 
+_QWEN3_WRITE_KV = os.environ.get("PPU_INT8_QK_WRITE_KV") == "1"
+
+
 class PyFlashinferPrefillImplBase(FMHAImplBase):
     """Base class for FlashInfer prefill implementations (Ragged and Paged)."""
 
@@ -1071,6 +1075,23 @@ class PyFlashinferPrefillImplBase(FMHAImplBase):
             or (norm.head_num, norm.kv_head_num, norm.size_per_head) != (16, 8, 128)
         ):
             return None
+        if _QWEN3_WRITE_KV and kv_cache is not None:
+            op = getattr(rtp_llm_ops, "try_qwen3_qk_norm_rope_kv_", None)
+            params = self.rope_params
+            pages = kv_cache.kv_cache_base
+            if (
+                op is not None
+                and type(self.kv_cache_write_op) is KVCacheWriteOp
+                and "forward" not in self.kv_cache_write_op.__dict__
+                and self.kv_cache_write_op.params is params and rope.params is params
+                and isinstance(pages, torch.Tensor)
+                and attn_kv_dtype(self.attn_configs) == torch.bfloat16
+                and op(qkv, norm.q_weight, norm.k_weight, rope.cos_sin_cache,
+                       params.positions_d, norm.eps, pages, params.batch_indice_d,
+                       params.decode_page_indptr_d, params.page_indice_d)
+            ):
+                q, k, v = qkv.view(-1, 32, 128).split((16, 8, 8), dim=1)
+                return self._forward_after_rope(q, k, v, kv_cache, kv_written=True)
         op = getattr(rtp_llm_ops, "try_qwen3_qk_norm_rope_", None)
         if op is None or not op(
             qkv, norm.q_weight, norm.k_weight, rope.cos_sin_cache,
@@ -1080,14 +1101,14 @@ class PyFlashinferPrefillImplBase(FMHAImplBase):
         query, key, value = qkv.view(-1, 32, 128).split((16, 8, 8), dim=1)
         return self._forward_after_rope(query, key, value, kv_cache)
 
-    def _forward_after_rope(self, query, key, value, kv_cache):
+    def _forward_after_rope(self, query, key, value, kv_cache, kv_written=False):
         # Cast K/V once so the KV cache write and the attention op share
         # the same tensors.
         kv_dtype = attn_kv_dtype(self.attn_configs)
         key = quantize_to_fp8_if_needed(key, kv_dtype)
         value = quantize_to_fp8_if_needed(value, kv_dtype)
 
-        if self.need_rope_kv_cache:
+        if self.need_rope_kv_cache and not kv_written:
             self.kv_cache_write_op.forward(key, value, kv_cache)
 
         fmha_inputs = self._prepare_fmha_input(query, key, value)

@@ -3,6 +3,7 @@
 #pragma once
 #ifdef USE_PPU
 #include <torch/extension.h>
+#include <utility>
 
 namespace rtp_llm {
 
@@ -139,11 +140,38 @@ class AcblasLtInt8Gemm {
                                     torch::Tensor     down_bias,
                                     torch::Tensor     workspace);
 
+  std::pair<torch::Tensor, torch::Tensor> mlp_block_from_attn_next(
+    AcblasLtInt8Gemm& o, AcblasLtInt8Gemm& up, torch::Tensor x,
+    torch::Tensor o_w_scale, torch::Tensor o_bias, torch::Tensor residual,
+    torch::Tensor gamma, double eps, torch::Tensor up_w_scale,
+    torch::Tensor up_bias, torch::Tensor down_w_scale, torch::Tensor down_bias,
+    torch::Tensor workspace, AcblasLtInt8Gemm& next_qkv, torch::Tensor next_gamma,
+    double next_eps, torch::Tensor next_w_scale);
+
   int64_t algo() const;
   int64_t workspace_required() const;
   int64_t num_plans() const;
 
  private:
+  // A call-local continuation. Never retain activation buffers on a layer.
+  struct NextProjection {
+    AcblasLtInt8Gemm& op;
+    torch::Tensor gamma;
+    double eps;
+    torch::Tensor weight_scale;
+    torch::Tensor output;
+  };
+  torch::Tensor mlp_tail_impl(
+    torch::Tensor acc, torch::Tensor act_scale, torch::Tensor up_w_scale,
+    torch::Tensor up_bias, torch::Tensor residual, torch::Tensor down_w_scale,
+    torch::Tensor down_bias, int64_t rows, torch::Tensor workspace,
+    NextProjection* next);
+  torch::Tensor mlp_block_from_attn_impl(
+    AcblasLtInt8Gemm& o, AcblasLtInt8Gemm& up, torch::Tensor x,
+    torch::Tensor o_w_scale, torch::Tensor o_bias, torch::Tensor residual,
+    torch::Tensor gamma, double eps, torch::Tensor up_w_scale,
+    torch::Tensor up_bias, torch::Tensor down_w_scale, torch::Tensor down_bias,
+    torch::Tensor workspace, NextProjection* next);
   struct Impl;
   Impl* impl_;
 };

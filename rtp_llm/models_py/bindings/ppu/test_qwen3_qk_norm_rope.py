@@ -38,6 +38,57 @@ class Qwen3QkRopeTest(unittest.TestCase):
             self.assertTrue(self.op(x, self.qw, self.kw, self.cache, pos, 1e-6))
             self.assertTrue(torch.equal(x, ref), f"rows={rows}")
 
+    def test_page_append_and_rejection(self):
+        from librtp_compute_ops.rtp_llm_ops import try_qwen3_qk_norm_rope_kv_ as append
+
+        def ids(values):
+            return torch.tensor(values, device="cuda", dtype=torch.int32)
+
+        for size in (16, 64):
+            raw = torch.randn(5, 4096, device="cuda", dtype=torch.bfloat16)
+            ref = raw.clone()
+            pos = ids([size - 1, size, size + 1, 0, 1, -1])
+            self.assertTrue(self.op(ref, self.qw, self.kw, self.cache, pos, 1e-6))
+            pages = torch.randn(6, 2, 8, size, 128, dtype=torch.bfloat16, device="cuda")
+            expected = pages.clone()
+            packed = ref.view(-1, 32, 128)
+            args = (raw, self.qw, self.kw, self.cache, pos, 1e-6, pages)
+            indices = (ids([0, 0, 0, 1, 1, -1]), ids([0, 2, 3]), ids([4, 2, 0]))
+            before = raw.clone()
+            self.assertFalse(append(*args, indices[0][:4], *indices[1:]))
+            self.assertTrue(torch.equal(raw, before) and torch.equal(expected, pages))
+            for row, (page, offset) in enumerate([(4, size-1), (2, 0), (2, 1), (0, 0), (0, 1)]):
+                expected[page, :, :, offset, :] = packed[row, 16:].view(2, 8, 128)
+            self.assertTrue(append(*args, *indices))
+            self.assertTrue(torch.equal(raw, ref))
+            self.assertTrue(torch.equal(pages, expected))
+
+    def test_next_projection(self):
+        from librtp_compute_ops.rtp_llm_ops import AcblasLtInt8Gemm
+
+        ws = torch.empty(1 << 20, device="cuda", dtype=torch.uint8)
+        bias = torch.Tensor()
+
+        def linear(n, k):
+            weight = torch.randint(-64, 64, (n, k), device="cuda", dtype=torch.int8)
+            return AcblasLtInt8Gemm(weight, ws, 0), torch.rand(n, device="cuda") * 0.005
+
+        o, oscale = linear(1024, 2048)
+        up, uscale = linear(6144, 1024)
+        down, dscale = linear(1024, 3072)
+        qkv, qscale = linear(4096, 1024)
+        norm = torch.randn(1024, device="cuda", dtype=torch.bfloat16)
+        gamma = torch.randn_like(norm)
+        for m in (1, 38, 257, 641, 2049, 4096):
+            a = torch.randn(m, 2048, device="cuda", dtype=torch.bfloat16)
+            r = torch.randn(m, 1024, device="cuda", dtype=torch.bfloat16)
+            a[0].zero_()
+            args = (o, up, a, oscale, bias, r, norm, 1e-6, uscale, bias, dscale, bias, ws)
+            ref = down.mlp_block_from_attn(*args)
+            projected = qkv.forward_rmsnorm_bf16(ref, gamma, 1e-6, qscale, bias, ws)
+            h, y = down.mlp_block_from_attn_next(*args, qkv, gamma, 1e-6, qscale)
+            self.assertTrue(torch.equal(h, ref) and torch.equal(y, projected), f"m={m}")
+
     def test_reject_before_write(self):
         x = torch.randn(2, 4096, device="cuda", dtype=torch.bfloat16)
         original = x.clone()

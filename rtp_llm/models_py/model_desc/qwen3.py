@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import Any, Dict, Optional
 
 import torch
@@ -105,6 +106,7 @@ class Qwen3Model(GptModelBase):
             py_hw_kernel_config=py_hw_kernel_config,
         )
 
+        self._prefill_chain = None
         fusion_mode = None
         select_layer_class = None
         if is_ppu():
@@ -121,6 +123,10 @@ class Qwen3Model(GptModelBase):
                 )
 
                 select_layer_class = select_ppu_qwen3_layer_class
+                if os.environ.get("PPU_INT8_DOWN_QKV") == "1":
+                    from rtp_llm.models_py.model_desc.qwen3_ppu_int8_fusion import try_prefill_chain
+
+                    self._prefill_chain = try_prefill_chain
 
         layer_ids = self.layer_ids()
         self.embed_tokens = (
@@ -215,6 +221,11 @@ class Qwen3Model(GptModelBase):
         if fmha_impl is None:
             fmha_impl = self.prepare_fmha_impl(inputs)
         capture = self.capture_context(inputs.capture_hidden_states)
+        chain = getattr(self, "_prefill_chain", None)
+        if chain is not None and not inputs.capture_hidden_states and self.norm is not None:
+            fused = chain(self.layers, hidden_states, fmha_impl, self.kv_cache)
+            if fused is not None:
+                return capture.finalize(fused)
         layer_ids = self.layer_ids()
         # Cache surfaces are indexed by model-local layer ids (the C++ layout is projected to this stage).
         for local_idx, decoder_layer in enumerate(self.layers):

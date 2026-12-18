@@ -634,6 +634,18 @@ torch::Tensor AcblasLtInt8Gemm::mlp_tail(torch::Tensor acc,
                                          torch::Tensor down_bias,
                                          int64_t       rows,
                                          torch::Tensor workspace) {
+  return mlp_tail_impl(
+    acc, act_scale, up_w_scale,
+    up_bias, residual, down_w_scale,
+    down_bias, rows, workspace,
+    nullptr);
+}
+
+torch::Tensor AcblasLtInt8Gemm::mlp_tail_impl(
+    torch::Tensor acc, torch::Tensor act_scale, torch::Tensor up_w_scale,
+    torch::Tensor up_bias, torch::Tensor residual, torch::Tensor down_w_scale,
+    torch::Tensor down_bias, int64_t rows, torch::Tensor workspace,
+    NextProjection* next) {
   TORCH_CHECK(impl_->linear, "mlp_tail() requires linear mode");
   const int64_t n = impl_->N;
   const int64_t k = impl_->K;
@@ -688,6 +700,20 @@ torch::Tensor AcblasLtInt8Gemm::mlp_tail(torch::Tensor acc,
       (k % 8) != 0,
       reinterpret_cast<cudaStream_t>(GET_CURRENT_STREAM()));
   run_gemm_fast(q.narrow(0, 0, rows), acc2, workspace);
+  if (next) {
+    // Down GEMM has consumed q. Reuse its storage for the narrower QKV
+    // input, but keep a distinct scale so the Down scale stays read-only.
+    auto input = q.view({-1}).narrow(0, 0, pad * n).view({pad, n});
+    auto scale = torch::empty({rows, 1}, q_scale.options());
+    invokeQwen3DownNormQuant(
+        acc2.data_ptr<int32_t>(), q_scale.data_ptr<float>(), down_w_scale.data_ptr<float>(),
+        residual.data_ptr(), next->gamma.data_ptr(), out.data_ptr(), input.data_ptr<int8_t>(),
+        scale.data_ptr<float>(), static_cast<float>(next->eps), static_cast<int>(rows),
+        reinterpret_cast<cudaStream_t>(GET_CURRENT_STREAM()));
+    next->output = next->op.run_fast_alloc(input.narrow(0, 0, rows), scale, next->weight_scale,
+                                           torch::Tensor(), workspace);
+    return out;
+  }
   invokeAcblasltInt8DequantAdd(
       acc2.data_ptr<int32_t>(),
       q_scale.data_ptr<float>(),
@@ -801,6 +827,47 @@ torch::Tensor AcblasLtInt8Gemm::mlp_block_from_attn(AcblasLtInt8Gemm& o,
                                                     torch::Tensor     down_w_scale,
                                                     torch::Tensor     down_bias,
                                                     torch::Tensor     workspace) {
+  return mlp_block_from_attn_impl(
+    o, up, x,
+    o_w_scale, o_bias, residual,
+    gamma, eps, up_w_scale,
+    up_bias, down_w_scale, down_bias,
+    workspace, nullptr);
+}
+
+std::pair<torch::Tensor, torch::Tensor> AcblasLtInt8Gemm::mlp_block_from_attn_next(
+    AcblasLtInt8Gemm& o, AcblasLtInt8Gemm& up, torch::Tensor x,
+    torch::Tensor o_w_scale, torch::Tensor o_bias, torch::Tensor residual,
+    torch::Tensor gamma, double eps, torch::Tensor up_w_scale,
+    torch::Tensor up_bias, torch::Tensor down_w_scale, torch::Tensor down_bias,
+    torch::Tensor workspace, AcblasLtInt8Gemm& next_qkv, torch::Tensor next_gamma,
+    double next_eps, torch::Tensor next_w_scale) {
+  TORCH_CHECK(impl_->N == 1024 && impl_->K == 3072 && x.dim() == 2 &&
+              x.size(0) > 0 && x.size(0) <= 4096 && next_qkv.impl_->linear &&
+              next_qkv.impl_->K == 1024 && next_qkv.impl_->N == 4096 &&
+              next_qkv.impl_->weight.device() == x.device() &&
+              next_gamma.device() == x.device() && next_gamma.scalar_type() == torch::kBFloat16 &&
+              next_gamma.is_contiguous() && next_gamma.dim() == 1 && next_gamma.numel() == 1024 &&
+              next_w_scale.device() == x.device() && next_w_scale.scalar_type() == torch::kFloat &&
+              next_w_scale.is_contiguous() && next_w_scale.numel() == 4096 &&
+              (!down_bias.defined() || down_bias.numel() == 0),
+              "invalid Qwen3 down to QKV projection");
+  NextProjection next{next_qkv, next_gamma, next_eps, next_w_scale, {}};
+  auto h = mlp_block_from_attn_impl(
+    o, up, x,
+    o_w_scale, o_bias, residual,
+    gamma, eps, up_w_scale,
+    up_bias, down_w_scale, down_bias,
+    workspace, &next);
+  return {h, next.output};
+}
+
+torch::Tensor AcblasLtInt8Gemm::mlp_block_from_attn_impl(
+    AcblasLtInt8Gemm& o, AcblasLtInt8Gemm& up, torch::Tensor x,
+    torch::Tensor o_w_scale, torch::Tensor o_bias, torch::Tensor residual,
+    torch::Tensor gamma, double eps, torch::Tensor up_w_scale,
+    torch::Tensor up_bias, torch::Tensor down_w_scale, torch::Tensor down_bias,
+    torch::Tensor workspace, NextProjection* next) {
   TORCH_CHECK(impl_->linear && o.impl_->linear && up.impl_->linear,
               "mlp_block_from_attn() requires linear-mode ops");
   const int64_t k_hidden = o.impl_->N;  // attention output width == up K
@@ -871,7 +938,7 @@ torch::Tensor AcblasLtInt8Gemm::mlp_block_from_attn(AcblasLtInt8Gemm& o,
       reinterpret_cast<cudaStream_t>(GET_CURRENT_STREAM()));
 
   up.run_gemm_fast(q_u.narrow(0, 0, rows), acc_u, workspace);
-  return mlp_tail(acc_u,
+  return mlp_tail_impl(acc_u,
                   s_u.narrow(0, 0, rows),
                   up_w_scale,
                   up_bias,
@@ -879,7 +946,7 @@ torch::Tensor AcblasLtInt8Gemm::mlp_block_from_attn(AcblasLtInt8Gemm& o,
                   down_w_scale,
                   down_bias,
                   rows,
-                  workspace);
+                  workspace, next);
 }
 
 int64_t AcblasLtInt8Gemm::algo() const {

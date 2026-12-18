@@ -321,6 +321,45 @@ __global__ void silu_mul_quant_from_acc_kernel(const int32_t* __restrict__ acc,
   }
 }
 
+// Preserve both BF16 rounding boundaries and the existing 256-lane sum tree.
+__global__ void qwen3_down_norm_quant_kernel(
+    const int32_t* acc, const float* act_scale, const float* w_scale,
+    const __nv_bfloat16* residual, const __nv_bfloat16* gamma,
+    __nv_bfloat16* out, int8_t* q, float* scale, float eps) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int off = row * 1024;
+  const float gs = act_scale[row];
+  __shared__ float smem[256];
+  float v[4];
+  float ss = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int col = tid + i * 256;
+    const int j = off + col;
+    float dq = bf16_round(static_cast<float>(acc[j]) * gs * w_scale[col]);
+    auto h = __float2bfloat16_rn(__bfloat162float(residual[j]) + dq);
+    out[j] = h;
+    v[i] = __bfloat162float(h);
+    ss += v[i] * v[i];
+  }
+  ss = block_reduce_sum(ss, smem);
+  __shared__ float inv;
+  if (tid == 0) inv = rsqrtf(ss / 1024.0f + eps);
+  __syncthreads();
+  float peak = 1e-10f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    v[i] = bf16_round((v[i] * inv) * __bfloat162float(gamma[tid + i * 256]));
+    peak = fmaxf(peak, fabsf(v[i]));
+  }
+  peak = block_reduce_max(peak, smem);
+  if (tid == 0) scale[row] = peak / 127.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    q[off + tid + i * 256] = quantise_value(v[i], peak);
+}
+
 __global__ void dequant_add_kernel(const int32_t* __restrict__ acc,
                                    const float* __restrict__ act_scale,
                                    const float* __restrict__ w_scale,
@@ -344,6 +383,14 @@ __global__ void dequant_add_kernel(const int32_t* __restrict__ acc,
 }
 
 }  // namespace
+
+void invokeQwen3DownNormQuant(const int32_t* acc, const float* act_scale, const float* w_scale,
+                              const void* residual, const void* gamma, void* out, int8_t* q,
+                              float* scale, float eps, int rows, cudaStream_t stream) {
+  qwen3_down_norm_quant_kernel<<<rows, 256, 0, stream>>>(
+      acc, act_scale, w_scale, static_cast<const __nv_bfloat16*>(residual),
+      static_cast<const __nv_bfloat16*>(gamma), static_cast<__nv_bfloat16*>(out), q, scale, eps);
+}
 
 void invokeAcblasltInt8RmsnormQuant(const void*  x_bf16,
                                     const void*  gamma_bf16,

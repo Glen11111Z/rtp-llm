@@ -680,6 +680,95 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
         ], dim=0)
 
 
+_DECODER_FORWARD = id(Qwen3PpuInt8DecoderLayer.forward)
+
+
+def _chain_ready(layer, cap):
+    if not _module_is_standard(layer, Qwen3PpuInt8DecoderLayer, _DECODER_FORWARD):
+        return False
+    if layer._refresh_fusion_plan_if_modules_changed() is None:
+        return False
+    ma = layer._mlp_acc
+    if (ma is None or not ma.chunk_fused or not ma.o_attn_block_available
+            or layer._acc_fusion_broken or ma.max_rows != cap
+            or not getattr(ma.down, "_mlp_o_attn_op", True)
+            or not hasattr(ma.down, "mlp_block_from_attn_next")
+            or not hasattr(ma.down._fast_linear, "mlp_block_from_attn_next")):
+        return False
+    qkv = layer.self_attn.qkv_proj
+    o = layer.self_attn.o_proj
+    if not getattr(qkv, "_rmsnorm_op", False):
+        return False
+    return all(
+        (op.k, op.n) == shape and op.bias is None and not op._acblas_disabled
+        for op, shape in ((qkv, (1024, 4096)), (o, (2048, 1024)),
+                          (ma.up, (1024, 6144)), (ma.down, (3072, 1024)))
+    )
+
+
+def try_prefill_chain(layers, hidden, fmha, cache):
+    """Keep all carry tensors local. Only reject *before* writing any KV."""
+    if (len(layers) != 28 or type(layers[0]) is not Qwen3PpuInt8DecoderLayer
+            or torch.is_grad_enabled() or hidden.ndim != 2 or hidden.shape[1] != 1024
+            or not hidden.shape[0] or hidden.dtype != torch.bfloat16
+            or not hidden.is_cuda or not hidden.is_contiguous()
+            or _global_hooks_present()):
+        return None
+    from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha import (
+        PyFlashinferPrefillImpl, PyFlashinferPagedPrefillImpl,
+    )
+
+    if (type(fmha) not in (PyFlashinferPrefillImpl, PyFlashinferPagedPrefillImpl)
+            or fmha.attn_inputs.is_cuda_graph or "forward" in fmha.__dict__):
+        return None
+    cap = getattr(getattr(layers[0].self_attn, "qkv_proj", None), "max_int32_rows", 0)
+    if not 0 < cap <= 4096 or not all(_chain_ready(layer, cap) for layer in layers):
+        return None
+    return _run_prefill_chain(layers, hidden, fmha, cache, cap)
+
+
+def _run_prefill_chain(layers, hidden, fmha, cache, cap):
+    # Only row-local projections are chunked. Never split attention or append
+    # pages twice. The paired return keeps the residual available for O.
+    first = layers[0]
+    norm = first.input_layernorm
+    residuals = (hidden,) if hidden.shape[0] <= cap else hidden.split(cap)
+    projected = [
+        first.self_attn.qkv_proj.forward_rmsnorm_quantized(
+            h, norm.weight, norm.variance_epsilon
+        ) for h in residuals
+    ]
+    for i, layer in enumerate(layers):
+        ma = layer._mlp_acc
+        qkv = projected[0] if len(projected) == 1 else torch.cat(projected)
+        del projected
+        attn = _attention_from_qkv_attn_only(
+            layer.self_attn, qkv, hidden.shape[:-1], fmha,
+            cache.get_layer_cache(i) if cache is not None else None,
+        )
+        del qkv
+        o = layer.self_attn.o_proj
+        post = layer.post_attention_layernorm
+        parts = (attn,) if len(residuals) == 1 else attn.split(cap)
+        if i + 1 == len(layers):
+            result = [
+                ma.down.mlp_block_from_attn(
+                    o, ma.up, x, o.weight_scale, o.bias, h, post.weight,
+                    post.variance_epsilon, ma.up.weight_scale, ma.up.bias,
+                    ma.down.weight_scale, ma.down.bias,
+                ) for x, h in zip(parts, residuals)
+            ]
+            return result[0] if len(result) == 1 else torch.cat(result)
+        following = layers[i + 1]
+        residuals, projected = zip(*(
+            ma.down.mlp_block_from_attn_next(
+                o, ma.up, x, h, post, following.self_attn.qkv_proj,
+                following.input_layernorm,
+            ) for x, h in zip(parts, residuals)
+        ))
+        del parts, attn
+
+
 def _layer_widths(layer_weights) -> tuple[Optional[int], Optional[int]]:
     hidden = layer_weights.get(W.pre_ln_gamma)
     if hidden is None:

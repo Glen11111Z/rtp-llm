@@ -1003,6 +1003,14 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             _thread_workspace(residual.device),
         )
 
+    def mlp_block_from_attn_next(self, o, up, x, residual, post, qkv, norm):
+        return self._fast_linear.mlp_block_from_attn_next(
+            o._fast_linear, up._fast_linear, x, o.weight_scale, _NO_BIAS,
+            residual, post.weight, post.variance_epsilon, up.weight_scale,
+            _NO_BIAS, self.weight_scale, _NO_BIAS, _thread_workspace(x.device),
+            qkv._fast_linear, norm.weight, norm.variance_epsilon, qkv.weight_scale,
+        )
+
     def mlp_block_from_attn(self, o, up, x, o_w_scale, o_bias, residual, weight,
                             eps, up_w_scale, up_bias, down_w_scale, down_bias):
         fast = self._fast_linear
