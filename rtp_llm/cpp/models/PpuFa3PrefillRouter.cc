@@ -22,8 +22,8 @@ public:
     }
 };
 
-std::unique_ptr<CudaGraphRunner> capture(const GraphParams& params, const py::object& adapter) {
-    return std::unique_ptr<CudaGraphRunner>(
+std::unique_ptr<GraphBase> capture(const GraphParams& params, const py::object& adapter) {
+    return std::unique_ptr<GraphBase>(
         CudaGraphRunner::initializeCapture(std::make_unique<PpuFa3CaptureRunner>(params, adapter)));
 }
 
@@ -32,7 +32,7 @@ std::unique_ptr<CudaGraphRunner> capture(const GraphParams& params, const py::ob
 class PpuFa3PrefillRouter final: public GraphBase {
 public:
     PpuFa3PrefillRouter(const GraphParams& params, const py::object& model, std::vector<PpuFa3Profile> profiles,
-                        std::unique_ptr<CudaGraphRunner> original):
+                        std::unique_ptr<GraphBase> original):
         GraphBase(model), params_(params), profiles_(std::move(profiles)), original_(std::move(original)) {}
 
     void initCapture() override {
@@ -114,15 +114,17 @@ private:
                                    static_cast<int>(lengths.numel()));
     }
 
-    CudaGraphRunner& runner(size_t index) {
+    GraphBase& runner(size_t index) {
         return index == profiles_.size() ? *original_ : *runners_[index];
     }
 
-    GraphParams                                  params_;
-    std::vector<PpuFa3Profile>                    profiles_;
-    std::unique_ptr<CudaGraphRunner>              original_;
-    std::vector<std::unique_ptr<CudaGraphRunner>> runners_;
-    std::atomic<uint64_t>                         replay_count_{0};
+    // Use the public GraphBase interface: the concrete runner keeps its
+    // embedding setter overrides private. Virtual dispatch is unchanged.
+    GraphParams                            params_;
+    std::vector<PpuFa3Profile>              profiles_;
+    std::unique_ptr<GraphBase>              original_;
+    std::vector<std::unique_ptr<GraphBase>> runners_;
+    std::atomic<uint64_t>                   replay_count_{0};
 };
 
 }  // namespace
