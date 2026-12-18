@@ -167,17 +167,18 @@ inline std::vector<int> parsePpuFa3PrefixBuckets(std::string_view spec, const st
     }
 }
 
-// On the validated PPU FA3 build, moving from >=32 Q tokens per
-// sequence to <32 changes the reduction path even for identical Q/K/V.
-// Include the scratch sequence in the captured denominator. This is a
-// conservative prefix-only policy, not a general FA3 ABI guarantee.
+// The validated PPU FA3 build can produce different BF16 results when the
+// mean Q length crosses either side of [32, 64], even for identical Q/K/V.
+// Require both layouts to stay inside this measured range. Count the dummy
+// sequence only for the captured layout. This is not a general FA3 ABI.
 inline int ppuFa3PrefixRequests(int tokens, int max_requests) {
     return std::max(0, std::min(max_requests, tokens / 32 - 1));
 }
 
 inline bool ppuFa3PrefixLayoutMatches(int tokens, int requests, int total, int batch) {
-    return batch > 0 && batch <= requests && total <= tokens && total / batch >= 32
-           && requests <= ppuFa3PrefixRequests(tokens, requests);
+    const auto within_range = [](int q, int64_t slots) { return 32 * slots <= q && q <= 64 * slots; };
+    return batch > 0 && batch <= requests && total <= tokens && within_range(total, batch)
+           && within_range(tokens, static_cast<int64_t>(requests) + 1);
 }
 
 inline int ppuFa3PrefixBucket(const std::vector<int>& grid,

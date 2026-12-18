@@ -47,6 +47,12 @@ int main() {
     REQUIRE(!ppuFa3PrefixLayoutMatches(320, 32, 304, 5));
     REQUIRE(!ppuFa3PrefixLayoutMatches(320, 9, 159, 5));
     REQUIRE(ppuFa3PrefixLayoutMatches(320, 9, 160, 5));
+    REQUIRE(ppuFa3PrefixLayoutMatches(320, 9, 320, 5));
+    REQUIRE(!ppuFa3PrefixLayoutMatches(320, 9, 257, 4));
+    REQUIRE(!ppuFa3PrefixLayoutMatches(320, 3, 192, 3));
+    REQUIRE(ppuFa3PrefixLayoutMatches(128, 3, 128, 2));
+    REQUIRE(!ppuFa3PrefixLayoutMatches(128, 3, 65, 1));
+    REQUIRE(!ppuFa3PrefixLayoutMatches(INT32_MAX, INT32_MAX, 64, 1));
     REQUIRE(!ppuFa3PrefixLayoutMatches(256, 7, 256, 8));
     REQUIRE(!ppuFa3PrefixLayoutMatches(256, 7, 0, 0));
     REQUIRE(ppuFa3PrefixLayoutMatches(768, 23, 768, 16));
