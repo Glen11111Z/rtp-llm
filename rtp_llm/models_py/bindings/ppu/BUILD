@@ -98,9 +98,22 @@ cc_library(
         ":ppu_silu_mul_mxfp4_op",
         ":ppu_rope_kvcache_op",
         ":acblaslt_int8_gemm_op",
+        "//rtp_llm/models_py/bindings/common:common",
+        "//rtp_llm/models_py/bindings/ppu/kernels:ppu_qwen3_qk_norm_rope",
     ],
     visibility = ["//visibility:public"],
     alwayslink = 1,
+)
+
+py_test(
+    name = "test_qwen3_qk_norm_rope",
+    srcs = ["test_qwen3_qk_norm_rope.py"],
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    tags = ["manual", "PPU-ZW610E"],
+    target_compatible_with = select({
+        "@//:using_ppu": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 py_test(

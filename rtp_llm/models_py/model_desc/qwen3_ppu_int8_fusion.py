@@ -6,6 +6,7 @@ constructor, enters these kernels.  The generic ``DenseMLP`` and
 """
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import Optional
 
@@ -26,11 +27,24 @@ logger = logging.getLogger(__name__)
 
 _FUSION_MODES = ("silu", "norm", "all")
 _W8A8_INT8_METHOD = "W8A8_INT8_PER_CHANNEL_COMPRESSED"
+_QK_ROPE = os.environ.get("PPU_INT8_QK_NORM_ROPE") == "1"
+_QK_FORWARD = id(_causal_attention.FusedQKRMSNorm.forward)
 
 
 def _attention_from_qkv_attn_only(attn, qkv, input_shape, fmha_impl, kv_cache):
-    if attn.qk_fuse_norm is not None:
-        qkv = attn.qk_fuse_norm(qkv)
+    norm = attn.qk_fuse_norm
+    if (
+        _QK_ROPE
+        and attn.tp_size == 1
+        and _module_is_standard(norm, _causal_attention.FusedQKRMSNorm, _QK_FORWARD)
+        and not _global_hooks_present()
+        and hasattr(fmha_impl, "try_qwen3_prefill_qk_rope")
+    ):
+        out = fmha_impl.try_qwen3_prefill_qk_rope(qkv, norm, kv_cache)
+        if out is not None:
+            return out.reshape(*input_shape, -1).contiguous()
+    if norm is not None:
+        qkv = norm(qkv)
     attn_output = fmha_impl.forward(qkv, kv_cache, attn.layer_idx)
     return attn_output.reshape(*input_shape, -1).contiguous()
 
@@ -38,10 +52,9 @@ def _attention_from_qkv_attn_only(attn, qkv, input_shape, fmha_impl, kv_cache):
 def _attention_from_qkv(
     attn, qkv, input_shape, fmha_impl, kv_cache, gate: Optional[torch.Tensor] = None
 ):
-    if attn.qk_fuse_norm is not None:
-        qkv = attn.qk_fuse_norm(qkv)
-    attn_output = fmha_impl.forward(qkv, kv_cache, attn.layer_idx)
-    attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+    attn_output = _attention_from_qkv_attn_only(
+        attn, qkv, input_shape, fmha_impl, kv_cache
+    )
     if gate is not None:
         attn_output = attn_output * torch.sigmoid(gate)
     output = attn.o_proj(attn_output)

@@ -4,6 +4,11 @@
 #include "rtp_llm/models_py/bindings/cuda/RegisterAttnOpBindings.hpp"
 #include "rtp_llm/models_py/bindings/ppu/FusedRopeKVCacheOp.h"
 #include "rtp_llm/models_py/bindings/ppu/AcblasLtInt8GemmOp.h"
+#ifdef USE_PPU
+#include "rtp_llm/models_py/bindings/common/Torch_ext.h"
+#include "rtp_llm/models_py/bindings/ppu/kernels/qwen3_qk_norm_rope.h"
+#include <climits>
+#endif
 #ifdef ENABLE_FP8
 #include "rtp_llm/models_py/bindings/cuda/kernels/scaled_fp8_quant.h"
 #endif
@@ -22,8 +27,39 @@ static void per_token_quant_fp8_stub(torch::Tensor input, torch::Tensor output_q
 }
 #endif
 
+#ifdef USE_PPU
+// False means no mutation. Never retry the reference after launching in place.
+static bool tryQwen3QkNormRope(const torch::Tensor& qkv,
+                               const torch::Tensor& qw,
+                               const torch::Tensor& kw,
+                               const torch::Tensor& cache,
+                               const torch::Tensor& positions,
+                               float eps) {
+    if (!qkv.is_cuda() || qkv.get_device() != at::cuda::current_device() ||
+        qkv.dim() != 2 || qkv.size(1) != 4096 || qkv.size(0) < 1 || qkv.size(0) > INT_MAX)
+        return false;
+    const auto packed = [&](const torch::Tensor& t) {
+        return t.device() == qkv.device() && t.is_contiguous() && t.scalar_type() == at::kBFloat16 &&
+               reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
+    };
+    if (!packed(qkv) || !packed(qw) || !packed(kw) || qw.dim() != 1 || kw.dim() != 1 ||
+        qw.numel() != 128 || kw.numel() != 128 || cache.device() != qkv.device() ||
+        cache.scalar_type() != at::kFloat || !cache.is_contiguous() || cache.dim() != 2 ||
+        cache.size(1) != 128 || cache.size(0) < 1 || cache.size(0) > INT_MAX ||
+        positions.device() != qkv.device() || positions.scalar_type() != at::kInt ||
+        !positions.is_contiguous() || positions.dim() != 1 || positions.numel() < qkv.size(0))
+        return false;
+    launchQwen3QkNormRope(qkv.data_ptr(), qw.data_ptr(), kw.data_ptr(), cache.data_ptr<float>(),
+                         positions.data_ptr<int32_t>(), qkv.size(0), cache.size(0), eps, GET_CURRENT_STREAM());
+    const auto status = cudaGetLastError();
+    TORCH_CHECK(status == cudaSuccess, "Qwen3 QK norm RoPE launch failed: ", cudaGetErrorString(status));
+    return true;
+}
+#endif
+
 void registerPyModuleOps(py::module& rtp_ops_m) {
 #ifdef USE_PPU
+    rtp_ops_m.def("try_qwen3_qk_norm_rope_", &tryQwen3QkNormRope);
     py::class_<rtp_llm::AcblasLtInt8Gemm>(rtp_ops_m, "AcblasLtInt8Gemm")
         .def(py::init<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int64_t>(),
              py::arg("A"), py::arg("W"), py::arg("acc"), py::arg("workspace"), py::arg("pick") = 0)
