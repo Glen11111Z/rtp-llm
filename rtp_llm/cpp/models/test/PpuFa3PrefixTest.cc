@@ -38,6 +38,19 @@ int main() {
             return 1;
         } catch (const std::invalid_argument&) {}
     }
+    REQUIRE(ppuFa3PrefixRequests(32, 32) == 0);
+    REQUIRE(ppuFa3PrefixRequests(64, 32) == 1);
+    REQUIRE(ppuFa3PrefixRequests(320, 32) == 9);
+    REQUIRE(ppuFa3PrefixRequests(768, 32) == 23);
+    REQUIRE(ppuFa3PrefixRequests(1536, 32) == 32);
+    REQUIRE(ppuFa3PrefixLayoutMatches(320, 9, 304, 5));
+    REQUIRE(!ppuFa3PrefixLayoutMatches(320, 32, 304, 5));
+    REQUIRE(!ppuFa3PrefixLayoutMatches(320, 9, 159, 5));
+    REQUIRE(ppuFa3PrefixLayoutMatches(320, 9, 160, 5));
+    REQUIRE(!ppuFa3PrefixLayoutMatches(256, 7, 256, 8));
+    REQUIRE(!ppuFa3PrefixLayoutMatches(256, 7, 0, 0));
+    REQUIRE(ppuFa3PrefixLayoutMatches(768, 23, 768, 16));
+    REQUIRE(ppuFa3PrefixLayoutMatches(1536, 32, 1536, 32));
     int32_t q[]{96, 32}, p[]{64, 128};
     REQUIRE(ppuFa3PrefixBucket(grid, buckets, q, p, 2, 160) == 128);
     REQUIRE(ppuFa3PrefixBucket(grid, buckets, q, p, 2, 159) == 0);

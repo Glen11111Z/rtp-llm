@@ -87,10 +87,13 @@ public:
                 RTP_LLM_LOG_INFO(
                     "PPU FA3 prefix graph T=%d R=%d L=%d C=%d", t, requests, q, params.request_max_seq_len);
             };
+            const int requests = ppuFa3PrefixRequests(t, params_.generation_prefill_cuda_graph_max_requests);
+            if (!requests)
+                continue;
             for (const auto& p : profiles_)
-                if (p.tokens == t)
+                if (p.tokens == t && p.requests <= requests && p.query_limit < t)
                     add(p.requests, p.query_limit);
-            add(params_.generation_prefill_cuda_graph_max_requests, t);
+            add(requests, t);
         }
     }
 
@@ -227,7 +230,7 @@ private:
             return miss;
         for (size_t i = 0; i < prefix_profiles_.size(); ++i) {
             const auto& profile = prefix_profiles_[i];
-            if (profile.tokens != t || batch > profile.requests)
+            if (profile.tokens != t || !ppuFa3PrefixLayoutMatches(t, profile.requests, total, batch))
                 continue;
             if (profile.query_limit == t || profile.accepts(t, batch, total, longest))
                 return profiles_.size() + 1 + i;
