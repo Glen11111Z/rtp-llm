@@ -68,6 +68,46 @@ def make_inputs(lengths, table, *, graph=True, device_mirrors=False):
     return inputs
 
 
+class PpuFa3CaptureModelTest(unittest.TestCase):
+    def test_original_capture_only_observes(self):
+        model = Mock()
+        backend = Mock(supports_ppu_fa3_profiles=True)
+        model.prepare_fmha_impl.return_value = backend
+        original = fa3_full_prefill.PpuFa3CaptureModel(model)
+        self.assertIsNone(original.supported)
+        self.assertIs(original.forward, model.forward)
+        self.assertIs(original.prepare_fmha_impl(1, is_cuda_graph=True), backend)
+        model.prepare_fmha_impl.assert_called_once_with(1, is_cuda_graph=True)
+        self.assertTrue(original.supported)
+        backend.configure_ppu_fa3_profile.assert_not_called()
+
+    def test_incompatible_bucket_disables_profiles_permanently(self):
+        model = Mock()
+        good = Mock(supports_ppu_fa3_profiles=True)
+        for bad in (object(), {}, {"a": good, "b": object()}):
+            original = fa3_full_prefill.PpuFa3CaptureModel(model)
+            model.prepare_fmha_impl.side_effect = [bad, good]
+            self.assertIs(original.prepare_fmha_impl(), bad)
+            self.assertIs(original.prepare_fmha_impl(), good)
+            self.assertFalse(original.supported)
+        good.configure_ppu_fa3_profile.assert_not_called()
+
+    def test_profiles_remain_independent(self):
+        model = Mock()
+        short = fa3_full_prefill.PpuFa3CaptureModel(model, 48)
+        long = fa3_full_prefill.PpuFa3CaptureModel(model, 64)
+        a, b, c = (Mock(supports_ppu_fa3_profiles=True) for _ in range(3))
+        tagged = {"a": a, "b": b}
+        model.prepare_fmha_impl.side_effect = [tagged, c, {"a": a, "b": object()}]
+        self.assertIs(short.prepare_fmha_impl(), tagged)
+        self.assertIs(long.prepare_fmha_impl(), c)
+        with self.assertRaises(RuntimeError):
+            short.prepare_fmha_impl()
+        a.configure_ppu_fa3_profile.assert_called_once_with(48)
+        b.configure_ppu_fa3_profile.assert_called_once_with(48)
+        c.configure_ppu_fa3_profile.assert_called_once_with(64)
+
+
 class Fa3GraphEligibilityTest(unittest.TestCase):
     """Only availability boundaries are patched. All metadata stays on real CPU tensors."""
 
@@ -528,9 +568,14 @@ class PpuFa3GraphReplayTest(unittest.TestCase):
         num_pages = 1 + (slots - 1) * width
         blank = torch.zeros(slots, width, dtype=torch.int32)
         capture = make_inputs([0] * (slots - 1) + [capacity], blank)
-        impl = PpuFA3PagedFullPrefillGraphImpl(config, capture)
-        if query_limit is not None:
-            impl.configure_ppu_fa3_profile(query_limit)
+        if query_limit is None:
+            impl = PpuFA3PagedFullPrefillGraphImpl(config, capture)
+        else:
+            model = SimpleNamespace(prepare_fmha_impl=PpuFA3PagedFullPrefillGraphImpl)
+            adapter = fa3_full_prefill.PpuFa3CaptureModel(model, query_limit)
+            impl = adapter.prepare_fmha_impl(config, capture)
+            self.assertTrue(adapter.supported)
+            self.assertEqual(impl.launch_options["max_seqlen_q"], query_limit)
         source = torch.randn(
             capacity, (HEADS + 2 * KV_HEADS) * DIM, device="cuda", dtype=torch.bfloat16
         )

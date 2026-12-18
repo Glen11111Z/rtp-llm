@@ -33,6 +33,9 @@
 #if USING_CUDA || USING_ROCM
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_runner.h"
 #endif
+#if USING_CUDA && defined(USE_PPU) && USE_PPU
+#include "rtp_llm/cpp/models/PpuFa3PrefillRouter.h"
+#endif
 #if USING_CUDA
 #include "rtp_llm/models_py/bindings/cuda/cuda_host_utils.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/attention_input_metadata.h"
@@ -806,8 +809,15 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                     generation_prefill_graph_request_capacity;
                 generation_prefill_cuda_graph_params.generation_prefill_cuda_graph_pad_token_id = 0;
                 try {
-                    generation_prefill_graph_runner_.reset(CudaGraphRunner::initializeCapture(
-                        std::make_unique<CudaGraphRunner>(generation_prefill_cuda_graph_params, py_instance)));
+#if USING_CUDA && defined(USE_PPU) && USE_PPU
+                    if (auto router = tryCreatePpuFa3PrefillRouter(generation_prefill_cuda_graph_params, py_instance)) {
+                        generation_prefill_graph_runner_ = std::move(router);
+                    } else
+#endif
+                    {
+                        generation_prefill_graph_runner_.reset(CudaGraphRunner::initializeCapture(
+                            std::make_unique<CudaGraphRunner>(generation_prefill_cuda_graph_params, py_instance)));
+                    }
                     generation_prefill_cuda_graph_init_status_ = GenerationPrefillCudaGraphStatus::NOT_REQUESTED;
                     RTP_LLM_LOG_INFO("generation prefill CUDA graph enabled: max_requests=%d moe_strategy=%s",
                                      generation_prefill_graph_request_capacity,

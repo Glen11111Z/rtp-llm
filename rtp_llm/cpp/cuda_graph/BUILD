@@ -60,7 +60,6 @@ filegroup(
         "prepared_attention_inputs_guard.h",
         "cuda_graph_utils.h",
         "cuda_graph_runner.h",
-        "ppu_fa3_profiles.h",
     ],
     visibility = ["//visibility:public"],
 )
@@ -72,7 +71,6 @@ cc_library(
         "cuda_graph_device_shims.h",
         "cuda_graph_utils.h",
         "cuda_graph_runner.h",
-        "ppu_fa3_profiles.h",
     ],
     deps = [
         ":dspark_cuda_graph_budget",
@@ -90,7 +88,6 @@ cc_library(
         "cuda_graph_device_shims.h",
         "cuda_graph_utils.h",
         "cuda_graph_runner.h",
-        "ppu_fa3_profiles.h",
     ],
     srcs = [
         "cuda_graph_device_shims.cc",
@@ -133,10 +130,4 @@ cc_library(
     }),
     visibility = ["//visibility:public"],
     alwayslink = 1,
-)
-
-cc_library(
-    name = "ppu_fa3_profiles",
-    hdrs = ["ppu_fa3_profiles.h"],
-    visibility = ["//visibility:public"],
 )

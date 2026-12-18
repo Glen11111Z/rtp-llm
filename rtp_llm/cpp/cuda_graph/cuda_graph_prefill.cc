@@ -6,17 +6,13 @@
 namespace rtp_llm {
 void CudaGraphRunner::capturePrefill() {
     RTP_LLM_LOG_INFO("Capture Prefill Start");
-    // Keep capacity and instance key distinct: multiple graphs can share T.
-    std::vector<PpuFa3Profile> plan;
-    for (auto it = capture_range_.rbegin(); it != capture_range_.rend(); ++it) {
-        plan.push_back({*it, static_cast<int>(max_bs_) - 1, *it, *it});
+    // Pre-initialize all graph instances with keep_graph based on debug mode
+    for (int seq_len : capture_range_) {
+        graph_instances_.try_emplace(seq_len, enable_cuda_graph_debug_mode_);
     }
-    plan.insert(plan.end(), ppu_fa3_profiles_.begin(), ppu_fa3_profiles_.end());
-    for (const auto& graph : plan) {
-        graph_instances_.try_emplace(graph.key, enable_cuda_graph_debug_mode_);
-    }
-    for (const auto& graph : plan) {
-        const int seq_len = graph.tokens;
+    int capture_range_size = capture_range_.size();
+    for (int i = capture_range_size - 1; i >= 0; i--) {
+        int seq_len = capture_range_[i];
         RTP_LLM_LOG_INFO("capture range for seq len: %d", seq_len);
         PyModelInputs inputs;
         // for attention, it always run the max_bs, so when we run `forward`, the real batch size is not sure
@@ -25,19 +21,23 @@ void CudaGraphRunner::capturePrefill() {
         const int capture_batch_size =
             (usesFixedCapacityMtpDraftPrefillCudaGraph() || (isMtpDraftPrefillCudaGraph() && uses_glm5_buckets_)) ?
                 seq_len / num_tokens_per_bs_ :
-                graph.requests + 1;
+                static_cast<int>(max_bs_);
         prepareCaptureInputs(inputs, capture_batch_size, seq_len);
         // Generation prefill uses Bmax real slots plus one fixed sentinel slot.
         // Capture the conservative layout [0, ..., 0, Tg] so FMHA/RoPE fix
         // batch size and max_q_len at their profile capacity. All sentinel KV
         // writes alias allocator-reserved block 0; its output is discarded.
         if (isGenerationPrefillCudaGraph()) {
+            RTP_LLM_CHECK_WITH_INFO(max_bs_ == static_cast<size_t>(generation_prefill_cuda_graph_max_requests_ + 1),
+                                    "generation prefill CUDA graph backend capacity mismatch: max_bs=%zu Bmax=%d",
+                                    max_bs_,
+                                    generation_prefill_cuda_graph_max_requests_);
             inputs.attention_inputs.input_lengths.zero_();
-            inputs.attention_inputs.input_lengths[graph.requests] = seq_len;
+            inputs.attention_inputs.input_lengths[generation_prefill_cuda_graph_max_requests_] = seq_len;
             inputs.attention_inputs.prefix_lengths.zero_();
             inputs.attention_inputs.cu_seqlens.zero_();
-            inputs.attention_inputs.cu_seqlens[capture_batch_size] = seq_len;
-            inputs.attention_inputs.padding_offset.fill_(graph.requests * seq_len);
+            inputs.attention_inputs.cu_seqlens[max_bs_] = seq_len;
+            inputs.attention_inputs.padding_offset.fill_(generation_prefill_cuda_graph_max_requests_ * seq_len);
             inputs.attention_inputs.input_lengths_device.copy_(inputs.attention_inputs.input_lengths, false);
             inputs.attention_inputs.prefix_lengths_device.zero_();
             inputs.attention_inputs.cu_seqlens_device.copy_(inputs.attention_inputs.cu_seqlens, false);
@@ -132,23 +132,9 @@ void CudaGraphRunner::capturePrefill() {
         // Prefill reshapes common metadata after prepareCaptureInputs synchronized the tag map.
         refreshTaggedAttentionInputs(inputs);
         const int output_capacity = isGenerationPrefillCudaGraph() ? seq_len : capture_batch_size * num_tokens_per_bs_;
-        auto&     mem_hold        = graph_instances_[graph.key].mem_hold_;
+        auto&     mem_hold        = graph_instances_[seq_len].mem_hold_;
         mem_hold                  = createCaptureMemoryHold(inputs, output_capacity);
         mem_hold.attn_pyobj_      = prepareFmhaImpl(mem_hold.py_model_inputs_, true);
-        if (graph.key < 0) {
-            RTP_LLM_LOG_INFO("PPU FA3 graph profile key=%d T=%d R=%d L=%d",
-                             graph.key, seq_len, graph.requests, graph.query_limit);
-            auto configure = [&](py::handle impl) {
-                impl.attr("configure_ppu_fa3_profile")(graph.query_limit);
-            };
-            if (py::isinstance<py::dict>(mem_hold.attn_pyobj_)) {
-                for (auto item : py::reinterpret_borrow<py::dict>(mem_hold.attn_pyobj_)) {
-                    configure(item.second);
-                }
-            } else {
-                configure(mem_hold.attn_pyobj_);
-            }
-        }
         mem_hold.skip_host_block_table_mirror_d2h_ =
             !isEmbeddingStylePrefillCudaGraph() && !isGenerationPrefillCudaGraph()
             && shouldSkipHostBlockTableMirrorD2H(mem_hold.attn_pyobj_);
@@ -158,9 +144,9 @@ void CudaGraphRunner::capturePrefill() {
         if (!usesFixedCapacityMtpDraftPrefillCudaGraph()) {
             mem_hold.setHiddenStates(mem_hold.decoder_layer_hidden_states_.slice(0, 0, seq_len));
         }
-        capturePrefillOneSeqLen(graph.key);
+        capturePrefillOneSeqLen(seq_len);
         cuda_graph::finish_capture_session();
-        replayAndSyncCheck(graph.key, "prefill key");
+        replayAndSyncCheck(seq_len, "seq len");
         // Generation-prefill capture uses a discarded sentinel sequence whose
         // logical KV pages intentionally alias reserved block 0. For prompts
         // longer than one block, concurrent writes make that dummy output an

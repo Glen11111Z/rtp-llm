@@ -2,14 +2,23 @@
 
 #include <algorithm>
 #include <charconv>
-#include <limits>
+#include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
 
 namespace rtp_llm {
 
-// Extra generation graphs only. Positive keys remain token/decode capacities.
+// The single-device FA3 path must not route by unaligned sequence-parallel buckets.
+inline bool ppuFa3ProfilesEnabled(std::string_view spec,
+                                  std::string_view full_prefill,
+                                  std::string_view fa3_prefill,
+                                  int              sequence_parallel_size) {
+    return !spec.empty() && full_prefill == "1" && fa3_prefill != "0" && sequence_parallel_size == 1;
+}
+
+// The key is for PPU diagnostics only. Native CUDA graph keys stay unchanged.
 struct PpuFa3Profile {
     int tokens;
     int requests;
@@ -67,6 +76,36 @@ parsePpuFa3Profiles(std::string_view spec, const std::vector<int>& buckets, int 
         }
     }
     return profiles;
+}
+
+// Returns a profile index or profiles.size() for the original generation runner.
+// Always pick the original token bucket first. Never promote a request to a
+// larger bucket just because that bucket has an optional graph.
+inline size_t selectPpuFa3Profile(const std::vector<PpuFa3Profile>& profiles,
+                                  const std::vector<int>&           buckets,
+                                  const int32_t*                    lengths,
+                                  int                               batch) {
+    if (!lengths || batch <= 0) {
+        return profiles.size();
+    }
+    int64_t total   = 0;
+    int     longest = 0;
+    for (int i = 0; i < batch; ++i) {
+        if (lengths[i] <= 0 || lengths[i] > 64) {
+            return profiles.size();
+        }
+        total += lengths[i];
+        longest = std::max(longest, static_cast<int>(lengths[i]));
+    }
+    const auto bucket = std::lower_bound(buckets.begin(), buckets.end(), total);
+    if (bucket != buckets.end()) {
+        for (size_t i = 0; i < profiles.size(); ++i) {
+            if (profiles[i].accepts(*bucket, batch, static_cast<int>(total), longest)) {
+                return i;
+            }
+        }
+    }
+    return profiles.size();
 }
 
 }  // namespace rtp_llm

@@ -1,6 +1,5 @@
 #pragma once
 
-#include "rtp_llm/cpp/cuda_graph/ppu_fa3_profiles.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -310,7 +309,6 @@ private:
     std::vector<int>        decode_capture_batch_sizes_;  // Pre-configured batch sizes from Python
     // capture seqLen -> GraphInstance (prefill)
     // batch_size -> GraphInstance (decode)
-    std::vector<PpuFa3Profile> ppu_fa3_profiles_;
     std::unordered_map<int, GraphInstance> graph_instances_;
     CaptureMemoryHold                      capture_mem_hold_;
     torch::Tensor                          position_encoding_;

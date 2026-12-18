@@ -32,7 +32,6 @@ struct CudaGraphState {
     int                              seq_len_sum{0};
     int                              real_request_count{0};
     int                              real_token_count{0};
-    int                              prefill_profile_key{0};  // Negative for optional PPU graphs only.
     int                              graph_token_capacity{0};
     int                              graph_request_capacity{0};
     int                              captured_backend_batch_size{0};

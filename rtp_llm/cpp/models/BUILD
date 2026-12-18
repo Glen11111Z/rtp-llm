@@ -299,3 +299,9 @@ cc_library(
     ],
     visibility = ["//visibility:public"],
 )
+
+cc_library(
+    name = "ppu_fa3_profiles",
+    hdrs = ["PpuFa3Profiles.h"],
+    visibility = ["//rtp_llm/cpp/models/test:__pkg__"],
+)

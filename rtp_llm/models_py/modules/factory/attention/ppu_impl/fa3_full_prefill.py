@@ -126,6 +126,34 @@ def _reserve_cache_params(
     torch.cuda.current_stream().synchronize()
 
 
+class PpuFa3CaptureModel:
+    """Delegate model calls and configure only newly created capture backends."""
+
+    def __init__(self, model, query_limit: Optional[int] = None):
+        self._model = model
+        self._query_limit = query_limit
+        self.supported = None
+
+    def __getattr__(self, name):
+        return getattr(self._model, name)
+
+    def prepare_fmha_impl(self, *args, **kwargs):
+        result = self._model.prepare_fmha_impl(*args, **kwargs)
+        backends = tuple(result.values()) if isinstance(result, dict) else (result,)
+        # A single incompatible tag or bucket disqualifies the entire model.
+        supported = bool(backends) and all(
+            getattr(impl, "supports_ppu_fa3_profiles", False) is True
+            for impl in backends
+        )
+        self.supported = supported and self.supported is not False
+        if self._query_limit is not None:
+            if not self.supported:
+                raise RuntimeError("PPU FA3 profile requires compatible attention backends")
+            for impl in backends:
+                impl.configure_ppu_fa3_profile(self._query_limit)
+        return result
+
+
 class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
     """Fixed slots, token capacity, table shape and FA3 launch arguments.
 
