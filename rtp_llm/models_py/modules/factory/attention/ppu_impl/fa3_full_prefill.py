@@ -21,109 +21,12 @@ from rtp_llm.models_py.modules.factory.attention.ppu_impl.fa3_mha import (
     _check_fa3_available,
     _import_fa3_interface,
 )
-from rtp_llm.ops import AttentionConfigs, KvCacheDataType, ParallelismConfig, RopeStyle
+from rtp_llm.models_py.modules.factory.attention.ppu_impl.full_prefill_metadata import (
+    _reserve_cache_params,
+    _validate_metadata,
+)
+from rtp_llm.ops import AttentionConfigs, ParallelismConfig
 from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs, rtp_llm_ops
-
-
-def _host_i32(tensor, ndim):
-    return (
-        isinstance(tensor, torch.Tensor)
-        and tensor.device.type == "cpu"
-        and tensor.dtype == torch.int32
-        and tensor.ndim == ndim
-        and tensor.is_contiguous()
-    )
-
-
-def _validate_metadata(config, inputs):
-    if (
-        config is None
-        or inputs is None
-        or not inputs.is_prefill
-        or inputs.is_target_verify
-        or inputs.cache_store_inputs is not None
-        or getattr(inputs, "headwise_config", None) is not None
-        or getattr(config, "sliding_window", 0) != 0
-        or (inputs.combo_position_ids is not None and inputs.combo_position_ids.numel())
-        or config.use_mla
-        or config.is_sparse
-        or config.use_sparse_gqa_fmha
-        or not config.is_causal
-        or config.use_logn_attn
-        or not config.need_rope_kv_cache
-        or config.dtype != torch.bfloat16
-        or config.kv_cache_dtype != KvCacheDataType.BASE
-        or config.rope_config.style != RopeStyle.Base
-        or config.rope_config.dim != config.size_per_head
-        or config.size_per_head != 128
-        or config.kernel_tokens_per_block != 64
-        or config.head_num <= 0
-        or config.kv_head_num <= 0
-        or config.head_num % config.kv_head_num
-        or config.q_scaling != 1.0
-        or config.softmax_extra_scale != 1.0
-    ):
-        raise ValueError(
-            "unsupported PPU FA3 generation-prefill graph configuration or inputs"
-        )
-    if not _host_i32(inputs.input_lengths, 1) or inputs.input_lengths.numel() < 2:
-        raise ValueError(
-            "input_lengths must be a contiguous CPU int32 vector with at least two slots"
-        )
-    lengths = inputs.input_lengths.tolist()
-    slots, capacity = len(lengths), sum(lengths)
-    if min(lengths) < 0 or not 0 < capacity <= config.max_seq_len:
-        raise ValueError(
-            "invalid lengths or token capacity for PPU FA3 generation-prefill graph"
-        )
-    prefix = inputs.prefix_lengths
-    if not _host_i32(prefix, 1) or prefix.numel() != slots or prefix.any().item():
-        raise ValueError("prefix_lengths must contain one CPU int32 zero per slot")
-    # The generation runner also allocates an unused S-element decode vector
-    # for its padded dtype probe, bucket capture and replay. No prefix or KV
-    # length is derived from it: only input_lengths drives this prefill planner.
-    sequence = inputs.sequence_lengths
-    if not _host_i32(sequence, 1) or (
-        sequence.numel() and not (inputs.is_s_padded and sequence.numel() == slots)
-    ):
-        raise ValueError("invalid sequence_lengths for generation prefill")
-    cu = inputs.cu_seqlens
-    if not _host_i32(cu, 1) or cu.tolist() != [0, *itertools.accumulate(lengths)]:
-        raise ValueError(
-            "cu_seqlens must contain the CPU int32 cumulative input lengths"
-        )
-    table = inputs.kv_cache_kernel_block_id
-    if (
-        not _host_i32(table, 2)
-        or table.size(0) != slots
-        or table.size(1) * config.kernel_tokens_per_block < capacity
-        or table.min().item() < 0
-    ):
-        raise ValueError(
-            "invalid CPU int32 page table for PPU FA3 generation-prefill graph"
-        )
-    return lengths, capacity, table
-
-
-def _reserve_cache_params(
-    params, inputs, slots, capacity, page_size, empty_sequence_lengths
-):
-    # Every occupied slot needs one page even for a single token. Putting all
-    # remaining tokens into one slot maximizes the total number of rounded pages.
-    active = min(slots, capacity)
-    lengths = torch.zeros_like(inputs.input_lengths)
-    lengths[:active] = 1
-    lengths[active - 1] = capacity - active + 1
-    params.fill_params(
-        inputs.prefix_lengths,
-        empty_sequence_lengths,
-        lengths,
-        inputs.kv_cache_kernel_block_id,
-        page_size,
-        False,
-    )
-    # The next fill reuses the planner's pinned staging allocation.
-    torch.cuda.current_stream().synchronize()
 
 
 class PpuFa3CaptureModel:

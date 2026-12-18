@@ -362,7 +362,7 @@ class Fa3GraphPlannerPolicyTest(unittest.TestCase):
                 self.assertFalse(forbid_realloc)
 
 
-class PpuFa3GraphReplayTest(unittest.TestCase):
+class Fa3ConstructionTest(unittest.TestCase):
     def setUp(self):
         environment = patch.dict(os.environ, ENV)
         environment.start()
@@ -436,6 +436,8 @@ class PpuFa3GraphReplayTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             PpuFA3PagedFullPrefillGraphImpl(config, runtime)
 
+
+class MultiSlotReplayChecks:
     @staticmethod
     def reference(raw, layout):
         """Per-sequence CPU FP32 Base RoPE and causal attention on real input rows."""
@@ -533,29 +535,6 @@ class PpuFa3GraphReplayTest(unittest.TestCase):
                 outputs.append(decode.forward(raw.clone(), cache))
             torch.testing.assert_close(*outputs, atol=0.02, rtol=0.02)
 
-    def pointers(self, impl):
-        params = impl.params
-        tensors = (
-            impl.cu_seqlens,
-            impl.fa3_lengths,
-            impl.page_table,
-            params.kvlen_d,
-            params.positions_d,
-            params.batch_indice_d,
-            params.decode_page_indptr_d,
-            params.paged_kv_last_page_len_d,
-        )
-        for tensor in (*tensors, params.page_indice_d):
-            self.assertIsInstance(tensor, torch.Tensor)
-        scheduler = impl.scheduler_metadata
-        if scheduler is not None:
-            self.assertIsInstance(scheduler, torch.Tensor)
-        return (
-            None if scheduler is None else (scheduler.data_ptr(), scheduler.shape),
-            [(tensor.data_ptr(), tensor.shape) for tensor in tensors],
-            params.page_indice_d.data_ptr(),
-        )
-
     def replay_layouts(self, slots, capacity, layouts, query_limit=None):
         from rtp_llm.models_py.modules.factory.attention.ppu_impl.fa3_mha import (
             FA3PrefillPagedImpl,
@@ -569,7 +548,7 @@ class PpuFa3GraphReplayTest(unittest.TestCase):
         blank = torch.zeros(slots, width, dtype=torch.int32)
         capture = make_inputs([0] * (slots - 1) + [capacity], blank)
         if query_limit is None:
-            impl = PpuFA3PagedFullPrefillGraphImpl(config, capture)
+            impl = self.backend(config, capture)
         else:
             model = SimpleNamespace(prepare_fmha_impl=PpuFA3PagedFullPrefillGraphImpl)
             adapter = fa3_full_prefill.PpuFa3CaptureModel(model, query_limit)
@@ -601,6 +580,8 @@ class PpuFa3GraphReplayTest(unittest.TestCase):
             work.copy_(source)  # RoPE updates Q/K in place.
             output = impl.forward(work, graph_cache)
             if second_cache is not None:
+                # Preserve the first result for backends with a reusable output.
+                output = output.clone()
                 # Layers share an FMHA instance and schedule. Flipping Q/K/V
                 # preserves scores and negates the independently predicted output.
                 work.copy_(source).neg_()
@@ -678,6 +659,38 @@ class PpuFa3GraphReplayTest(unittest.TestCase):
                     self.assert_two_decode_steps(
                         config, graph_cache, eager_cache, table, layout
                     )
+
+
+class PpuFa3GraphReplayTest(MultiSlotReplayChecks, unittest.TestCase):
+    backend = PpuFA3PagedFullPrefillGraphImpl
+
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, ENV))
+        self.assertTrue(torch.cuda.is_available(), "requires PPU graph runtime")
+        torch.manual_seed(20261204)
+
+    def pointers(self, impl):
+        params = impl.params
+        tensors = (
+            impl.cu_seqlens,
+            impl.fa3_lengths,
+            impl.page_table,
+            params.kvlen_d,
+            params.positions_d,
+            params.batch_indice_d,
+            params.decode_page_indptr_d,
+            params.paged_kv_last_page_len_d,
+        )
+        for tensor in (*tensors, params.page_indice_d):
+            self.assertIsInstance(tensor, torch.Tensor)
+        scheduler = impl.scheduler_metadata
+        if scheduler is not None:
+            self.assertIsInstance(scheduler, torch.Tensor)
+        return (
+            None if scheduler is None else (scheduler.data_ptr(), scheduler.shape),
+            [(tensor.data_ptr(), tensor.shape) for tensor in tensors],
+            params.page_indice_d.data_ptr(),
+        )
 
     @torch.inference_mode()
     def test_short_profile_replay(self):

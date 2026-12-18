@@ -18,9 +18,14 @@ generation-prefill graph backend. It is checked before the regular FA3 paged
 prefill backend and is selected only when its support checks pass; otherwise
 the factory continues through the remaining prefill candidates. The graph
 backend also requires PPU_USE_FA3_PREFILL to remain enabled.
+
+PPU_FLASHINFER_FULL_PREFILL_MODE=ragged opts into multi-slot FlashInfer
+for generation-prefill graphs only. Disable FA3 full-prefill and its profiles
+when selecting this mode. Ordinary prefill, verify and decode are unchanged.
 """
 
 import logging
+import os
 
 from rtp_llm.utils.backend_registry import register_backend_hook
 
@@ -37,11 +42,28 @@ def _register_impls(prefill_mha_imps, decode_mha_imps, **_ignored) -> None:
         _check_fa3_available,
     )
 
+    mode = os.getenv("PPU_FLASHINFER_FULL_PREFILL_MODE", "off")
+    if mode not in ("off", "ragged"):
+        raise ValueError("PPU_FLASHINFER_FULL_PREFILL_MODE must be off or ragged")
+    if mode == "ragged" and (
+        os.getenv("PPU_USE_FA3_FULL_PREFILL_GRAPH") == "1"
+        or os.getenv("PPU_FA3_FULL_PREFILL_GRAPH_PROFILES")
+    ):
+        raise ValueError("Disable FA3 full-prefill graphs and profiles for FlashInfer")
+
     decode_mha_imps.insert(0, FA3DecodeImpl)
     prefill_mha_imps[:0] = [PpuFA3PagedFullPrefillGraphImpl, FA3PrefillPagedImpl]
 
+    if mode == "ragged":
+        from rtp_llm.models_py.modules.factory.attention.ppu_impl.flashinfer_multislot_full_prefill import (
+            PpuFlashinferMultiSlotFullPrefillGraphImpl,
+        )
+
+        prefill_mha_imps.insert(0, PpuFlashinferMultiSlotFullPrefillGraphImpl)
+        logging.info("[ppu attn register] FlashInfer multi-slot generation-prefill graph enabled")
+
     logging.info(
-        "[ppu attn register] FA3 decode/prefill registered at highest priority "
+        "[ppu attn register] FA3 decode/prefill registered "
         "(flash_attn_3 available: %s)",
         _check_fa3_available(),
     )
