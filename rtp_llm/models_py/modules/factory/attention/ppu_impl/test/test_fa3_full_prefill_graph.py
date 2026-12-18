@@ -241,7 +241,8 @@ class Fa3GraphPlannerPolicyTest(unittest.TestCase):
             fill_params=Mock(), kvlen_d=self.inputs.input_lengths.clone()
         )
         impl.fa3 = SimpleNamespace(get_scheduler_metadata=Mock())
-        impl.launch_options = {}
+        impl.launch_options = {"max_seqlen_q": impl.token_capacity}
+        impl.fa3_lengths = impl.params.kvlen_d
         impl.scheduler_metadata = None
         impl._scheduler_initialized = False
         self.impl = impl
@@ -272,6 +273,26 @@ class Fa3GraphPlannerPolicyTest(unittest.TestCase):
             with self.subTest(result=invalid), self.assertRaises(RuntimeError):
                 self.prepare(invalid)
         self.assertEqual(self.impl.scheduler_metadata.data_ptr(), captured.data_ptr())
+
+    def test_bounded_profile_keeps_read_buffers_and_checks_scratch(self):
+        impl = self.impl
+        self.prepare(None)
+        impl.configure_ppu_fa3_profile(64)
+        self.assertEqual(impl.fa3_lengths.tolist(), [32, 32, 32, 32, 0])
+        self.assertEqual(impl.params.kvlen_d.tolist(), [0, 0, 0, 0, 128])
+        ptr = (impl.fa3_lengths.data_ptr(), impl.cu_seqlens.data_ptr())
+        for lengths in ([64, 32, 0, 0, 32], [16, 16, 16, 16, 64]):
+            self.inputs = make_inputs(lengths, self.inputs.kv_cache_kernel_block_id)
+            impl.params.kvlen_d.copy_(self.inputs.input_lengths)
+            impl.params.qo_indptr_d = self.inputs.cu_seqlens
+            self.prepare(None)
+            self.assertEqual(impl.fa3_lengths.tolist(), lengths)
+            self.assertTrue(torch.equal(impl.cu_seqlens, self.inputs.cu_seqlens))
+            self.assertEqual(ptr, (impl.fa3_lengths.data_ptr(), impl.cu_seqlens.data_ptr()))
+        for lengths in ([65, 63, 0, 0, 0], [63, 0, 0, 0, 65]):
+            self.inputs = make_inputs(lengths, self.inputs.kv_cache_kernel_block_id)
+            with self.assertRaises(ValueError):
+                self.prepare(None)
 
     def test_reservation_covers_page_rounding_and_empty_slots(self):
         for slots, capacity, expected, pages in (
@@ -476,6 +497,7 @@ class PpuFa3GraphReplayTest(unittest.TestCase):
         params = impl.params
         tensors = (
             impl.cu_seqlens,
+            impl.fa3_lengths,
             impl.page_table,
             params.kvlen_d,
             params.positions_d,
@@ -494,7 +516,7 @@ class PpuFa3GraphReplayTest(unittest.TestCase):
             params.page_indice_d.data_ptr(),
         )
 
-    def replay_layouts(self, slots, capacity, layouts):
+    def replay_layouts(self, slots, capacity, layouts, query_limit=None):
         from rtp_llm.models_py.modules.factory.attention.ppu_impl.fa3_mha import (
             FA3PrefillPagedImpl,
         )
@@ -507,6 +529,8 @@ class PpuFa3GraphReplayTest(unittest.TestCase):
         blank = torch.zeros(slots, width, dtype=torch.int32)
         capture = make_inputs([0] * (slots - 1) + [capacity], blank)
         impl = PpuFA3PagedFullPrefillGraphImpl(config, capture)
+        if query_limit is not None:
+            impl.configure_ppu_fa3_profile(query_limit)
         source = torch.randn(
             capacity, (HEADS + 2 * KV_HEADS) * DIM, device="cuda", dtype=torch.bfloat16
         )
@@ -609,6 +633,10 @@ class PpuFa3GraphReplayTest(unittest.TestCase):
                     self.assert_two_decode_steps(
                         config, graph_cache, eager_cache, table, layout
                     )
+
+    @torch.inference_mode()
+    def test_short_profile_replay(self):
+        self.replay_layouts(5, 192, [(48,) * 3, (64, 64), (48,) * 4, (48,) * 3], 64)
 
     @torch.inference_mode()
     def test_replay_changes_lengths_page_mapping_and_scratch(self):
