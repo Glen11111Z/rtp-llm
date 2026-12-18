@@ -624,6 +624,33 @@ def _warm_guard():
     return _warm_guard_lock
 
 
+def _qkv_probe_cpu():
+    """Independent reference for the consistent prefill QKV startup check.
+
+    Match the 256-lane reduction and BF16 boundary of rmsnorm_quant_kernel.
+    Triton's approximate divide can cross a half-integer before rounding.
+    Comparing those two quantizers on a random probe can silently change
+    the selected projection path across worker restarts.
+    """
+    rng = torch.Generator(device="cpu").manual_seed(0)
+    x = (torch.randn((8, 1024), generator=rng, device="cpu") * 0.5).bfloat16()
+    gamma = (torch.randn(1024, generator=rng, device="cpu") * 0.1 + 1).bfloat16()
+    parts = x.float().square().split(256, dim=1)
+    ss = parts[0] + parts[1] + parts[2] + parts[3]
+    while ss.shape[1] > 1:
+        left, right = ss.chunk(2, dim=1)
+        ss = left + right
+    inv = torch.rsqrt(ss / 1024 + 1e-6)
+    y = (x.float() * inv * gamma.float()).bfloat16().float()
+    peak = y.abs().amax(dim=1, keepdim=True).clamp_min(1e-10)
+    scaled = y / peak * 127.0
+    # roundf: halfway cases go away from zero, not to even.
+    mag = scaled.abs()
+    whole = mag.floor()
+    q = scaled.sign() * (whole + (mag - whole >= 0.5))
+    return x, gamma, q.to(torch.int8), peak / 127.0
+
+
 class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
     """acblasLt IMMA GEMM + dequant epilogue; never runs DeepGEMM."""
 
@@ -776,10 +803,14 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         dev = self.weight.device
         try:
             rows = 8
-            x = torch.randn((rows, self.k), dtype=torch.bfloat16, device=dev) * 0.5
-            gamma = (torch.randn(self.k, dtype=torch.bfloat16, device=dev) * 0.1 + 1.0)
-            # The Python reference path is the same one the decoder uses.
-            ref = super().forward_rmsnorm_quantized(x, gamma, 1e-6)
+            fixed_probe = self.consistent_prefill and (self.k, self.n) == (1024, 4096) and self.bias is None
+            if fixed_probe:
+                x, gamma, q, scale = (v.to(dev) for v in _qkv_probe_cpu())
+                ref = self.forward_quantized(q, scale, output_dtype=x.dtype)
+            else:
+                x = torch.randn((rows, self.k), dtype=torch.bfloat16, device=dev) * 0.5
+                gamma = torch.randn(self.k, dtype=torch.bfloat16, device=dev) * 0.1 + 1.0
+                ref = super().forward_rmsnorm_quantized(x, gamma, 1e-6)
             got = fast.forward_rmsnorm_bf16(
                 x, gamma, 1e-6, self.weight_scale, _NO_BIAS,
                 _thread_workspace(dev),
@@ -787,12 +818,16 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             diff = (got.float() - ref.float()).abs().max().item()
             self._rmsnorm_op = diff <= 0.05
             _diag(
-                f"rmsnorm op selftest n={self.n} k={self.k} maxdiff={diff:.6f} "
+                f"rmsnorm op selftest n={self.n} k={self.k} fixed_probe={fixed_probe} maxdiff={diff:.6f} "
                 f"enabled={self._rmsnorm_op}"
             )
+            if fixed_probe and not self._rmsnorm_op:
+                logger.warning("Consistent QKV RMSNorm selftest failed (maxdiff=%s)", diff)
         except Exception:
             self._rmsnorm_op = False
             _diag(f"rmsnorm op selftest FAILED n={self.n} k={self.k}: {traceback.format_exc()}")
+            if self.consistent_prefill and (self.k, self.n) == (1024, 4096):
+                logger.exception("Consistent QKV RMSNorm selftest raised an exception")
         try:
             rows = 8
             x = torch.randn((rows, self.k), dtype=torch.bfloat16, device=dev) * 0.5

@@ -42,6 +42,26 @@ class AcblasLtBackendTest(unittest.TestCase):
                 cls(weight.reshape(k, n), scales, bias=bias) for cls in self.classes
             ]
 
+    def test_consistent_qkv_startup_probe(self):
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_acblaslt_backend import (
+            _qkv_probe_cpu,
+        )
+
+        state = torch.random.get_rng_state()
+        probe = _qkv_probe_cpu()
+        self.assertTrue(torch.equal(state, torch.random.get_rng_state()))
+        for before, after in zip(probe, _qkv_probe_cpu()):
+            self.assertTrue(torch.equal(before, after))
+        x, gamma, q, scale = (v.cuda() for v in probe)
+        self.assertGreater(q.unique().numel(), 200)
+        with patch.object(self.classes[1], "consistent_prefill", True):
+            _, op = self.make_pair(1024, 4096)
+            self.assertTrue(op._rmsnorm_op)
+            ref = op.forward_quantized(q, scale, output_dtype=x.dtype)
+            got = op.forward_rmsnorm_quantized(x, gamma, 1e-6)
+            self.assertTrue(op._rmsnorm_op)
+            torch.testing.assert_close(got, ref, atol=0.05, rtol=0)
+
     def test_matches_deepgemm_on_qwen3_shapes(self):
         torch.manual_seed(11)
         shapes = ((22, 1024, 4096), (45, 1024, 6144), (45, 3072, 1024), (128, 1024, 1024))

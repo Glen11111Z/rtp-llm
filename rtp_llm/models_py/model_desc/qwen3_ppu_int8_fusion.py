@@ -450,6 +450,10 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
                     self.self_attn, qkv, hidden_states.shape[:-1], fmha_impl, kv_cache
                 )
             except Exception:  # noqa: BLE001 - keep the layer alive
+                # The opt-in op mutates Q/K. Never retry on a possibly
+                # normalized or rotated buffer, or after a KV append.
+                if _QK_ROPE:
+                    raise
                 attn_out = None
             if attn_out is not None:
                 try:
@@ -477,6 +481,8 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
                     try:
                         attn_out = self.self_attn.o_proj(attn_out)
                     except Exception:  # noqa: BLE001
+                        if _QK_ROPE:
+                            raise
                         attn_out = None
         if attn_out is None:
             attn_out = _attention_from_qkv(
