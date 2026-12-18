@@ -145,4 +145,58 @@ inline size_t selectPpuFa3Profile(const std::vector<PpuFa3Profile>& profiles,
     return profiles.size();
 }
 
+// Prefix instances are additional graphs, never an alternative token grid.
+inline std::vector<int> parsePpuFa3PrefixBuckets(std::string_view spec, const std::vector<int>& grid) {
+    if (spec.empty())
+        throw std::invalid_argument("PPU_FA3_FULL_PREFILL_PREFIX_BUCKETS must be set");
+    std::vector<int> result;
+    for (;;) {
+        int        n      = 0;
+        const auto end    = spec.data() + spec.size();
+        const auto parsed = std::from_chars(spec.data(), end, n);
+        if (parsed.ec != std::errc{} || n <= 0 || (!result.empty() && n <= result.back())
+            || !std::binary_search(grid.begin(), grid.end(), n)
+            || (parsed.ptr != end && (*parsed.ptr != ',' || parsed.ptr + 1 == end))) {
+            throw std::invalid_argument(
+                "PPU_FA3_FULL_PREFILL_PREFIX_BUCKETS requires an increasing subset of the capture buckets");
+        }
+        result.push_back(n);
+        if (parsed.ptr == end)
+            return result;
+        spec.remove_prefix(parsed.ptr - spec.data() + 1);
+    }
+}
+
+inline int ppuFa3PrefixBucket(const std::vector<int>& grid,
+                              const std::vector<int>& allowed,
+                              const int32_t*          q,
+                              const int32_t*          p,
+                              int                     batch,
+                              int                     limit) {
+    int64_t total = 0, kv = 0;
+    for (int i = 0; i < batch; ++i) {
+        if (q[i] <= 0 || p[i] < 0 || q[i] > limit - p[i])
+            return 0;
+        total += q[i];
+        kv += p[i];
+    }
+    if (!kv)
+        return 0;
+    const auto it = std::lower_bound(grid.begin(), grid.end(), total);
+    return it != grid.end() && kv + *it <= INT32_MAX && std::binary_search(allowed.begin(), allowed.end(), *it) ? *it :
+                                                                                                                  0;
+}
+
+inline bool fillPpuFa3KvBoundaries(const int32_t* cu, const int32_t* prefix, int slots, int32_t* kv) {
+    int64_t sum = 0;
+    kv[0]       = 0;
+    for (int i = 0; i < slots; ++i) {
+        sum += prefix[i];
+        if (prefix[i] < 0 || cu[i + 1] < cu[i] || sum + cu[i + 1] > INT32_MAX)
+            return false;
+        kv[i + 1] = static_cast<int32_t>(sum + cu[i + 1]);
+    }
+    return true;
+}
+
 }  // namespace rtp_llm

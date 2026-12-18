@@ -260,3 +260,14 @@ cc_test(
     env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm/cpp/models:ppu_fa3_profiles"],
 )
+
+cc_test(
+    name = "ppu_fa3_prefix_test",
+    srcs = ["PpuFa3PrefixTest.cc"],
+    copts = copts(),
+    env = {"GPU_COUNT": "0"},
+    deps = [
+        "//rtp_llm/cpp/models:ppu_fa3_profiles",
+        "//rtp_llm/cpp/normal_engine:batch_prefix_graph_validation",
+    ],
+)

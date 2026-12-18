@@ -69,6 +69,36 @@ def make_inputs(lengths, table, *, graph=True, device_mirrors=False):
 
 
 class PpuFa3CaptureModelTest(unittest.TestCase):
+    def test_prefix_is_instance_scoped(self):
+        limit = fa3_full_prefill._prefix_capture_limit
+
+        def build():
+            self.assertEqual(limit.get(), 2048)
+            return SimpleNamespace(supports_ppu_fa3_profiles=True, prefix_limit=2048)
+
+        adapter = fa3_full_prefill.PpuFa3CaptureModel(
+            SimpleNamespace(prepare_fmha_impl=build), prefix_limit=2048
+        )
+        self.assertEqual(adapter.prepare_fmha_impl().prefix_limit, 2048)
+        self.assertEqual(limit.get(), 0)
+        adapter._model.prepare_fmha_impl = Mock(side_effect=ValueError("failed"))
+        with self.assertRaises(ValueError):
+            adapter.prepare_fmha_impl()
+        self.assertEqual(limit.get(), 0)
+
+    def test_prefix_metadata_requires_explicit_limit(self):
+        config = make_config()
+        inputs = make_inputs([96, 32, 0], torch.zeros((3, 32), dtype=torch.int32))
+        inputs.prefix_lengths = torch.tensor([64, 128, 0], dtype=torch.int32)
+        check = fa3_full_prefill._validate_metadata
+        with self.assertRaises(ValueError):
+            check(config, inputs)
+        self.assertEqual(check(config, inputs, fa3_context_limit=160)[1], 128)
+        for invalid in ([64, 192, 0], [64, 128, 64], [-64, 128, 0], [1, 128, 0]):
+            inputs.prefix_lengths = torch.tensor(invalid, dtype=torch.int32)
+            with self.assertRaises(ValueError):
+                check(config, inputs, fa3_context_limit=160)
+
     def test_original_capture_only_observes(self):
         model = Mock()
         backend = Mock(supports_ppu_fa3_profiles=True)
@@ -328,7 +358,9 @@ class Fa3GraphPlannerPolicyTest(unittest.TestCase):
             self.prepare(None)
             self.assertEqual(impl.fa3_lengths.tolist(), lengths)
             self.assertTrue(torch.equal(impl.cu_seqlens, self.inputs.cu_seqlens))
-            self.assertEqual(ptr, (impl.fa3_lengths.data_ptr(), impl.cu_seqlens.data_ptr()))
+            self.assertEqual(
+                ptr, (impl.fa3_lengths.data_ptr(), impl.cu_seqlens.data_ptr())
+            )
         for lengths in ([65, 63, 0, 0, 0], [63, 0, 0, 0, 65]):
             self.inputs = make_inputs(lengths, self.inputs.kv_cache_kernel_block_id)
             with self.assertRaises(ValueError):
