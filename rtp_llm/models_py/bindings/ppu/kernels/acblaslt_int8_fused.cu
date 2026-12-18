@@ -3,6 +3,8 @@
 #include "rtp_llm/models_py/bindings/ppu/kernels/acblaslt_int8_fused.h"
 
 #include <cuda_bf16.h>
+#include <cstdlib>
+#include <cstring>
 
 namespace rtp_llm {
 namespace {
@@ -238,6 +240,41 @@ __global__ void dequant_add_rmsnorm_quant_kernel(const int32_t* __restrict__ acc
   }
 }
 
+// Qwen3-0.6B: one row per block. Keep the BF16-rounded product until
+// absmax is available instead of loading and evaluating both branches twice.
+constexpr int kGateWidth = 3072;
+constexpr int kGateThreads = 256;
+__global__ void silu_mul_quant_cached_3072_kernel(const int32_t* __restrict__ acc,
+                                                  const float* __restrict__ act_scale,
+                                                  const float* __restrict__ w_scale,
+                                                  int8_t* __restrict__ q,
+                                                  float* __restrict__ scale) {
+  constexpr int kItems = kGateWidth / kGateThreads;
+  const int row = blockIdx.x;
+  const int64_t base = static_cast<int64_t>(row) * kGateWidth;
+  const int32_t* ar = acc + 2 * base;
+  const float gs = act_scale[row];
+  __shared__ float smem[kGateThreads];
+  float values[kItems];
+  float local_abs = 0.0f;
+#pragma unroll
+  for (int j = 0; j < kItems; ++j) {
+    const int i = threadIdx.x + j * kGateThreads;
+    const float gate = static_cast<float>(ar[i]) * gs * w_scale[i];
+    const float up = static_cast<float>(ar[kGateWidth + i]) * gs * w_scale[kGateWidth + i];
+    values[j] = silu_mul_from_acc(gate, up, false);
+    local_abs = fmaxf(local_abs, fabsf(values[j]));
+  }
+  const float absmax = fmaxf(block_reduce_max(local_abs, smem), 1e-10f);
+  if (threadIdx.x == 0) {
+    scale[row] = absmax / 127.0f;
+  }
+#pragma unroll
+  for (int j = 0; j < kItems; ++j) {
+    q[base + threadIdx.x + j * kGateThreads] = quantise_value(values[j], absmax);
+  }
+}
+
 // One block per row over the gate half; `acc` is int32 [rows, 2K].
 __global__ void silu_mul_quant_from_acc_kernel(const int32_t* __restrict__ acc,
                                                const float* __restrict__ act_scale,
@@ -396,6 +433,16 @@ void invokeAcblasltInt8SiluMulQuantFromAcc(const int32_t* acc,
                                            bool           bf16_round,
                                            cudaStream_t   stream) {
   if (rows <= 0 || gate_up_cols <= 0) {
+    return;
+  }
+  // Read once per process. Other widths and rounding modes use the original path.
+  static const bool cache_gate = [] {
+    const char* flag = std::getenv("PPU_INT8_CACHE_SWIGLU_3072");
+    return flag != nullptr && std::strcmp(flag, "1") == 0;
+  }();
+  if (cache_gate && gate_up_cols == 2 * kGateWidth && !has_bias && !bf16_round) {
+    silu_mul_quant_cached_3072_kernel<<<rows, kGateThreads, 0, stream>>>(
+        acc, act_scale, w_scale, out_q, out_scale);
     return;
   }
   silu_mul_quant_from_acc_kernel<<<rows, 256, 0, stream>>>(
