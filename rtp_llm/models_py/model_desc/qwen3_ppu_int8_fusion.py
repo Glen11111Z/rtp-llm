@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 _FUSION_MODES = ("silu", "norm", "all")
 _W8A8_INT8_METHOD = "W8A8_INT8_PER_CHANNEL_COMPRESSED"
 _QK_ROPE = os.environ.get("PPU_INT8_QK_NORM_ROPE") == "1"
+_CHUNK_OUTPUT = os.environ.get("PPU_INT8_CHUNK_OUTPUT") == "1"
 _QK_FORWARD = id(_causal_attention.FusedQKRMSNorm.forward)
 
 
@@ -724,7 +725,34 @@ def try_prefill_chain(layers, hidden, fmha, cache):
     cap = getattr(getattr(layers[0].self_attn, "qkv_proj", None), "max_int32_rows", 0)
     if not 0 < cap <= 4096 or not all(_chain_ready(layer, cap) for layer in layers):
         return None
+    if _CHUNK_OUTPUT and hidden.shape[0] > cap and all(
+        hasattr(op, method) and hasattr(getattr(op, "_fast_linear", None), method)
+        for layer in layers
+        for op, method in ((layer.self_attn.qkv_proj, "qwen3_chunked_qkv"),
+                           (layer._mlp_acc.down, "qwen3_chunked_block"))
+    ):
+        return _run_chunked_prefill_chain(layers, hidden, fmha, cache, cap)
     return _run_prefill_chain(layers, hidden, fmha, cache, cap)
+
+
+def _run_chunked_prefill_chain(layers, hidden, fmha, cache, cap):
+    """Chunk only row-local work. Every attention sees one full QKV tensor."""
+    first = layers[0]
+    qkv = first.self_attn.qkv_proj.qwen3_chunked_qkv(hidden, first.input_layernorm, cap)
+    for i, layer in enumerate(layers):
+        attn = _attention_from_qkv_attn_only(
+            layer.self_attn, qkv, hidden.shape[:-1], fmha,
+            cache.get_layer_cache(i) if cache is not None else None,
+        )
+        del qkv
+        ma = layer._mlp_acc
+        following = layers[i + 1] if i + 1 < len(layers) else None
+        hidden, qkv = ma.down.qwen3_chunked_block(
+            layer.self_attn.o_proj, ma.up, attn, hidden, layer.post_attention_layernorm,
+            cap, following,
+        )
+        del attn
+    return hidden
 
 
 def _run_prefill_chain(layers, hidden, fmha, cache, cap):

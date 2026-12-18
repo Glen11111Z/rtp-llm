@@ -172,6 +172,8 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
              py::arg("down_w_scale"), py::arg("down_bias") = torch::Tensor(),
              py::arg("workspace") = torch::Tensor())
         .def("mlp_block_from_attn_next", &rtp_llm::AcblasLtInt8Gemm::mlp_block_from_attn_next)
+        .def("qwen3_chunked_qkv", &rtp_llm::AcblasLtInt8Gemm::qwen3_chunked_qkv)
+        .def("qwen3_chunked_block", &rtp_llm::AcblasLtInt8Gemm::qwen3_chunked_block)
         .def("algo", &rtp_llm::AcblasLtInt8Gemm::algo)
         .def("workspace_required", &rtp_llm::AcblasLtInt8Gemm::workspace_required)
         .def("num_plans", &rtp_llm::AcblasLtInt8Gemm::num_plans);

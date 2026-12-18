@@ -1004,6 +1004,24 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             _thread_workspace(residual.device),
         )
 
+    def qwen3_chunked_qkv(self, x, norm, cap):
+        return self._fast_linear.qwen3_chunked_qkv(
+            x, norm.weight, norm.variance_epsilon, self.weight_scale,
+            _thread_workspace(x.device), cap,
+        )
+
+    def qwen3_chunked_block(self, o, up, x, residual, post, cap, following):
+        qkv = following.self_attn.qkv_proj if following is not None else None
+        norm = following.input_layernorm if following is not None else None
+        return self._fast_linear.qwen3_chunked_block(
+            o._fast_linear, up._fast_linear, x, o.weight_scale, residual,
+            post.weight, post.variance_epsilon, up.weight_scale, self.weight_scale,
+            _thread_workspace(x.device), cap, qkv._fast_linear if qkv is not None else None,
+            norm.weight if norm is not None else _NO_BIAS,
+            norm.variance_epsilon if norm is not None else 0.0,
+            qkv.weight_scale if qkv is not None else _NO_BIAS,
+        )
+
     def mlp_block_from_attn_next(self, o, up, x, residual, post, qkv, norm):
         return self._fast_linear.mlp_block_from_attn_next(
             o._fast_linear, up._fast_linear, x, o.weight_scale, _NO_BIAS,

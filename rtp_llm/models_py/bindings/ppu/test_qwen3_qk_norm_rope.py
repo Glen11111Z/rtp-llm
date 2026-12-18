@@ -108,6 +108,33 @@ class Qwen3QkRopeTest(unittest.TestCase):
             h, y = down.mlp_block_from_attn_next(*args, qkv, gamma, 1e-6, qscale)
             self.assertTrue(torch.equal(h, ref) and torch.equal(y, projected), f"m={m}")
 
+        # Compare a final partial segment, padded rows and a third segment
+        # against the previous explicit cat path. Include the last-layer exit.
+        for m, cap in [(129, 128), (641, 320), (4097, 4096), (4128, 4096), (8193, 4096)]:
+            a = torch.randn(m, 2048, device="cuda", dtype=torch.bfloat16)
+            r = torch.randn(m, 1024, device="cuda", dtype=torch.bfloat16)
+            projected = torch.cat([
+                qkv.forward_rmsnorm_bf16(v, gamma, 1e-6, qscale, bias, ws)
+                for v in r.split(cap)
+            ])
+            self.assertTrue(torch.equal(
+                projected, qkv.qwen3_chunked_qkv(r, gamma, 1e-6, qscale, ws, cap)
+            ))
+            pieces = [
+                down.mlp_block_from_attn_next(
+                    o, up, x, oscale, bias, v, norm, 1e-6, uscale, bias, dscale, bias, ws,
+                    qkv, gamma, 1e-6, qscale,
+                ) for x, v in zip(a.split(cap), r.split(cap))
+            ]
+            ref, ref_qkv = [torch.cat(group) for group in zip(*pieces)]
+            args = (o, up, a, oscale, r, norm, 1e-6, uscale, dscale, ws, cap)
+            h, y = down.qwen3_chunked_block(*args, qkv, gamma, 1e-6, qscale)
+            self.assertTrue(torch.equal(h, ref) and torch.equal(y, ref_qkv), f"m={m}")
+            h, y = down.qwen3_chunked_block(*args, None, bias, 0.0, bias)
+            self.assertTrue(torch.equal(h, ref) and y.numel() == 0)
+        with self.assertRaises(RuntimeError):
+            qkv.qwen3_chunked_qkv(r, gamma, 1e-6, qscale, ws, 0)
+
     def test_reject_before_write(self):
         x = torch.randn(2, 4096, device="cuda", dtype=torch.bfloat16)
         original = x.clone()
