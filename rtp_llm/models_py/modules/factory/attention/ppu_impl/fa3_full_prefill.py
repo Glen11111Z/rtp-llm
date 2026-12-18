@@ -135,6 +135,7 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
     """
 
     accepts_fmha_config = False
+    supports_ppu_fa3_profiles = True
     cuda_graph_selection_modes = {CudaGraphSelectionMode.GENERATION_PREFILL_GRAPH}
 
     @staticmethod
@@ -220,6 +221,7 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
         # fill_params owns the pinned/device arrays; it writes [0, cumsum(lengths)]
         # on every fill, identical to the validated host cu_seqlens.
         self.cu_seqlens = self.params.qo_indptr_d
+        self.fa3_lengths = self.params.kvlen_d
         self.scheduler_metadata = None
         self._scheduler_initialized = False
         self.launch_options = dict(
@@ -239,6 +241,31 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
             "None" if self.scheduler_metadata is None else "Tensor",
         )
 
+    def configure_ppu_fa3_profile(self, limit: int) -> None:
+        """Called once before warmup, never while replaying a graph."""
+        if limit == self.token_capacity:
+            return
+        requests = self.slots - 1
+        if not 0 < limit <= 64 or requests * limit < self.token_capacity:
+            raise ValueError("invalid PPU FA3 short-query profile")
+
+        # The capture-only RoPE/KV writer retains its single discarded scratch
+        # sequence on reserved page zero. Only FA3 reads bounded segments of
+        # those dummy tokens. Replay supplies identical real boundaries to both.
+        count, rest = divmod(self.token_capacity, requests)
+        lengths = [count + int(i < rest) for i in range(requests)] + [0]
+        self.fa3_lengths = torch.tensor(
+            lengths, dtype=torch.int32, device=self.page_table.device
+        )
+        self.cu_seqlens = torch.tensor(
+            [0, *itertools.accumulate(lengths)],
+            dtype=torch.int32,
+            device=self.page_table.device,
+        )
+        self.launch_options["max_seqlen_q"] = limit
+        self._scheduler_initialized = False
+        self._refresh_scheduler()
+
     def supports_generation_prefill_cuda_graph(self) -> bool:
         return True
 
@@ -247,6 +274,7 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
         lengths, capacity, table = _validate_metadata(self.config, inputs)
         if (
             len(lengths) != self.slots
+            or max(lengths) > self.launch_options["max_seqlen_q"]
             or capacity != self.token_capacity
             or tuple(table.shape) != self.table_shape
         ):
@@ -264,12 +292,18 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
         # Detach the asynchronous H2D copy from the caller's page-table storage.
         self.page_table_host.copy_(table)
         self.page_table.copy_(self.page_table_host, non_blocking=True)
+        if self.launch_options["max_seqlen_q"] < self.token_capacity:
+            self.fa3_lengths.copy_(self.params.kvlen_d)
+            self.cu_seqlens.copy_(self.params.qo_indptr_d)
+        self._refresh_scheduler()
+
+    def _refresh_scheduler(self) -> None:
         metadata = self.fa3.get_scheduler_metadata(
             batch_size=self.slots,
             num_heads_q=self.config.head_num,
             num_heads_kv=self.config.kv_head_num,
             headdim=self.config.size_per_head,
-            cache_seqlens=self.params.kvlen_d,
+            cache_seqlens=self.fa3_lengths,
             qkv_dtype=torch.bfloat16,
             cu_seqlens_q=self.cu_seqlens,
             page_size=self.config.kernel_tokens_per_block,
@@ -331,7 +365,7 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
             q=query,
             k_cache=paged[:, 0].transpose(1, 2),
             v_cache=paged[:, 1].transpose(1, 2),
-            cache_seqlens=self.params.kvlen_d,
+            cache_seqlens=self.fa3_lengths,
             page_table=self.page_table,
             cu_seqlens_q=self.cu_seqlens,
             scheduler_metadata=self.scheduler_metadata,

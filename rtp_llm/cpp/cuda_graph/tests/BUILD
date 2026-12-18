@@ -430,3 +430,11 @@ cc_test(
     copts = copts(),
     deps = ["//rtp_llm/cpp/utils:math_utils"],
 )
+
+cc_test(
+    name = "ppu_fa3_profiles_test",
+    srcs = ["ppu_fa3_profiles_test.cc"],
+    copts = copts(),
+    env = {"GPU_COUNT": "0"},
+    deps = ["//rtp_llm/cpp/cuda_graph:ppu_fa3_profiles"],
+)

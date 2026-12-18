@@ -492,8 +492,7 @@ void CudaGraphRunner::prepareInputs(const PyModelInputs&                inputs,
 
 void CudaGraphRunner::prepareInputData(const PyModelInputs& inputs, CudaGraphState& state, FusedD2DCopyParams* copies) {
     RTP_LLM_PROFILE_SCOPE("cuda_graph.prepareInputData");
-    const size_t graph_idx =
-        is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
+    const int graph_idx = getCurrentRealGraphSize(state);
     auto&      py_model_inputs = graph_instances_[graph_idx].mem_hold_.py_model_inputs_;
     const int  token_num       = is_prefill_cuda_graph_mode_ ? state.current_seq_len : inputs.input_ids.size(0);
     const auto copy            = [copies](const torch::Tensor& src, torch::Tensor& dst, size_t bytes) {
@@ -587,7 +586,7 @@ void CudaGraphRunner::prepareInputData(const PyModelInputs& inputs, CudaGraphSta
 }
 
 bool CudaGraphRunner::skipsHostBlockTableMirrorD2H(const CudaGraphState& state) const {
-    const int graph_idx = is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
+    const int graph_idx = getCurrentRealGraphSize(state);
     const auto it       = graph_instances_.find(graph_idx);
     return it != graph_instances_.end()
            && (it->second.mem_hold_.uses_device_metadata_ || it->second.mem_hold_.skip_host_block_table_mirror_d2h_);
@@ -634,7 +633,7 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
             forward_event_.synchronize();
         }
     } else if (!skip_forward_event_sync || !streamAsyncReplayPrepEnabled()) {
-        const size_t idx = is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
+        const int idx = getCurrentRealGraphSize(state);
         if (graph_instances_[idx].mem_hold_.uses_device_metadata_) {
             // Device-only replay prep runs strictly on the capture stream;
             // preserve GPU stream ordering without blocking the host CPU.
@@ -668,8 +667,7 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
     } completion_guard{prepared_attention_inputs_,
                        isGenerationPrefillCudaGraph() ? &generation_prefill_prepare_event_ : nullptr};
 
-    const size_t graph_idx =
-        is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
+    const int graph_idx = getCurrentRealGraphSize(state);
     auto&       py_model_inputs_     = graph_instances_[graph_idx].mem_hold_.py_model_inputs_;
     const auto& attn_pyobj           = graph_instances_[graph_idx].mem_hold_.attn_pyobj_;
     const bool  uses_device_metadata = graph_instances_[graph_idx].mem_hold_.uses_device_metadata_;
@@ -1304,7 +1302,7 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
                 auto* cu_seqlens     = captured_attn.cu_seqlens.data_ptr<int32_t>();
                 auto* padding_offset = generation_prefill_cuda_graph_padding_offset_host_.data_ptr<int32_t>();
 
-                std::fill_n(prefix_lengths, max_bs_, 0);
+                std::fill_n(prefix_lengths, selected_graph_batch_size, 0);
                 RTP_LLM_CHECK_WITH_INFO(prepareGenerationPrefillCudaGraphReplayMetadata(
                                             input_lengths,
                                             captured_attn.input_lengths.numel(),
@@ -1313,19 +1311,19 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
                                             padding_offset,
                                             generation_prefill_cuda_graph_padding_offset_host_.numel(),
                                             state.current_batch_size,
-                                            generation_prefill_cuda_graph_max_requests_,
+                                            state.graph_request_capacity,
                                             state.real_token_count,
                                             state.graph_token_capacity),
                                         "generation prefill CUDA graph replay metadata is inconsistent");
 
                 optimizedCopyAsync(
-                    captured_attn.input_lengths, captured_attn.input_lengths_device, max_bs_ * sizeof(int32_t));
+                    captured_attn.input_lengths, captured_attn.input_lengths_device, selected_graph_batch_size * sizeof(int32_t));
                 optimizedCopyAsync(
-                    captured_attn.prefix_lengths, captured_attn.prefix_lengths_device, max_bs_ * sizeof(int32_t));
+                    captured_attn.prefix_lengths, captured_attn.prefix_lengths_device, selected_graph_batch_size * sizeof(int32_t));
                 optimizedCopyAsync(
-                    captured_attn.cu_seqlens, captured_attn.cu_seqlens_device, (max_bs_ + 1) * sizeof(int32_t));
+                    captured_attn.cu_seqlens, captured_attn.cu_seqlens_device, (selected_graph_batch_size + 1) * sizeof(int32_t));
                 optimizedCopyAsync(
-                    captured_attn.cu_seqlens, captured_attn.cu_kv_seqlens_device, (max_bs_ + 1) * sizeof(int32_t));
+                    captured_attn.cu_seqlens, captured_attn.cu_kv_seqlens_device, (selected_graph_batch_size + 1) * sizeof(int32_t));
                 optimizedCopyAsync(generation_prefill_cuda_graph_padding_offset_host_,
                                    captured_attn.padding_offset,
                                    state.graph_token_capacity * sizeof(int32_t));
@@ -1384,7 +1382,7 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
         // mutable pinned-host staging. This is shared by embedding prefill,
         // generation prefill, and prefill-shaped target-verify graphs.
         py_model_inputs_.attention_inputs.prefill_cuda_graph_copy_params->cuda_graph_prefill_batch_size.fill_(
-            isGenerationPrefillCudaGraph() ? static_cast<int>(max_bs_) : state.current_batch_size);
+            isGenerationPrefillCudaGraph() ? selected_graph_batch_size : state.current_batch_size);
     }
 
     if (isGenerationPrefillCudaGraph()) {
@@ -1392,7 +1390,7 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
             // Block 0 is permanently reserved by BlockPool. Keep every unused
             // request row, including the positive-length padding sentinel,
             // mapped to that dummy page. Real request rows were copied above.
-            attn_inputs.kv_cache_kernel_block_id.slice(0, state.current_batch_size, max_bs_).zero_();
+            attn_inputs.kv_cache_kernel_block_id.slice(0, state.current_batch_size, selected_graph_batch_size).zero_();
         };
         if (has_tagged_cache) {
             for (const auto& tag : kv_cache_group_tags_) {
@@ -1508,8 +1506,7 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
 void CudaGraphRunner::updateKVCacheKernelBlockId(const PyModelInputs& inputs, CudaGraphState& state) {
     c10::InferenceMode inference_guard(true);
     RTP_LLM_PROFILE_SCOPE("cuda_graph.updateKVCacheKernelBlockId");
-    const size_t graph_idx =
-        is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
+    const int graph_idx = getCurrentRealGraphSize(state);
     auto& py_model_inputs = graph_instances_[graph_idx].mem_hold_.py_model_inputs_;
 
     FusedD2DCopyParams     d2d_copies;
@@ -1570,7 +1567,7 @@ PyModelOutputs CudaGraphRunner::forward(const PyModelInputs&                inpu
     } flag_guard{prepared_attention_inputs_};
 
 #if USING_CUDA
-    const auto graph_idx = is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
+    const auto graph_idx = getCurrentRealGraphSize(state);
     auto&      instance  = graph_instances_[graph_idx];
     // An async prepare, an alias fallback, or a different input layout must not
     // replay the preceding round's pointers. Every forward starts disabled.
@@ -1591,29 +1588,30 @@ PyModelOutputs CudaGraphRunner::forward(const PyModelInputs&                inpu
         prepareInputData(inputs, state);
     }
     {
-        const size_t graph_idx =
-            is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
+        const int graph_idx = getCurrentRealGraphSize(state);
         checkGraphInputStable(inputs, graph_instances_[graph_idx].mem_hold_.py_model_inputs_);
     }
     if (is_prefill_cuda_graph_mode_) {
         {
             RTP_LLM_PROFILE_SCOPE("cuda_graph.forward(replayPrefill)");
-            replayPrefill(state.current_real_graph_seq_len);
+            replayPrefill(getCurrentRealGraphSize(state));
         }
         if (isGenerationPrefillCudaGraph()) {
             const uint64_t replay_count =
                 generation_prefill_cuda_graph_replay_log_count_.fetch_add(1, std::memory_order_relaxed) + 1;
             if ((replay_count & (replay_count - 1)) == 0) {
                 RTP_LLM_LOG_INFO("generation prefill CUDA graph replay: requests=%d tokens=%d bucket=%d "
-                                 "padding_tokens=%d replay_count=%llu",
+                                 "padding_tokens=%d profile_key=%d request_capacity=%d replay_count=%llu",
                                  state.real_request_count,
                                  state.real_token_count,
                                  state.current_real_graph_seq_len,
                                  state.current_real_graph_seq_len - state.real_token_count,
+                                 state.prefill_profile_key,
+                                 state.graph_request_capacity,
                                  static_cast<unsigned long long>(replay_count));
             }
         }
-        auto& mem_hold        = graph_instances_[state.current_real_graph_seq_len].mem_hold_;
+        auto& mem_hold        = graph_instances_[getCurrentRealGraphSize(state)].mem_hold_;
         outputs.hidden_states = mem_hold.decoder_layer_hidden_states_.slice(0, 0, state.current_seq_len);
         if (mem_hold.mtp_target_hidden_states_.defined()) {
             outputs.mtp_target_hidden_states = mem_hold.mtp_target_hidden_states_.slice(0, 0, state.current_seq_len);
@@ -1753,9 +1751,23 @@ bool CudaGraphRunner::tryGetRealGraphPrefillSeqLen(const PyModelInputs& inputs,
     if (isGenerationPrefillCudaGraph()) {
         state.real_request_count          = state.current_batch_size;
         state.real_token_count            = state.current_seq_len;
+        state.prefill_profile_key         = 0;
         state.graph_token_capacity        = state.current_real_graph_seq_len;
         state.graph_request_capacity      = generation_prefill_cuda_graph_max_requests_;
         state.captured_backend_batch_size = static_cast<int>(max_bs_);
+        if (!ppu_fa3_profiles_.empty()) {
+            // canRun validated a nonempty contiguous host int32 vector.
+            const auto* lengths = inputs.attention_inputs.input_lengths.data_ptr<int32_t>();
+            const int longest = *std::max_element(lengths, lengths + state.real_request_count);
+            for (const auto& p : ppu_fa3_profiles_) {
+                if (p.accepts(*it, state.real_request_count, state.real_token_count, longest)) {
+                    state.prefill_profile_key = p.key;
+                    state.graph_request_capacity = p.requests;
+                    state.captured_backend_batch_size = p.requests + 1;
+                    break;
+                }
+            }
+        }
     }
     return true;
 }
@@ -1856,7 +1868,7 @@ bool CudaGraphRunner::canReplaySelectedGraph(const PyModelInputs&  inputs,
                                              const CudaGraphState& state,
                                              CudaGraphCheckMode    mode) const {
     const bool observe_fallback = mode == CudaGraphCheckMode::FORWARD;
-    const int  graph_key = is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
+    const int  graph_key = getCurrentRealGraphSize(state);
     const auto graph_it  = graph_instances_.find(graph_key);
     if (graph_it == graph_instances_.end()) {
         if (observe_fallback) {
@@ -2206,6 +2218,9 @@ void CudaGraphRunner::initKernelInternalMemory() {
 }
 
 int CudaGraphRunner::getCurrentRealGraphSize(const CudaGraphState& state) const {
+    if (isGenerationPrefillCudaGraph() && state.prefill_profile_key != 0) {
+        return state.prefill_profile_key;
+    }
     return is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
 }
 
@@ -2542,6 +2557,11 @@ void CudaGraphRunner::initCapture() {
         } catch (const py::error_already_set& e) {
             RTP_LLM_LOG_ERROR("initCapture prepare_fmha_impl failed: %s", e.what());
             throw;
+        }
+        if (isGenerationPrefillCudaGraph() && cudaGraphBackendFlag(attn_pyobj, "supports_ppu_fa3_profiles")) {
+            if (const char* spec = std::getenv("PPU_FA3_FULL_PREFILL_GRAPH_PROFILES")) {
+                ppu_fa3_profiles_ = parsePpuFa3Profiles(spec, capture_range_, generation_prefill_cuda_graph_max_requests_);
+            }
         }
         RTP_LLM_LOG_INFO("initCapture forward for output datatype start");
         try {
