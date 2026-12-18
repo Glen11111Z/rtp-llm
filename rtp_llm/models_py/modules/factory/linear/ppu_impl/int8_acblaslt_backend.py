@@ -140,10 +140,12 @@ _SDK_LDFLAGS = [
     "-Wl,-rpath,/usr/local/PPU_SDK/lib",
 ]
 _WORKSPACE_BYTES = 1 << 20
-# One fixed accumulator base per (device, N), allocated during model load so the
-# engine's KV sizing accounts for it. Rows above this are processed in chunks;
-# the base covers the production prefill batch (batch x input_len) without chunking.
-_MAX_ROWS = 2048
+# Keep in sync with scratchMaxRows() in AcblasLtInt8GemmOp.cc. Only allow
+# pre-sized buckets: a larger limit also grows the per-thread scratch budget.
+# Read at import, before any linear caches or decoder plans are constructed.
+_MAX_ROWS = {"3072": 3072, "4096": 4096}.get(
+    os.environ.get("PPU_INT8_ACBLASLT_MAX_ROWS", ""), 2048
+)
 # Use the library's top heuristic candidate. The 4th candidate was slightly
 # faster in microbenchmarks but selects different algos at some M and was not
 # stable on the pod driver.

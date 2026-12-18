@@ -97,8 +97,12 @@ class AcblasLtBackendTest(unittest.TestCase):
         """Rows above the acc budget are chunked inside acb, not sent to DG."""
         torch.manual_seed(17)
         base, acb = self.make_pair(1024, 1024)
-        for rows in (641, 880, 1000, 1520, 2048, 2240):
+        limit = acb.max_int32_rows
+        for rows in (641, 880, 1000, 1520, 2048, 2240, limit + 1):
             x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
+            if rows > limit:
+                with self.assertRaisesRegex(RuntimeError, "int32 path expects"):
+                    acb.forward_quantized_int32(x)
             q, s = self.quantize(x)
             with self.subTest(rows=rows):
                 expected = base.forward_quantized(q, s, output_dtype=x.dtype)
@@ -869,7 +873,8 @@ class AcblasLtBackendTest(unittest.TestCase):
         if fast_down is None or not hasattr(type(down), "mlp_block_from_attn"):
             self.skipTest("prebuilt mlp_block_from_attn unavailable")
         gamma = torch.randn(1024, dtype=torch.bfloat16, device="cuda") * 0.1 + 1.0
-        for rows in (22, 574):
+        limit = down.max_int32_rows
+        for rows in (22, 574, limit - 1, limit):
             x = torch.randn(rows, 2048, dtype=torch.bfloat16, device="cuda") * 0.5
             res = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda") * 0.5
             h = res + o(x)
