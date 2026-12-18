@@ -63,6 +63,25 @@ class Qwen3QkRopeTest(unittest.TestCase):
             self.assertTrue(torch.equal(raw, ref))
             self.assertTrue(torch.equal(pages, expected))
 
+    def test_zw610e_plan_integer_parity(self):
+        from librtp_compute_ops.rtp_llm_ops import AcblasLtInt8Gemm
+
+        ws = torch.empty(1 << 20, device="cuda", dtype=torch.uint8)
+        for k, n in [(1024, 4096), (2048, 1024), (1024, 6144), (3072, 1024)]:
+            w = torch.randint(-127, 128, (n, k), device="cuda", dtype=torch.int8)
+            for m in (64, 80, 112, 128, 144, 192, 208, 256, 320, 384, 448, 512,
+                      576, 640, 704, 768, 832, 896, 960, 1024):
+                a = torch.randint(-127, 128, (m, k), device="cuda", dtype=torch.int8)
+                ref = torch.empty(m, n, device="cuda", dtype=torch.int32)
+                out = torch.empty_like(ref)
+                default = AcblasLtInt8Gemm(a, w, ref, ws, 0)
+                candidate = AcblasLtInt8Gemm(a, w, out, ws, -2)
+                default.run_gemm()
+                candidate.run_gemm()
+                self.assertTrue(torch.equal(ref, out), (k, n, m))
+                if m in (64, 832, 960, 1024):
+                    self.assertEqual(default.algo(), candidate.algo())
+
     def test_next_projection(self):
         from librtp_compute_ops.rtp_llm_ops import AcblasLtInt8Gemm
 

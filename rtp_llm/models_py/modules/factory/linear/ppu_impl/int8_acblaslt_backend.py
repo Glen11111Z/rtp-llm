@@ -153,6 +153,7 @@ _SINGLE_GEMM_1024 = os.environ.get("PPU_INT8_SINGLE_GEMM_1024") == "1"
 # faster in microbenchmarks but selects different algos at some M and was not
 # stable on the pod driver.
 _ALGO_PICK = 0
+_QWEN3_ZW610E = os.getenv("PPU_INT8_QWEN3_ZW610E_GEMM") == "1"
 # pybind's torch::Tensor caster rejects Python None, so "no bias" is an
 # undefined-in-effect (0-element) tensor; the op treats numel()==0 as absent.
 _NO_BIAS = torch.Tensor()
@@ -750,7 +751,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
                 self._fast_linear = prebuilt(
                     self.weight,
                     _shared_workspace(self.weight.device),
-                    _ALGO_PICK,
+                    -2 if _QWEN3_ZW610E and self.consistent_prefill else _ALGO_PICK,
                 )
                 self._alloc_op = True
                 _diag(f"fast linear ready n={self.n} k={self.k}")
