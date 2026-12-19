@@ -48,6 +48,11 @@ struct NormalModelInputGathererConfig {
 class NormalModelInputGatherer {
 public:
     explicit NormalModelInputGatherer(const NormalModelInputGathererConfig& config);
+#if USING_CUDA && defined(USE_PPU) && USE_PPU
+    void enablePpuFa3PrefixSnapshots() {
+        ppu_fa3_prefix_snapshots_ = true;
+    }
+#endif
 
     // All-or-none batch plan. Empty means the caller must join bookkeeping
     // before constructing StreamGroups or gathering from host stream state.
@@ -74,6 +79,9 @@ private:
                                          TensorHolder&       host_holder) const;
 
     NormalModelInputGathererConfig config_;
+#if USING_CUDA && defined(USE_PPU) && USE_PPU
+    bool ppu_fa3_prefix_snapshots_ = false;
+#endif
 };
 
 }  // namespace rtp_llm

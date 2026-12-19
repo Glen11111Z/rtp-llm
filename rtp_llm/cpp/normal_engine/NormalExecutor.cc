@@ -165,6 +165,13 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
          params.model_config_.hidden_size,
          cache_manager,
          params.model_config_.hc_mult});
+#if USING_CUDA && defined(USE_PPU) && USE_PPU
+    // Temporary warmup pools use default KVCacheConfig. Use the same engine
+    // policy for both passes, including NormalEngine's system-prompt override.
+    model_init_params.ppu_prefix_reuse_enabled =
+        !accuracy_check_mode_ && !is_propose_
+        && (params.kv_cache_config.reuse_cache || !params.kv_cache_config.multi_task_prompt_tokens.empty());
+#endif
     model_init_params.owns_py_model = !warm_up_ && !accuracy_check_mode_;
     model_init_params.metrics_reporter = metrics_reporter_;
     model_init_params.quant_algo       = params.model_config_.quant_algo;
@@ -262,6 +269,12 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
                                                                  async_worker_count,
                                                                  tp_rank_ == 0 && !warm_up_ && !is_propose_ && !accuracy_check_mode_ ?
                                                                      metrics_reporter_ : nullptr));
+#if USING_CUDA && defined(USE_PPU) && USE_PPU
+    // Only gather metadata for a model that actually captured prefix graphs.
+    if (const auto* model = dynamic_cast<const PyWrappedModel*>(model_.get()); model && model->hasPpuFa3PrefixGraphs()) {
+        batch_stream_processor_->enablePpuFa3PrefixSnapshots();
+    }
+#endif
     LogitsProcessorFactory::init(
         params.model_config_,
         params.grammar_config,

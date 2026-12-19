@@ -101,12 +101,14 @@ public:
     // reuse it in the same forward pass. No-op unless
     // enable_reuse_cache_in_batch is on and the scheduler assigned an epoch.
     void                        insertBatchPrivateBlocks();
-    int                         batchPrivateMatchCount() const {
+#if defined(USE_PPU) && USE_PPU
+    int batchPrivateMatchCount() const {
         return private_matched_blocks_;
     }
     bool prefixGraphResourceReady() const {
         return !allocator_load_context_ && !p2p_load_context_ && block_update_mapping_.empty();
     }
+#endif
 
     // swap all linear groups rhs and lhs
     void swapLinearBlocks(int32_t batch_id, size_t rhs, size_t lhs);

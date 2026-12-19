@@ -2,6 +2,7 @@
 
 #if USING_CUDA && defined(USE_PPU) && USE_PPU
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_runner.h"
+#include "rtp_llm/cpp/cuda_graph/generation_prefill_cuda_graph_replay_metadata.h"
 #include "rtp_llm/cpp/models/PpuFa3Profiles.h"
 #include <atomic>
 #include <cstdlib>
@@ -18,29 +19,59 @@ public:
     PpuFa3CaptureRunner(const GraphParams& params, const py::object& model, bool prefix):
         CudaGraphRunner(params, model) {
         if (prefix) {
-            kv_boundaries_ = torch::empty({static_cast<int64_t>(params.max_context_batch_size) + 1},
-                                          torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+            auto kv            = torch::empty({static_cast<int64_t>(params.max_context_batch_size) + 1},
+                                              torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+            ppu_prefix_replay_ = [kv](const PyAttentionInputs& src,
+                                      PyAttentionInputs&       dst,
+                                      const CudaGraphState&    state,
+                                      const torch::Tensor&     padding,
+                                      CopyAsync copy) { preparePrefixReplay(src, dst, state, padding, kv, copy); };
         }
     }
-    bool acceptsPrefillPrefix() const override {
-        return kv_boundaries_.defined();
-    }
-    const torch::Tensor*
-    preparePrefillPrefix(const PyAttentionInputs& src, PyAttentionInputs& dst, int batch) override {
-        const int slots = static_cast<int>(dst.prefix_lengths.numel());
-        RTP_LLM_CHECK_WITH_INFO(batch > 0 && batch < slots && slots + 1 == kv_boundaries_.numel(),
-                                "PPU prefix graph slot count changed");
-        auto* p = dst.prefix_lengths.data_ptr<int32_t>();
-        std::copy_n(src.prefix_lengths.data_ptr<int32_t>(), batch, p);
-        RTP_LLM_CHECK_WITH_INFO(
-            fillPpuFa3KvBoundaries(dst.cu_seqlens.data_ptr<int32_t>(), p, slots, kv_boundaries_.data_ptr<int32_t>()),
-            "PPU prefix graph KV boundary overflow");
-        return &kv_boundaries_;
-    }
-    torch::Tensor kv_boundaries_;
+
     ~PpuFa3CaptureRunner() override {
         py::gil_scoped_acquire gil;
         py_instance_ = py::object();
+    }
+
+private:
+    static void preparePrefixReplay(const PyAttentionInputs& src,
+                                    PyAttentionInputs&       dst,
+                                    const CudaGraphState&    state,
+                                    const torch::Tensor&     padding,
+                                    const torch::Tensor&     kv,
+                                    CopyAsync                copy) {
+        const int batch = state.current_batch_size;
+        const int slots = static_cast<int>(dst.prefix_lengths.numel());
+        RTP_LLM_CHECK_WITH_INFO(src.prefill_prefix_snapshot.defined() && batch > 0 && batch < slots
+                                    && slots + 1 == kv.numel() && src.prefix_lengths.numel() == batch,
+                                "PPU prefix graph slot count changed");
+        auto* p = dst.prefix_lengths.data_ptr<int32_t>();
+        auto* q = dst.cu_seqlens.data_ptr<int32_t>();
+        // Use the engine's existing Q/padding planner. The last slot owns only padding.
+        RTP_LLM_CHECK_WITH_INFO(prepareGenerationPrefillCudaGraphReplayMetadata(dst.input_lengths.data_ptr<int32_t>(),
+                                                                                dst.input_lengths.numel(),
+                                                                                q,
+                                                                                dst.cu_seqlens.numel(),
+                                                                                padding.data_ptr<int32_t>(),
+                                                                                padding.numel(),
+                                                                                batch,
+                                                                                slots - 1,
+                                                                                state.real_token_count,
+                                                                                state.graph_token_capacity),
+                                "PPU prefix graph replay metadata is inconsistent");
+        RTP_LLM_CHECK_WITH_INFO(preparePpuFa3PrefixSlots(
+                                    src.prefix_lengths.data_ptr<int32_t>(), batch, q, slots, p, kv.data_ptr<int32_t>()),
+                                "PPU prefix graph KV boundary overflow");
+
+        const size_t lengths_bytes = slots * sizeof(int32_t);
+        const size_t offsets_bytes = (slots + 1) * sizeof(int32_t);
+        copy(dst.input_lengths, dst.input_lengths_device, lengths_bytes);
+        copy(dst.prefix_lengths, dst.prefix_lengths_device, lengths_bytes);
+        copy(dst.cu_seqlens, dst.cu_seqlens_device, offsets_bytes);
+        copy(kv, dst.cu_kv_seqlens_device, offsets_bytes);
+        copy(padding, dst.padding_offset, state.graph_token_capacity * sizeof(int32_t));
+        dst.context_total_kv_length = kv.data_ptr<int32_t>()[slots];
     }
 };
 
@@ -57,13 +88,20 @@ public:
                         std::unique_ptr<GraphBase> original):
         GraphBase(model), params_(params), profiles_(std::move(profiles)), original_(std::move(original)) {}
 
-    void setPrefixBuckets(std::vector<int> buckets, bool combined) {
+    void setPrefixBuckets(std::vector<int> buckets) {
         prefix_buckets_ = std::move(buckets);
-        combined_       = combined;
+        prefix_profiles_ =
+            ppuFa3PrefixProfiles(prefix_buckets_, profiles_, params_.generation_prefill_cuda_graph_max_requests);
+        RTP_LLM_LOG_INFO("PPU FA3 automatic prefix buckets=%zu profiles=%zu",
+                         prefix_buckets_.size(), prefix_profiles_.size());
+    }
+
+    bool hasPrefixGraphs() const {
+        return !prefix_profiles_.empty();
     }
 
     void initCapture() override {
-        runners_.reserve(profiles_.size());
+        runners_.reserve(profiles_.size() + prefix_profiles_.size());
         const auto adapter = py::type::of(original_->py_instance_);
         for (const auto& p : profiles_) {
             GraphParams params = params_;
@@ -75,25 +113,15 @@ public:
         }
         // Use a separate runner per prefix geometry. The existing graph keys and
         // short-query launch bounds must remain unchanged for ordinary prefill.
-        for (int t : prefix_buckets_) {
-            auto add = [&](int requests, int q) {
-                GraphParams params                                = params_;
-                params.prefill_capture_seq_lens                   = {t};
-                params.max_context_batch_size                     = static_cast<size_t>(requests) + 1;
-                params.generation_prefill_cuda_graph_max_requests = requests;
-                auto model = adapter(py_instance_, q, params.request_max_seq_len);
-                runners_.push_back(capture(params, model, true));
-                prefix_profiles_.push_back({t, requests, q, -1 - static_cast<int>(runners_.size())});
-                RTP_LLM_LOG_INFO(
-                    "PPU FA3 prefix graph T=%d R=%d L=%d C=%d", t, requests, q, params.request_max_seq_len);
-            };
-            const int requests = ppuFa3PrefixRequests(t, params_.generation_prefill_cuda_graph_max_requests);
-            if (!requests)
-                continue;
-            for (const auto& p : profiles_)
-                if (p.tokens == t && p.requests <= requests && p.query_limit < t)
-                    add(p.requests, p.query_limit);
-            add(requests, t);
+        for (const auto& p : prefix_profiles_) {
+            GraphParams params                                = params_;
+            params.prefill_capture_seq_lens                   = {p.tokens};
+            params.max_context_batch_size                     = static_cast<size_t>(p.requests) + 1;
+            params.generation_prefill_cuda_graph_max_requests = p.requests;
+            auto model = adapter(py_instance_, p.query_limit, params.request_max_seq_len);
+            runners_.push_back(capture(params, model, true));
+            RTP_LLM_LOG_INFO("PPU FA3 prefix graph T=%d R=%d L=%d C=%d",
+                             p.tokens, p.requests, p.query_limit, params.request_max_seq_len);
         }
     }
 
@@ -226,7 +254,7 @@ private:
             total += lengths[i];
         }
         RTP_LLM_CHECK_WITH_INFO(!changed || !hasPrivate, "A batch-private prefix page changed after validation");
-        if (changed || (hasPrivate && !combined_))
+        if (changed)
             return miss;
         for (size_t i = 0; i < prefix_profiles_.size(); ++i) {
             const auto& profile = prefix_profiles_[i];
@@ -246,7 +274,6 @@ private:
 
     std::vector<int>           prefix_buckets_;
     std::vector<PpuFa3Profile> prefix_profiles_;
-    bool                       combined_ = false;
 
     // Use the public GraphBase interface: the concrete runner keeps its
     // embedding setter overrides private. Virtual dispatch is unchanged.
@@ -259,23 +286,24 @@ private:
 
 }  // namespace
 
-std::unique_ptr<GraphBase> tryCreatePpuFa3PrefillRouter(const GraphParams& params, const py::object& model) {
+bool hasPpuFa3PrefixGraphs(const GraphBase* runner) {
+    const auto* router = dynamic_cast<const PpuFa3PrefillRouter*>(runner);
+    return router && router->hasPrefixGraphs();
+}
+
+std::unique_ptr<GraphBase>
+tryCreatePpuFa3PrefillRouter(const GraphParams& params, const py::object& model, bool reuse_enabled) {
     const auto env = [](const char* key) -> std::string_view {
         const char* value = std::getenv(key);
         return value ? value : "";
     };
     const std::string spec(env("PPU_FA3_FULL_PREFILL_GRAPH_PROFILES"));
-    const auto        mode   = env("PPU_FA3_FULL_PREFILL_PREFIX_MODE");
-    const bool        prefix = mode == "history" || mode == "combined";
-    if (!prefix && !mode.empty() && mode != "off")
-        throw std::invalid_argument("Invalid PPU_FA3_FULL_PREFILL_PREFIX_MODE");
-    if (prefix && (env("PPU_USE_FA3_FULL_PREFILL_GRAPH") != "1" || env("PPU_USE_FA3_PREFILL") == "0"))
-        throw std::invalid_argument("PPU prefix graph requires FA3 prefill and FA3 full prefill graph");
     if (params.role != CudaGraphRole::GENERATION_PREFILL
-        || !ppuFa3ProfilesEnabled(prefix ? "auto" : spec,
+        || !ppuFa3ProfilesEnabled(spec,
                                   env("PPU_USE_FA3_FULL_PREFILL_GRAPH"),
                                   env("PPU_USE_FA3_PREFILL"),
-                                  params.sequence_parallel_size)) {
+                                  params.sequence_parallel_size,
+                                  reuse_enabled)) {
         return nullptr;
     }
 
@@ -292,16 +320,16 @@ std::unique_ptr<GraphBase> tryCreatePpuFa3PrefillRouter(const GraphParams& param
     std::sort(buckets.begin(), buckets.end());
     buckets.erase(std::unique(buckets.begin(), buckets.end()), buckets.end());
     auto profiles = parsePpuFa3Profiles(spec, buckets, params.generation_prefill_cuda_graph_max_requests);
-    if (profiles.empty() && !prefix) {
+    auto prefix_buckets = automaticPpuFa3PrefixBuckets(
+        buckets, params.generation_prefill_cuda_graph_max_requests, reuse_enabled);
+    if (profiles.empty() && prefix_buckets.empty()) {
         return original;
     }
     RTP_LLM_LOG_INFO("PPU FA3 prefill profiles mode=%s count=%zu",
                      spec.empty() || spec == "auto" ? "auto" : "manual",
                      profiles.size());
     auto router = std::make_unique<PpuFa3PrefillRouter>(sorted, model, std::move(profiles), std::move(original));
-    if (prefix)
-        router->setPrefixBuckets(parsePpuFa3PrefixBuckets(env("PPU_FA3_FULL_PREFILL_PREFIX_BUCKETS"), buckets),
-                                 mode == "combined");
+    router->setPrefixBuckets(std::move(prefix_buckets));
     try {
         router->initCapture();
     } catch (const DirtyCudaGraphCaptureError&) {

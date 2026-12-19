@@ -4,6 +4,9 @@
 #include <array>
 #include <atomic>
 #include <exception>
+#if defined(USE_PPU) && USE_PPU
+#include <functional>
+#endif
 #include <memory>
 #include <limits>
 #include <optional>
@@ -228,14 +231,15 @@ public:
     // a clean failure destroys it before propagating the original exception.
     static CudaGraphRunner* initializeCapture(std::unique_ptr<CudaGraphRunner> runner);
 
+#if defined(USE_PPU) && USE_PPU
 protected:
-    // Only a dedicated capture with a verified prefix layout may opt in.
-    virtual bool acceptsPrefillPrefix() const {
-        return false;
-    }
-    virtual const torch::Tensor* preparePrefillPrefix(const PyAttentionInputs&, PyAttentionInputs&, int) {
-        return nullptr;
-    }
+    // Only dedicated PPU prefix captures install a handler. Keep the native
+    // runner's virtual interface and zero-prefix preparation unchanged.
+    using CopyAsync = void (*)(const torch::Tensor&, torch::Tensor&, size_t);
+    std::function<void(
+        const PyAttentionInputs&, PyAttentionInputs&, const CudaGraphState&, const torch::Tensor&, CopyAsync)>
+        ppu_prefix_replay_;
+#endif
 
 private:
     // Common capture logic for both prefill and decode

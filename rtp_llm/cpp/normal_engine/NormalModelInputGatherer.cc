@@ -15,7 +15,7 @@
 #include "rtp_llm/cpp/multimodal_processor/MultimodalInputUtils.h"
 #include "rtp_llm/cpp/normal_engine/NormalModelInputGatherer.h"
 #if defined(USE_PPU) && USE_PPU
-#include "rtp_llm/cpp/normal_engine/BatchPrefixGraphValidation.h"
+#include "rtp_llm/cpp/normal_engine/PpuFa3PrefixSnapshot.h"
 #endif
 #include "rtp_llm/cpp/normal_engine/AsyncEnv.h"
 #include "rtp_llm/cpp/normal_engine/EngramTokenHistory.h"
@@ -808,66 +808,6 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
     return absl::OkStatus();
 }
 
-#if defined(USE_PPU) && USE_PPU
-// Validate after final grouping, while both lengths and physical pages are host-resident.
-// An absent snapshot keeps the original eager fallback. A broken shared-page dependency
-// must not be issued to eager attention either.
-static absl::Status collectPrefixGraphSnapshot(GptModelInputs& input, const StreamGroups& streams) {
-    const auto&   table = input.kv_cache_kernel_block_id;
-    const int64_t batch = input.prefix_lengths.numel();
-    if (!table.defined() || !table.is_cpu() || !table.is_contiguous() || table.dim() != 3 || table.size(0) != 1
-        || table.size(1) != batch || table.size(2) <= 0 || table.size(2) > INT32_MAX - 3
-        || !input.input_lengths.is_cpu() || !input.input_lengths.is_contiguous()
-        || input.input_lengths.numel() != batch) {
-        return absl::OkStatus();
-    }
-    const int width = static_cast<int>(table.size(2));
-    auto      snapshot =
-        torch::empty({batch, table.size(2) + 3}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU));
-    BatchPrefixGraphValidation validation;
-    int                        row = 0;
-    for (const auto& stream : streams.contextStreams()) {
-        const auto& resource = stream->streamCacheResource();
-        const int   block    = stream->seqSizePerBlock();
-        if (block <= 0 || block % 64 || !resource.prefixGraphResourceReady() || stream->queryPdSep()
-            || stream->isMiddleChunk() || stream->currentBatchSize() != 1 || row >= batch)
-            return absl::OkStatus();
-        int32_t*      out    = snapshot.data_ptr<int32_t>() + row * (width + 3);
-        const int     q      = input.input_lengths.data_ptr<int32_t>()[row];
-        const int     p      = input.prefix_lengths.data_ptr<int32_t>()[row];
-        const int64_t shared = static_cast<int64_t>(resource.batchPrivateMatchCount()) * block;
-        if (p < 0 || p % block || p != stream->initialReuseLength() || p != stream->deviceReuseLength() || q <= 0
-            || !stream->hasCacheKeys())
-            return absl::OkStatus();
-        if (shared < 0 || shared > p)
-            return absl::FailedPreconditionError("Invalid private prefix length");
-        out[0] = q;
-        out[1] = p;
-        out[2] = static_cast<int32_t>(shared);
-        std::copy_n(table.data_ptr<int32_t>() + row * width, width, out + 3);
-        const auto& keys = stream->cacheKeys(0);
-        if (!validation.add(out + 3,
-                            width,
-                            keys.data(),
-                            static_cast<int>(keys.size()),
-                            block,
-                            q,
-                            p,
-                            out[2],
-                            stream->batchEpoch())) {
-            return absl::FailedPreconditionError("Inconsistent prefix page mapping");
-        }
-        ++row;
-    }
-    if (row != batch)
-        return absl::OkStatus();
-    if (!validation.valid())
-        return absl::FailedPreconditionError("Prefix page writer missing or inconsistent");
-    input.prefill_prefix_snapshot = std::move(snapshot);
-    return absl::OkStatus();
-}
-#endif
-
 absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&     model_input,
                                                              const StreamGroups& stream_groups,
                                                              TensorHolder&       host_holder) const {
@@ -1013,18 +953,9 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
     // Prefill CP planning and cache publication both need these host lengths;
     // uploading them here would force a D2H read inside the model forward.
     model_input.prefix_lengths = prefix_lengths_host;
-#if defined(USE_PPU) && USE_PPU
-    if (context_batch_size > 0 && ctx.total_decode_batch_size == 0 && !model_input.is_fake_stream
-        && std::getenv("PPU_FA3_FULL_PREFILL_PREFIX_MODE") != nullptr
-        && std::any_of(
-            ctx.prefix_lengths_host, ctx.prefix_lengths_host + context_batch_size, [](int n) { return n > 0; })) {
-        const std::string mode(std::getenv("PPU_FA3_FULL_PREFILL_PREFIX_MODE"));
-        if ((mode == "history" || mode == "combined") && config_.kernel_seq_size_per_block == 64
-            && config_.kv_cache_group_types.size() == 1 && config_.kv_cache_group_types[0] == CacheGroupType::FULL) {
-            auto status = collectPrefixGraphSnapshot(model_input, stream_groups);
-            if (!status.ok())
-                return status;
-        }
+#if USING_CUDA && defined(USE_PPU) && USE_PPU
+    if (ppu_fa3_prefix_snapshots_) {
+        RETURN_IF_STATUS_ERROR(collectPpuFa3PrefixSnapshot(model_input, stream_groups, config_));
     }
 #endif
     if (model_input.custom_output_indexes.defined()) {

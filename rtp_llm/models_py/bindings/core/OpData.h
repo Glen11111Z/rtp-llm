@@ -152,9 +152,11 @@ struct GptModelInputs {
     // Logging-only full prefill sequences, including cached prefixes; aligned with request_id.
     std::optional<std::vector<torch::Tensor>> all_input_token_ids;
     std::optional<std::vector<bool>>          request_is_multimodal;
+#if defined(USE_PPU) && USE_PPU
     // Optional host-only snapshot [Q, prefix, private tokens, kernel page IDs...].
     // Owned by this batch. Never published as model input or sent across ranks.
     torch::Tensor prefill_prefix_snapshot{};
+#endif
 
 public:
     // Metadata stays with the round; only target verification consumes it.

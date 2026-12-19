@@ -27,6 +27,11 @@ public:
                                kmonitor::MetricsReporterPtr       capture_metrics_reporter = nullptr,
                                bool                               allow_device_input       = true);
     virtual ~NormalBatchStreamProcessor() = default;
+#if USING_CUDA && defined(USE_PPU) && USE_PPU
+    void enablePpuFa3PrefixSnapshots() {
+        model_input_gatherer_->enablePpuFa3PrefixSnapshots();
+    }
+#endif
 
     StreamGroups::NormalDeviceStates prepareDeviceStateInputs(const std::list<GenerateStreamPtr>& streams) const {
         return model_input_gatherer_->prepareDeviceStateInputs(streams);
