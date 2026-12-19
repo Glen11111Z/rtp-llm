@@ -105,32 +105,24 @@ class Qwen3Model(GptModelBase):
             py_hw_kernel_config=py_hw_kernel_config,
         )
 
-        self._prefill_chain = None
         fusion_mode = None
         select_layer_class = None
         if is_ppu():
             from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_fusion_config import (
                 enable_ppu_int8_host_opt,
-                get_int8_quant_fusion_mode,
-                is_w8a8_config,
+                resolve_qwen3_fusion_mode,
             )
 
-            requested_mode = get_int8_quant_fusion_mode()
-            fusion_mode = (
-                requested_mode
-                if requested_mode != "off" and is_w8a8_config(quant_config)
-                else "off"
-            )
+            fusion_mode = resolve_qwen3_fusion_mode(quant_config)
             if fusion_mode != "off":
                 enable_ppu_int8_host_opt(fusion_mode)
                 from rtp_llm.models_py.model_desc.qwen3_ppu_int8_fusion import (
                     select_ppu_qwen3_layer_class,
+                    try_prefill_chain,
                 )
 
                 select_layer_class = select_ppu_qwen3_layer_class
                 if fusion_mode == "all":
-                    from rtp_llm.models_py.model_desc.qwen3_ppu_int8_fusion import try_prefill_chain
-
                     self._prefill_chain = try_prefill_chain
 
         layer_ids = self.layer_ids()
@@ -179,7 +171,7 @@ class Qwen3Model(GptModelBase):
                 if hasattr(layer, "fusion_summary")
             ]
             logger.info(
-                "PPU Qwen3 W8A8 kernel fusion mode=%s layers=%d fused_layers=%d "
+                "PPU INT8 quant fusion mode=%s layers=%d fused_layers=%d "
                 "attention_norm=%d mlp_norm=%d silu=%d attention_tp=%d ffn_tp=%d",
                 fusion_mode,
                 len(self.layers),

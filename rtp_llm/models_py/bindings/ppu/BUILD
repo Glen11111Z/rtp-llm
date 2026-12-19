@@ -82,6 +82,7 @@ cc_library(
 cc_library(
     name = "ppu_bindings_register",
     srcs = [
+        "Qwen3QkNormRopeOp.hpp",
         "RegisterPpuOps.cc",
     ],
     copts = copts(),

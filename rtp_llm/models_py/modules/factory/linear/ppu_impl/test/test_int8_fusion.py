@@ -59,6 +59,17 @@ class FusionConfigTest(unittest.TestCase):
         for other in ("PPU-ZW610", "PPU-ZW610EX", "Other"):
             self.assertFalse(self.config.use_zw610e_plans(other))
 
+    def test_only_w8a8_enters_qwen3_fusion(self):
+        from types import SimpleNamespace
+
+        w8a8 = SimpleNamespace(get_method=lambda: "W8A8_INT8_PER_CHANNEL_COMPRESSED")
+        fp8 = SimpleNamespace(get_method=lambda: "FP8")
+        for mode in ("off", "norm", "silu", "all"):
+            with patch.dict(os.environ, PPU_QWEN3_W8A8_KERNEL_FUSION=mode):
+                self.assertEqual(self.config.resolve_qwen3_fusion_mode(w8a8), mode)
+                self.assertEqual(self.config.resolve_qwen3_fusion_mode(fp8), "off")
+                self.assertEqual(self.config.resolve_qwen3_fusion_mode(None), "off")
+
     def test_host_opt_off_has_no_side_effect(self):
         self.assertFalse(self.config.enable_ppu_int8_host_opt("off"))
 

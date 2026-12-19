@@ -28,6 +28,11 @@ def is_w8a8_config(quant_config) -> bool:
         return False
 
 
+def resolve_qwen3_fusion_mode(quant_config) -> str:
+    mode = get_int8_quant_fusion_mode()
+    return mode if mode != "off" and is_w8a8_config(quant_config) else "off"
+
+
 def use_zw610e_plans(device_name: str) -> bool:
     return device_name.strip().upper() in ("PPU-ZW610E", "ZW610E")
 

@@ -63,6 +63,61 @@ class Qwen3QkRopeTest(unittest.TestCase):
             self.assertTrue(torch.equal(raw, ref))
             self.assertTrue(torch.equal(pages, expected))
 
+    def test_prefill_adapter_writes_once(self):
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock
+        from rtp_llm.models_py.model_desc.qwen3_ppu_int8_attention import (
+            try_qwen3_prefill_qk_rope,
+        )
+        from rtp_llm.models_py.modules.factory.attention.cuda_impl import py_flashinfer_mha as fi
+
+        def ids(*values):
+            return torch.tensor(values, device="cuda", dtype=torch.int32)
+
+        params = NS(positions_d=ids(0), batch_indice_d=ids(0),
+                    decode_page_indptr_d=ids(0, 1), page_indice_d=ids(0))
+        norm = NS(head_num=16, kv_head_num=8, size_per_head=128,
+                  q_weight=self.qw, k_weight=self.kw, eps=1e-6)
+        rope = object.__new__(fi.MhaRotaryEmbeddingOp)
+        rope.num_heads, rope.num_kv_heads, rope.head_size = 16, 8, 128
+        rope.params, rope.cos_sin_cache, rope.is_neox_style = params, self.cache, False
+        raw = torch.randn(1, 4096, device="cuda", dtype=torch.bfloat16)
+        ref = raw.clone()
+        self.assertTrue(self.op(ref, self.qw, self.kw, self.cache, params.positions_d, norm.eps))
+        for cls, count in ((fi.PyFlashinferPrefillImpl, 4), (fi.PyFlashinferPagedPrefillImpl, 2)):
+            attn = object.__new__(cls)
+            attn.rope_impl, attn.rope_params, attn.need_rope_kv_cache = rope, params, True
+            attn.attn_inputs = NS(is_prefill=True, is_cuda_graph=False)
+            attn.attn_configs = NS(kv_cache_dtype=None, dtype=torch.bfloat16)
+            pages = torch.zeros(1, 2, 8, 16, 128, device="cuda", dtype=torch.bfloat16)
+            cache = NS(kv_cache_base=pages)
+            for custom in (False, True):
+                events = []
+                writer = object.__new__(fi.KVCacheWriteOp)
+                writer.params = params
+                if custom:
+                    writer.forward = lambda k, v, c: events.append("write")
+                attn.kv_cache_write_op = writer
+                attn.write_cache_store_impl = lambda c: events.append("store")
+                attn.fmha_impl = Mock()
+                attn.fmha_impl.forward.side_effect = lambda *args: events.append("attention") or args[0]
+                x = raw.clone()
+                pages.zero_()
+                q = try_qwen3_prefill_qk_rope(attn, x, norm, cache)
+                self.assertTrue(torch.equal(q, ref.view(1, 32, 128)[:, :16]))
+                self.assertEqual(events, (["write"] if custom else []) + ["store", "attention"])
+                self.assertEqual(len(attn.fmha_impl.forward.call_args.args), count)
+                if custom:
+                    self.assertEqual(torch.count_nonzero(pages).item(), 0)
+                else:
+                    self.assertTrue(torch.equal(pages[0, :, :, 0], ref[:, 2048:].view(2, 8, 128)))
+            attn.attn_inputs.is_cuda_graph = True
+            x = raw.clone()
+            self.assertIsNone(try_qwen3_prefill_qk_rope(attn, x, norm, cache))
+            self.assertTrue(torch.equal(x, raw))
+        hybrid = object.__new__(fi.PyFlashinferHybridPrefillImpl)
+        self.assertIsNone(try_qwen3_prefill_qk_rope(hybrid, raw, norm, cache))
+
     def test_zw610e_plan_integer_parity(self):
         from librtp_compute_ops.rtp_llm_ops import AcblasLtInt8Gemm
 

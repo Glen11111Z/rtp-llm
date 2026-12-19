@@ -17,6 +17,10 @@ from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_rmsnorm_int8_quant import (
     dense_fusion_supported_width,
 )
 from rtp_llm.models_py.model_desc.qwen3 import Qwen3DecoderLayer
+from rtp_llm.models_py.model_desc.qwen3_ppu_int8_attention import (
+    supports_prefill,
+    try_qwen3_prefill_qk_rope,
+)
 from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_fusion_config import (
     is_w8a8_config,
 )
@@ -38,9 +42,9 @@ def _attention_from_qkv_attn_only(attn, qkv, input_shape, fmha_impl, kv_cache, *
         and attn.tp_size == 1
         and _module_is_standard(norm, _causal_attention.FusedQKRMSNorm, _QK_FORWARD)
         and not _global_hooks_present()
-        and hasattr(fmha_impl, "try_qwen3_prefill_qk_rope")
+        and qkv.is_cuda
     ):
-        out = fmha_impl.try_qwen3_prefill_qk_rope(qkv, norm, kv_cache)
+        out = try_qwen3_prefill_qk_rope(fmha_impl, qkv, norm, kv_cache)
         if out is not None:
             return out.reshape(*input_shape, -1).contiguous()
     if norm is not None:
@@ -716,12 +720,7 @@ def try_prefill_chain(layers, hidden, fmha, cache):
             or not hidden.is_cuda or not hidden.is_contiguous()
             or _global_hooks_present()):
         return None
-    from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha import (
-        PyFlashinferPrefillImpl, PyFlashinferPagedPrefillImpl,
-    )
-
-    if (type(fmha) not in (PyFlashinferPrefillImpl, PyFlashinferPagedPrefillImpl)
-            or fmha.attn_inputs.is_cuda_graph or "forward" in fmha.__dict__):
+    if not supports_prefill(fmha):
         return None
     cap = getattr(getattr(layers[0].self_attn, "qkv_proj", None), "max_int32_rows", 0)
     if not 0 < cap <= 4096 or not all(_chain_ready(layer, cap) for layer in layers):
