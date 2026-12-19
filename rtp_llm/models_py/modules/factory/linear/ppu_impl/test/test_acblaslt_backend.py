@@ -54,7 +54,7 @@ class AcblasLtBackendTest(unittest.TestCase):
             self.assertTrue(torch.equal(before, after))
         x, gamma, q, scale = (v.cuda() for v in probe)
         self.assertGreater(q.unique().numel(), 200)
-        with patch.object(self.classes[1], "consistent_prefill", True):
+        with patch.dict(os.environ, PPU_QWEN3_W8A8_KERNEL_FUSION="all"):
             _, op = self.make_pair(1024, 4096)
             self.assertTrue(op._rmsnorm_op)
             ref = op.forward_quantized(q, scale, output_dtype=x.dtype)
@@ -131,29 +131,21 @@ class AcblasLtBackendTest(unittest.TestCase):
                 self.assertLess(diff.max().item(), 0.05)
                 self.assertLess(diff.mean().item(), 0.005)
 
-    def test_single_gemm_does_not_change_quantization_dispatch(self):
-        from rtp_llm.models_py.modules.factory.linear.ppu_impl import (
-            int8_acblaslt_backend as backend,
-        )
-
-        if backend._MAX_ROWS != 2048:
-            self.skipTest("requires the default decoder limit")
+    def test_quantized_projection_respects_row_limit(self):
         torch.manual_seed(49641)
         for k in (2048, 3072):
             _, linear = self.make_pair(k, 1024)
-            if linear._fast_linear is None or not linear._alloc_op:
-                self.skipTest("requires prebuilt run_fast_alloc")
             self.assertEqual(linear.max_int32_rows, 2048)
-            for m in (2049, 2080, 4096, 4097):
+            for m in (2048, 2049, 2080, 4096, 4097):
                 x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
                 q, s = self.quantize(x)
-                with patch.object(backend, "_SINGLE_GEMM_1024", False):
-                    ref = linear.forward_quantized(q, s, output_dtype=x.dtype).clone()
-                with patch.object(backend, "_SINGLE_GEMM_1024", True), patch.object(
-                    linear, "_forward_chunked", wraps=linear._forward_chunked
-                ) as chunks:
+                ref = torch.cat([
+                    linear.forward_quantized(a, b, output_dtype=x.dtype).clone()
+                    for a, b in zip(q.split(2048), s.split(2048))
+                ])
+                with patch.object(linear, "_forward_chunked", wraps=linear._forward_chunked) as chunks:
                     got = linear.forward_quantized(q, s, output_dtype=x.dtype)
-                    self.assertEqual(chunks.call_count, int(m > 4096))
+                    self.assertEqual(chunks.call_count, int(m > 2048))
                     torch.testing.assert_close(got, ref, rtol=0, atol=0)
                     out = torch.empty_like(ref)
                     got = linear.forward_quantized(q, s, output_dtype=x.dtype, out=out)

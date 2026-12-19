@@ -1,6 +1,7 @@
 """Standalone PPU test: run with python3 from a source checkout with nvcc."""
 import ctypes
 import json
+import os
 from pathlib import Path
 import statistics
 import subprocess
@@ -14,7 +15,7 @@ extern "C" void run(int cached, int rows, const int32_t* a, const float* s,
                     const float* w, int8_t* q, float* scale, cudaStream_t stream) {
   using namespace rtp_llm;
   if (cached) {
-    silu_mul_quant_cached_3072_kernel<<<rows, 256, 0, stream>>>(a, s, w, q, scale);
+    invokeAcblasltInt8SiluMulQuantFromAcc(a, s, w, nullptr, q, scale, rows, 6144, false, false, stream);
   } else {
     silu_mul_quant_from_acc_kernel<<<rows, 256, 0, stream>>>(
         a, s, w, nullptr, q, scale, 3072, false, false);
@@ -56,6 +57,7 @@ def compare(run, m):
 
 
 def main():
+    os.environ["PPU_QWEN3_W8A8_KERNEL_FUSION"] = "all"
     root = next(p for p in Path(__file__).resolve().parents
                 if (p / "rtp_llm/models_py/bindings/ppu/kernels/acblaslt_int8_fused.cu").exists())
     torch.manual_seed(49641)

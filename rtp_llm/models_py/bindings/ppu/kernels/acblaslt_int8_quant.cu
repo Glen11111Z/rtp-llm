@@ -96,8 +96,8 @@ void invokeAcblasltInt8Quant(const void*  x_bf16,
     return;
   }
   static const bool enabled = [] {
-    const char* v = std::getenv("PPU_INT8_O_QUANT");
-    return v && std::strcmp(v, "1") == 0;
+    const char* v = std::getenv("PPU_QWEN3_W8A8_KERNEL_FUSION");
+    return v && std::strcmp(v, "all") == 0;
   }();
   if (enabled && n_cols == 2048) {
     auto* x = static_cast<const __nv_bfloat16*>(x_bf16);

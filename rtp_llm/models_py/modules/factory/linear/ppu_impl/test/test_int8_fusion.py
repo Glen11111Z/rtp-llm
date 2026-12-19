@@ -24,17 +24,40 @@ class FusionConfigTest(unittest.TestCase):
     def test_valid_modes(self):
         for mode in ("off", "silu", "norm", "all"):
             with self.subTest(mode=mode), patch.dict(
-                os.environ, PPU_INT8_QUANT_FUSION=mode
+                os.environ, PPU_QWEN3_W8A8_KERNEL_FUSION=mode
             ):
                 self.assertEqual(self.config.get_int8_quant_fusion_mode(), mode)
 
     def test_invalid_modes_raise(self):
         for mode in ("", "ON", "silu,norm"):
             with self.subTest(mode=mode), patch.dict(
-                os.environ, PPU_INT8_QUANT_FUSION=mode
+                os.environ, PPU_QWEN3_W8A8_KERNEL_FUSION=mode
             ):
-                with self.assertRaisesRegex(ValueError, "PPU_INT8_QUANT_FUSION"):
+                with self.assertRaisesRegex(ValueError, "PPU_QWEN3_W8A8_KERNEL_FUSION"):
                     self.config.get_int8_quant_fusion_mode()
+
+    def test_backend_defaults_and_explicit_overrides(self):
+        for mode in ("off", "silu", "norm", "all"):
+            with self.subTest(mode=mode), patch.dict(
+                os.environ, {"PPU_QWEN3_W8A8_KERNEL_FUSION": mode}, clear=True
+            ):
+                expected = "acblaslt" if mode == "all" else "deepgemm"
+                self.assertEqual(self.config.get_int8_gemm_backend(), expected)
+                for override in ("deepgemm", "acblaslt"):
+                    os.environ["PPU_INT8_GEMM_BACKEND"] = override
+                    self.assertEqual(self.config.get_int8_gemm_backend(), override)
+
+    def test_model_and_device_guards(self):
+        from types import SimpleNamespace
+
+        self.assertFalse(self.config.is_w8a8_config(None))
+        self.assertFalse(self.config.is_w8a8_config(SimpleNamespace(get_method=lambda: "FP8")))
+        self.assertTrue(self.config.is_w8a8_config(SimpleNamespace(
+            get_method=lambda: "W8A8_INT8_PER_CHANNEL_COMPRESSED"
+        )))
+        self.assertTrue(self.config.use_zw610e_plans("PPU-ZW610E"))
+        for other in ("PPU-ZW610", "PPU-ZW610EX", "Other"):
+            self.assertFalse(self.config.use_zw610e_plans(other))
 
     def test_host_opt_off_has_no_side_effect(self):
         self.assertFalse(self.config.enable_ppu_int8_host_opt("off"))
@@ -225,7 +248,7 @@ class DenseInt8LinearTest(unittest.TestCase):
         wide = self.make_linear(16384, 8)
         self.assertFalse(wide.supports_ppu_dense_fusion("rmsnorm", 16384))
         self.assertFalse(wide.supports_ppu_dense_fusion("silu", 32768))
-        with patch.dict(os.environ, PPU_INT8_QUANT_FUSION="invalid"):
+        with patch.dict(os.environ, PPU_QWEN3_W8A8_KERNEL_FUSION="invalid"):
             self.assertIsNotNone(self.make_linear())
             self.assertIsNotNone(self.make_linear(3072, 1024)(torch.ones(
                 1, 3072, dtype=torch.bfloat16, device="cuda"

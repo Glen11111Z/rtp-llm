@@ -45,6 +45,7 @@ class Qwen3PpuInt8FusionTest(unittest.TestCase):
         norm = NS(weight=None, variance_epsilon=1e-6)
         plan = _FusionPlan(True, True, True)
         layer = NS(
+            fusion_mode="all",
             self_attn=NS(qkv_proj=qkv, o_proj=o, tp_size=1, qk_fuse_norm=None, layer_idx=0),
             mlp=NS(parallelism_config=NS(get_ffn_tp_size=lambda: 1)),
             input_layernorm=norm, post_attention_layernorm=norm,

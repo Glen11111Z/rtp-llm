@@ -6,7 +6,6 @@ constructor, enters these kernels.  The generic ``DenseMLP`` and
 """
 
 import logging
-import os
 from dataclasses import dataclass
 from typing import Optional
 
@@ -18,6 +17,9 @@ from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_rmsnorm_int8_quant import (
     dense_fusion_supported_width,
 )
 from rtp_llm.models_py.model_desc.qwen3 import Qwen3DecoderLayer
+from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_fusion_config import (
+    is_w8a8_config,
+)
 from rtp_llm.models_py.modules.hybrid import causal_attention as _causal_attention
 from rtp_llm.models_py.modules.hybrid import dense_mlp as _dense_mlp
 from rtp_llm.ops.compute_ops import LayerKVCache
@@ -26,16 +28,13 @@ from rtp_llm.utils.model_weight import W
 logger = logging.getLogger(__name__)
 
 _FUSION_MODES = ("silu", "norm", "all")
-_W8A8_INT8_METHOD = "W8A8_INT8_PER_CHANNEL_COMPRESSED"
-_QK_ROPE = os.environ.get("PPU_INT8_QK_NORM_ROPE") == "1"
-_CHUNK_OUTPUT = os.environ.get("PPU_INT8_CHUNK_OUTPUT") == "1"
 _QK_FORWARD = id(_causal_attention.FusedQKRMSNorm.forward)
 
 
-def _attention_from_qkv_attn_only(attn, qkv, input_shape, fmha_impl, kv_cache):
+def _attention_from_qkv_attn_only(attn, qkv, input_shape, fmha_impl, kv_cache, *, fuse_qk):
     norm = attn.qk_fuse_norm
     if (
-        _QK_ROPE
+        fuse_qk
         and attn.tp_size == 1
         and _module_is_standard(norm, _causal_attention.FusedQKRMSNorm, _QK_FORWARD)
         and not _global_hooks_present()
@@ -51,10 +50,10 @@ def _attention_from_qkv_attn_only(attn, qkv, input_shape, fmha_impl, kv_cache):
 
 
 def _attention_from_qkv(
-    attn, qkv, input_shape, fmha_impl, kv_cache, gate: Optional[torch.Tensor] = None
+    attn, qkv, input_shape, fmha_impl, kv_cache, gate: Optional[torch.Tensor] = None, *, fuse_qk
 ):
     attn_output = _attention_from_qkv_attn_only(
-        attn, qkv, input_shape, fmha_impl, kv_cache
+        attn, qkv, input_shape, fmha_impl, kv_cache, fuse_qk=fuse_qk
     )
     if gate is not None:
         attn_output = attn_output * torch.sigmoid(gate)
@@ -448,12 +447,13 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
         ):
             try:
                 attn_out = _attention_from_qkv_attn_only(
-                    self.self_attn, qkv, hidden_states.shape[:-1], fmha_impl, kv_cache
+                    self.self_attn, qkv, hidden_states.shape[:-1], fmha_impl, kv_cache,
+                    fuse_qk=self.fusion_mode == "all",
                 )
             except Exception:  # noqa: BLE001 - keep the layer alive
                 # The opt-in op mutates Q/K. Never retry on a possibly
                 # normalized or rotated buffer, or after a KV append.
-                if _QK_ROPE:
+                if self.fusion_mode == "all":
                     raise
                 attn_out = None
             if attn_out is not None:
@@ -482,12 +482,13 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
                     try:
                         attn_out = self.self_attn.o_proj(attn_out)
                     except Exception:  # noqa: BLE001
-                        if _QK_ROPE:
+                        if self.fusion_mode == "all":
                             raise
                         attn_out = None
         if attn_out is None:
             attn_out = _attention_from_qkv(
-                self.self_attn, qkv, hidden_states.shape[:-1], fmha_impl, kv_cache
+                self.self_attn, qkv, hidden_states.shape[:-1], fmha_impl, kv_cache,
+                fuse_qk=self.fusion_mode == "all",
             )
 
         if (
@@ -666,7 +667,7 @@ class Qwen3PpuInt8DecoderLayer(Qwen3DecoderLayer):
             for x in parts
         ], dim=0)
         attn = _attention_from_qkv_attn_only(
-            self.self_attn, qkv, residual.shape[:-1], fmha_impl, kv_cache
+            self.self_attn, qkv, residual.shape[:-1], fmha_impl, kv_cache, fuse_qk=True
         )
         del qkv
         o = self.self_attn.o_proj
@@ -725,7 +726,7 @@ def try_prefill_chain(layers, hidden, fmha, cache):
     cap = getattr(getattr(layers[0].self_attn, "qkv_proj", None), "max_int32_rows", 0)
     if not 0 < cap <= 4096 or not all(_chain_ready(layer, cap) for layer in layers):
         return None
-    if _CHUNK_OUTPUT and hidden.shape[0] > cap and all(
+    if hidden.shape[0] > cap and all(
         hasattr(op, method) and hasattr(getattr(op, "_fast_linear", None), method)
         for layer in layers
         for op, method in ((layer.self_attn.qkv_proj, "qwen3_chunked_qkv"),
@@ -743,6 +744,7 @@ def _run_chunked_prefill_chain(layers, hidden, fmha, cache, cap):
         attn = _attention_from_qkv_attn_only(
             layer.self_attn, qkv, hidden.shape[:-1], fmha,
             cache.get_layer_cache(i) if cache is not None else None,
+            fuse_qk=True,
         )
         del qkv
         ma = layer._mlp_acc
@@ -773,6 +775,7 @@ def _run_prefill_chain(layers, hidden, fmha, cache, cap):
         attn = _attention_from_qkv_attn_only(
             layer.self_attn, qkv, hidden.shape[:-1], fmha,
             cache.get_layer_cache(i) if cache is not None else None,
+            fuse_qk=True,
         )
         del qkv
         o = layer.self_attn.o_proj
@@ -812,15 +815,7 @@ def _select_ppu_qwen3_layer_class(
     quant_config,
     mode: str,
 ) -> type:
-    if not is_ppu() or mode not in _FUSION_MODES or quant_config is None:
-        return Qwen3DecoderLayer
-    get_method = getattr(quant_config, "get_method", None)
-    if not callable(get_method):
-        return Qwen3DecoderLayer
-    try:
-        if get_method() != _W8A8_INT8_METHOD:
-            return Qwen3DecoderLayer
-    except Exception:
+    if not is_ppu() or mode not in _FUSION_MODES or not is_w8a8_config(quant_config):
         return Qwen3DecoderLayer
     hidden_width, down_width = _layer_widths(layer_weights)
     if hidden_width is None or down_width is None:

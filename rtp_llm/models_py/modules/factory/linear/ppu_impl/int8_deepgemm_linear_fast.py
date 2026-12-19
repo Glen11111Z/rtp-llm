@@ -7,7 +7,6 @@ acblasLt one at model load.
 """
 
 import logging
-import os
 
 import torch
 
@@ -16,6 +15,7 @@ from rtp_llm.models_py.modules.factory.linear import LinearFactory
 
 from .int8_custom_linear_base import PpuInt8CustomFastLinearBase
 from .int8_deepgemm_linear import PpuInt8DeepGemmLinear
+from .int8_fusion_config import get_int8_gemm_backend
 
 logger = logging.getLogger(__name__)
 
@@ -73,11 +73,11 @@ class PpuInt8DeepGemmLinearFast(PpuInt8CustomFastLinearBase):
 def install_fast_linear() -> bool:
     """Swap the registered baseline strategy for a branch-local backend.
 
-    ``PPU_INT8_GEMM_BACKEND=acblaslt`` selects the acblasLt backend; anything
-    else keeps DeepGEMM. Returns ``False`` (and leaves the baseline in place)
+    Full fusion defaults to acBLASLt. Explicit backend overrides take precedence.
+    Returns ``False`` (and leaves the baseline in place)
     when the factory shape is not what we expect.
     """
-    backend = os.environ.get("PPU_INT8_GEMM_BACKEND", "deepgemm").strip().lower()
+    backend = get_int8_gemm_backend()
     strategy = PpuInt8DeepGemmLinearFast
     if backend == "acblaslt":
         try:

@@ -1,4 +1,3 @@
-import os
 from typing import Any, Optional
 
 import torch
@@ -948,9 +947,6 @@ class PyFlashinferHybridPrefillAttnOp(object):
         return new_out
 
 
-_QWEN3_WRITE_KV = os.environ.get("PPU_INT8_QK_WRITE_KV") == "1"
-
-
 class PyFlashinferPrefillImplBase(FMHAImplBase):
     """Base class for FlashInfer prefill implementations (Ragged and Paged)."""
 
@@ -1075,7 +1071,7 @@ class PyFlashinferPrefillImplBase(FMHAImplBase):
             or (norm.head_num, norm.kv_head_num, norm.size_per_head) != (16, 8, 128)
         ):
             return None
-        if _QWEN3_WRITE_KV and kv_cache is not None:
+        if kv_cache is not None:
             op = getattr(rtp_llm_ops, "try_qwen3_qk_norm_rope_kv_", None)
             params = self.rope_params
             pages = kv_cache.kv_cache_base

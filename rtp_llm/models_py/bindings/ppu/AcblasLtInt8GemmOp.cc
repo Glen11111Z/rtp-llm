@@ -54,17 +54,8 @@ bool traceEnabled() {
 // purpose: torch storages must not be released on a C++ thread without the GIL
 // during process teardown. Views are made with from_blob so they own nothing
 // and merely borrow the cached storage.
-// Match the opt-in decoder limit in int8_acblaslt_backend.py. The allocation
-// and capacity check must use the same immutable limit for the process.
-int64_t scratchMaxRows() {
-  static const int64_t limit = [] {
-    const char* env = std::getenv("PPU_INT8_ACBLASLT_MAX_ROWS");
-    const std::string value = env ? env : "";
-    return value == "4096" ? 4096 : (value == "3072" ? 3072 : 2048);
-  }();
-  return limit;
-}
-
+// Keep in sync with _MAX_ROWS in int8_acblaslt_backend.py.
+constexpr int64_t kScratchMaxRows    = 2048;
 constexpr int64_t kScratchMaxK       = 4096;
 constexpr int64_t kScratchMaxN       = 6144;
 constexpr size_t  kScratchMaxThreads = 2;
@@ -115,8 +106,7 @@ bool acquire_scratch(int64_t                      pad,
                      torch::Tensor*               q,
                      torch::Tensor*               q_scale,
                      torch::Tensor*               acc) {
-  const int64_t max_rows = scratchMaxRows();
-  if (pad <= 0 || pad > max_rows || k > kScratchMaxK || n > kScratchMaxN) {
+  if (pad <= 0 || pad > kScratchMaxRows || k > kScratchMaxK || n > kScratchMaxN) {
     return false;
   }
   const int          device = options.device().has_index() ? options.device().index() : 0;
@@ -133,9 +123,9 @@ bool acquire_scratch(int64_t                      pad,
     }
     const auto dev_opt = options.device(options.device());
     buf                = new AcbScratchBuffers();
-    buf->q             = torch::empty({max_rows, kScratchMaxK}, dev_opt.dtype(torch::kChar));
-    buf->q_scale       = torch::empty({max_rows, 1}, dev_opt.dtype(torch::kFloat));
-    buf->acc           = torch::empty({max_rows, kScratchMaxN}, dev_opt.dtype(torch::kInt));
+    buf->q             = torch::empty({kScratchMaxRows, kScratchMaxK}, dev_opt.dtype(torch::kChar));
+    buf->q_scale       = torch::empty({kScratchMaxRows, 1}, dev_opt.dtype(torch::kFloat));
+    buf->acc           = torch::empty({kScratchMaxRows, kScratchMaxN}, dev_opt.dtype(torch::kInt));
     cache.emplace(key, buf);
   }
   // Views are built with metadata-only ops on the cached tensors. from_blob

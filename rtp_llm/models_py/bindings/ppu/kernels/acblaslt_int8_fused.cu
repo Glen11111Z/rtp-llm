@@ -243,38 +243,6 @@ __global__ void dequant_add_rmsnorm_quant_kernel(const int32_t* __restrict__ acc
 // Qwen3-0.6B: one row per block. Keep the BF16-rounded product until
 // absmax is available instead of loading and evaluating both branches twice.
 constexpr int kGateWidth = 3072;
-constexpr int kGateThreads = 256;
-__global__ void silu_mul_quant_cached_3072_kernel(const int32_t* __restrict__ acc,
-                                                  const float* __restrict__ act_scale,
-                                                  const float* __restrict__ w_scale,
-                                                  int8_t* __restrict__ q,
-                                                  float* __restrict__ scale) {
-  constexpr int kItems = kGateWidth / kGateThreads;
-  const int row = blockIdx.x;
-  const int64_t base = static_cast<int64_t>(row) * kGateWidth;
-  const int32_t* ar = acc + 2 * base;
-  const float gs = act_scale[row];
-  __shared__ float smem[kGateThreads];
-  float values[kItems];
-  float local_abs = 0.0f;
-#pragma unroll
-  for (int j = 0; j < kItems; ++j) {
-    const int i = threadIdx.x + j * kGateThreads;
-    const float gate = static_cast<float>(ar[i]) * gs * w_scale[i];
-    const float up = static_cast<float>(ar[kGateWidth + i]) * gs * w_scale[kGateWidth + i];
-    values[j] = silu_mul_from_acc(gate, up, false);
-    local_abs = fmaxf(local_abs, fabsf(values[j]));
-  }
-  const float absmax = fmaxf(block_reduce_max(local_abs, smem), 1e-10f);
-  if (threadIdx.x == 0) {
-    scale[row] = absmax / 127.0f;
-  }
-#pragma unroll
-  for (int j = 0; j < kItems; ++j) {
-    q[base + threadIdx.x + j * kGateThreads] = quantise_value(values[j], absmax);
-  }
-}
-
 // One shared-memory exchange per row. Only the max reduction is reordered;
 // keep the original BF16 rounding, division and per-token FP32 scale.
 template<int Threads, bool Vectorized = false>
@@ -558,37 +526,28 @@ void invokeAcblasltInt8SiluMulQuantFromAcc(const int32_t* acc,
   }
   // Read once per process. Other widths and rounding modes use the original path.
   static const bool cache_gate = [] {
-    const char* flag = std::getenv("PPU_INT8_CACHE_SWIGLU_3072");
-    return flag != nullptr && std::strcmp(flag, "1") == 0;
+    const char* flag = std::getenv("PPU_QWEN3_W8A8_KERNEL_FUSION");
+    return flag != nullptr && std::strcmp(flag, "all") == 0;
   }();
   if (cache_gate && gate_up_cols == 2 * kGateWidth && !has_bias && !bf16_round) {
-    static const bool warp_gate = [] {
-      const char* flag = std::getenv("PPU_INT8_SWIGLU_WARP");
-      return flag != nullptr && std::strcmp(flag, "1") == 0;
-    }();
-    if (warp_gate) {
-      // Four-wide loads require aligned activation and weight pointers, even
-      // when a caller passes a contiguous view with a nonzero storage offset.
-      const auto addresses = reinterpret_cast<uintptr_t>(acc) |
-                             reinterpret_cast<uintptr_t>(w_scale) |
-                             reinterpret_cast<uintptr_t>(out_q);
-      if (rows <= 192) {
-        silu_mul_quant_warp_cached_3072_kernel<1024><<<rows, 1024, 0, stream>>>(
-            acc, act_scale, w_scale, out_q, out_scale);
-      } else if (rows <= 640) {
-        silu_mul_quant_warp_cached_3072_kernel<512><<<rows, 512, 0, stream>>>(
-            acc, act_scale, w_scale, out_q, out_scale);
-      } else if ((addresses & 15) == 0) {
-        silu_mul_quant_warp_cached_3072_kernel<256, true><<<rows, 256, 0, stream>>>(
-            acc, act_scale, w_scale, out_q, out_scale);
-      } else {
-        silu_mul_quant_warp_cached_3072_kernel<256><<<rows, 256, 0, stream>>>(
-            acc, act_scale, w_scale, out_q, out_scale);
-      }
-      return;
+    // Four-wide loads require aligned activation and weight pointers, even
+    // when a caller passes a contiguous view with a nonzero storage offset.
+    const auto addresses = reinterpret_cast<uintptr_t>(acc) |
+                           reinterpret_cast<uintptr_t>(w_scale) |
+                           reinterpret_cast<uintptr_t>(out_q);
+    if (rows <= 192) {
+      silu_mul_quant_warp_cached_3072_kernel<1024><<<rows, 1024, 0, stream>>>(
+          acc, act_scale, w_scale, out_q, out_scale);
+    } else if (rows <= 640) {
+      silu_mul_quant_warp_cached_3072_kernel<512><<<rows, 512, 0, stream>>>(
+          acc, act_scale, w_scale, out_q, out_scale);
+    } else if ((addresses & 15) == 0) {
+      silu_mul_quant_warp_cached_3072_kernel<256, true><<<rows, 256, 0, stream>>>(
+          acc, act_scale, w_scale, out_q, out_scale);
+    } else {
+      silu_mul_quant_warp_cached_3072_kernel<256><<<rows, 256, 0, stream>>>(
+          acc, act_scale, w_scale, out_q, out_scale);
     }
-    silu_mul_quant_cached_3072_kernel<<<rows, kGateThreads, 0, stream>>>(
-        acc, act_scale, w_scale, out_q, out_scale);
     return;
   }
   silu_mul_quant_from_acc_kernel<<<rows, 256, 0, stream>>>(

@@ -110,7 +110,10 @@ class Qwen3QkRopeTest(unittest.TestCase):
 
         # Compare a final partial segment, padded rows and a third segment
         # against the previous explicit cat path. Include the last-layer exit.
-        for m, cap in [(129, 128), (641, 320), (4097, 4096), (4128, 4096), (8193, 4096)]:
+        for m, cap in [
+            (129, 128), (641, 320), (2049, 2048), (2080, 2048), (4096, 2048),
+            (4097, 2048), (4128, 2048), (8193, 2048),
+        ]:
             a = torch.randn(m, 2048, device="cuda", dtype=torch.bfloat16)
             r = torch.randn(m, 1024, device="cuda", dtype=torch.bfloat16)
             projected = torch.cat([

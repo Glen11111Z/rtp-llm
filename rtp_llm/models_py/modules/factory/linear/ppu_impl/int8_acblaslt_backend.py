@@ -1,9 +1,6 @@
 """Branch-local acblasLt INT8 GEMM backend for PPU W8A8 linear.
 
-This is the B2a+B5 experiment: keep the existing quantisation entry points and
-replace only the DeepGEMM call with vendor acblasLt IMMA plus a dequantisation
-epilogue. Everything lives in this branch file; the migrated linear/quant files
-are untouched, and the DeepGEMM path remains the default backend.
+Full Qwen3 W8A8 fusion selects this backend unless explicitly overridden.
 """
 
 import atexit
@@ -32,6 +29,11 @@ from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_rmsnorm_int8_quant import (
 from .int8_custom_linear_base import (
     PpuInt8CustomFastLinearBase,
     _per_token_quant_int8_2d,
+)
+from .int8_fusion_config import (
+    get_int8_gemm_backend,
+    get_int8_quant_fusion_mode,
+    use_zw610e_plans,
 )
 
 logger = logging.getLogger(__name__)
@@ -140,20 +142,9 @@ _SDK_LDFLAGS = [
     "-Wl,-rpath,/usr/local/PPU_SDK/lib",
 ]
 _WORKSPACE_BYTES = 1 << 20
-# Keep in sync with scratchMaxRows() in AcblasLtInt8GemmOp.cc. Only allow
-# pre-sized buckets: a larger limit also grows the per-thread scratch budget.
-# Read at import, before any linear caches or decoder plans are constructed.
-_MAX_ROWS = {"3072": 3072, "4096": 4096}.get(
-    os.environ.get("PPU_INT8_ACBLASLT_MAX_ROWS", ""), 2048
-)
-# Keep the decoder and quantization dispatch unchanged. Only the prebuilt
-# BF16-output GEMM can allocate its own temporary accumulator beyond this cap.
-_SINGLE_GEMM_1024 = os.environ.get("PPU_INT8_SINGLE_GEMM_1024") == "1"
-# Use the library's top heuristic candidate. The 4th candidate was slightly
-# faster in microbenchmarks but selects different algos at some M and was not
-# stable on the pod driver.
+# Matches kScratchMaxRows in AcblasLtInt8GemmOp.cc.
+_MAX_ROWS = 2048
 _ALGO_PICK = 0
-_QWEN3_ZW610E = os.getenv("PPU_INT8_QWEN3_ZW610E_GEMM") == "1"
 # pybind's torch::Tensor caster rejects Python None, so "no bias" is an
 # undefined-in-effect (0-element) tensor; the op treats numel()==0 as absent.
 _NO_BIAS = torch.Tensor()
@@ -658,9 +649,6 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
     # int32-accumulator entry points need a resident acc row budget; above it
     # the decoder uses the quant/SiLU path, which chunks inside acb.
     max_int32_rows = _MAX_ROWS
-    # Opt in only for the Qwen3 TP=1 fused decoder. A row budget must not
-    # implicitly choose a different quantizer for the very same token.
-    consistent_prefill = os.environ.get("PPU_INT8_CONSISTENT_PREFILL") == "1"
     supports_mlp_tail = True
     supports_attn_block = True
 
@@ -704,6 +692,8 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # Keep the same quantizer across the row limit.
+        self.consistent_prefill = get_int8_quant_fusion_mode() == "all"
         self._acblas_states = {}
         _register_state_dict(self._acblas_states)
         # Replaced legacy states retire here instead of being dropped: the
@@ -731,7 +721,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         global _warm_failed_logged
         _diag(
             f"init linear n={self.n} k={self.k} {_diag_stream()} "
-            f"env_backend={os.environ.get('PPU_INT8_GEMM_BACKEND')}"
+            f"backend={get_int8_gemm_backend()} max_rows={_MAX_ROWS} consistent={self.consistent_prefill}"
         )
         _ensure_watchdog()
         try:
@@ -748,10 +738,16 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         try:
             prebuilt = _load_prebuilt()
             if prebuilt is not None and not self._acblas_disabled:
+                # Only reuse the measured plans on the validated device.
+                pick = _ALGO_PICK
+                if self.consistent_prefill and use_zw610e_plans(
+                    torch.cuda.get_device_name(self.weight.device)
+                ):
+                    pick = -2
                 self._fast_linear = prebuilt(
                     self.weight,
                     _shared_workspace(self.weight.device),
-                    -2 if _QWEN3_ZW610E and self.consistent_prefill else _ALGO_PICK,
+                    pick,
                 )
                 self._alloc_op = True
                 _diag(f"fast linear ready n={self.n} k={self.k}")
@@ -1224,17 +1220,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         if rows == 0:
             return input_q.new_empty(output_shape, dtype=output_dtype)
 
-        if rows > _MAX_ROWS and not (
-            _SINGLE_GEMM_1024
-            and rows <= 4096
-            and self.n == 1024
-            and self.k in (2048, 3072)
-            and self.bias is None
-            and output_dtype == torch.bfloat16
-            and out is None
-            and self._fast_linear is not None
-            and self._alloc_op
-        ):
+        if rows > _MAX_ROWS:
             return self._forward_chunked(input_q, input_scale, output_dtype, out)
 
         output = self._forward_one(input_q, input_scale, output_dtype, out)

@@ -1,4 +1,4 @@
-"""Experimental PPU dense INT8 quantization fusion modes."""
+"""Qwen3 PPU W8A8 fusion policy. Resolve it before building any projections."""
 
 import logging
 import os
@@ -7,15 +7,33 @@ logger = logging.getLogger(__name__)
 
 
 def get_int8_quant_fusion_mode() -> str:
-    mode = os.environ.get("PPU_INT8_QUANT_FUSION", "off")
+    mode = os.environ.get("PPU_QWEN3_W8A8_KERNEL_FUSION", "off")
     if mode not in ("off", "silu", "norm", "all"):
-        raise ValueError(f"PPU_INT8_QUANT_FUSION must be off, silu, norm, or all, got {mode!r}")
+        raise ValueError(f"PPU_QWEN3_W8A8_KERNEL_FUSION must be off, silu, norm, or all, got {mode!r}")
     return mode
 
 
+def get_int8_gemm_backend() -> str:
+    default = "acblaslt" if get_int8_quant_fusion_mode() == "all" else "deepgemm"
+    return os.environ.get("PPU_INT8_GEMM_BACKEND", default).strip().lower()
+
+
+def is_w8a8_config(quant_config) -> bool:
+    method = getattr(quant_config, "get_method", None)
+    if not callable(method):
+        return False
+    try:
+        return method() == "W8A8_INT8_PER_CHANNEL_COMPRESSED"
+    except Exception:
+        return False
+
+
+def use_zw610e_plans(device_name: str) -> bool:
+    return device_name.strip().upper() in ("PPU-ZW610E", "ZW610E")
+
+
 def enable_ppu_int8_host_opt(mode: str) -> bool:
-    # PPU_INT8_QUANT_FUSION is the single PPU INT8 switch: off must leave the
-    # original LinearFactory untouched, non-off applies the host optimizations.
+    # Off must leave the original LinearFactory untouched.
     if mode == "off":
         return False
     try:
