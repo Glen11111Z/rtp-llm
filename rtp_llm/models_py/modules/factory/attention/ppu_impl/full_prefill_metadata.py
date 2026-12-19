@@ -17,7 +17,7 @@ def _host_i32(tensor, ndim):
     )
 
 
-def _validate_metadata(config, inputs):
+def _validate_metadata(config, inputs, *, fa3_context_limit=0):
     if (
         config is None
         or inputs is None
@@ -59,7 +59,16 @@ def _validate_metadata(config, inputs):
             "invalid lengths or token capacity for PPU generation-prefill graph"
         )
     prefix = inputs.prefix_lengths
-    if not _host_i32(prefix, 1) or prefix.numel() != slots or prefix.any().item():
+    if not _host_i32(prefix, 1) or prefix.numel() != slots:
+        raise ValueError("invalid CPU prefix vector")
+    if fa3_context_limit:
+        prior = prefix.tolist()
+        if prior[-1] != 0 or any(
+            p < 0 or p % 64 or (p and not q) or p + q > fa3_context_limit
+            for p, q in zip(prior[:-1], lengths[:-1])
+        ):
+            raise ValueError("invalid FA3 prefix layout")
+    elif prefix.any().item():
         raise ValueError("prefix_lengths must contain one CPU int32 zero per slot")
     # The generation runner also allocates an unused S-element decode vector
     # for its padded dtype probe, bucket capture and replay. No prefix or KV
@@ -78,7 +87,8 @@ def _validate_metadata(config, inputs):
     if (
         not _host_i32(table, 2)
         or table.size(0) != slots
-        or table.size(1) * config.kernel_tokens_per_block < capacity
+        or table.size(1) * config.kernel_tokens_per_block
+        < max(capacity, fa3_context_limit)
         or table.min().item() < 0
     ):
         raise ValueError(
@@ -105,4 +115,30 @@ def _reserve_cache_params(
         False,
     )
     # The next fill reuses the planner's pinned staging allocation.
+    torch.cuda.current_stream().synchronize()
+
+
+def _reserve_fa3_prefix_cache_params(
+    params, inputs, slots, capacity, page_size, empty_sequence_lengths, limit
+):
+    # Synthesize the maximum number of reused and total page indices together.
+    # Only the metadata planner sees this layout. No model or cache write runs.
+    table = inputs.kv_cache_kernel_block_id
+    if (
+        limit <= 0
+        or (slots - 1) * limit + capacity > 2**31 - 1
+        or table.size(1) * page_size < max(capacity, limit)
+    ):
+        raise ValueError("FA3 prefix reservation exceeds the capture layout")
+    prefix = torch.full_like(inputs.input_lengths, limit)
+    prefix[-1] = 0
+    params.fill_params(
+        prefix,
+        empty_sequence_lengths,
+        inputs.input_lengths,
+        torch.zeros_like(table),
+        page_size,
+        False,
+    )
+    # The normal prepare immediately restores the zero-prefix scratch layout.
     torch.cuda.current_stream().synchronize()

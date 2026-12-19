@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -14,8 +15,11 @@ namespace rtp_llm {
 inline bool ppuFa3ProfilesEnabled(std::string_view spec,
                                   std::string_view full_prefill,
                                   std::string_view fa3_prefill,
-                                  int              sequence_parallel_size) {
-    return spec != "off" && full_prefill == "1" && fa3_prefill != "0" && sequence_parallel_size == 1;
+                                  int              sequence_parallel_size,
+                                  bool             reuse_enabled = false) {
+    // "off" disables short-query profiles only. Generic prefix graphs
+    // still require a router when the engine supports prefix reuse.
+    return (spec != "off" || reuse_enabled) && full_prefill == "1" && fa3_prefill != "0" && sequence_parallel_size == 1;
 }
 
 // The key is for PPU diagnostics only. Native CUDA graph keys stay unchanged.
@@ -143,6 +147,120 @@ inline size_t selectPpuFa3Profile(const std::vector<PpuFa3Profile>& profiles,
         }
     }
     return profiles.size();
+}
+
+// The validated PPU FA3 build can produce different BF16 results when the
+// mean Q length crosses either side of [32, 64], even for identical Q/K/V.
+// Require both layouts to stay inside this measured range. Count the dummy
+// sequence only for the captured layout. This is not a general FA3 ABI.
+inline int ppuFa3PrefixRequests(int tokens, int max_requests) {
+    return std::max(0, std::min(max_requests, tokens / 32 - 1));
+}
+
+inline bool ppuFa3PrefixCaptureFits(int tokens, int requests) {
+    const int64_t slots = static_cast<int64_t>(requests) + 1;
+    return requests > 0 && 32 * slots <= tokens && tokens <= 64 * slots;
+}
+
+inline bool ppuFa3PrefixLayoutMatches(int tokens, int requests, int total, int batch) {
+    return batch > 0 && batch <= requests && total <= tokens && int64_t{32} * batch <= total
+           && total <= int64_t{64} * batch && ppuFa3PrefixCaptureFits(tokens, requests);
+}
+
+// The generation grid is sorted and unique. Only capture reachable shapes:
+// a previous bucket already covering 64 * max_requests leaves no valid Q total.
+inline std::vector<int>
+automaticPpuFa3PrefixBuckets(const std::vector<int>& grid, int max_requests, bool reuse_enabled) {
+    if (!reuse_enabled || max_requests <= 0)
+        return {};
+    const int64_t max_q = int64_t{64} * max_requests;
+    std::vector<int> eligible;
+    for (int t : grid) {
+        const int r = ppuFa3PrefixRequests(t, max_requests);
+        if (ppuFa3PrefixCaptureFits(t, r))
+            eligible.push_back(t);
+        if (t >= max_q)
+            break;
+    }
+
+    // Bound extra graph memory. Keep the eight smallest shapes, then project
+    // the measured large-batch anchors onto this deployment's existing grid.
+    // Selection at replay still uses the original grid, never a promoted bucket.
+    constexpr size_t kSmall = 8;
+    constexpr int    kAnchors[] = {10, 12, 15, 16, 19, 24, 32};  // fractions of 32
+    if (eligible.size() <= kSmall + std::size(kAnchors))
+        return eligible;
+    std::vector<int> selected(eligible.begin(), eligible.begin() + kSmall);
+    const int64_t span = std::min<int64_t>(eligible.back(), max_q);
+    for (int anchor : kAnchors) {
+        const auto it = std::lower_bound(eligible.begin(), eligible.end(), (span * anchor + 31) / 32);
+        if (it != eligible.end() && *it > selected.back())
+            selected.push_back(*it);
+    }
+    return selected;
+}
+
+inline std::vector<PpuFa3Profile> ppuFa3PrefixProfiles(const std::vector<int>&           buckets,
+                                                       const std::vector<PpuFa3Profile>& profiles,
+                                                       int                               max_requests) {
+    std::vector<PpuFa3Profile> result;
+    for (int t : buckets) {
+        const int requests = ppuFa3PrefixRequests(t, max_requests);
+        if (!requests)
+            continue;
+        auto add = [&](int r, int q) {
+            if (ppuFa3PrefixCaptureFits(t, r))
+                result.push_back({t, r, q, -2 - static_cast<int>(profiles.size() + result.size())});
+        };
+        for (const auto& p : profiles)
+            if (p.tokens == t && p.requests <= requests && p.query_limit < t)
+                add(p.requests, p.query_limit);
+        add(requests, t);
+    }
+    return result;
+}
+
+inline int ppuFa3PrefixBucket(const std::vector<int>& grid,
+                              const std::vector<int>& allowed,
+                              const int32_t*          q,
+                              const int32_t*          p,
+                              int                     batch,
+                              int                     limit) {
+    int64_t total = 0, kv = 0;
+    for (int i = 0; i < batch; ++i) {
+        if (q[i] <= 0 || p[i] < 0 || q[i] > limit - p[i])
+            return 0;
+        total += q[i];
+        kv += p[i];
+    }
+    if (!kv)
+        return 0;
+    const auto it = std::lower_bound(grid.begin(), grid.end(), total);
+    return it != grid.end() && kv + *it <= INT32_MAX && std::binary_search(allowed.begin(), allowed.end(), *it) ? *it :
+                                                                                                                  0;
+}
+
+inline bool fillPpuFa3KvBoundaries(const int32_t* cu, const int32_t* prefix, int slots, int32_t* kv) {
+    int64_t sum = 0;
+    kv[0]       = 0;
+    for (int i = 0; i < slots; ++i) {
+        sum += prefix[i];
+        if (prefix[i] < 0 || cu[i + 1] < cu[i] || sum + cu[i + 1] > INT32_MAX)
+            return false;
+        kv[i + 1] = static_cast<int32_t>(sum + cu[i + 1]);
+    }
+    return true;
+}
+
+// Replaying a smaller batch must not inherit the previous batch's prefix
+// lengths. The final slot is always reserved for padding, never for a prefix.
+inline bool
+preparePpuFa3PrefixSlots(const int32_t* src, int batch, const int32_t* cu, int slots, int32_t* dst, int32_t* kv) {
+    if (batch <= 0 || batch >= slots)
+        return false;
+    std::copy_n(src, batch, dst);
+    std::fill(dst + batch, dst + slots, 0);
+    return fillPpuFa3KvBoundaries(cu, dst, slots, kv);
 }
 
 }  // namespace rtp_llm

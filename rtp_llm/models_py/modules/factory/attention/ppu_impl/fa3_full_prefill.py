@@ -3,6 +3,7 @@
 import itertools
 import logging
 import os
+from contextvars import ContextVar
 from typing import Optional
 
 import torch
@@ -23,16 +24,21 @@ from rtp_llm.models_py.modules.factory.attention.ppu_impl.fa3_mha import (
 )
 from rtp_llm.models_py.modules.factory.attention.ppu_impl.full_prefill_metadata import (
     _reserve_cache_params,
+    _reserve_fa3_prefix_cache_params,
     _validate_metadata,
 )
 from rtp_llm.ops import AttentionConfigs, ParallelismConfig
 from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs, rtp_llm_ops
 
+# Only the capture being constructed may bind a larger KV workspace.
+_prefix_capture_limit = ContextVar("ppu_fa3_prefix_capture_limit", default=0)
+
 
 class PpuFa3CaptureModel:
     """Delegate model calls and configure only newly created capture backends."""
 
-    def __init__(self, model, query_limit: Optional[int] = None):
+    def __init__(self, model, query_limit: Optional[int] = None, prefix_limit: int = 0):
+        self._prefix_limit = prefix_limit
         self._model = model
         self._query_limit = query_limit
         self.supported = None
@@ -41,8 +47,17 @@ class PpuFa3CaptureModel:
         return getattr(self._model, name)
 
     def prepare_fmha_impl(self, *args, **kwargs):
-        result = self._model.prepare_fmha_impl(*args, **kwargs)
+        token = _prefix_capture_limit.set(self._prefix_limit)
+        try:
+            result = self._model.prepare_fmha_impl(*args, **kwargs)
+        finally:
+            _prefix_capture_limit.reset(token)
         backends = tuple(result.values()) if isinstance(result, dict) else (result,)
+        if self._prefix_limit and (
+            len(backends) != 1
+            or getattr(backends[0], "prefix_limit", 0) != self._prefix_limit
+        ):
+            raise RuntimeError("PPU prefix capture requires a dedicated FA3 instance")
         # A single incompatible tag or bucket disqualifies the entire model.
         supported = bool(backends) and all(
             getattr(impl, "supports_ppu_fa3_profiles", False) is True
@@ -51,7 +66,9 @@ class PpuFa3CaptureModel:
         self.supported = supported and self.supported is not False
         if self._query_limit is not None:
             if not self.supported:
-                raise RuntimeError("PPU FA3 profile requires compatible attention backends")
+                raise RuntimeError(
+                    "PPU FA3 profile requires compatible attention backends"
+                )
             for impl in backends:
                 impl.configure_ppu_fa3_profile(self._query_limit)
         return result
@@ -118,6 +135,7 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
         self.slots, self.token_capacity, table = self._capture_metadata(
             attn_configs, attn_inputs
         )
+        self.prefix_limit = _prefix_capture_limit.get()
         self.config = attn_configs
         self.table_shape = tuple(table.shape)
         self.page_table_host = torch.empty_like(table, pin_memory=True)
@@ -129,10 +147,11 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
         # The process-wide RoPE cache keeps the size of its first model. The
         # capture scratch slot and a full real slot can both index up to T - 1.
         rope_cache = self.rope.cos_sin_cache
-        if rope_cache is not None and rope_cache.size(0) < self.token_capacity:
+        kv_limit = max(self.token_capacity, self.prefix_limit)
+        if rope_cache is not None and rope_cache.size(0) < kv_limit:
             raise ValueError(
                 f"RoPE cache has {rope_cache.size(0)} rows, "
-                f"but the PPU FA3 graph requires {self.token_capacity}"
+                f"but the PPU FA3 graph requires {kv_limit}"
             )
         self.rope.set_params(self.params)
         self.cache_writer = KVCacheWriteOp(
@@ -141,13 +160,19 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
             attn_configs.kernel_tokens_per_block,
         )
         self.cache_writer.set_params(self.params)
-        _reserve_cache_params(
+        reserve = (
+            _reserve_fa3_prefix_cache_params
+            if self.prefix_limit
+            else _reserve_cache_params
+        )
+        reserve(
             self.params,
             attn_inputs,
             self.slots,
             self.token_capacity,
             attn_configs.kernel_tokens_per_block,
             self.empty_sequence_lengths,
+            *([self.prefix_limit] if self.prefix_limit else ()),
         )
         # fill_params owns the pinned/device arrays; it writes [0, cumsum(lengths)]
         # on every fill, identical to the validated host cu_seqlens.
@@ -157,7 +182,7 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
         self._scheduler_initialized = False
         self.launch_options = dict(
             max_seqlen_q=self.token_capacity,
-            max_seqlen_k=self.token_capacity,
+            max_seqlen_k=kv_limit,
             causal=True,
             num_splits=1,
             pack_gqa=False,
@@ -202,7 +227,9 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
 
     def prepare_cuda_graph(self, inputs: PyAttentionInputs) -> None:
         # Replay callers can provide runtime metadata without the selection marker.
-        lengths, capacity, table = _validate_metadata(self.config, inputs)
+        lengths, capacity, table = _validate_metadata(
+            self.config, inputs, fa3_context_limit=getattr(self, "prefix_limit", 0)
+        )
         if (
             len(lengths) != self.slots
             or max(lengths) > self.launch_options["max_seqlen_q"]

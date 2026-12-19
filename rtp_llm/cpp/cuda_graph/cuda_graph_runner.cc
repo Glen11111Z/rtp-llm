@@ -1296,6 +1296,14 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
                     seq_lens_host.slice(0, fill_start, selected_graph_batch_size).fill_(0);
                 }
             }
+#if defined(USE_PPU) && USE_PPU
+        } else if (isGenerationPrefillCudaGraph() && ppu_prefix_replay_) {
+            ppu_prefix_replay_(inputs.attention_inputs,
+                               py_model_inputs_.attention_inputs,
+                               state,
+                               generation_prefill_cuda_graph_padding_offset_host_,
+                               optimizedCopyAsync);
+#endif
         } else {
             if (isGenerationPrefillCudaGraph()) {
                 auto& captured_attn  = py_model_inputs_.attention_inputs;
@@ -2035,6 +2043,11 @@ bool CudaGraphRunner::canRun(const PyModelInputs& inputs, CudaGraphState& state,
         const auto* prefix_lengths = inputs.attention_inputs.prefix_lengths.data_ptr<int32_t>();
         for (int i = 0; i < real_requests; ++i) {
             if (prefix_lengths[i] != 0) {
+#if defined(USE_PPU) && USE_PPU
+                // The PPU router has already validated all rows against this batch's snapshot.
+                if (ppu_prefix_replay_ && inputs.attention_inputs.prefill_prefix_snapshot.defined())
+                    break;
+#endif
                 return fallback("prefix_nonzero", GenerationPrefillCudaGraphStatus::PREFIX_CACHE_NOT_SUPPORTED);
             }
         }

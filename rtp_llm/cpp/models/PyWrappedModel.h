@@ -95,6 +95,11 @@ public:
                    MtpIndexerRole            mtp_indexer_role             = MtpIndexerRole::NORMAL,
                    bool                      packed_mtp_draft_update      = false);
     ~PyWrappedModel();
+#if USING_CUDA && defined(USE_PPU) && USE_PPU
+    bool hasPpuFa3PrefixGraphs() const {
+        return rtp_llm::hasPpuFa3PrefixGraphs(generation_prefill_graph_runner_.get());
+    }
+#endif
 
     bool usePooledEmbeddingForward(const py::object& handler) {
         // Graph replay produces full token rows. Its scorer must use the full-output contract.
@@ -810,7 +815,8 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                 generation_prefill_cuda_graph_params.generation_prefill_cuda_graph_pad_token_id = 0;
                 try {
 #if USING_CUDA && defined(USE_PPU) && USE_PPU
-                    if (auto router = tryCreatePpuFa3PrefillRouter(generation_prefill_cuda_graph_params, py_instance)) {
+                    if (auto router = tryCreatePpuFa3PrefillRouter(
+                            generation_prefill_cuda_graph_params, py_instance, params.ppu_prefix_reuse_enabled)) {
                         generation_prefill_graph_runner_ = std::move(router);
                     } else
 #endif

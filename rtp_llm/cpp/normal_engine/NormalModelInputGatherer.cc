@@ -14,6 +14,9 @@
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/multimodal_processor/MultimodalInputUtils.h"
 #include "rtp_llm/cpp/normal_engine/NormalModelInputGatherer.h"
+#if defined(USE_PPU) && USE_PPU
+#include "rtp_llm/cpp/normal_engine/PpuFa3PrefixSnapshot.h"
+#endif
 #include "rtp_llm/cpp/normal_engine/AsyncEnv.h"
 #include "rtp_llm/cpp/normal_engine/EngramTokenHistory.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
@@ -950,6 +953,11 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
     // Prefill CP planning and cache publication both need these host lengths;
     // uploading them here would force a D2H read inside the model forward.
     model_input.prefix_lengths = prefix_lengths_host;
+#if USING_CUDA && defined(USE_PPU) && USE_PPU
+    if (ppu_fa3_prefix_snapshots_) {
+        RETURN_IF_STATUS_ERROR(collectPpuFa3PrefixSnapshot(model_input, stream_groups, config_));
+    }
+#endif
     if (model_input.custom_output_indexes.defined()) {
         model_input.custom_output_indexes = model_input.custom_output_indexes.narrow(0, 0, custom_output_count);
     }

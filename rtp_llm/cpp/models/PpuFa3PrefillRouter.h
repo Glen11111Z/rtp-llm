@@ -6,6 +6,8 @@
 
 namespace rtp_llm {
 // Returns null when disabled. Only generation prefill may opt into this path.
-std::unique_ptr<GraphBase> tryCreatePpuFa3PrefillRouter(const GraphParams& params, const py::object& model);
+std::unique_ptr<GraphBase>
+tryCreatePpuFa3PrefillRouter(const GraphParams& params, const py::object& model, bool reuse_enabled);
+bool hasPpuFa3PrefixGraphs(const GraphBase* runner);
 }  // namespace rtp_llm
 #endif

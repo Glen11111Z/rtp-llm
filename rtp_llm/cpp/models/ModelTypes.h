@@ -99,6 +99,9 @@ struct GptModelInitParams {
     QuantAlgo               quant_algo;
     // PP target layer offset for external cache keys.
     uint32_t layer_offset = 0;
+#if USING_CUDA && defined(USE_PPU) && USE_PPU
+    bool ppu_prefix_reuse_enabled = false;
+#endif
 };
 
 enum GptModelInputIndex : size_t {

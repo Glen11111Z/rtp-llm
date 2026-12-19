@@ -69,6 +69,36 @@ def make_inputs(lengths, table, *, graph=True, device_mirrors=False):
 
 
 class PpuFa3CaptureModelTest(unittest.TestCase):
+    def test_prefix_is_instance_scoped(self):
+        limit = fa3_full_prefill._prefix_capture_limit
+
+        def build():
+            self.assertEqual(limit.get(), 2048)
+            return SimpleNamespace(supports_ppu_fa3_profiles=True, prefix_limit=2048)
+
+        adapter = fa3_full_prefill.PpuFa3CaptureModel(
+            SimpleNamespace(prepare_fmha_impl=build), prefix_limit=2048
+        )
+        self.assertEqual(adapter.prepare_fmha_impl().prefix_limit, 2048)
+        self.assertEqual(limit.get(), 0)
+        adapter._model.prepare_fmha_impl = Mock(side_effect=ValueError("failed"))
+        with self.assertRaises(ValueError):
+            adapter.prepare_fmha_impl()
+        self.assertEqual(limit.get(), 0)
+
+    def test_prefix_metadata_requires_explicit_limit(self):
+        config = make_config()
+        inputs = make_inputs([96, 32, 0], torch.zeros((3, 32), dtype=torch.int32))
+        inputs.prefix_lengths = torch.tensor([64, 128, 0], dtype=torch.int32)
+        check = fa3_full_prefill._validate_metadata
+        with self.assertRaises(ValueError):
+            check(config, inputs)
+        self.assertEqual(check(config, inputs, fa3_context_limit=160)[1], 128)
+        for invalid in ([64, 192, 0], [64, 128, 64], [-64, 128, 0], [1, 128, 0]):
+            inputs.prefix_lengths = torch.tensor(invalid, dtype=torch.int32)
+            with self.assertRaises(ValueError):
+                check(config, inputs, fa3_context_limit=160)
+
     def test_original_capture_only_observes(self):
         model = Mock()
         backend = Mock(supports_ppu_fa3_profiles=True)
@@ -328,7 +358,9 @@ class Fa3GraphPlannerPolicyTest(unittest.TestCase):
             self.prepare(None)
             self.assertEqual(impl.fa3_lengths.tolist(), lengths)
             self.assertTrue(torch.equal(impl.cu_seqlens, self.inputs.cu_seqlens))
-            self.assertEqual(ptr, (impl.fa3_lengths.data_ptr(), impl.cu_seqlens.data_ptr()))
+            self.assertEqual(
+                ptr, (impl.fa3_lengths.data_ptr(), impl.cu_seqlens.data_ptr())
+            )
         for lengths in ([65, 63, 0, 0, 0], [63, 0, 0, 0, 65]):
             self.inputs = make_inputs(lengths, self.inputs.kv_cache_kernel_block_id)
             with self.assertRaises(ValueError):
@@ -705,6 +737,116 @@ class PpuFa3GraphReplayTest(MultiSlotReplayChecks, unittest.TestCase):
             5, 256, [(63,), (63, 64, 65), (64,) * 4, (256,), (65,), (63,)]
         )
         self.replay_layouts(9, 2048, [(65,), (63, 64, 65), (256,) * 8, (2048,), (65,)])
+
+    @torch.inference_mode()
+    def test_prefix_pages_and_same_batch_producer(self):
+        # Three real slots and a sentinel, compact prefix profile at T=128.
+        self._check_prefix_layouts(
+            128,
+            128,
+            [
+                (0, 64, [32, 32]),
+                (64, 64, [32, 32]),
+                (128, 0, [1, 63, 64]),
+                (1984, 0, [64]),
+                (960, 0, [65]),
+                (0, 64, [1, 63]),
+            ],
+        )
+        self._check_prefix_layouts(
+            128,
+            64,
+            [
+                (960, 0, [64, 64]),
+                (64, 0, [1, 63, 64]),
+                (1984, 0, [64]),
+                (128, 0, [32, 32, 32]),
+            ],
+        )
+
+    def _check_prefix_layouts(self, t, limit, cases):
+        slots = 4
+        cfg = make_config()
+        table = torch.zeros(slots, 32, dtype=torch.int32)
+        blank = make_inputs([0] * (slots - 1) + [t], table)
+        adapter = fa3_full_prefill.PpuFa3CaptureModel(
+            SimpleNamespace(prepare_fmha_impl=PpuFA3PagedFullPrefillGraphImpl),
+            limit,
+            2048,
+        )
+        impl = adapter.prepare_fmha_impl(cfg, blank)
+        src = torch.randn(
+            t, (HEADS + 2 * KV_HEADS) * DIM, device="cuda", dtype=torch.bfloat16
+        )
+        work = torch.empty_like(src)
+        cache = LayerKVCache()
+        kv = cache.kv_cache_base = torch.zeros(
+            129, 2, KV_HEADS, PAGE, DIM, dtype=src.dtype, device="cuda"
+        )
+        for _ in range(2):
+            work.copy_(src)
+            impl.forward(work, cache)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            work.copy_(src)
+            out = impl.forward(work, cache)
+        ptr = self.pointers(impl)
+        for step, (g, d, tails) in enumerate(cases):
+            n = len(tails)
+            q = [x + (0 if i else d) for i, x in enumerate(tails)]
+            p = [g] + [g + d] * (n - 1)
+            count = sum(q)
+            table.zero_()
+            table[:n] = (
+                torch.randperm(128, dtype=torch.int32).add_(1).reshape(4, 32)[:n]
+            )
+            for i in range(1, n):
+                table[i, : (g + d) // 64] = table[0, : (g + d) // 64]
+            src.normal_()
+            history = torch.randn(g, src.size(1), dtype=src.dtype)
+            shared = src[:d].cpu()
+            full = [
+                torch.cat([history, shared, x]) for x in src[d:count].cpu().split(tails)
+            ]
+            lengths = [len(x) for x in full]
+            ref, k, v = MultiSlotReplayChecks.reference(torch.cat(full), lengths)
+            expected = torch.cat([x[y:] for x, y in zip(ref.split(lengths), p)])
+            kv.fill_(19)
+            view = kv.permute(0, 3, 1, 2, 4)
+            if g:
+                idx = torch.arange(g)
+                view[table[0, idx // 64].long().cuda(), (idx % 64).cuda()] = (
+                    torch.stack([k[:g], v[:g]], 1).to(kv)
+                )
+            # Producers write only the new suffix. Consumers must also see
+            # the producer's shared writes in the same layer.
+            before = kv.cpu()
+            unused = torch.ones(129, 64, dtype=torch.bool)
+            unused[0] = False
+            inp = make_inputs(
+                q + [0] * (slots - n - 1) + [t - count], table, graph=False
+            )
+            inp.prefix_lengths[:n] = torch.tensor(p, dtype=torch.int32)
+            inp.context_total_kv_length = t + sum(p)
+            impl.prepare_cuda_graph(inp)
+            self.assertEqual(ptr, self.pointers(impl))
+            graph.replay()
+            torch.cuda.synchronize()
+            actual = out[:count].cpu().float()
+            torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
+            for i, (ki, vi) in enumerate(zip(k.split(lengths), v.split(lengths))):
+                pos = torch.arange(p[i], lengths[i])
+                pages, offset = table[i, pos // 64].long(), pos % 64
+                unused[pages, offset] = False
+                written = view[pages.cuda(), offset.cuda()].cpu().float()
+                torch.testing.assert_close(
+                    written[:, 0], ki[p[i] :], atol=0.02, rtol=0.02
+                )
+                torch.testing.assert_close(written[:, 1], vi[p[i] :], atol=0, rtol=0)
+            self.assertTrue(
+                (before == kv.cpu()).all(dim=(1, 2, 4))[unused].all().item()
+            )
 
 
 if __name__ == "__main__":
