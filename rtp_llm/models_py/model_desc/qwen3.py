@@ -110,17 +110,20 @@ class Qwen3Model(GptModelBase):
         if is_ppu():
             from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_fusion_config import (
                 enable_ppu_int8_host_opt,
-                get_int8_quant_fusion_mode,
+                resolve_qwen3_fusion_mode,
             )
 
-            fusion_mode = get_int8_quant_fusion_mode()
+            fusion_mode = resolve_qwen3_fusion_mode(quant_config)
             if fusion_mode != "off":
                 enable_ppu_int8_host_opt(fusion_mode)
                 from rtp_llm.models_py.model_desc.qwen3_ppu_int8_fusion import (
                     select_ppu_qwen3_layer_class,
+                    try_prefill_chain,
                 )
 
                 select_layer_class = select_ppu_qwen3_layer_class
+                if fusion_mode == "all":
+                    self._prefill_chain = try_prefill_chain
 
         layer_ids = self.layer_ids()
         self.embed_tokens = (
@@ -215,6 +218,11 @@ class Qwen3Model(GptModelBase):
         if fmha_impl is None:
             fmha_impl = self.prepare_fmha_impl(inputs)
         capture = self.capture_context(inputs.capture_hidden_states)
+        chain = getattr(self, "_prefill_chain", None)
+        if chain is not None and not inputs.capture_hidden_states and self.norm is not None:
+            fused = chain(self.layers, hidden_states, fmha_impl, self.kv_cache)
+            if fused is not None:
+                return capture.finalize(fused)
         layer_ids = self.layer_ids()
         # Cache surfaces are indexed by model-local layer ids (the C++ layout is projected to this stage).
         for local_idx, decoder_layer in enumerate(self.layers):

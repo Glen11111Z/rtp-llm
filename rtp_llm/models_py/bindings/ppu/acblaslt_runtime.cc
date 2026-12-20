@@ -202,6 +202,37 @@ bool ensureLoaded(std::string* err) {
   return a.loaded;
 }
 
+// ZW610E, 1 MiB workspace. Only use a measured candidate when both
+// identifiers match the local heuristic. The candidate index can change
+// across SDKs. An unrecognized bucket always keeps the vendor default.
+static int qwen3Pick(const acblasLtMatmulHeuristicResult_t* choices, int count,
+                     int64_t m, int64_t n, int64_t k) {
+  const auto tag = [](int family) { return (int64_t{family} << 32) | 1; };
+  int base = 0, target = 0;
+  if (k == 1024 && n == 4096) {
+    if (m == 112 || m == 128) { base = 20; target = 15; }
+    if (m == 320 || m == 384) { base = 19; target = 18; }
+    if (m == 512) { base = 23; target = 18; }
+  } else if (k == 1024 && n == 6144) {
+    if (m >= 80 && m <= 128 && m % 16 == 0) { base = 23; target = 18; }
+    if (m >= 208 && m <= 256 && m % 16 == 0) { base = 19; target = 18; }
+  } else if ((k == 2048 || k == 3072) && n == 1024) {
+    if (m >= 112 && m <= 256 && m % 16 == 0) {
+      base = 12;
+      target = m <= 128 ? 13 : (m <= 160 ? 14 : 15);
+    }
+    if (m >= 320 && m <= 640 && m % 64 == 0) { base = 12; target = 15; }
+    if (m == 704) { base = 19; target = 18; }
+    if (m == 768) { base = 23; target = 18; }
+    if (m == 896) { base = 23; target = 20; }
+  }
+  if (!target || count < 2 || static_cast<int64_t>(choices[0].algo.data[0]) != tag(base)) return 0;
+  for (int i = 1; i < count; ++i) {
+    if (static_cast<int64_t>(choices[i].algo.data[0]) == tag(target)) return i;
+  }
+  return 0;
+}
+
 Plan* createPlan(const void* a,
                  const void* w,
                  void* acc,
@@ -299,6 +330,10 @@ Plan* createPlan(const void* a,
   int eff = pick < 0 ? 0 : static_cast<int>(pick);
   if (eff >= usable) {
     eff = 0;
+  }
+  // -2 is reserved for opt-in Qwen3 PPU prebuilt linear projections.
+  if (pick == -2 && workspace_bytes == (1u << 20)) {
+    eff = qwen3Pick(results, usable, m, n, k);
   }
   p->res = results[eff];
   p->algo = static_cast<int64_t>(p->res.algo.data[0]);

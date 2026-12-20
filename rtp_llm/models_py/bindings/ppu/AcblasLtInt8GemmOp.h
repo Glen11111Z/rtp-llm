@@ -3,6 +3,7 @@
 #pragma once
 #ifdef USE_PPU
 #include <torch/extension.h>
+#include <utility>
 
 namespace rtp_llm {
 
@@ -139,11 +140,55 @@ class AcblasLtInt8Gemm {
                                     torch::Tensor     down_bias,
                                     torch::Tensor     workspace);
 
+  std::pair<torch::Tensor, torch::Tensor> mlp_block_from_attn_next(
+    AcblasLtInt8Gemm& o, AcblasLtInt8Gemm& up, torch::Tensor x,
+    torch::Tensor o_w_scale, torch::Tensor o_bias, torch::Tensor residual,
+    torch::Tensor gamma, double eps, torch::Tensor up_w_scale,
+    torch::Tensor up_bias, torch::Tensor down_w_scale, torch::Tensor down_bias,
+    torch::Tensor workspace, AcblasLtInt8Gemm& next_qkv, torch::Tensor next_gamma,
+    double next_eps, torch::Tensor next_w_scale);
+
+  // Allocate complete output tensors; keep temporary INT32 buffers bounded by cap.
+  torch::Tensor qwen3_chunked_qkv(
+    torch::Tensor x, torch::Tensor gamma, double eps, torch::Tensor w_scale,
+    torch::Tensor workspace, int64_t cap);
+  std::pair<torch::Tensor, torch::Tensor> qwen3_chunked_block(
+    AcblasLtInt8Gemm& o, AcblasLtInt8Gemm& up, torch::Tensor x,
+    torch::Tensor o_w_scale, torch::Tensor residual, torch::Tensor gamma,
+    double eps, torch::Tensor up_w_scale, torch::Tensor down_w_scale,
+    torch::Tensor workspace, int64_t cap, AcblasLtInt8Gemm* next_qkv,
+    torch::Tensor next_gamma, double next_eps, torch::Tensor next_w_scale);
+
   int64_t algo() const;
   int64_t workspace_required() const;
   int64_t num_plans() const;
 
  private:
+  torch::Tensor run_fast_into(
+    torch::Tensor q, torch::Tensor q_scale, torch::Tensor w_scale,
+    torch::Tensor bias, torch::Tensor workspace, torch::Tensor out);
+  torch::Tensor rmsnorm_into(
+    torch::Tensor x, torch::Tensor gamma, double eps, torch::Tensor w_scale,
+    torch::Tensor bias, torch::Tensor workspace, torch::Tensor out);
+  // A call-local continuation. Never retain activation buffers on a layer.
+  struct NextProjection {
+    AcblasLtInt8Gemm& op;
+    torch::Tensor gamma;
+    double eps;
+    torch::Tensor weight_scale;
+    torch::Tensor output;
+  };
+  torch::Tensor mlp_tail_impl(
+    torch::Tensor acc, torch::Tensor act_scale, torch::Tensor up_w_scale,
+    torch::Tensor up_bias, torch::Tensor residual, torch::Tensor down_w_scale,
+    torch::Tensor down_bias, int64_t rows, torch::Tensor workspace,
+    NextProjection* next, torch::Tensor destination = {});
+  torch::Tensor mlp_block_from_attn_impl(
+    AcblasLtInt8Gemm& o, AcblasLtInt8Gemm& up, torch::Tensor x,
+    torch::Tensor o_w_scale, torch::Tensor o_bias, torch::Tensor residual,
+    torch::Tensor gamma, double eps, torch::Tensor up_w_scale,
+    torch::Tensor up_bias, torch::Tensor down_w_scale, torch::Tensor down_bias,
+    torch::Tensor workspace, NextProjection* next, torch::Tensor destination = {});
   struct Impl;
   Impl* impl_;
 };

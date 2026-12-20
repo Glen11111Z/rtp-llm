@@ -42,6 +42,26 @@ class AcblasLtBackendTest(unittest.TestCase):
                 cls(weight.reshape(k, n), scales, bias=bias) for cls in self.classes
             ]
 
+    def test_consistent_qkv_startup_probe(self):
+        from rtp_llm.models_py.modules.factory.linear.ppu_impl.int8_acblaslt_backend import (
+            _qkv_probe_cpu,
+        )
+
+        state = torch.random.get_rng_state()
+        probe = _qkv_probe_cpu()
+        self.assertTrue(torch.equal(state, torch.random.get_rng_state()))
+        for before, after in zip(probe, _qkv_probe_cpu()):
+            self.assertTrue(torch.equal(before, after))
+        x, gamma, q, scale = (v.cuda() for v in probe)
+        self.assertGreater(q.unique().numel(), 200)
+        with patch.dict(os.environ, PPU_QWEN3_W8A8_KERNEL_FUSION="all"):
+            _, op = self.make_pair(1024, 4096)
+            self.assertTrue(op._rmsnorm_op)
+            ref = op.forward_quantized(q, scale, output_dtype=x.dtype)
+            got = op.forward_rmsnorm_quantized(x, gamma, 1e-6)
+            self.assertTrue(op._rmsnorm_op)
+            torch.testing.assert_close(got, ref, atol=0.05, rtol=0)
+
     def test_matches_deepgemm_on_qwen3_shapes(self):
         torch.manual_seed(11)
         shapes = ((22, 1024, 4096), (45, 1024, 6144), (45, 3072, 1024), (128, 1024, 1024))
@@ -97,8 +117,12 @@ class AcblasLtBackendTest(unittest.TestCase):
         """Rows above the acc budget are chunked inside acb, not sent to DG."""
         torch.manual_seed(17)
         base, acb = self.make_pair(1024, 1024)
-        for rows in (641, 880, 1000, 1520, 2048, 2240):
+        limit = acb.max_int32_rows
+        for rows in (641, 880, 1000, 1520, 2048, 2240, limit + 1):
             x = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda")
+            if rows > limit:
+                with self.assertRaisesRegex(RuntimeError, "int32 path expects"):
+                    acb.forward_quantized_int32(x)
             q, s = self.quantize(x)
             with self.subTest(rows=rows):
                 expected = base.forward_quantized(q, s, output_dtype=x.dtype)
@@ -106,6 +130,27 @@ class AcblasLtBackendTest(unittest.TestCase):
                 diff = (actual.float() - expected.float()).abs()
                 self.assertLess(diff.max().item(), 0.05)
                 self.assertLess(diff.mean().item(), 0.005)
+
+    def test_quantized_projection_respects_row_limit(self):
+        torch.manual_seed(49641)
+        for k in (2048, 3072):
+            _, linear = self.make_pair(k, 1024)
+            self.assertEqual(linear.max_int32_rows, 2048)
+            for m in (2048, 2049, 2080, 4096, 4097):
+                x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+                q, s = self.quantize(x)
+                ref = torch.cat([
+                    linear.forward_quantized(a, b, output_dtype=x.dtype).clone()
+                    for a, b in zip(q.split(2048), s.split(2048))
+                ])
+                with patch.object(linear, "_forward_chunked", wraps=linear._forward_chunked) as chunks:
+                    got = linear.forward_quantized(q, s, output_dtype=x.dtype)
+                    self.assertEqual(chunks.call_count, int(m > 2048))
+                    torch.testing.assert_close(got, ref, rtol=0, atol=0)
+                    out = torch.empty_like(ref)
+                    got = linear.forward_quantized(q, s, output_dtype=x.dtype, out=out)
+                    self.assertEqual(got.data_ptr(), out.data_ptr())
+                    torch.testing.assert_close(got, ref, rtol=0, atol=0)
 
     def test_forward_rmsnorm_bf16_matches_python(self):
         """Fused rmsnorm+quant+GEMM+dequant vs the explicit producer path."""
@@ -869,7 +914,8 @@ class AcblasLtBackendTest(unittest.TestCase):
         if fast_down is None or not hasattr(type(down), "mlp_block_from_attn"):
             self.skipTest("prebuilt mlp_block_from_attn unavailable")
         gamma = torch.randn(1024, dtype=torch.bfloat16, device="cuda") * 0.1 + 1.0
-        for rows in (22, 574):
+        limit = down.max_int32_rows
+        for rows in (22, 574, limit - 1, limit):
             x = torch.randn(rows, 2048, dtype=torch.bfloat16, device="cuda") * 0.5
             res = torch.randn(rows, 1024, dtype=torch.bfloat16, device="cuda") * 0.5
             h = res + o(x)

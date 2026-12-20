@@ -141,7 +141,7 @@ def run_dump(args) -> None:
         "rank": args.rank,
         "layer_ids": layer_ids,
         "hidden_width": hidden_width,
-        "mode": os.environ.get("PPU_INT8_QUANT_FUSION", "off"),
+        "mode": os.environ.get("PPU_QWEN3_W8A8_KERNEL_FUSION", "off"),
         "quant_method": _quant_method(auto.model_config.quant_config),
         "seed": args.seed,
         "input_ids": args.input_ids,

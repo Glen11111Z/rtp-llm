@@ -6,6 +6,10 @@
 
 namespace rtp_llm {
 
+void invokeQwen3DownNormQuant(const int32_t* acc, const float* act_scale, const float* w_scale,
+                              const void* residual, const void* gamma, void* out, int8_t* q,
+                              float* scale, float eps, int rows, cudaStream_t stream);
+
 // Per-row RMSNorm + symmetric INT8 quantisation, matching the Triton fused
 // producer: normalise in fp32, round the result to bf16, then quantise with
 // absmax per row. `gamma` is bf16 [K]; `x` is bf16 [rows, K].

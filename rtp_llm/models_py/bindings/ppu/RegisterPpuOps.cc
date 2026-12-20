@@ -4,6 +4,9 @@
 #include "rtp_llm/models_py/bindings/cuda/RegisterAttnOpBindings.hpp"
 #include "rtp_llm/models_py/bindings/ppu/FusedRopeKVCacheOp.h"
 #include "rtp_llm/models_py/bindings/ppu/AcblasLtInt8GemmOp.h"
+#ifdef USE_PPU
+#include "rtp_llm/models_py/bindings/ppu/Qwen3QkNormRopeOp.hpp"
+#endif
 #ifdef ENABLE_FP8
 #include "rtp_llm/models_py/bindings/cuda/kernels/scaled_fp8_quant.h"
 #endif
@@ -24,6 +27,8 @@ static void per_token_quant_fp8_stub(torch::Tensor input, torch::Tensor output_q
 
 void registerPyModuleOps(py::module& rtp_ops_m) {
 #ifdef USE_PPU
+    rtp_ops_m.def("try_qwen3_qk_norm_rope_kv_", &tryQwen3QkNormRopeKV);
+    rtp_ops_m.def("try_qwen3_qk_norm_rope_", &tryQwen3QkNormRope);
     py::class_<rtp_llm::AcblasLtInt8Gemm>(rtp_ops_m, "AcblasLtInt8Gemm")
         .def(py::init<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int64_t>(),
              py::arg("A"), py::arg("W"), py::arg("acc"), py::arg("workspace"), py::arg("pick") = 0)
@@ -92,6 +97,9 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
              py::arg("up_w_scale"), py::arg("up_bias") = torch::Tensor(),
              py::arg("down_w_scale"), py::arg("down_bias") = torch::Tensor(),
              py::arg("workspace") = torch::Tensor())
+        .def("mlp_block_from_attn_next", &rtp_llm::AcblasLtInt8Gemm::mlp_block_from_attn_next)
+        .def("qwen3_chunked_qkv", &rtp_llm::AcblasLtInt8Gemm::qwen3_chunked_qkv)
+        .def("qwen3_chunked_block", &rtp_llm::AcblasLtInt8Gemm::qwen3_chunked_block)
         .def("algo", &rtp_llm::AcblasLtInt8Gemm::algo)
         .def("workspace_required", &rtp_llm::AcblasLtInt8Gemm::workspace_required)
         .def("num_plans", &rtp_llm::AcblasLtInt8Gemm::num_plans);

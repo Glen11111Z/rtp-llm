@@ -1,9 +1,6 @@
 """Branch-local acblasLt INT8 GEMM backend for PPU W8A8 linear.
 
-This is the B2a+B5 experiment: keep the existing quantisation entry points and
-replace only the DeepGEMM call with vendor acblasLt IMMA plus a dequantisation
-epilogue. Everything lives in this branch file; the migrated linear/quant files
-are untouched, and the DeepGEMM path remains the default backend.
+Full Qwen3 W8A8 fusion selects this backend unless explicitly overridden.
 """
 
 import atexit
@@ -32,6 +29,11 @@ from rtp_llm.models_py.kernels.ppu.int8_kernel.fused_rmsnorm_int8_quant import (
 from .int8_custom_linear_base import (
     PpuInt8CustomFastLinearBase,
     _per_token_quant_int8_2d,
+)
+from .int8_fusion_config import (
+    get_int8_gemm_backend,
+    get_int8_quant_fusion_mode,
+    use_zw610e_plans,
 )
 
 logger = logging.getLogger(__name__)
@@ -140,13 +142,8 @@ _SDK_LDFLAGS = [
     "-Wl,-rpath,/usr/local/PPU_SDK/lib",
 ]
 _WORKSPACE_BYTES = 1 << 20
-# One fixed accumulator base per (device, N), allocated during model load so the
-# engine's KV sizing accounts for it. Rows above this are processed in chunks;
-# the base covers the production prefill batch (batch x input_len) without chunking.
+# Matches kScratchMaxRows in AcblasLtInt8GemmOp.cc.
 _MAX_ROWS = 2048
-# Use the library's top heuristic candidate. The 4th candidate was slightly
-# faster in microbenchmarks but selects different algos at some M and was not
-# stable on the pod driver.
 _ALGO_PICK = 0
 # pybind's torch::Tensor caster rejects Python None, so "no bias" is an
 # undefined-in-effect (0-element) tensor; the op treats numel()==0 as absent.
@@ -619,6 +616,33 @@ def _warm_guard():
     return _warm_guard_lock
 
 
+def _qkv_probe_cpu():
+    """Independent reference for the consistent prefill QKV startup check.
+
+    Match the 256-lane reduction and BF16 boundary of rmsnorm_quant_kernel.
+    Triton's approximate divide can cross a half-integer before rounding.
+    Comparing those two quantizers on a random probe can silently change
+    the selected projection path across worker restarts.
+    """
+    rng = torch.Generator(device="cpu").manual_seed(0)
+    x = (torch.randn((8, 1024), generator=rng, device="cpu") * 0.5).bfloat16()
+    gamma = (torch.randn(1024, generator=rng, device="cpu") * 0.1 + 1).bfloat16()
+    parts = x.float().square().split(256, dim=1)
+    ss = parts[0] + parts[1] + parts[2] + parts[3]
+    while ss.shape[1] > 1:
+        left, right = ss.chunk(2, dim=1)
+        ss = left + right
+    inv = torch.rsqrt(ss / 1024 + 1e-6)
+    y = (x.float() * inv * gamma.float()).bfloat16().float()
+    peak = y.abs().amax(dim=1, keepdim=True).clamp_min(1e-10)
+    scaled = y / peak * 127.0
+    # roundf: halfway cases go away from zero, not to even.
+    mag = scaled.abs()
+    whole = mag.floor()
+    q = scaled.sign() * (whole + (mag - whole >= 0.5))
+    return x, gamma, q.to(torch.int8), peak / 127.0
+
+
 class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
     """acblasLt IMMA GEMM + dequant epilogue; never runs DeepGEMM."""
 
@@ -668,6 +692,8 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # Keep the same quantizer across the row limit.
+        self.consistent_prefill = get_int8_quant_fusion_mode() == "all"
         self._acblas_states = {}
         _register_state_dict(self._acblas_states)
         # Replaced legacy states retire here instead of being dropped: the
@@ -695,7 +721,7 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         global _warm_failed_logged
         _diag(
             f"init linear n={self.n} k={self.k} {_diag_stream()} "
-            f"env_backend={os.environ.get('PPU_INT8_GEMM_BACKEND')}"
+            f"backend={get_int8_gemm_backend()} max_rows={_MAX_ROWS} consistent={self.consistent_prefill}"
         )
         _ensure_watchdog()
         try:
@@ -712,10 +738,16 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         try:
             prebuilt = _load_prebuilt()
             if prebuilt is not None and not self._acblas_disabled:
+                # Only reuse the measured plans on the validated device.
+                pick = _ALGO_PICK
+                if self.consistent_prefill and use_zw610e_plans(
+                    torch.cuda.get_device_name(self.weight.device)
+                ):
+                    pick = -2
                 self._fast_linear = prebuilt(
                     self.weight,
                     _shared_workspace(self.weight.device),
-                    _ALGO_PICK,
+                    pick,
                 )
                 self._alloc_op = True
                 _diag(f"fast linear ready n={self.n} k={self.k}")
@@ -768,10 +800,14 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
         dev = self.weight.device
         try:
             rows = 8
-            x = torch.randn((rows, self.k), dtype=torch.bfloat16, device=dev) * 0.5
-            gamma = (torch.randn(self.k, dtype=torch.bfloat16, device=dev) * 0.1 + 1.0)
-            # The Python reference path is the same one the decoder uses.
-            ref = super().forward_rmsnorm_quantized(x, gamma, 1e-6)
+            fixed_probe = self.consistent_prefill and (self.k, self.n) == (1024, 4096) and self.bias is None
+            if fixed_probe:
+                x, gamma, q, scale = (v.to(dev) for v in _qkv_probe_cpu())
+                ref = self.forward_quantized(q, scale, output_dtype=x.dtype)
+            else:
+                x = torch.randn((rows, self.k), dtype=torch.bfloat16, device=dev) * 0.5
+                gamma = torch.randn(self.k, dtype=torch.bfloat16, device=dev) * 0.1 + 1.0
+                ref = super().forward_rmsnorm_quantized(x, gamma, 1e-6)
             got = fast.forward_rmsnorm_bf16(
                 x, gamma, 1e-6, self.weight_scale, _NO_BIAS,
                 _thread_workspace(dev),
@@ -779,12 +815,16 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             diff = (got.float() - ref.float()).abs().max().item()
             self._rmsnorm_op = diff <= 0.05
             _diag(
-                f"rmsnorm op selftest n={self.n} k={self.k} maxdiff={diff:.6f} "
+                f"rmsnorm op selftest n={self.n} k={self.k} fixed_probe={fixed_probe} maxdiff={diff:.6f} "
                 f"enabled={self._rmsnorm_op}"
             )
+            if fixed_probe and not self._rmsnorm_op:
+                logger.warning("Consistent QKV RMSNorm selftest failed (maxdiff=%s)", diff)
         except Exception:
             self._rmsnorm_op = False
             _diag(f"rmsnorm op selftest FAILED n={self.n} k={self.k}: {traceback.format_exc()}")
+            if self.consistent_prefill and (self.k, self.n) == (1024, 4096):
+                logger.exception("Consistent QKV RMSNorm selftest raised an exception")
         try:
             rows = 8
             x = torch.randn((rows, self.k), dtype=torch.bfloat16, device=dev) * 0.5
@@ -958,6 +998,32 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             down_w_scale,
             down_bias if down_bias is not None else _NO_BIAS,
             _thread_workspace(residual.device),
+        )
+
+    def qwen3_chunked_qkv(self, x, norm, cap):
+        return self._fast_linear.qwen3_chunked_qkv(
+            x, norm.weight, norm.variance_epsilon, self.weight_scale,
+            _thread_workspace(x.device), cap,
+        )
+
+    def qwen3_chunked_block(self, o, up, x, residual, post, cap, following):
+        qkv = following.self_attn.qkv_proj if following is not None else None
+        norm = following.input_layernorm if following is not None else None
+        return self._fast_linear.qwen3_chunked_block(
+            o._fast_linear, up._fast_linear, x, o.weight_scale, residual,
+            post.weight, post.variance_epsilon, up.weight_scale, self.weight_scale,
+            _thread_workspace(x.device), cap, qkv._fast_linear if qkv is not None else None,
+            norm.weight if norm is not None else _NO_BIAS,
+            norm.variance_epsilon if norm is not None else 0.0,
+            qkv.weight_scale if qkv is not None else _NO_BIAS,
+        )
+
+    def mlp_block_from_attn_next(self, o, up, x, residual, post, qkv, norm):
+        return self._fast_linear.mlp_block_from_attn_next(
+            o._fast_linear, up._fast_linear, x, o.weight_scale, _NO_BIAS,
+            residual, post.weight, post.variance_epsilon, up.weight_scale,
+            _NO_BIAS, self.weight_scale, _NO_BIAS, _thread_workspace(x.device),
+            qkv._fast_linear, norm.weight, norm.variance_epsilon, qkv.weight_scale,
         )
 
     def mlp_block_from_attn(self, o, up, x, o_w_scale, o_bias, residual, weight,
@@ -1241,6 +1307,10 @@ class PpuInt8AcblasLtLinearFast(PpuInt8CustomFastLinearBase):
             finally:
                 _clear_inflight()
 
+        # A failed run_fast_alloc cannot use the capped Python accumulator.
+        # The chunk sizes are bounded, so their _forward_one calls cannot recurse.
+        if rows > _MAX_ROWS:
+            return self._forward_chunked(input_q, input_scale, output_dtype, out)
         acc = None if self._acblas_disabled else _acc_scratch(pad, self.n, input_q.device)
         if acc is None:
             raise RuntimeError("acblasLt backend unavailable (DeepGEMM is not a fallback)")
