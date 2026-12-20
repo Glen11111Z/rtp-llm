@@ -122,6 +122,7 @@ class Qwen3QkRopeTest(unittest.TestCase):
                 x = raw.clone()
                 pages.zero_()
                 q = try_qwen3_prefill_qk_rope(attn, x, norm, cache)
+                self.assertIsNotNone(q, cls.__name__)
                 self.assertTrue(torch.equal(q, ref.view(1, 32, 128)[:, :16]))
                 self.assertEqual(events, (["write"] if custom else []) + ["store", "attention"])
                 self.assertEqual(len(attn.fmha_impl.forward.call_args.args), count)
@@ -136,19 +137,15 @@ class Qwen3QkRopeTest(unittest.TestCase):
         hybrid = object.__new__(fi.PyFlashinferHybridPrefillImpl)
         self.assertIsNone(try_qwen3_prefill_qk_rope(hybrid, raw, norm, cache))
 
-    def test_fa3_paged_prefill_parity(self):
+    @staticmethod
+    def fa3_case(lengths, prefixes):
         from itertools import accumulate
-        from unittest.mock import patch
 
-        from rtp_llm.models_py.model_desc.qwen3_ppu_int8_attention import (
-            try_qwen3_prefill_qk_rope,
-        )
-        from rtp_llm.models_py.modules.base.cuda.norm import FusedQKRMSNorm
         from rtp_llm.models_py.modules.factory.attention.ppu_impl.fa3_mha import (
             FA3PrefillPagedImpl,
         )
         from rtp_llm.ops import AttentionConfigs, KvCacheDataType, RopeStyle
-        from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs, get_typemeta
+        from rtp_llm.ops.compute_ops import PyAttentionInputs, get_typemeta
 
         config = AttentionConfigs()
         config.head_num, config.kv_head_num, config.size_per_head = 16, 8, 128
@@ -159,6 +156,34 @@ class Qwen3QkRopeTest(unittest.TestCase):
         config.rope_config.style = RopeStyle.Base
         config.rope_config.dim, config.rope_config.base = 128, 1000000
         config.rope_config.max_pos = config.max_seq_len
+        inputs = PyAttentionInputs()
+        inputs.is_prefill, inputs.is_cuda_graph = True, False
+        inputs.input_lengths = torch.tensor(lengths, dtype=torch.int32)
+        inputs.prefix_lengths = torch.tensor(prefixes, dtype=torch.int32)
+        inputs.sequence_lengths = torch.empty(0, dtype=torch.int32)
+        inputs.cu_seqlens = torch.tensor([0, *accumulate(lengths)], dtype=torch.int32)
+        inputs.cu_seqlens_device = inputs.cu_seqlens.cuda()
+        totals = inputs.input_lengths + inputs.prefix_lengths
+        inputs.context_total_kv_length = int(totals.sum())
+        width = (int(totals.max()) + 63) // 64
+        pages = width * len(lengths)
+        table = torch.arange(pages, 0, -1, dtype=torch.int32).view(-1, width)
+        if prefixes == [64, 64]:
+            table[1, 0] = table[0, 0]
+        inputs.kv_cache_kernel_block_id = table
+        inputs.kv_cache_kernel_block_id_device = table.cuda()
+        inputs.dtype = get_typemeta(torch.zeros(1, dtype=config.dtype))
+        return FA3PrefillPagedImpl(config, inputs), pages + 1
+
+    def test_fa3_paged_prefill_parity(self):
+        from unittest.mock import patch
+
+        from rtp_llm.models_py.model_desc.qwen3_ppu_int8_attention import (
+            try_qwen3_prefill_qk_rope,
+        )
+        from rtp_llm.models_py.modules.base.cuda.norm import FusedQKRMSNorm
+        from rtp_llm.ops.compute_ops import LayerKVCache
+
         norm = FusedQKRMSNorm(self.qw, self.kw, 16, 8)
         # Include a partially filled page, a shared read-only prefix, and the
         # projection scratch boundary. Page zero is a canary, never a write target.
@@ -170,31 +195,14 @@ class Qwen3QkRopeTest(unittest.TestCase):
             ([1024, 1025], [0, 64]),
         ):
             with self.subTest(lengths=lengths, prefixes=prefixes):
-                inputs = PyAttentionInputs()
-                inputs.is_prefill, inputs.is_cuda_graph = True, False
-                inputs.input_lengths = torch.tensor(lengths, dtype=torch.int32)
-                inputs.prefix_lengths = torch.tensor(prefixes, dtype=torch.int32)
-                inputs.sequence_lengths = torch.empty(0, dtype=torch.int32)
-                inputs.cu_seqlens = torch.tensor([0, *accumulate(lengths)], dtype=torch.int32)
-                inputs.cu_seqlens_device = inputs.cu_seqlens.cuda()
-                totals = inputs.input_lengths + inputs.prefix_lengths
-                inputs.context_total_kv_length = int(totals.sum())
-                width = (int(totals.max()) + 63) // 64
-                pages = width * len(lengths)
-                table = torch.arange(pages, 0, -1, dtype=torch.int32).view(-1, width)
-                if prefixes == [64, 64]:
-                    table[1, 0] = table[0, 0]
-                inputs.kv_cache_kernel_block_id = table
-                inputs.kv_cache_kernel_block_id_device = table.cuda()
-                inputs.dtype = get_typemeta(torch.zeros(1, dtype=config.dtype))
-                attn = FA3PrefillPagedImpl(config, inputs)
-                raw = torch.randn(sum(lengths), 4096, device="cuda", dtype=config.dtype)
+                attn, num_pages = self.fa3_case(lengths, prefixes)
+                raw = torch.randn(sum(lengths), 4096, device="cuda", dtype=torch.bfloat16)
                 ref, actual = LayerKVCache(), LayerKVCache()
                 ref.kv_cache_base = torch.randn(
-                    pages + 1, 2, 8, 64, 128, device="cuda", dtype=config.dtype
+                    num_pages, 2, 8, 64, 128, device="cuda", dtype=torch.bfloat16
                 )
                 actual.kv_cache_base = ref.kv_cache_base.clone()
-                expected = attn.forward(norm(raw.clone()), ref)
+                expected = attn.forward(norm(raw.clone()), ref).clone()
                 # A second write could be idempotent, so check the call as well.
                 with patch.object(
                     type(attn.kv_cache_write_op), "forward",

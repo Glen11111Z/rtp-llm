@@ -111,6 +111,25 @@ py_test(
     srcs = ["test_qwen3_qk_norm_rope.py"],
     deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
     tags = ["manual", "PPU-ZW610E"],
+    exec_properties = {"gpu": "PPU-ZW610E", "gpu_count": "1"},
+    target_compatible_with = select({
+        "@//:using_ppu": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+# The ZW610E GEMM plan checks in the full suite are device-specific.
+py_test(
+    name = "test_qwen3_fa3_prefill_zw810e",
+    srcs = ["test_qwen3_qk_norm_rope.py"],
+    main = "test_qwen3_qk_norm_rope.py",
+    args = [
+        "Qwen3QkRopeTest.test_prefill_adapter_writes_once",
+        "Qwen3QkRopeTest.test_fa3_paged_prefill_parity",
+    ],
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    tags = ["manual", "PPU-ZW810E"],
+    exec_properties = {"gpu": "PPU-ZW810E", "gpu_count": "1"},
     target_compatible_with = select({
         "@//:using_ppu": [],
         "//conditions:default": ["@platforms//:incompatible"],
