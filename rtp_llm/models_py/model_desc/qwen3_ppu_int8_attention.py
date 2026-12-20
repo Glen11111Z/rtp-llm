@@ -1,25 +1,54 @@
-"""Qwen3 PPU INT8 adapter for ordinary FlashInfer prefill only."""
+"""Qwen3 PPU INT8 adapter for ordinary FlashInfer and FA3 prefill."""
 
 import torch
 
 
-def supports_prefill(fmha):
-    # Keep the optional FlashInfer dependency out of other model imports.
+def _prefill_backend(fmha):
+    # Keep attention registration out of other model imports.
     from rtp_llm.models_py.modules.factory.attention.cuda_impl import py_flashinfer_mha as fi
 
-    return (
-        type(fmha) in (fi.PyFlashinferPrefillImpl, fi.PyFlashinferPagedPrefillImpl)
-        and "forward" not in fmha.__dict__
-        and not fmha.attn_inputs.is_cuda_graph
+    if type(fmha) in (fi.PyFlashinferPrefillImpl, fi.PyFlashinferPagedPrefillImpl):
+        if "forward" not in fmha.__dict__ and not fmha.attn_inputs.is_cuda_graph:
+            return "flashinfer"
+        return None
+
+    from rtp_llm.models_py.modules.factory.attention.ppu_impl.fa3_mha import (
+        FA3PrefillPagedImpl,
     )
+
+    if type(fmha) is not FA3PrefillPagedImpl or "forward" in fmha.__dict__:
+        return None
+    inputs = fmha.attn_inputs
+    decode = getattr(inputs, "sequence_lengths", None)
+    if (
+        inputs.is_prefill
+        and not inputs.is_cuda_graph
+        and not getattr(inputs, "is_target_verify", False)
+        and getattr(inputs, "prefill_cuda_graph_copy_params", None) is None
+        and (decode is None or decode.numel() == 0)
+        and fmha.need_rope_kv_cache
+        and fi.attn_kv_dtype(fmha.attn_configs) == torch.bfloat16
+    ):
+        return "fa3"
+    return None
+
+
+def supports_prefill(fmha):
+    return _prefill_backend(fmha) is not None
 
 
 def try_qwen3_prefill_qk_rope(fmha, qkv, norm, kv_cache):
     """None is safe to retry only before the first in-place kernel launches."""
-    if not supports_prefill(fmha) or not fmha.need_rope_kv_cache:
+    backend = _prefill_backend(fmha)
+    if backend is None or not fmha.need_rope_kv_cache:
         return None
 
     from rtp_llm.models_py.modules.factory.attention.cuda_impl import py_flashinfer_mha as fi
+
+    if backend == "fa3":
+        pages = getattr(kv_cache, "kv_cache_base", None)
+        if not isinstance(pages, torch.Tensor) or pages.dtype != torch.bfloat16:
+            return None
 
     rope = fmha.rope_impl
     if (
@@ -57,13 +86,13 @@ def try_qwen3_prefill_qk_rope(fmha, qkv, norm, kv_cache):
         if rotate is None or not rotate(*args):
             return None
 
-    # Q/K are already rotated. Reuse FlashInfer's layout, cache-store and
-    # attention implementations without re-entering its RoPE/write path.
+    # Do not re-enter either backend's RoPE/write path after mutating Q/K.
     query, key, value = qkv.view(-1, 32, 128).split((16, 8, 8), dim=1)
     key = fi.quantize_to_fp8_if_needed(key, dtype)
     value = fi.quantize_to_fp8_if_needed(value, dtype)
     if not written:
         writer.forward(key, value, kv_cache)
-    inputs = fmha._prepare_fmha_input(query, key, value)
+    # FA3 reads both K and V directly from the paged cache.
+    inputs = (query,) if backend == "fa3" else fmha._prepare_fmha_input(query, key, value)
     fi.common.apply_write_cache_store(fmha.write_cache_store_impl, fmha.attn_inputs, kv_cache)
     return fmha.fmha_impl.forward(*inputs, kv_cache)

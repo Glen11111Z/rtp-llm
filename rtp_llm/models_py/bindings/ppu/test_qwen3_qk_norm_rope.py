@@ -1,4 +1,4 @@
-"""PPU parity with FlashInfer, including the BF16 boundary before RoPE."""
+"""PPU parity with FlashInfer and FA3, including the BF16 boundary before RoPE."""
 
 import unittest
 
@@ -67,9 +67,13 @@ class Qwen3QkRopeTest(unittest.TestCase):
         from types import SimpleNamespace as NS
         from unittest.mock import Mock
         from rtp_llm.models_py.model_desc.qwen3_ppu_int8_attention import (
+            supports_prefill,
             try_qwen3_prefill_qk_rope,
         )
         from rtp_llm.models_py.modules.factory.attention.cuda_impl import py_flashinfer_mha as fi
+        from rtp_llm.models_py.modules.factory.attention.ppu_impl.fa3_mha import (
+            FA3PrefillPagedImpl,
+        )
 
         def ids(*values):
             return torch.tensor(values, device="cuda", dtype=torch.int32)
@@ -84,11 +88,25 @@ class Qwen3QkRopeTest(unittest.TestCase):
         raw = torch.randn(1, 4096, device="cuda", dtype=torch.bfloat16)
         ref = raw.clone()
         self.assertTrue(self.op(ref, self.qw, self.kw, self.cache, params.positions_d, norm.eps))
-        for cls, count in ((fi.PyFlashinferPrefillImpl, 4), (fi.PyFlashinferPagedPrefillImpl, 2)):
+        for cls, count in (
+            (fi.PyFlashinferPrefillImpl, 4),
+            (fi.PyFlashinferPagedPrefillImpl, 2),
+            (FA3PrefillPagedImpl, 2),
+        ):
             attn = object.__new__(cls)
             attn.rope_impl, attn.rope_params, attn.need_rope_kv_cache = rope, params, True
             attn.attn_inputs = NS(is_prefill=True, is_cuda_graph=False)
             attn.attn_configs = NS(kv_cache_dtype=None, dtype=torch.bfloat16)
+            self.assertTrue(supports_prefill(attn))
+            if cls is FA3PrefillPagedImpl:
+                for key, value in (
+                    ("is_target_verify", True),
+                    ("prefill_cuda_graph_copy_params", object()),
+                    ("sequence_lengths", ids(1)),
+                ):
+                    setattr(attn.attn_inputs, key, value)
+                    self.assertFalse(supports_prefill(attn))
+                    delattr(attn.attn_inputs, key)
             pages = torch.zeros(1, 2, 8, 16, 128, device="cuda", dtype=torch.bfloat16)
             cache = NS(kv_cache_base=pages)
             for custom in (False, True):
@@ -117,6 +135,75 @@ class Qwen3QkRopeTest(unittest.TestCase):
             self.assertTrue(torch.equal(x, raw))
         hybrid = object.__new__(fi.PyFlashinferHybridPrefillImpl)
         self.assertIsNone(try_qwen3_prefill_qk_rope(hybrid, raw, norm, cache))
+
+    def test_fa3_paged_prefill_parity(self):
+        from itertools import accumulate
+        from unittest.mock import patch
+
+        from rtp_llm.models_py.model_desc.qwen3_ppu_int8_attention import (
+            try_qwen3_prefill_qk_rope,
+        )
+        from rtp_llm.models_py.modules.base.cuda.norm import FusedQKRMSNorm
+        from rtp_llm.models_py.modules.factory.attention.ppu_impl.fa3_mha import (
+            FA3PrefillPagedImpl,
+        )
+        from rtp_llm.ops import AttentionConfigs, KvCacheDataType, RopeStyle
+        from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs, get_typemeta
+
+        config = AttentionConfigs()
+        config.head_num, config.kv_head_num, config.size_per_head = 16, 8, 128
+        config.tokens_per_block = config.kernel_tokens_per_block = 64
+        config.dtype, config.kv_cache_dtype = torch.bfloat16, KvCacheDataType.BASE
+        config.need_rope_kv_cache = config.is_causal = True
+        config.max_seq_len = 4096
+        config.rope_config.style = RopeStyle.Base
+        config.rope_config.dim, config.rope_config.base = 128, 1000000
+        config.rope_config.max_pos = config.max_seq_len
+        norm = FusedQKRMSNorm(self.qw, self.kw, 16, 8)
+        # Include a partially filled page, a shared read-only prefix, and the
+        # projection scratch boundary. Page zero is a canary, never a write target.
+        for lengths, prefixes in (
+            ([38], [0]),
+            ([3, 66], [63, 0]),
+            ([7, 65], [64, 64]),
+            ([1024, 1024], [0, 0]),
+            ([1024, 1025], [0, 64]),
+        ):
+            with self.subTest(lengths=lengths, prefixes=prefixes):
+                inputs = PyAttentionInputs()
+                inputs.is_prefill, inputs.is_cuda_graph = True, False
+                inputs.input_lengths = torch.tensor(lengths, dtype=torch.int32)
+                inputs.prefix_lengths = torch.tensor(prefixes, dtype=torch.int32)
+                inputs.sequence_lengths = torch.empty(0, dtype=torch.int32)
+                inputs.cu_seqlens = torch.tensor([0, *accumulate(lengths)], dtype=torch.int32)
+                inputs.cu_seqlens_device = inputs.cu_seqlens.cuda()
+                totals = inputs.input_lengths + inputs.prefix_lengths
+                inputs.context_total_kv_length = int(totals.sum())
+                width = (int(totals.max()) + 63) // 64
+                pages = width * len(lengths)
+                table = torch.arange(pages, 0, -1, dtype=torch.int32).view(-1, width)
+                if prefixes == [64, 64]:
+                    table[1, 0] = table[0, 0]
+                inputs.kv_cache_kernel_block_id = table
+                inputs.kv_cache_kernel_block_id_device = table.cuda()
+                inputs.dtype = get_typemeta(torch.zeros(1, dtype=config.dtype))
+                attn = FA3PrefillPagedImpl(config, inputs)
+                raw = torch.randn(sum(lengths), 4096, device="cuda", dtype=config.dtype)
+                ref, actual = LayerKVCache(), LayerKVCache()
+                ref.kv_cache_base = torch.randn(
+                    pages + 1, 2, 8, 64, 128, device="cuda", dtype=config.dtype
+                )
+                actual.kv_cache_base = ref.kv_cache_base.clone()
+                expected = attn.forward(norm(raw.clone()), ref)
+                # A second write could be idempotent, so check the call as well.
+                with patch.object(
+                    type(attn.kv_cache_write_op), "forward",
+                    side_effect=AssertionError("unexpected separate KV write"),
+                ):
+                    result = try_qwen3_prefill_qk_rope(attn, raw, norm, actual)
+                self.assertIsNotNone(result)
+                self.assertTrue(torch.equal(actual.kv_cache_base, ref.kv_cache_base))
+                self.assertTrue(torch.equal(result, expected))
 
     def test_zw610e_plan_integer_parity(self):
         from librtp_compute_ops.rtp_llm_ops import AcblasLtInt8Gemm
