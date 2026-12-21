@@ -30,8 +30,8 @@ struct PpuFa3Profile {
     int key;
 
     bool accepts(int bucket, int batch, int total, int longest) const {
-        // Do not cross a KV page until the different tilings have been
-        // validated on multi-page prompts. Include the independent sentinel.
+        // Bound both the query and scratch row by the short-query profile.
+        // A 64-token query may span four 16-token KV pages.
         const int limit = std::min(query_limit, 64);
         return bucket == tokens && batch > 0 && batch <= requests && total > 0 && total <= tokens
                && longest > 0 && longest <= limit && tokens - total <= limit;
@@ -43,16 +43,16 @@ struct PpuFa3Profile {
 // Limit extra runners to eight small buckets plus one near a full batch.
 inline std::vector<PpuFa3Profile> automaticPpuFa3Profiles(const std::vector<int>& buckets, int max_requests) {
     constexpr int              kTypicalLength = 48;
-    constexpr int              kPageSize      = 64;
+    constexpr int              kMaxQuery      = 64;
     constexpr size_t           kMaxProfiles   = 9;
     std::vector<PpuFa3Profile> profiles;
     const int64_t              full_batch = static_cast<int64_t>(max_requests) * kTypicalLength;
     for (const int t : buckets) {
-        if (t <= 0 || (t - 1) / kPageSize >= max_requests) {
+        if (t <= 0 || (t - 1) / kMaxQuery >= max_requests) {
             continue;
         }
-        const int q = std::min(t, kPageSize);
-        const int r = std::min(max_requests, std::max((t - 1) / kPageSize + 1, t / kTypicalLength));
+        const int q = std::min(t, kMaxQuery);
+        const int r = std::min(max_requests, std::max((t - 1) / kMaxQuery + 1, t / kTypicalLength));
         if (r == max_requests && q == t) {
             continue;  // Identical to the generic graph.
         }
@@ -243,13 +243,14 @@ inline size_t selectPpuUnifiedProfile(const std::vector<PpuFa3Profile>& profiles
                                       const int32_t*                    prefix,
                                       int                               batch,
                                       int                               limit,
-                                      bool                              has_snapshot) {
+                                      bool                              has_snapshot,
+                                      int                               page_size) {
     const auto miss = profiles.size();
-    if (!q || !prefix || batch <= 0 || limit <= 0)
+    if (!q || !prefix || batch <= 0 || limit <= 0 || page_size <= 0)
         return miss;
     int64_t total = 0, history = 0;
     for (int i = 0; i < batch; ++i) {
-        if (q[i] <= 0 || prefix[i] < 0 || prefix[i] % 64 != 0 || q[i] > limit - prefix[i])
+        if (q[i] <= 0 || prefix[i] < 0 || prefix[i] % page_size != 0 || q[i] > limit - prefix[i])
             return miss;
         total += q[i];
         history += prefix[i];

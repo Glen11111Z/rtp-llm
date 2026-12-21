@@ -21,6 +21,7 @@ class PpuPagedCaptureModel:
         self._model = model
         self._prefix_limit = prefix_limit
         self._backend = backend
+        self.kernel_page_size = None
 
     def __getattr__(self, name):
         return getattr(self._model, name)
@@ -38,6 +39,12 @@ class PpuPagedCaptureModel:
             or getattr(impl, "prefix_limit", 0) != self._prefix_limit
         ):
             raise RuntimeError("PPU prefix graph requires a dedicated paged backend")
+        # Export the resolved size once at capture. The C++ selector has no
+        # per-request page-size setting and must use this same layout.
+        page = impl.config.kernel_tokens_per_block
+        if self.kernel_page_size is not None and self.kernel_page_size != page:
+            raise RuntimeError("PPU prefix graph page size changed during capture")
+        self.kernel_page_size = page
         return result
 
 
@@ -72,7 +79,11 @@ def _validate_paged_config(config, inputs):
         or config.rope_config.style != RopeStyle.Base
         or config.rope_config.dim != config.size_per_head
         or config.size_per_head != 128
-        or config.kernel_tokens_per_block != 64
+        # The native planner rounds lengths up in signed int arithmetic.
+        or config.kernel_tokens_per_block <= 0
+        or config.kernel_tokens_per_block + config.max_seq_len > 2**31 - 1
+        or config.tokens_per_block < config.kernel_tokens_per_block
+        or config.tokens_per_block % config.kernel_tokens_per_block
         or config.head_num <= 0
         or config.kv_head_num <= 0
         or config.head_num % config.kv_head_num
@@ -102,7 +113,10 @@ def _validate_metadata(config, inputs, *, prefix_context_limit=0):
     if prefix_context_limit:
         prior = prefix.tolist()
         if prior[-1] != 0 or any(
-            p < 0 or p % 64 or (p and not q) or p + q > prefix_context_limit
+            p < 0
+            or p % config.tokens_per_block
+            or (p and not q)
+            or p + q > prefix_context_limit
             for p, q in zip(prior[:-1], lengths[:-1])
         ):
             raise ValueError("invalid PPU prefix layout")
@@ -201,6 +215,7 @@ class _FusedPageIndices:
             if prefix_limit
             else active - 1 + pages(tokens - active + 1)
         )
+        self.page_size = page_size
         self.slots = slots
         self.tokens = tokens
         self.active = False

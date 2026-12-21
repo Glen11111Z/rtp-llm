@@ -44,7 +44,7 @@ class Qwen3QkRopeTest(unittest.TestCase):
         def ids(values):
             return torch.tensor(values, device="cuda", dtype=torch.int32)
 
-        for size in (16, 64):
+        for size in (16, 17, 32, 48, 64, 128):
             raw = torch.randn(5, 4096, device="cuda", dtype=torch.bfloat16)
             ref = raw.clone()
             pos = ids([size - 1, size, size + 1, 0, 1, -1])
@@ -55,6 +55,7 @@ class Qwen3QkRopeTest(unittest.TestCase):
             args = (raw, self.qw, self.kw, self.cache, pos, 1e-6, pages)
             indices = (ids([0, 0, 0, 1, 1, -1]), ids([0, 2, 3]), ids([4, 2, 0]))
             before = raw.clone()
+            self.assertFalse(append(*args[:-1], pages[:, :, :, :0], *indices))
             self.assertFalse(append(*args, indices[0][:4], *indices[1:]))
             self.assertTrue(torch.equal(raw, before) and torch.equal(expected, pages))
             for row, (page, offset) in enumerate([(4, size-1), (2, 0), (2, 1), (0, 0), (0, 1)]):

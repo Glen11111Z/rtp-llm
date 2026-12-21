@@ -130,6 +130,10 @@ public:
             params.generation_prefill_cuda_graph_max_requests = p.requests;
             auto model = adapter(py_instance_, flashinfer_ ? "flashinfer" : "fa3", params.request_max_seq_len);
             runners_.push_back(capture(params, model, true));
+            const int page_size = model.attr("kernel_page_size").cast<int>();
+            RTP_LLM_CHECK_WITH_INFO(page_size > 0 && (!kernel_page_size_ || kernel_page_size_ == page_size),
+                                    "PPU prefix graph buckets must use the same kernel page size");
+            kernel_page_size_ = page_size;
             RTP_LLM_LOG_INFO("PPU %s prefix graph T=%d R=%d L=%d C=%d",
                              flashinfer_ ? "FlashInfer" : "FA3",
                              p.tokens,
@@ -268,8 +272,8 @@ private:
             return miss;
         const auto* prefix  = p.data_ptr<int32_t>();
         const auto* lengths = q.data_ptr<int32_t>();
-        const auto  index =
-            selectPpuUnifiedProfile(prefix_profiles_, lengths, prefix, batch, params_.request_max_seq_len, snapshot);
+        const auto  index   = selectPpuUnifiedProfile(
+            prefix_profiles_, lengths, prefix, batch, params_.request_max_seq_len, snapshot, kernel_page_size_);
         if (index == prefix_profiles_.size())
             return miss;
         if (!snapshot)
@@ -302,6 +306,7 @@ private:
     // embedding setter overrides private. Virtual dispatch is unchanged.
     GraphParams                            params_;
     std::vector<PpuFa3Profile>              profiles_;
+    int                                     kernel_page_size_ = 0;
     std::unique_ptr<GraphBase>              original_;
     std::vector<std::unique_ptr<GraphBase>> runners_;
     std::atomic<uint64_t>                   replay_count_{0};

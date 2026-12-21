@@ -200,7 +200,7 @@ class Fa3GraphEligibilityTest(unittest.TestCase):
             ("size_per_head", 64),
             ("head_num", 15),
             ("kv_head_num", 0),
-            ("kernel_tokens_per_block", 32),
+            ("kernel_tokens_per_block", 0),
             ("max_seq_len", 100),
         ):
             with self.subTest(field=field):

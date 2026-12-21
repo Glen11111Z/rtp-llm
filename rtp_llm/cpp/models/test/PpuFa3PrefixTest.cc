@@ -33,7 +33,7 @@ void checkUnifiedProfiles() {
                                   const int32_t*                    p,
                                   bool                              snapshot,
                                   int                               expected) {
-        const auto i = selectPpuUnifiedProfile(profiles, q.data(), p, q.size(), 2048, snapshot);
+        const auto i = selectPpuUnifiedProfile(profiles, q.data(), p, q.size(), 2048, snapshot, 64);
         REQUIRE((i == profiles.size() ? 0 : profiles[i].tokens) == expected);
     };
     check(fa3, {80, 16, 16, 16, 16}, reused, true, 192);   // N/B < 32
@@ -56,7 +56,7 @@ void checkUnifiedProfiles() {
             std::vector<int32_t> q(b, 1);
             for (int n = b; n <= 2048; ++n) {
                 q[0]   = n - b + 1;
-                auto i = selectPpuUnifiedProfile(*catalog, q.data(), zeros, b, 2048, false);
+                auto i = selectPpuUnifiedProfile(*catalog, q.data(), zeros, b, 2048, false, 64);
                 REQUIRE(i < catalog->size());
                 REQUIRE((*catalog)[i].requests >= b && (*catalog)[i].tokens >= n);
                 REQUIRE(i == 0 || (*catalog)[i - 1].tokens < n || (*catalog)[i - 1].requests < b);
@@ -65,12 +65,68 @@ void checkUnifiedProfiles() {
     }
 }
 
+void checkPageSizes() {
+    const int32_t q[] = {48, 16};
+    for (bool flashinfer : {false, true}) {
+        const auto profiles = ppuUnifiedProfiles({64, 128, 192}, 4, flashinfer);
+        for (int page : {16, 17, 32, 48, 64, 128}) {
+            const auto matches = [&](int prefix, bool snapshot, int kernel_page) {
+                const int32_t p[] = {page, prefix};
+                return selectPpuUnifiedProfile(profiles, q, p, 2, 2048, snapshot, kernel_page) < profiles.size();
+            };
+            REQUIRE(matches(3 * page, true, page));
+            REQUIRE(!matches(3 * page, true, 2 * page));
+            REQUIRE(!matches(3 * page, true, 0));
+            REQUIRE(!matches(3 * page - 1, true, page));
+            REQUIRE(!matches(3 * page, false, page));
+        }
+
+        std::vector<int> grid;
+        for (int t = 64; t <= 2048; t += 64)
+            grid.push_back(t);
+        const auto full = ppuUnifiedProfiles(grid, 20, flashinfer);
+        for (int history : {0, 16, 32, 48}) {
+            std::vector<int32_t> lengths(20, 45), prefixes(20, 48);
+            lengths[0] += 48 - history;
+            prefixes[0] = history;
+            const auto i = selectPpuUnifiedProfile(full, lengths.data(), prefixes.data(), 20, 2048, true, 16);
+            REQUIRE(i < full.size() && full[i].tokens == 960 && full[i].requests == 20);
+        }
+    }
+    const int32_t writer[]{11, 23, 37, 41}, reader[]{11, 23, 37, 53};
+    const int64_t keys[]{101, 102, 103}, mismatch[]{101, 102, 104};
+    const auto validate = [&](int width, int written, const int64_t* reader_keys) {
+        BatchPrefixGraphValidation v(16);
+        return v.add(reader, width, reader_keys, 3, 16, 16, 48, 32, 7)
+               && v.add(writer, width, keys, 3, 16, written, 16, 0, 7) && v.valid();
+    };
+    REQUIRE(validate(4, 48, keys));
+    REQUIRE(!validate(3, 48, keys));
+    REQUIRE(!validate(4, 31, keys));
+    REQUIRE(!validate(4, 48, mismatch));
+
+    // A cache key may span multiple kernel pages. Only full blocks are shared.
+    for (int page : {16, 17, 32, 48, 64, 128}) {
+        const int block = 2 * page;
+        BatchPrefixGraphValidation split(page);
+        REQUIRE(split.add(reader, 4, keys, 2, block, page, block, block, 7));
+        REQUIRE(split.add(writer, 4, keys, 2, block, block, 0, 0, 7));
+        REQUIRE(split.valid());
+        BatchPrefixGraphValidation half(page);
+        REQUIRE(!half.add(reader, 4, keys, 2, block, page, page, page, 7));
+        REQUIRE(!half.add(reader, 4, keys, 2, block - 1, page, 0, 0, 7));
+    }
+    BatchPrefixGraphValidation zero(0);
+    REQUIRE(!zero.add(reader, 4, keys, 2, 16, 16, 0, 0, 7));
+}
+
 int main() {
+    checkPageSizes();
     checkUnifiedProfiles();
     const int32_t a[]{11, 23, 37}, b[]{11, 23, 41}, conflict[]{11, 23, 37};
     const int64_t keys[]{101, 102}, mismatch[]{101, 103};
     const auto    validate = [&](const int32_t* second, int q, int epoch, const int64_t* k) {
-        BatchPrefixGraphValidation v;
+        BatchPrefixGraphValidation v(64);
         return v.add(b, 3, k, 2, 64, 32, 128, 64, epoch) && v.add(second, 3, keys, 2, 64, q, 64, 0, 7) && v.valid();
     };
     REQUIRE(validate(a, 96, 7, keys));
@@ -78,13 +134,13 @@ int main() {
     REQUIRE(!validate(a, 96, 8, keys));
     REQUIRE(!validate(a, 96, 7, mismatch));
     REQUIRE(!validate(b, 96, 7, keys));
-    BatchPrefixGraphValidation missing;
+    BatchPrefixGraphValidation missing(64);
     REQUIRE(missing.add(b, 3, keys, 2, 64, 32, 128, 64, 7));
     REQUIRE(!missing.valid());
-    BatchPrefixGraphValidation duplicate;
+    BatchPrefixGraphValidation duplicate(64);
     REQUIRE(duplicate.add(a, 3, keys, 2, 64, 96, 64, 0, 7));
     REQUIRE(!duplicate.add(conflict, 3, keys, 2, 64, 32, 128, 64, 7));
-    BatchPrefixGraphValidation partial;
+    BatchPrefixGraphValidation partial(64);
     REQUIRE(!partial.add(a, 3, keys, 2, 64, 32, 63, 0, 7));
     REQUIRE(!ppuFa3ProfilesEnabled("", "0", "1", 1, true));
     REQUIRE(!ppuFa3ProfilesEnabled("", "1", "0", 1, true));

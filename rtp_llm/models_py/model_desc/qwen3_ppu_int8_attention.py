@@ -64,7 +64,7 @@ def _supports_ppu_graph(fmha):
     cfg = fmha.config
     return (
         (cfg.head_num, cfg.kv_head_num, cfg.size_per_head) == (16, 8, 128)
-        and cfg.kernel_tokens_per_block == 64
+        and 0 < cfg.kernel_tokens_per_block == fmha._w8a8_pages.page_size
     )
 
 
@@ -100,10 +100,10 @@ def _try_graph_qk_rope(fmha, qkv, norm, kv_cache):
     ):
         return None
 
-    paged = common.reshape_paged_kv_cache(raw, 8, 64, 128)
-    # The native op also supports 16-token pages, which are invalid here.
+    page = fmha.config.kernel_tokens_per_block
+    paged = common.reshape_paged_kv_cache(raw, 8, page, 128)
     # A conversion must never write to a temporary copy of the KV cache.
-    if paged.shape[1:] != (2, 8, 64, 128) or paged.data_ptr() != raw.data_ptr():
+    if paged.shape[1:] != (2, 8, page, 128) or paged.data_ptr() != raw.data_ptr():
         return None
     if not append(
         qkv, norm.q_weight, norm.k_weight, rope.cos_sin_cache, params.positions_d,

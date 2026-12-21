@@ -2,6 +2,7 @@
 
 #if defined(USE_PPU) && USE_PPU
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <utility>
 #include "rtp_llm/cpp/normal_engine/BatchPrefixGraphValidation.h"
@@ -14,7 +15,8 @@ namespace rtp_llm {
 inline absl::Status collectPpuFa3PrefixSnapshot(GptModelInputs&                       input,
                                                 const StreamGroups&                   streams,
                                                 const NormalModelInputGathererConfig& config) {
-    if (input.is_fake_stream || streams.totalDecodeBatchSize() != 0 || config.kernel_seq_size_per_block != 64
+    const auto page_size = config.kernel_seq_size_per_block;
+    if (input.is_fake_stream || streams.totalDecodeBatchSize() != 0 || page_size == 0 || page_size > INT_MAX
         || config.kv_cache_group_types.size() != 1 || config.kv_cache_group_types[0] != CacheGroupType::FULL)
         return absl::OkStatus();
     const auto& prefix = input.prefix_lengths;
@@ -36,12 +38,12 @@ inline absl::Status collectPpuFa3PrefixSnapshot(GptModelInputs&                 
     const int width = static_cast<int>(table.size(2));
     auto      snapshot =
         torch::empty({batch, table.size(2) + 3}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU));
-    BatchPrefixGraphValidation validation;
+    BatchPrefixGraphValidation validation(static_cast<int>(page_size));
     int                        row = 0;
     for (const auto& stream : streams.contextStreams()) {
         const auto& resource = stream->streamCacheResource();
         const int   block    = stream->seqSizePerBlock();
-        if (block <= 0 || block % 64 || !resource.prefixGraphResourceReady() || stream->queryPdSep()
+        if (block <= 0 || block % page_size || !resource.prefixGraphResourceReady() || stream->queryPdSep()
             || stream->isMiddleChunk() || stream->currentBatchSize() != 1 || row >= batch)
             return absl::OkStatus();
         int32_t*      out    = snapshot.data_ptr<int32_t>() + row * (width + 3);

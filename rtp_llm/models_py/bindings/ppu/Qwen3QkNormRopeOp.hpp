@@ -60,9 +60,11 @@ static bool tryQwen3QkNormRopeKV(const torch::Tensor& qkv,
         return t.device() == qkv.device() && t.is_contiguous() && t.scalar_type() == at::kInt &&
                t.dim() == 1 && t.numel() > 0 && t.numel() <= INT_MAX;
     };
+    // The fused writer computes the V offset in int, in packs of 8 BF16 values.
+    constexpr int packs_per_token = 8 * (128 / 8);
     if (!packed(pages) || pages.dim() != 5 || pages.size(0) <= 0 || pages.size(0) > INT_MAX ||
         pages.size(1) != 2 || pages.size(2) != 8 || pages.size(4) != 128 ||
-        (pages.size(3) != 16 && pages.size(3) != 64) ||
+        pages.size(3) <= 0 || pages.size(3) > INT_MAX / packs_per_token ||
         !vector(batch) || !vector(indptr) || !vector(indices) ||
         indptr.numel() < 2 || batch.numel() < qkv.size(0))
         return false;
