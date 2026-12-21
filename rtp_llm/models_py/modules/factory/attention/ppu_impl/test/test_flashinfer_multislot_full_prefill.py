@@ -11,6 +11,7 @@ from rtp_llm.config.cuda_graph import CudaGraphSelectionMode
 from rtp_llm.models_py.modules.factory.attention import attn_factory, register
 from rtp_llm.models_py.modules.factory.attention.ppu_impl.flashinfer_multislot_full_prefill import (
     PpuFlashinferMultiSlotFullPrefillGraphImpl as Backend,
+    PpuFlashinferPrefixEagerImpl as Eager,
 )
 from rtp_llm.models_py.modules.factory.attention.ppu_impl.full_prefill_metadata import (
     PpuPagedCaptureModel,
@@ -20,6 +21,7 @@ from rtp_llm.models_py.modules.factory.attention.ppu_impl.test.test_fa3_full_pre
     make_config,
     make_inputs,
 )
+from rtp_llm.ops.compute_ops import LayerKVCache
 
 SWITCH = "PPU_USE_FLASHINFER_FULL_PREFILL_GRAPH"
 LEGACY_MODE = "PPU_FLASHINFER_FULL_PREFILL_MODE"
@@ -67,7 +69,8 @@ class FlashinferGraphTest(MultiSlotReplayChecks, unittest.TestCase):
         with patch.dict(os.environ, {SWITCH: "0"}):
             original, original_decode = [], []
             register._register_impls(original, original_decode)
-            self.assertEqual((original, original_decode), (prefill[1:], decode))
+            self.assertIs(prefill[1], Eager)
+            self.assertEqual((original, original_decode), (prefill[2:], decode))
             self.assertFalse(Backend.support(make_config(), self.capture))
         for key, value in (
             (SWITCH, "ragged"),
@@ -78,6 +81,44 @@ class FlashinferGraphTest(MultiSlotReplayChecks, unittest.TestCase):
         ):
             with patch.dict(os.environ, {key: value}), self.assertRaises(ValueError):
                 register._register_impls([], [])
+
+    def test_eager_prefix_routing(self):
+        from rtp_llm.models_py.model_desc import qwen3_ppu_int8_attention as adapter
+
+        cfg = make_config(2048)
+        env = dict(
+            ENABLE_CUDA_GRAPH="1",
+            GENERATION_PREFILL_CAPTURE_CONFIG="64,2048",
+            REUSE_CACHE="1",
+            ENABLE_REUSE_CACHE_IN_BATCH="0",
+            PPU_QWEN3_W8A8_KERNEL_FUSION="all",
+        )
+        table = torch.arange(1, 67, dtype=torch.int32).reshape(33, 2)
+        inputs = make_inputs([16] * 33, table, graph=False, device_mirrors=True)
+        prefill, decode = [], []
+        register._register_impls(prefill, decode)
+        self.assertNotIn(Eager, decode)
+        self.assertEqual(Eager.cuda_graph_selection_modes, {CudaGraphSelectionMode.EAGER})
+        with patch.dict(os.environ, env), patch.object(
+            attn_factory, "PREFILL_MHA_IMPS", prefill
+        ):
+            self.assertTrue(Eager.support(cfg, inputs))
+            inputs.prefix_lengths[0] = 64
+            impl = attn_factory.get_fmha_impl(cfg, None, inputs)
+            self.assertIs(type(impl), Eager)
+            self.assertTrue(adapter.supports_prefill(impl))
+            self.assertFalse(impl.support_cuda_graph())
+            self.assertFalse(Eager.support(cfg, self.capture))
+            for key in ("REUSE_CACHE", "ENABLE_CUDA_GRAPH", SWITCH):
+                with patch.dict(os.environ, {key: "0"}):
+                    self.assertFalse(Eager.support(cfg, inputs))
+            with patch.dict(os.environ, REUSE_CACHE="0", ENABLE_REUSE_CACHE_IN_BATCH="1"):
+                self.assertTrue(Eager.support(cfg, inputs))
+            inputs.is_target_verify = True
+            self.assertFalse(Eager.support(cfg, inputs))
+            inputs.is_target_verify = False
+            inputs.sequence_lengths = torch.ones(1, dtype=torch.int32)
+            self.assertFalse(Eager.support(cfg, inputs))
 
     def test_switch_and_legacy_mode_agree_on_capture(self):
         os.environ["PPU_FA3_FULL_PREFILL_GRAPH_PROFILES"] = "off"
@@ -207,7 +248,19 @@ class FlashinferGraphTest(MultiSlotReplayChecks, unittest.TestCase):
                 return result
 
             for total in (1024, 2048):
-                self.assertTrue(torch.equal(suffix(total, total), suffix(total, 64)))
+                expected = suffix(total, total)
+                self.assertTrue(torch.equal(expected, suffix(total, 64)))
+                # Compare graph output with an eager reader of the same physical KV.
+                table = torch.arange(1, 33, dtype=torch.int32).reshape(1, 32)
+                inputs = make_inputs([64], table, graph=False, device_mirrors=True)
+                inputs.prefix_lengths[0] = total - 64
+                inputs.context_total_kv_length = total
+                eager = Eager(make_config(2048), inputs)
+                cache = LayerKVCache()
+                cache.kv_cache_base = pages
+                query = qkv[total - 64 : total].view(64, 32, 128)[:, :16]
+                actual = eager.fmha_impl.forward(query, cache)
+                self.assertTrue(torch.equal(expected, actual))
 
     @torch.inference_mode()
     def test_paged_history_against_causal_reference(self):

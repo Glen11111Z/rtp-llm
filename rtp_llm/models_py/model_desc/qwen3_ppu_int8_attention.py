@@ -7,7 +7,14 @@ def _prefill_backend(fmha):
     # Keep attention registration out of other model imports.
     from rtp_llm.models_py.modules.factory.attention.cuda_impl import py_flashinfer_mha as fi
 
-    if type(fmha) in (fi.PyFlashinferPrefillImpl, fi.PyFlashinferPagedPrefillImpl):
+    paged = type(fmha) is fi.PyFlashinferPagedPrefillImpl
+    if not paged and isinstance(fmha, fi.PyFlashinferPagedPrefillImpl):
+        from rtp_llm.models_py.modules.factory.attention.ppu_impl.flashinfer_multislot_full_prefill import (
+            PpuFlashinferPrefixEagerImpl,
+        )
+
+        paged = type(fmha) is PpuFlashinferPrefixEagerImpl
+    if paged or type(fmha) is fi.PyFlashinferPrefillImpl:
         if "forward" not in fmha.__dict__ and not fmha.attn_inputs.is_cuda_graph:
             return "flashinfer"
         return None

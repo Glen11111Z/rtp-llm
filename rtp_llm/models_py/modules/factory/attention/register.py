@@ -24,8 +24,9 @@ PPU_FA3_FULL_PREFILL_GRAPH_PROFILES=off keeps only the generic graph.
 An explicit T:R:L list replaces the automatic profiles.
 
 PPU_USE_FLASHINFER_FULL_PREFILL_GRAPH=1 opts into multi-slot FlashInfer
-for generation-prefill graphs only. Disable FA3 full-prefill and its profiles
-when selecting this mode. Ordinary prefill, verify and decode are unchanged.
+for generation-prefill graphs. Disable FA3 full-prefill and its profiles
+when selecting this mode. With prefix reuse, eligible Qwen3 W8A8 eager
+batches also use paged FA2. Verify and decode are unchanged.
 """
 
 import logging
@@ -91,9 +92,13 @@ def _register_impls(prefill_mha_imps, decode_mha_imps, **_ignored) -> None:
     if use_flashinfer:
         from rtp_llm.models_py.modules.factory.attention.ppu_impl.flashinfer_multislot_full_prefill import (
             PpuFlashinferMultiSlotFullPrefillGraphImpl,
+            PpuFlashinferPrefixEagerImpl,
         )
 
-        prefill_mha_imps.insert(0, PpuFlashinferMultiSlotFullPrefillGraphImpl)
+        prefill_mha_imps[:0] = [
+            PpuFlashinferMultiSlotFullPrefillGraphImpl,
+            PpuFlashinferPrefixEagerImpl,
+        ]
         logging.info(
             "[ppu attn register] FlashInfer multi-slot generation-prefill graph enabled"
         )

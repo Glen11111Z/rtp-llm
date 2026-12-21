@@ -51,7 +51,7 @@ def _host_i32(tensor, ndim):
     )
 
 
-def _validate_metadata(config, inputs, *, prefix_context_limit=0):
+def _validate_paged_config(config, inputs):
     if (
         config is None
         or inputs is None
@@ -82,6 +82,10 @@ def _validate_metadata(config, inputs, *, prefix_context_limit=0):
         raise ValueError(
             "unsupported PPU generation-prefill graph configuration or inputs"
         )
+
+
+def _validate_metadata(config, inputs, *, prefix_context_limit=0):
+    _validate_paged_config(config, inputs)
     if not _host_i32(inputs.input_lengths, 1) or inputs.input_lengths.numel() < 2:
         raise ValueError(
             "input_lengths must be a contiguous CPU int32 vector with at least two slots"

@@ -2,11 +2,13 @@
 
 import itertools
 import logging
+import os
 from typing import Optional
 
 import torch
 from flashinfer.prefill import BatchPrefillWithRaggedKVCacheWrapper
 
+from rtp_llm.config.cuda_graph import CudaGraphSelectionMode
 from rtp_llm.device.device_type import DeviceType, get_device_type
 from rtp_llm.models_py.modules.factory.attention import common
 from rtp_llm.models_py.modules.factory.attention.cuda_impl.flashinfer_rotary_emb import (
@@ -16,6 +18,8 @@ from rtp_llm.models_py.modules.factory.attention.cuda_impl.kv_cache_write_op imp
     KVCacheWriteOp,
 )
 from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha import (
+    PyFlashinferPagedPrefillImpl,
+    PyFlashinferPrefillPagedAttnOp,
     _compact_graph_workspace,
     get_py_flashinfer_workspace_buffer,
 )
@@ -28,6 +32,7 @@ from rtp_llm.models_py.modules.factory.attention.ppu_impl.full_prefill_metadata 
     _reserve_prefix_cache_params,
     _reserve_cache_params,
     _validate_metadata,
+    _validate_paged_config,
 )
 from rtp_llm.models_py.modules.factory.attention.register import (
     flashinfer_full_prefill_enabled,
@@ -331,3 +336,83 @@ class PpuFlashinferMultiSlotFullPrefillGraphImpl(PpuFlashinferFullPrefillGraphIm
             self.cache_writer.forward(key, value, kv_cache)
             return self.wrapper.run(query.contiguous(), paged, out=self.output)
         return super().forward(qkv, kv_cache, layer_idx)
+
+
+class _PpuPagedFA2Op(PyFlashinferPrefillPagedAttnOp):
+    """Plan once per eager batch with the same single KV chunk as prefix graphs."""
+
+    def _plan_prefill_wrapper(self, qo_indptr):
+        params = self.fmha_params
+        offsets = params.decode_page_indptr_d
+        last = params.paged_kv_last_page_len_d
+        if (
+            self.enable_cuda_graph
+            or offsets.numel() != qo_indptr.numel()
+            or last.numel() + 1 != offsets.numel()
+        ):
+            raise ValueError("Expected matching eager prefill Q and KV batches")
+        self.prefill_wrapper.plan(
+            qo_indptr,
+            offsets,
+            params.page_indice_d,
+            last,
+            self.local_head_num,
+            self.local_kv_head_num,
+            self.head_dim_qk,
+            self.page_size,
+            fixed_split_size=(self.max_seq_len + self.page_size - 1) // self.page_size,
+            causal=True,
+            q_data_type=self.q_dtype,
+            kv_data_type=self.kv_dtype,
+            o_data_type=self.dtype,
+        )
+
+
+class PpuFlashinferPrefixEagerImpl(PyFlashinferPagedPrefillImpl):
+    """Keep Qwen3 W8A8 prefix writers and readers on paged FA2 on graph misses."""
+
+    cuda_graph_selection_modes = {CudaGraphSelectionMode.EAGER}
+    accepts_fmha_config = False
+
+    @staticmethod
+    def support_parallelism_config(config):
+        return PpuFlashinferMultiSlotFullPrefillGraphImpl.support_parallelism_config(config)
+
+    @staticmethod
+    def support(config, inputs):
+        # Zero-prefix batches can populate the cache for a later graph replay.
+        # Match the explicit prefix router switch, not legacy ragged mode.
+        if (
+            os.getenv("PPU_USE_FLASHINFER_FULL_PREFILL_GRAPH") != "1"
+            or os.getenv("ENABLE_CUDA_GRAPH") != "1"
+            or not os.getenv("GENERATION_PREFILL_CAPTURE_CONFIG")
+            or os.getenv("PPU_QWEN3_W8A8_KERNEL_FUSION") != "all"
+            or not (
+                os.getenv("REUSE_CACHE") == "1"
+                or os.getenv("ENABLE_REUSE_CACHE_IN_BATCH") == "1"
+            )
+            or get_device_type() != DeviceType.Ppu
+        ):
+            return False
+        try:
+            _validate_paged_config(config, inputs)
+        except ValueError:
+            return False
+        seq = inputs.sequence_lengths
+        table = inputs.kv_cache_kernel_block_id
+        return (
+            (config.head_num, config.kv_head_num) == (16, 8)
+            and config.max_seq_len > 0
+            and not inputs.is_cuda_graph
+            and inputs.prefill_cuda_graph_copy_params is None
+            and (seq is None or seq.numel() == 0)
+            and table is not None
+            and table.numel() > 0
+            and inputs.cu_seqlens_device is not None
+        )
+
+    def support_cuda_graph(self):
+        return False
+
+    def _create_fmha_impl(self, attn_configs, attn_inputs):
+        return _PpuPagedFA2Op(attn_configs, attn_inputs, backend="fa2")
