@@ -1,4 +1,4 @@
-"""Qwen3 PPU INT8 adapter for ordinary FlashInfer and FA3 prefill."""
+"""Qwen3 PPU INT8 adapter for eager and graph FlashInfer and FA3 prefill."""
 
 import torch
 
@@ -33,12 +33,86 @@ def _prefill_backend(fmha):
     return None
 
 
+def _supports_ppu_graph(fmha):
+    # Graph implementations have their own validated metadata and no eager
+    # attn_inputs. Never relax the eager FA3/FlashInfer checks above.
+    if getattr(fmha, "_w8a8_pages", None) is None:
+        return False
+    from rtp_llm.models_py.modules.factory.attention.ppu_impl.fa3_full_prefill import (
+        PpuFA3PagedFullPrefillGraphImpl,
+    )
+    from rtp_llm.models_py.modules.factory.attention.ppu_impl.flashinfer_multislot_full_prefill import (
+        PpuFlashinferMultiSlotFullPrefillGraphImpl,
+    )
+    from rtp_llm.models_py.modules.factory.attention.ppu_impl.full_prefill import (
+        PpuFlashinferFullPrefillGraphImpl,
+    )
+
+    if type(fmha) not in (
+        PpuFA3PagedFullPrefillGraphImpl,
+        PpuFlashinferMultiSlotFullPrefillGraphImpl,
+        PpuFlashinferFullPrefillGraphImpl,
+    ) or "forward" in fmha.__dict__:
+        return False
+    cfg = fmha.config
+    return (
+        (cfg.head_num, cfg.kv_head_num, cfg.size_per_head) == (16, 8, 128)
+        and cfg.kernel_tokens_per_block == 64
+    )
+
+
 def supports_prefill(fmha):
-    return _prefill_backend(fmha) is not None
+    return _supports_ppu_graph(fmha) or _prefill_backend(fmha) is not None
+
+
+def _try_graph_qk_rope(fmha, qkv, norm, kv_cache):
+    from rtp_llm.models_py.modules.factory.attention import common
+    from rtp_llm.models_py.modules.factory.attention.cuda_impl import py_flashinfer_mha as fi
+
+    rope, writer, params = fmha.rope, fmha.cache_writer, fmha.params
+    state = fmha._w8a8_pages
+    raw = getattr(kv_cache, "kv_cache_base", None)
+    append = getattr(fi.rtp_llm_ops, "try_qwen3_qk_norm_rope_kv_", None)
+    if (
+        append is None
+        or not isinstance(raw, torch.Tensor)
+        or raw.dtype != torch.bfloat16
+        or qkv.shape != (fmha.token_capacity, 4096)
+        or type(rope) is not fi.MhaRotaryEmbeddingOp
+        or (rope.num_heads, rope.num_kv_heads, rope.head_size) != (16, 8, 128)
+        or type(writer) is not fi.KVCacheWriteOp
+        or "forward" in rope.__dict__
+        or "forward" in writer.__dict__
+        or "forward_from_written_kv" in fmha.__dict__
+        or rope.params is not params
+        or writer.params is not params
+        or rope.is_neox_style
+        or rope.cos_sin_cache is None
+        or (norm.head_num, norm.kv_head_num, norm.size_per_head) != (16, 8, 128)
+        or not state.matches(params)
+    ):
+        return None
+
+    paged = common.reshape_paged_kv_cache(raw, 8, 64, 128)
+    # The native op also supports 16-token pages, which are invalid here.
+    # A conversion must never write to a temporary copy of the KV cache.
+    if paged.shape[1:] != (2, 8, 64, 128) or paged.data_ptr() != raw.data_ptr():
+        return None
+    if not append(
+        qkv, norm.q_weight, norm.k_weight, rope.cos_sin_cache, params.positions_d,
+        norm.eps, paged, params.batch_indice_d, params.decode_page_indptr_d,
+        state.indices,
+    ):
+        return None
+    # Q/K and the cache have been modified. Never retry via forward().
+    state.active = True
+    return fmha.forward_from_written_kv(qkv, paged)
 
 
 def try_qwen3_prefill_qk_rope(fmha, qkv, norm, kv_cache):
     """None is safe to retry only before the first in-place kernel launches."""
+    if _supports_ppu_graph(fmha):
+        return _try_graph_qk_rope(fmha, qkv, norm, kv_cache)
     backend = _prefill_backend(fmha)
     if backend is None or not fmha.need_rope_kv_cache:
         return None

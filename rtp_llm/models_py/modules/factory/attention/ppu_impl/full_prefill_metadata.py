@@ -142,3 +142,53 @@ def _reserve_fa3_prefix_cache_params(
     )
     # The normal prepare immediately restores the zero-prefix scratch layout.
     torch.cuda.current_stream().synchronize()
+
+
+class _FusedPageIndices:
+    """Keep the reserve-time extent for the W8A8 kernel's captured num_indices.
+
+    fill_params changes the logical size of page_indice_d in place. A separate
+    view retains the upper bound while sharing all future H2D updates. The
+    current indptr still bounds each slot. Never use the backing storage size:
+    the planner packs other arrays after this one.
+    """
+
+    def __init__(self, params, slots, tokens, page_size, prefix_limit=0):
+        def pages(n):
+            return (n + page_size - 1) // page_size
+
+        active = min(slots, tokens)
+        self.capacity = (
+            (slots - 1) * pages(prefix_limit) + pages(tokens)
+            if prefix_limit
+            else active - 1 + pages(tokens - active + 1)
+        )
+        self.slots = slots
+        self.tokens = tokens
+        self.active = False
+        self.indices = params.page_indice_d.view(-1)
+        self.addresses = self._addresses(params)
+
+    @staticmethod
+    def _addresses(params):
+        return (
+            params.page_indice_d.data_ptr(),
+            params.positions_d.data_ptr(),
+            params.batch_indice_d.data_ptr(),
+            params.decode_page_indptr_d.data_ptr(),
+        )
+
+    def matches(self, params):
+        return (
+            self.indices.numel() == self.capacity
+            and self.indices.data_ptr() == self.addresses[0]
+            and 0 < params.page_indice_d.numel() <= self.capacity
+            and params.positions_d.numel() == self.tokens
+            and params.batch_indice_d.numel() == self.tokens
+            and params.decode_page_indptr_d.numel() == self.slots + 1
+            and self._addresses(params) == self.addresses
+        )
+
+    def check_replay(self, params):
+        if self.active and not self.matches(params):
+            raise RuntimeError("PPU fused KV graph metadata changed after capture")

@@ -20,6 +20,9 @@ from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha imp
     release_py_flashinfer_workspace_buffer,
 )
 from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import FMHAImplBase
+from rtp_llm.models_py.modules.factory.attention.ppu_impl.full_prefill_metadata import (
+    _FusedPageIndices,
+)
 from rtp_llm.ops import AttentionConfigs, KvCacheDataType, ParallelismConfig, RopeStyle
 from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs, rtp_llm_ops
 
@@ -98,6 +101,9 @@ class PpuFlashinferFullPrefillGraphImpl(FMHAImplBase):
         # fill_params enqueues H2D from its own pinned staging buffer. Finish
         # that one-time reserve copy before filling the actual capture layout.
         torch.cuda.current_stream().synchronize()
+        self._w8a8_pages = _FusedPageIndices(
+            self.params, 2, self.token_capacity, attn_configs.kernel_tokens_per_block
+        )
         self._plan_info = None
         self.prepare_cuda_graph(attn_inputs)
         self.workspace = _compact_graph_workspace(
@@ -238,6 +244,8 @@ class PpuFlashinferFullPrefillGraphImpl(FMHAImplBase):
         self.indptr_host[1] = lengths[0]
         self.indptr_host[2] = self.token_capacity
         self._fill_cache_params(table, forbid_realloc=True)
+        if getattr(self, "_w8a8_pages", None) is not None:
+            self._w8a8_pages.check_replay(self.params)
         self.wrapper.plan(
             self.indptr_host,
             self.indptr_host,
@@ -258,6 +266,12 @@ class PpuFlashinferFullPrefillGraphImpl(FMHAImplBase):
                 "PPU full prefill graph FlashInfer plan changed captured launch parameters"
             )
         self._plan_info = plan_info
+
+    def forward_from_written_kv(self, qkv, paged):
+        # Ragged attention consumes this step's Q/K/V directly. The paged
+        # copy is for subsequent steps, including decode.
+        q, k, v = qkv.view(-1, 32, 128).split((16, 8, 8), dim=1)
+        return self.wrapper.run(q, k, v, out=self.output)
 
     def forward(
         self,

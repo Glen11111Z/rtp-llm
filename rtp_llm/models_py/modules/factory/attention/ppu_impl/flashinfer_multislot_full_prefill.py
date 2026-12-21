@@ -22,6 +22,7 @@ from rtp_llm.models_py.modules.factory.attention.ppu_impl.full_prefill import (
     PpuFlashinferFullPrefillGraphImpl,
 )
 from rtp_llm.models_py.modules.factory.attention.ppu_impl.full_prefill_metadata import (
+    _FusedPageIndices,
     _reserve_cache_params,
     _validate_metadata,
 )
@@ -97,6 +98,9 @@ class PpuFlashinferMultiSlotFullPrefillGraphImpl(PpuFlashinferFullPrefillGraphIm
             attn_configs.kernel_tokens_per_block,
             self.empty_sequence_lengths,
         )
+        self._w8a8_pages = _FusedPageIndices(
+            self.params, self.slots, self.token_capacity, attn_configs.kernel_tokens_per_block
+        )
         self.workspace = get_py_flashinfer_workspace_buffer()
         self.qo_indptr = torch.empty(self.slots + 1, dtype=torch.int32, device="cuda")
         self.kv_indptr = torch.empty_like(self.qo_indptr)
@@ -161,6 +165,8 @@ class PpuFlashinferMultiSlotFullPrefillGraphImpl(PpuFlashinferFullPrefillGraphIm
             self.config.kernel_tokens_per_block,
             True,
         )
+        if getattr(self, "_w8a8_pages", None) is not None:
+            self._w8a8_pages.check_replay(self.params)
         if lengths == self._resident_lengths:
             return
         self._resident_lengths = None

@@ -23,6 +23,7 @@ from rtp_llm.models_py.modules.factory.attention.ppu_impl.fa3_mha import (
     _import_fa3_interface,
 )
 from rtp_llm.models_py.modules.factory.attention.ppu_impl.full_prefill_metadata import (
+    _FusedPageIndices,
     _reserve_cache_params,
     _reserve_fa3_prefix_cache_params,
     _validate_metadata,
@@ -174,6 +175,9 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
             self.empty_sequence_lengths,
             *([self.prefix_limit] if self.prefix_limit else ()),
         )
+        self._w8a8_pages = _FusedPageIndices(
+            self.params, self.slots, self.token_capacity, attn_configs.kernel_tokens_per_block, self.prefix_limit
+        )
         # fill_params owns the pinned/device arrays; it writes [0, cumsum(lengths)]
         # on every fill, identical to the validated host cu_seqlens.
         self.cu_seqlens = self.params.qo_indptr_d
@@ -247,6 +251,8 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
             self.config.kernel_tokens_per_block,
             True,
         )
+        if getattr(self, "_w8a8_pages", None) is not None:
+            self._w8a8_pages.check_replay(self.params)
         # Detach the asynchronous H2D copy from the caller's page-table storage.
         self.page_table_host.copy_(table)
         self.page_table.copy_(self.page_table_host, non_blocking=True)
@@ -319,6 +325,13 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
             kv_cache = LayerKVCache(paged, self.config.kernel_tokens_per_block)
         query, key, value = self.rope.forward(qkv)
         self.cache_writer.forward(key, value, kv_cache)
+        return self._attend_paged(query, paged)
+
+    def forward_from_written_kv(self, qkv, paged):
+        query = qkv.view(-1, 32, 128)[:, :16]
+        return self._attend_paged(query, paged)
+
+    def _attend_paged(self, query, paged):
         return self.fa3.flash_attn_with_kvcache(
             q=query,
             k_cache=paged[:, 0].transpose(1, 2),
