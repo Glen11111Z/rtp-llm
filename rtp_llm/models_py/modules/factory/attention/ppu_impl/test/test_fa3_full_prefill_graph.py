@@ -93,11 +93,11 @@ class PpuFa3CaptureModelTest(unittest.TestCase):
         check = fa3_full_prefill._validate_metadata
         with self.assertRaises(ValueError):
             check(config, inputs)
-        self.assertEqual(check(config, inputs, fa3_context_limit=160)[1], 128)
+        self.assertEqual(check(config, inputs, prefix_context_limit=160)[1], 128)
         for invalid in ([64, 192, 0], [64, 128, 64], [-64, 128, 0], [1, 128, 0]):
             inputs.prefix_lengths = torch.tensor(invalid, dtype=torch.int32)
             with self.assertRaises(ValueError):
-                check(config, inputs, fa3_context_limit=160)
+                check(config, inputs, prefix_context_limit=160)
 
     def test_original_capture_only_observes(self):
         model = Mock()

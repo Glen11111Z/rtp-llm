@@ -20,7 +20,9 @@ from rtp_llm.models_py.modules.factory.attention.ppu_impl.full_prefill import (
     PpuFlashinferFullPrefillGraphImpl,
 )
 from rtp_llm.models_py.modules.factory.attention.ppu_impl.full_prefill_metadata import (
+    PpuPagedCaptureModel,
     _FusedPageIndices,
+    _prefix_capture_limit,
 )
 from rtp_llm.models_py.modules.factory.attention.ppu_impl.test.test_fa3_full_prefill_graph import (
     make_config,
@@ -30,6 +32,25 @@ from rtp_llm.ops.compute_ops import LayerKVCache
 
 
 class FusedPageIndicesTest(unittest.TestCase):
+
+    def test_capture_context_is_scoped_and_backend_specific(self):
+        def prepare():
+            return SimpleNamespace(
+                ppu_prefix_backend="flashinfer",
+                prefix_limit=_prefix_capture_limit.get(),
+            )
+
+        model = SimpleNamespace(prepare_fmha_impl=prepare)
+        fi = PpuPagedCaptureModel(model, "flashinfer", 2048)
+        self.assertEqual(fi.prepare_fmha_impl().prefix_limit, 2048)
+        self.assertEqual(_prefix_capture_limit.get(), 0)
+        with self.assertRaises(RuntimeError):
+            PpuPagedCaptureModel(model, "fa3", 2048).prepare_fmha_impl()
+        model.prepare_fmha_impl = lambda: {"a": prepare(), "b": prepare()}
+        with self.assertRaises(RuntimeError):
+            fi.prepare_fmha_impl()
+        self.assertEqual(_prefix_capture_limit.get(), 0)
+
     def test_independent_extent_and_pointer_guard(self):
         def buf(n):
             return torch.arange(n, dtype=torch.int32)
@@ -72,6 +93,34 @@ class W8a8GraphTest(unittest.TestCase):
             )
         )
         os.environ.pop("PPU_FLASHINFER_FULL_PREFILL_MODE", None)
+
+    def test_unified_paged_replay(self):
+        for name, backend in (
+            ("fa3", PpuFA3PagedFullPrefillGraphImpl),
+            ("flashinfer", PpuFlashinferMultiSlotFullPrefillGraphImpl),
+        ):
+            with self.subTest(backend=name):
+                os.environ["PPU_USE_FA3_FULL_PREFILL_GRAPH"] = str(int(name == "fa3"))
+                os.environ["PPU_USE_FLASHINFER_FULL_PREFILL_GRAPH"] = str(
+                    int(name == "flashinfer")
+                )
+                model = SimpleNamespace(prepare_fmha_impl=backend)
+                self.check_layouts(
+                    PpuPagedCaptureModel(model, name, 2048).prepare_fmha_impl,
+                    10,
+                    320,
+                    293,
+                    [
+                        (0, 0, [48] * 5),
+                        (64, 64, [16] * 5),
+                        (64, 64, [16] * 5),  # same schedule, different pages
+                        (128, 64, [16] * 5),  # same Q, different KV lengths
+                        (0, 64, [1, 63, 64, 65]),
+                        (1984, 0, [64]),
+                        (0, 0, [320]),
+                        (0, 0, [1]),
+                    ],
+                )
 
     def test_fa3_shared_prefix(self):
         os.environ["PPU_USE_FA3_FULL_PREFILL_GRAPH"] = "1"
@@ -167,11 +216,13 @@ class W8a8GraphTest(unittest.TestCase):
             impl.prepare_cuda_graph(inputs)
             self.assertEqual(state.indices.numel(), capacity)
             src.normal_()
-            pages.fill_(0.125)
+            # Distinct historical pages expose stale page mappings on plan hits.
+            initial = torch.randn_like(pages)
+            pages.copy_(initial)
             expected = impl.forward(norm(src.clone()), cache).clone()
             expected_kv = pages[1:].clone()
             for _ in range(2):
-                pages.fill_(0.125)
+                pages.copy_(initial)
                 src[real:].normal_()
                 graph.replay()
                 self.assertTrue(torch.equal(output[:real], expected[:real]))

@@ -220,6 +220,51 @@ inline std::vector<PpuFa3Profile> ppuFa3PrefixProfiles(const std::vector<int>&  
     return result;
 }
 
+// The unified policy routes zero-prefix writers and prefix readers through
+// the same paged family. Only FA3 needs the measured capture geometry. The
+// FlashInfer scheduler has its own bounds and always uses the configured R.
+inline std::vector<PpuFa3Profile> ppuUnifiedProfiles(const std::vector<int>& grid, int max_requests, bool flashinfer) {
+    if (max_requests <= 0)
+        return {};
+    if (!flashinfer)
+        return ppuFa3PrefixProfiles(automaticPpuFa3PrefixBuckets(grid, max_requests, true), {}, max_requests);
+    std::vector<PpuFa3Profile> out;
+    for (const int t : grid) {
+        if (t > 0)
+            out.push_back({t, max_requests, t, -2 - static_cast<int>(out.size())});
+    }
+    return out;
+}
+
+// Only generic graphs are eligible. They can absorb a multi-page padding
+// row. Never admit a non-zero prefix without the engine's validated snapshot.
+inline size_t selectPpuUnifiedProfile(const std::vector<PpuFa3Profile>& profiles,
+                                      const int32_t*                    q,
+                                      const int32_t*                    prefix,
+                                      int                               batch,
+                                      int                               limit,
+                                      bool                              has_snapshot) {
+    const auto miss = profiles.size();
+    if (!q || !prefix || batch <= 0 || limit <= 0)
+        return miss;
+    int64_t total = 0, history = 0;
+    for (int i = 0; i < batch; ++i) {
+        if (q[i] <= 0 || prefix[i] < 0 || prefix[i] % 64 != 0 || q[i] > limit - prefix[i])
+            return miss;
+        total += q[i];
+        history += prefix[i];
+    }
+    if (history && !has_snapshot)
+        return miss;
+    for (size_t i = 0; i < profiles.size(); ++i) {
+        const auto& p = profiles[i];
+        if (p.requests >= batch && p.query_limit == p.tokens && total <= p.tokens && p.tokens <= limit
+            && history + p.tokens <= INT32_MAX)
+            return i;
+    }
+    return miss;
+}
+
 inline int ppuFa3PrefixBucket(const std::vector<int>& grid,
                               const std::vector<int>& allowed,
                               const int32_t*          q,

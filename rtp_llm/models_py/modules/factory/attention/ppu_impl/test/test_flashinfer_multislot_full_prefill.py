@@ -2,6 +2,7 @@
 
 import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
@@ -10,6 +11,9 @@ from rtp_llm.config.cuda_graph import CudaGraphSelectionMode
 from rtp_llm.models_py.modules.factory.attention import attn_factory, register
 from rtp_llm.models_py.modules.factory.attention.ppu_impl.flashinfer_multislot_full_prefill import (
     PpuFlashinferMultiSlotFullPrefillGraphImpl as Backend,
+)
+from rtp_llm.models_py.modules.factory.attention.ppu_impl.full_prefill_metadata import (
+    PpuPagedCaptureModel,
 )
 from rtp_llm.models_py.modules.factory.attention.ppu_impl.test.test_fa3_full_prefill_graph import (
     MultiSlotReplayChecks,
@@ -168,6 +172,88 @@ class FlashinferGraphTest(MultiSlotReplayChecks, unittest.TestCase):
                 impl.params.decode_page_indptr_d,
             )
         ]
+
+    @torch.inference_mode()
+    def test_paged_suffix_matches_full_context(self):
+        # The default planner can partition the same long KV differently at
+        # T=64 and T=1024. Compare identical post-RoPE queries and physical KV.
+        with torch.cuda.stream(torch.cuda.Stream()):
+            pages = torch.randn(33, 2, 8, 64, 128, device="cuda", dtype=torch.bfloat16)
+            qkv = torch.randn(2048, 4096, device="cuda", dtype=pages.dtype)
+            model = PpuPagedCaptureModel(
+                SimpleNamespace(prepare_fmha_impl=Backend), "flashinfer", 2048
+            )
+
+            def suffix(total, q):
+                table = torch.zeros(33, 32, dtype=torch.int32)
+                capture = make_inputs([0] * 32 + [q], table)
+                impl = model.prepare_fmha_impl(make_config(), capture)
+                self.assertGreater(impl._plan_info[12], 0)
+                self.assertEqual(impl._plan_info[13:], (1, 1))
+                x = qkv[total - q : total]
+                impl.forward_from_written_kv(x, pages)
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    out = impl.forward_from_written_kv(x, pages)
+                table[0, : total // 64] = torch.arange(1, total // 64 + 1)
+                inputs = make_inputs([q] + [0] * 32, table, graph=False)
+                inputs.prefix_lengths[0] = total - q
+                inputs.context_total_kv_length = total
+                impl.prepare_cuda_graph(inputs)
+                graph.replay()
+                result = out[-64:].clone()
+                torch.cuda.synchronize()
+                return result
+
+            for total in (1024, 2048):
+                self.assertTrue(torch.equal(suffix(total, total), suffix(total, 64)))
+
+    @torch.inference_mode()
+    def test_paged_history_against_causal_reference(self):
+        # Inject the post-RoPE Q and written KV independently of the writer.
+        # A ragged implementation reading only this step cannot pass this check.
+        with torch.cuda.stream(torch.cuda.Stream()):
+            table = torch.zeros(6, 32, dtype=torch.int32)
+            capture = make_inputs([0] * 5 + [256], table)
+            model = SimpleNamespace(prepare_fmha_impl=Backend)
+            impl = PpuPagedCaptureModel(model, "flashinfer", 2048).prepare_fmha_impl(
+                make_config(), capture
+            )
+            qkv = torch.randn(256, 4096, device="cuda", dtype=torch.bfloat16)
+            pages = torch.randn(20, 2, 8, 64, 128, device="cuda", dtype=qkv.dtype)
+            impl.forward_from_written_kv(qkv, pages)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = impl.forward_from_written_kv(qkv, pages)
+            for base, prefix in [(1, 64), (8, 64), (8, 128), (1, 0)]:
+                # The second request consumes the first request's shared page.
+                table.zero_()
+                history = prefix // 64
+                for row in range(2):
+                    table[row, : history + 1] = torch.arange(base, base + history + 1)
+                    table[row, history + 1] = base + 4 + row
+                x = make_inputs([80, 31, 0, 0, 0, 145], table, graph=False)
+                x.prefix_lengths[:2] = torch.tensor([prefix, prefix + 64])
+                x.context_total_kv_length = 256 + 2 * prefix + 64
+                impl.prepare_cuda_graph(x)
+                graph.replay()
+                for row, (start, length, p) in enumerate(
+                    [(0, 80, prefix), (80, 31, prefix + 64)]
+                ):
+                    q = qkv.view(-1, 32, 128)[start : start + length, :16]
+                    kv = pages[table[row, : history + 2].long()]
+                    kv = kv.permute(1, 2, 0, 3, 4).reshape(2, 8, -1, 128)
+                    k, v = kv[:, :, : p + length].float().repeat_interleave(2, dim=1)
+                    scores = q.transpose(0, 1).float() @ k.transpose(1, 2)
+                    masked = torch.ones_like(scores, dtype=torch.bool).triu(p + 1)
+                    scores.masked_fill_(masked, -torch.inf)
+                    ref = ((scores / 128**0.5).softmax(-1) @ v).transpose(0, 1)
+                    torch.testing.assert_close(
+                        out[start : start + length].float(), ref, atol=0.02, rtol=0.02
+                    )
+                torch.cuda.synchronize()
 
     @torch.inference_mode()
     def test_real_graph(self):

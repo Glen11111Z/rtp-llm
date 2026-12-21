@@ -10,7 +10,63 @@ using namespace rtp_llm;
             throw std::runtime_error(#x);                                                                              \
     } while (false)
 
+// Probe both catalogs with identical writer, consumer and boundary layouts.
+void checkUnifiedProfiles() {
+    std::vector<int> grid;
+    for (int t = 64; t <= 2048; t += 64)
+        grid.push_back(t);
+    const auto fa3 = ppuUnifiedProfiles(grid, 32, false);
+    const auto fi  = ppuUnifiedProfiles(grid, 32, true);
+    REQUIRE(fa3.size() == 15);
+    REQUIRE(fi.size() == grid.size());
+    for (const auto& profile : fa3) {
+        REQUIRE(ppuFa3PrefixCaptureFits(profile.tokens, profile.requests));
+        REQUIRE(profile.query_limit == profile.tokens);
+    }
+    for (const auto& profile : fi)
+        REQUIRE(profile.requests == 32);
+
+    const int32_t zeros[33] = {};
+    const int32_t reused[5] = {64, 128, 128, 128, 128};
+    const auto    check     = [&](const std::vector<PpuFa3Profile>& profiles,
+                                  std::vector<int32_t>              q,
+                                  const int32_t*                    p,
+                                  bool                              snapshot,
+                                  int                               expected) {
+        const auto i = selectPpuUnifiedProfile(profiles, q.data(), p, q.size(), 2048, snapshot);
+        REQUIRE((i == profiles.size() ? 0 : profiles[i].tokens) == expected);
+    };
+    check(fa3, {80, 16, 16, 16, 16}, reused, true, 192);   // N/B < 32
+    check(fa3, {117, 51, 51, 51, 51}, reused, true, 384);  // N/B > 64
+    check(fa3, {117, 51, 51, 51, 51}, zeros, false, 384);
+    check(fa3, std::vector<int32_t>(16, 8), zeros, false, 640);
+    check(fi, std::vector<int32_t>(16, 8), zeros, false, 128);
+    check(fi, {80, 16, 16, 16, 16}, reused, true, 192);
+    for (const auto* catalog : {&fi, &fa3}) {
+        check(*catalog, {80, 16, 16, 16, 16}, reused, false, 0);
+        check(*catalog, {1985}, reused, true, 0);
+        check(*catalog, {1984}, reused, true, catalog == &fi ? 1984 : 2048);
+        check(*catalog, {0}, zeros, false, 0);
+        check(*catalog, std::vector<int32_t>(33, 1), zeros, false, 0);
+        check(*catalog, {1024, 1025}, zeros, false, 0);
+        const int32_t invalid[] = {63};
+        check(*catalog, {1}, invalid, true, 0);
+        // Every (batch, total) must fit some graph in this production grid.
+        for (int b = 1; b <= 32; ++b) {
+            std::vector<int32_t> q(b, 1);
+            for (int n = b; n <= 2048; ++n) {
+                q[0]   = n - b + 1;
+                auto i = selectPpuUnifiedProfile(*catalog, q.data(), zeros, b, 2048, false);
+                REQUIRE(i < catalog->size());
+                REQUIRE((*catalog)[i].requests >= b && (*catalog)[i].tokens >= n);
+                REQUIRE(i == 0 || (*catalog)[i - 1].tokens < n || (*catalog)[i - 1].requests < b);
+            }
+        }
+    }
+}
+
 int main() {
+    checkUnifiedProfiles();
     const int32_t a[]{11, 23, 37}, b[]{11, 23, 41}, conflict[]{11, 23, 37};
     const int64_t keys[]{101, 102}, mismatch[]{101, 103};
     const auto    validate = [&](const int32_t* second, int q, int epoch, const int64_t* k) {

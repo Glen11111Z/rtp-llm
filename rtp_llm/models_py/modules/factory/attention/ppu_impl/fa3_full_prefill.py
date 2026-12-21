@@ -3,7 +3,6 @@
 import itertools
 import logging
 import os
-from contextvars import ContextVar
 from typing import Optional
 
 import torch
@@ -24,15 +23,14 @@ from rtp_llm.models_py.modules.factory.attention.ppu_impl.fa3_mha import (
 )
 from rtp_llm.models_py.modules.factory.attention.ppu_impl.full_prefill_metadata import (
     _FusedPageIndices,
+    _prefix_capture_limit,
     _reserve_cache_params,
-    _reserve_fa3_prefix_cache_params,
+    _reserve_prefix_cache_params,
     _validate_metadata,
 )
 from rtp_llm.ops import AttentionConfigs, ParallelismConfig
 from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs, rtp_llm_ops
 
-# Only the capture being constructed may bind a larger KV workspace.
-_prefix_capture_limit = ContextVar("ppu_fa3_prefix_capture_limit", default=0)
 
 
 class PpuFa3CaptureModel:
@@ -85,6 +83,7 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
 
     accepts_fmha_config = False
     supports_ppu_fa3_profiles = True
+    ppu_prefix_backend = "fa3"
     cuda_graph_selection_modes = {CudaGraphSelectionMode.GENERATION_PREFILL_GRAPH}
 
     @staticmethod
@@ -162,9 +161,7 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
         )
         self.cache_writer.set_params(self.params)
         reserve = (
-            _reserve_fa3_prefix_cache_params
-            if self.prefix_limit
-            else _reserve_cache_params
+            _reserve_prefix_cache_params if self.prefix_limit else _reserve_cache_params
         )
         reserve(
             self.params,
@@ -232,7 +229,7 @@ class PpuFA3PagedFullPrefillGraphImpl(FMHAImplBase):
     def prepare_cuda_graph(self, inputs: PyAttentionInputs) -> None:
         # Replay callers can provide runtime metadata without the selection marker.
         lengths, capacity, table = _validate_metadata(
-            self.config, inputs, fa3_context_limit=getattr(self, "prefix_limit", 0)
+            self.config, inputs, prefix_context_limit=getattr(self, "prefix_limit", 0)
         )
         if (
             len(lengths) != self.slots

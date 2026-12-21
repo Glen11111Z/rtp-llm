@@ -1,10 +1,44 @@
 """Host metadata shared by PPU multi-slot generation-prefill graphs."""
 
 import itertools
+from contextvars import ContextVar
 
 import torch
 
 from rtp_llm.ops import KvCacheDataType, RopeStyle
+
+
+# Scoped to one model factory call. Zero means the existing non-prefix backend.
+_prefix_capture_limit = ContextVar("ppu_prefix_capture_limit", default=0)
+
+
+class PpuPagedCaptureModel:
+    """Only a single, known backend may own a shared zero/prefix runner."""
+
+    def __init__(self, model, backend, prefix_limit):
+        if backend not in ("fa3", "flashinfer") or prefix_limit <= 0:
+            raise ValueError("Expected a supported PPU backend and a positive KV limit")
+        self._model = model
+        self._prefix_limit = prefix_limit
+        self._backend = backend
+
+    def __getattr__(self, name):
+        return getattr(self._model, name)
+
+    def prepare_fmha_impl(self, *args, **kwargs):
+        token = _prefix_capture_limit.set(self._prefix_limit)
+        try:
+            result = self._model.prepare_fmha_impl(*args, **kwargs)
+        finally:
+            _prefix_capture_limit.reset(token)
+        backends = tuple(result.values()) if isinstance(result, dict) else (result,)
+        impl = backends[0] if len(backends) == 1 else None
+        if (
+            getattr(impl, "ppu_prefix_backend", None) != self._backend
+            or getattr(impl, "prefix_limit", 0) != self._prefix_limit
+        ):
+            raise RuntimeError("PPU prefix graph requires a dedicated paged backend")
+        return result
 
 
 def _host_i32(tensor, ndim):
@@ -17,7 +51,7 @@ def _host_i32(tensor, ndim):
     )
 
 
-def _validate_metadata(config, inputs, *, fa3_context_limit=0):
+def _validate_metadata(config, inputs, *, prefix_context_limit=0):
     if (
         config is None
         or inputs is None
@@ -61,13 +95,13 @@ def _validate_metadata(config, inputs, *, fa3_context_limit=0):
     prefix = inputs.prefix_lengths
     if not _host_i32(prefix, 1) or prefix.numel() != slots:
         raise ValueError("invalid CPU prefix vector")
-    if fa3_context_limit:
+    if prefix_context_limit:
         prior = prefix.tolist()
         if prior[-1] != 0 or any(
-            p < 0 or p % 64 or (p and not q) or p + q > fa3_context_limit
+            p < 0 or p % 64 or (p and not q) or p + q > prefix_context_limit
             for p, q in zip(prior[:-1], lengths[:-1])
         ):
-            raise ValueError("invalid FA3 prefix layout")
+            raise ValueError("invalid PPU prefix layout")
     elif prefix.any().item():
         raise ValueError("prefix_lengths must contain one CPU int32 zero per slot")
     # The generation runner also allocates an unused S-element decode vector
@@ -88,7 +122,7 @@ def _validate_metadata(config, inputs, *, fa3_context_limit=0):
         not _host_i32(table, 2)
         or table.size(0) != slots
         or table.size(1) * config.kernel_tokens_per_block
-        < max(capacity, fa3_context_limit)
+        < max(capacity, prefix_context_limit)
         or table.min().item() < 0
     ):
         raise ValueError(
@@ -118,7 +152,7 @@ def _reserve_cache_params(
     torch.cuda.current_stream().synchronize()
 
 
-def _reserve_fa3_prefix_cache_params(
+def _reserve_prefix_cache_params(
     params, inputs, slots, capacity, page_size, empty_sequence_lengths, limit
 ):
     # Synthesize the maximum number of reused and total page indices together.
@@ -129,7 +163,7 @@ def _reserve_fa3_prefix_cache_params(
         or (slots - 1) * limit + capacity > 2**31 - 1
         or table.size(1) * page_size < max(capacity, limit)
     ):
-        raise ValueError("FA3 prefix reservation exceeds the capture layout")
+        raise ValueError("PPU prefix reservation exceeds the capture layout")
     prefix = torch.full_like(inputs.input_lengths, limit)
     prefix[-1] = 0
     params.fill_params(
